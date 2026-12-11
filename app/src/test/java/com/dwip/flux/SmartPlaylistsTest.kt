@@ -74,7 +74,7 @@ class SmartPlaylistsTest {
         lastWatchedAtMs = lastWatchedAtMs,
     )
 
-    private fun rule(field: SmartRuleField, operator: SmartRuleOperator, value: String) =
+    private fun rule(field: SmartRuleField, operator: SmartRuleOperator, value: String = "") =
         SmartRule(field = field, operator = operator, value = value)
 
     private fun playlistOf(vararg groups: List<SmartRule>) =

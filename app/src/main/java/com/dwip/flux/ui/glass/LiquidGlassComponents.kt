@@ -577,6 +577,7 @@ fun LiquidGlassToggle(
 }
 
 @Composable
+@Suppress("DEPRECATION") // legacy BasicTextField flavor; TextFieldState-based migration is a separate rewrite
 fun LiquidGlassSearchField(
     value: String,
     onValueChange: (String) -> Unit,

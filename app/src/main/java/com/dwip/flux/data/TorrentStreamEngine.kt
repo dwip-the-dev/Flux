@@ -210,7 +210,7 @@ object TorrentStreamEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clientPool = Executors.newCachedThreadPool()
     private val sessionSeq = AtomicInteger(0)
-    private val pieceLock = Object()
+    private val pieceLock = Any()
 
     @Volatile private var cacheRoot: File? = null
     @Volatile private var ltSession: SessionManager? = null
@@ -346,7 +346,7 @@ object TorrentStreamEngine {
             )
         }
 
-        val info = runCatching { TorrentInfo.bdecode(metaBytes!!) }.getOrNull()
+        val info = runCatching { TorrentInfo.bdecode(metaBytes) }.getOrNull()
         if (info == null) {
             cleanupOwned(token, null, torrentDir, null)
             return@withContext ResolveResult.Failure("Corrupt torrent metadata.", listOf("p2p · bdecode failed"))

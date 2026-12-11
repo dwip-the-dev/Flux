@@ -111,7 +111,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -934,6 +933,7 @@ fun DetailScreen(
                                             }
 
                                             @Suppress("DEPRECATION")
+                                            @Deprecated("Legacy WebViewClient overload kept for API < 24 compatibility")
                                             override fun shouldOverrideUrlLoading(
                                                 view: WebView,
                                                 url: String,
@@ -2162,7 +2162,6 @@ private fun DownloadSourcesOverlay(
     }
 }
 
-@OptIn(UnstableApi::class)
 @Composable
 private fun MiniPreviewVideoBox(
     option: StreamOption,

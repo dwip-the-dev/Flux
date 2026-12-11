@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -52,7 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextAlign
@@ -65,6 +66,7 @@ import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassSearchField
 import com.kashif_e.backdrop.Backdrop
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 private val QUICK_SEARCHES = listOf("Inception", "Pushpa", "Solo Leveling", "Dune", "Attack on Titan", "Interstellar", "Breaking Bad")
 
@@ -83,7 +85,8 @@ fun SearchScreen(
     onOpenPastedUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val clipboardScope = rememberCoroutineScope()
     val palette = LocalFluxPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
     val context = LocalContext.current
@@ -208,9 +211,14 @@ fun SearchScreen(
                         }
                     }
                     IconButton(onClick = {
-                        clipboardManager.getText()?.text?.trim()?.takeIf { it.isNotBlank() }?.let { pasted ->
-                            keyboard?.hide()
-                            onOpenPastedUrl(pasted)
+                        clipboardScope.launch {
+                            val pasted = runCatching {
+                                clipboard.getClipEntry()?.clipData?.getItemAt(0)?.text?.toString()?.trim()
+                            }.getOrNull().orEmpty()
+                            if (pasted.isNotBlank()) {
+                                keyboard?.hide()
+                                onOpenPastedUrl(pasted)
+                            }
                         }
                     }) {
                         Icon(Icons.Rounded.Link, contentDescription = "Play pasted link", tint = palette.textMuted)

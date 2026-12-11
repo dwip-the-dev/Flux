@@ -294,6 +294,7 @@ internal data class PlayerTrackInfo(
 )
 
 @Composable
+@Suppress("DEPRECATION") // seekbar uses legacy Slider overload; SliderState migration needs a device pass
 fun PlayerScreen(
     session: PlayerSession,
     subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),

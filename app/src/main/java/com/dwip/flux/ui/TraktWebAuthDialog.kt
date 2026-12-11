@@ -377,8 +377,8 @@ fun TraktWebAuthDialog(
                                             provisioningAttempted = true
                                             busyProvisioning = true
                                             statusLabel = "Configuring secure Flux Trakt connection…"
-                                            view?.loadUrl("https://trakt.tv/oauth/applications")
-                                            view?.postDelayed({
+                                            view.loadUrl("https://trakt.tv/oauth/applications")
+                                            view.postDelayed({
                                                 // Only fail if still stuck on the applications
                                                 // pages; a successful jump to the authorize
                                                 // page must not be overwritten 20s later.
