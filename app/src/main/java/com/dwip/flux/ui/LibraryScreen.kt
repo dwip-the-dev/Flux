@@ -20,8 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -196,6 +196,9 @@ fun LibraryScreen(
                         Text("Bookmark movies or series to build your glass shelf.", color = palette.textMuted)
                     }
                 } else {
+                    val keyedWatchlist = remember(watchlist) {
+                        watchlist.mapIndexed { index, item -> "${item.id}_$index" to item }
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
                         modifier = Modifier.fillMaxSize(),
@@ -203,7 +206,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        gridItemsIndexed(watchlist, key = { index, it -> "${it.id}_$index" }, contentType = { "poster" }) { _, item ->
+                        gridItems(keyedWatchlist, key = { it.first }, contentType = { "poster" }) { (_, item) ->
                             val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                             NuvioPosterCard(
                                 item = item,
@@ -222,6 +225,9 @@ fun LibraryScreen(
                         Text("Series you are currently watching appear here.", color = palette.textMuted)
                     }
                 } else {
+                    val keyedOngoing = remember(ongoingRecords) {
+                        ongoingRecords.mapIndexed { index, rec -> "${rec.item.imdbId ?: rec.item.id}_$index" to rec }
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
                         modifier = Modifier.fillMaxSize(),
@@ -229,7 +235,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        gridItemsIndexed(ongoingRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "ongoing_poster" }) { _, rec ->
+                        gridItems(keyedOngoing, key = { it.first }, contentType = { "ongoing_poster" }) { (_, rec) ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -259,6 +265,9 @@ fun LibraryScreen(
                         Text("Completed movies & series appear here.", color = palette.textMuted)
                     }
                 } else {
+                    val keyedCompleted = remember(completedRecords) {
+                        completedRecords.mapIndexed { index, rec -> "${rec.item.imdbId ?: rec.item.id}_$index" to rec }
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
                         modifier = Modifier.fillMaxSize(),
@@ -266,7 +275,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        gridItemsIndexed(completedRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "watched_poster" }) { _, rec ->
+                        gridItems(keyedCompleted, key = { it.first }, contentType = { "watched_poster" }) { (_, rec) ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -296,12 +305,17 @@ fun LibraryScreen(
                         Text("Recently watched items appear here with resume progress.", color = palette.textMuted)
                     }
                 } else {
+                    val keyedHistory = remember(history) {
+                        history.mapIndexed { index, entry ->
+                            "${entry.item.id}_${entry.season ?: 0}_${entry.episode ?: 0}_$index" to entry
+                        }
+                    }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        itemsIndexed(history, key = { index, it -> "${it.item.id}_${it.season ?: 0}_${it.episode ?: 0}_$index" }, contentType = { "history_row" }) { _, entry ->
+                        items(keyedHistory, key = { it.first }, contentType = { "history_row" }) { (_, entry) ->
                             // No Role.Button on the container: it always contains the
                             // delete LiquidGlassOrb button, so the orb is the row's button.
                             LiquidGlassCard(
@@ -395,6 +409,12 @@ fun LibraryScreen(
             4 -> {
                 // Downloads tab: local-torrent section on top, then downloads.
                 // (Own tab would shift the conditional Debrid Cloud index 5.)
+                val keyedLocalTorrents = remember(localTorrents) {
+                    localTorrents.mapIndexed { index, entry -> "${entry.infoHash}_$index" to entry }
+                }
+                val keyedDownloads = remember(downloads) {
+                    downloads.mapIndexed { index, dl -> "${dl.id}_$index" to dl }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
@@ -417,7 +437,7 @@ fun LibraryScreen(
                             )
                         }
                     } else {
-                        itemsIndexed(localTorrents, key = { index, it -> "${it.infoHash}_$index" }, contentType = { "local_torrent_row" }) { _, entry ->
+                        items(keyedLocalTorrents, key = { it.first }, contentType = { "local_torrent_row" }) { (_, entry) ->
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -488,7 +508,7 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        itemsIndexed(downloads, key = { index, it -> "${it.id}_$index" }) { _, dl ->
+                        items(keyedDownloads, key = { it.first }) { (_, dl) ->
                             // No Role.Button on the container: every row contains
                             // play/pause/resume + delete LiquidGlassOrb buttons.
                             LiquidGlassCard(
@@ -624,6 +644,11 @@ fun LibraryScreen(
                         }
                     }
                     else -> {
+                        val keyedDebridCloud = remember(debridCloudFiles) {
+                            debridCloudFiles.mapIndexed { index, cf ->
+                                "${cf.provider.key}_${cf.kind.name}_${cf.id}_$index" to cf
+                            }
+                        }
                         LazyColumn(
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 104.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -638,7 +663,7 @@ fun LibraryScreen(
                                     )
                                 }
                             }
-                            itemsIndexed(debridCloudFiles, key = { index, it -> "${it.provider.key}_${it.kind.name}_${it.id}_$index" }) { _, cf ->
+                            items(keyedDebridCloud, key = { it.first }) { (_, cf) ->
                                 LiquidGlassCard(
                                     backdrop = backdrop,
                                     cornerRadius = 18.dp,
