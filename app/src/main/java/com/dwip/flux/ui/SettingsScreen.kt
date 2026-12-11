@@ -626,6 +626,7 @@ private fun SettingsHubPanel(
                         PlaybackEngineMode.AUTO -> "Auto"
                         PlaybackEngineMode.EXOPLAYER -> "ExoPlayer"
                         PlaybackEngineMode.LIBMPV -> "libmpv"
+                        PlaybackEngineMode.VLC -> "VLC"
                     },
                     onClick = { onOpen(SettingsDestination.PLAYBACK) },
                 )

@@ -21,6 +21,11 @@ android {
             .ifBlank { System.getenv("TRAKT_CLIENT_SECRET") ?: "" }
         buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientIdValue\"")
         buildConfigField("String", "TRAKT_CLIENT_SECRET", "\"$traktClientSecretValue\"")
+        // Native engines (mpv/libVLC/libtorrent) ship arm-only; slicing ABIs
+        // keeps the APK from packing x86/x86_64 copies of every .so.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -137,6 +142,7 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
 
     implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.1")
+    implementation("org.videolan.android:libvlc-all:3.7.8")
 
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-39")
     implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
