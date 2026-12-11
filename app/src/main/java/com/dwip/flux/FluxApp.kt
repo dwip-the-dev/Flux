@@ -7,6 +7,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.dwip.flux.data.CloudStreamClient
 import com.dwip.flux.data.DownloadService
+import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.NuvioPluginClient
 import com.dwip.flux.data.Prefs
@@ -16,6 +17,10 @@ import com.dwip.flux.data.TorrentStreamEngine
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class FluxApp : Application(), ImageLoaderFactory {
     lateinit var prefs: Prefs
@@ -31,6 +36,9 @@ class FluxApp : Application(), ImageLoaderFactory {
         TorrentStreamEngine.init(cacheDir)
         prefs = Prefs(this)
         prefs.syncSources()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { EpisodeReleaseNotifier.checkAndNotify(this@FluxApp, prefs) }
+        }
         TmdbSource.apiKeyProvider = { prefs.tmdbApiKey }
         DownloadService.initFromPrefs(this)
         // Persist crash diagnostics, then DELEGATE to the previous handler so the

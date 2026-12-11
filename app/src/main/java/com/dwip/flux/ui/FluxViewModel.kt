@@ -42,6 +42,7 @@ import com.dwip.flux.data.MediaKind
 import com.dwip.flux.data.NuvioPluginClient
 import com.dwip.flux.data.NuvioPluginConfig
 import com.dwip.flux.data.PlaybackEngineMode
+import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.ResolveResult
 import com.dwip.flux.data.ServiceLogin
 import com.dwip.flux.data.SimklAndListsClient
@@ -59,24 +60,26 @@ import com.dwip.flux.data.TmdbPersonClient
 import com.dwip.flux.data.TmdbSource
 import com.dwip.flux.data.TorrentFileMeta
 import com.dwip.flux.data.TorrentStreamEngine
+import com.dwip.flux.data.AppRelease
+import com.dwip.flux.data.AppUpdater
 import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
 import com.dwip.flux.data.TraktRefreshedTokens
 import com.dwip.flux.data.TraktTokenPoll
-import com.dwip.flux.data.UIndexSource
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
-import com.dwip.flux.data.X1337xSource
 import com.dwip.flux.data.YtsSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class HomeFilter(val label: String) {
     ALL("For You"),
@@ -376,10 +379,11 @@ class FluxViewModel : ViewModel() {
         mapOf(
             "archive" to prefs.archiveSourceEnabled,
             "tmdb" to prefs.tmdbSourceEnabled,
-            "1337x" to prefs.x1337xSourceEnabled,
             "yts" to prefs.ytsSourceEnabled,
             "knaben" to prefs.knabenSourceEnabled,
-            "uindex" to prefs.uindexSourceEnabled,
+            "episode_notifs" to prefs.episodeReleaseNotificationsEnabled,
+            "app_updates" to prefs.appUpdateEnabled,
+            "app_beta" to (prefs.appUpdateChannel == "beta"),
         )
     )
         private set
@@ -408,6 +412,29 @@ class FluxViewModel : ViewModel() {
     var traktWebAuthOpen by mutableStateOf(false)
 
     private var pendingTraktOAuthState: String? = null
+
+    /** Sources whose detail() returns playable files directly (no addon search needed). */
+    private val directFileSources = setOf(
+        SourceId.HDHUB4U,
+        SourceId.FOURKHDHUB,
+        SourceId.YTS,
+        SourceId.KNABEN,
+    )
+
+    var appUpdateEnabled by mutableStateOf(prefs.appUpdateEnabled)
+        private set
+
+    var appUpdateChannel by mutableStateOf(prefs.appUpdateChannel)
+        private set
+
+    var appUpdateAvailable by mutableStateOf<AppRelease?>(null)
+        private set
+
+    var appUpdateChecking by mutableStateOf(false)
+        private set
+
+    var appUpdateMessage by mutableStateOf<String?>(null)
+        private set
         private set
 
     var requestedLibraryTab by mutableStateOf<Int?>(null)
@@ -464,6 +491,12 @@ class FluxViewModel : ViewModel() {
     var fourKOverride by mutableStateOf("")
         private set
 
+    var ytsOverride by mutableStateOf("")
+        private set
+
+    var knabenOverride by mutableStateOf("")
+        private set
+
     var autoPlayBest by mutableStateOf(true)
         private set
 
@@ -474,6 +507,9 @@ class FluxViewModel : ViewModel() {
         private set
 
     var subtitleStyle by mutableStateOf(SubtitleStyleConfig())
+
+    var playerAudioConfig by mutableStateOf(PlayerAudioConfig.DEFAULT)
+        private set
         private set
 
     var diagnosticState by mutableStateOf(DiagnosticState())
@@ -501,10 +537,13 @@ class FluxViewModel : ViewModel() {
         allDebridKey = prefs.allDebridKey
         hdhubOverride = prefs.hdhubBaseUrl
         fourKOverride = prefs.fourKBaseUrl
+        ytsOverride = prefs.ytsBaseUrl
+        knabenOverride = prefs.knabenBaseUrl
         autoPlayBest = prefs.autoPlayBest
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
         subtitleStyle = prefs.subtitleStyle
+        playerAudioConfig = prefs.playerAudioConfig
         watchedIds = prefs.getWatchedIds()
         watchedEpisodes = prefs.getWatchedEpisodes()
         watchedRecords = prefs.getWatchedRecords()
@@ -630,10 +669,6 @@ class FluxViewModel : ViewModel() {
                     if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
                     else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                 }
-                val x1337xDeferred = async {
-                    if (!prefs.x1337xSourceEnabled) emptyList()
-                    else runCatching { X1337xSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
                 val ytsDeferred = async {
                     if (!prefs.ytsSourceEnabled) emptyList()
                     else runCatching { YtsSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
@@ -641,10 +676,6 @@ class FluxViewModel : ViewModel() {
                 val knabenDeferred = async {
                     if (!prefs.knabenSourceEnabled) emptyList()
                     else runCatching { KnabenSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val uindexDeferred = async {
-                    if (!prefs.uindexSourceEnabled) emptyList()
-                    else runCatching { UIndexSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                 }
                 // One row per user-configured generic WP site; a failing or
                 // empty site contributes no row. genericSiteSources() derives
@@ -669,10 +700,8 @@ class FluxViewModel : ViewModel() {
                 val fourk = fourkDeferred.await()
                 val archive = archiveDeferred.await()
                 val tmdb = tmdbDeferred.await()
-                val x1337x = x1337xDeferred.await()
                 val yts = ytsDeferred.await()
                 val knaben = knabenDeferred.await()
-                val uindex = uindexDeferred.await()
                 val genericRows = genericDeferreds.awaitAll().filterNotNull()
 
                 val allRows = buildList {
@@ -689,17 +718,11 @@ class FluxViewModel : ViewModel() {
                     if (tmdb.isNotEmpty()) {
                         add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdb.take(25), HomeFilter.ALL))
                     }
-                    if (x1337x.isNotEmpty()) {
-                        add(CatalogRow("idx_1337x", "1337x Movies", "1337x", x1337x.take(25), HomeFilter.MOVIES))
-                    }
                     if (yts.isNotEmpty()) {
                         add(CatalogRow("idx_yts", "YTS Latest", "YTS", yts.take(25), HomeFilter.MOVIES))
                     }
                     if (knaben.isNotEmpty()) {
                         add(CatalogRow("idx_knaben", "Knaben Movies", "Knaben", knaben.take(25), HomeFilter.MOVIES))
-                    }
-                    if (uindex.isNotEmpty()) {
-                        add(CatalogRow("idx_uindex", "UIndex Trending", "UIndex", uindex.take(25), HomeFilter.MOVIES))
                     }
                     addAll(genericRows)
                 }
@@ -842,17 +865,11 @@ class FluxViewModel : ViewModel() {
                             if (prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank()) {
                                 addAll(runCatching { TmdbSource.search(q) }.getOrDefault(emptyList()))
                             }
-                            if (prefs.x1337xSourceEnabled) {
-                                addAll(runCatching { X1337xSource.search(q) }.getOrDefault(emptyList()))
-                            }
                             if (prefs.ytsSourceEnabled) {
                                 addAll(runCatching { YtsSource.search(q) }.getOrDefault(emptyList()))
                             }
                             if (prefs.knabenSourceEnabled) {
                                 addAll(runCatching { KnabenSource.search(q) }.getOrDefault(emptyList()))
-                            }
-                            if (prefs.uindexSourceEnabled) {
-                                addAll(runCatching { UIndexSource.search(q) }.getOrDefault(emptyList()))
                             }
                             // Generic WP sites (cap 3): all results share
                             // SourceId.GENERIC_WP, but ids are page URLs, so the
@@ -1122,7 +1139,9 @@ class FluxViewModel : ViewModel() {
                 item = resolvedItem,
                 detail = cachedDetail,
                 selectedSeason = targetSeason ?: 1,
-                matchedFiles = if (episode == null) cachedDetail.files.filter { Util.isPlayableVideoSource(it) } else emptyList(),
+                matchedFiles = if (episode == null || resolvedItem.source in directFileSources) {
+                    cachedDetail.files.filter { Util.isPlayableVideoSource(it) }
+                } else emptyList(),
                 loading = false,
                 streamSheetOpen = true,
                 activeEpisodeLabel = label,
@@ -1263,7 +1282,7 @@ class FluxViewModel : ViewModel() {
         }
         val epLabel = episode?.let { "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}" }
 
-        if (item.source == SourceId.HDHUB4U || item.source == SourceId.FOURKHDHUB) {
+        if (item.source in directFileSources) {
             val files = detailState.matchedFiles.ifEmpty { detailState.detail?.files.orEmpty() }
             if (openSheetOnly) {
                 detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = epLabel)
@@ -1347,7 +1366,9 @@ class FluxViewModel : ViewModel() {
                 accumulated.addAll(playableChunk)
                 val now = System.currentTimeMillis()
                 if (wasEmpty || now - lastPublishAtMs >= 240L) {
-                    val sorted = Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                    val sorted = withContext(Dispatchers.Default) {
+                        Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                    }
                     accumulated.clear()
                     accumulated.addAll(sorted)
                     snapshot = sorted
@@ -1412,15 +1433,42 @@ class FluxViewModel : ViewModel() {
                     }.getOrDefault(emptyList())
                     publishBatch(res)
                 }
+                val yJob = async {
+                    if (prefs.ytsSourceEnabled) {
+                        val res = runCatching {
+                            val q = listOfNotNull(item.title, item.year).joinToString(" ")
+                            val matches = YtsSource.search(q)
+                            val match = matches.firstOrNull { m ->
+                                (item.imdbId != null && m.imdbId == item.imdbId) ||
+                                    (m.title.equals(item.title, ignoreCase = true) &&
+                                        (item.year == null || m.year == item.year))
+                            } ?: matches.firstOrNull()
+                            if (match != null) YtsSource.detail(match).files else emptyList()
+                        }.getOrDefault(emptyList())
+                        publishBatch(res)
+                    }
+                }
+                val knJob = async {
+                    if (prefs.knabenSourceEnabled) {
+                        val q = listOfNotNull(item.title, item.year).joinToString(" ")
+                        val res = runCatching { KnabenSource.searchTorrentFiles(q) }
+                            .getOrDefault(emptyList())
+                        publishBatch(res)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
                 hJob.await()
                 kJob.await()
+                yJob.await()
+                knJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
-                val sorted = Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                val sorted = withContext(Dispatchers.Default) {
+                        Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                    }
                 accumulated.clear()
                 accumulated.addAll(sorted)
                 sorted
@@ -1430,7 +1478,7 @@ class FluxViewModel : ViewModel() {
                     matchedFiles = finalFiles,
                     loadingStreams = false,
                     resolveError = if (finalFiles.isEmpty() && openSheet) {
-                        "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, or 4KHDHub."
+                        "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, 4KHDHub, YTS, or Knaben."
                     } else null,
                 )
                 playerSession?.let { cur ->
@@ -1851,6 +1899,27 @@ class FluxViewModel : ViewModel() {
 
         closePlayer()
         playPrimaryOrEpisode(nextEp, openSheetOnly = false)
+    }
+
+    /**
+     * Opens manual stream selection for the next episode (no autoplay):
+     * leaves the player, then opens Detail's stream sheet for the
+     * adjacent episode via [openManualStreamsDirect].
+     */
+    fun openNextEpisodeStreamSelection() {
+        val session = playerSession ?: return
+        val s = session.activeSeason ?: return
+        val e = session.activeEpisode ?: return
+        val nextEp = findAdjacentEpisode(s, e, +1) ?: return
+        val epLabel = "S${nextEp.season} E${nextEp.episode}"
+        val item = session.item
+        closePlayer()
+        openManualStreamsDirect(
+            item,
+            season = nextEp.season,
+            episode = nextEp.episode,
+            episodeLabel = epLabel,
+        )
     }
 
     private fun prefetchNextEpisodeIfNeeded(item: MediaItem, season: Int, episode: Int) {
@@ -2356,10 +2425,11 @@ class FluxViewModel : ViewModel() {
         when (sourceKey) {
             "archive" -> prefs.archiveSourceEnabled = enabled
             "tmdb" -> prefs.tmdbSourceEnabled = enabled
-            "1337x" -> prefs.x1337xSourceEnabled = enabled
             "yts" -> prefs.ytsSourceEnabled = enabled
             "knaben" -> prefs.knabenSourceEnabled = enabled
-            "uindex" -> prefs.uindexSourceEnabled = enabled
+            "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
+            "app_updates" -> setAppUpdateEnabled(enabled)
+            "app_beta" -> setAppUpdateChannel(if (enabled) "beta" else "stable")
             else -> return
         }
         sourceToggles = sourceToggles + (sourceKey to enabled)
@@ -2881,17 +2951,22 @@ class FluxViewModel : ViewModel() {
         loadHome()
     }
 
-    fun saveBaseUrls(hdhub: String, fourk: String) {
+    fun saveBaseUrls(hdhub: String, fourk: String, yts: String = "", knaben: String = "") {
         prefs.hdhubBaseUrl = hdhub
         prefs.fourKBaseUrl = fourk
+        prefs.ytsBaseUrl = yts
+        prefs.knabenBaseUrl = knaben
         hdhubOverride = prefs.hdhubBaseUrl
         fourKOverride = prefs.fourKBaseUrl
+        ytsOverride = prefs.ytsBaseUrl
+        knabenOverride = prefs.knabenBaseUrl
         Hdhub4uSource.clearCache()
         FourKhdhubSource.clearCache()
+        YtsSource.clearCache()
         loadHome()
     }
 
-    fun resetBaseUrls() = saveBaseUrls("", "")
+    fun resetBaseUrls() = saveBaseUrls("", "", "", "")
 
     fun setAutoPlay(enabled: Boolean) {
         prefs.autoPlayBest = enabled
@@ -2906,6 +2981,12 @@ class FluxViewModel : ViewModel() {
     fun setTheme(preset: FluxThemePreset) {
         prefs.themePreset = preset
         themePreset = preset
+    }
+
+    fun updatePlayerAudioConfig(config: PlayerAudioConfig) {
+        val clamped = config.copy(delayMs = config.clampedDelayMs())
+        prefs.playerAudioConfig = clamped
+        playerAudioConfig = clamped
     }
 
     fun updateSubtitleStyle(style: SubtitleStyleConfig) {
@@ -3350,6 +3431,76 @@ class FluxViewModel : ViewModel() {
             }
         }
         return true
+    }
+
+    private fun currentAppVersion(): String = runCatching {
+        FluxApp.instance.packageManager
+            .getPackageInfo(FluxApp.instance.packageName, 0).versionName.orEmpty()
+    }.getOrDefault("")
+
+    private fun isAppUpdateDismissed(versionName: String): Boolean {
+        val dismissed = prefs.appUpdateDismissedVersion
+        return dismissed.isNotBlank() && AppUpdater.compareVersions(dismissed, versionName) == 0
+    }
+
+    fun checkForAppUpdate(force: Boolean = false) {
+        if (appUpdateChecking) return
+        if (!appUpdateEnabled && !force) return
+        val lastCheck = prefs.appUpdateLastCheckAtMs
+        if (!force && lastCheck > 0L && System.currentTimeMillis() - lastCheck < 24L * 60L * 60L * 1000L) return
+        appUpdateChecking = true
+        viewModelScope.launch {
+            try {
+                val rel = AppUpdater.fetchLatest(prefs.appUpdateChannel)
+                prefs.appUpdateLastCheckAtMs = System.currentTimeMillis()
+                val current = currentAppVersion()
+                appUpdateAvailable = rel?.takeIf { candidate ->
+                    AppUpdater.isNewer(current, candidate.versionName) &&
+                        !isAppUpdateDismissed(candidate.versionName) &&
+                        (!candidate.apkUrl.isNullOrBlank() || candidate.htmlUrl.isNotBlank())
+                }
+                if (force) {
+                    appUpdateMessage = when {
+                        rel == null -> "Couldn't check for updates right now."
+                        AppUpdater.isNewer(current, rel.versionName) -> "Update available: ${rel.versionName}"
+                        else -> "You're up to date (${current.ifBlank { "unknown version" }})."
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (force) appUpdateMessage = "Couldn't check for updates right now."
+            } finally {
+                appUpdateChecking = false
+            }
+        }
+    }
+
+    fun dismissAppUpdate() {
+        val version = appUpdateAvailable?.versionName.orEmpty()
+        if (version.isNotBlank()) {
+            prefs.appUpdateDismissedVersion = version
+        }
+        appUpdateAvailable = null
+    }
+
+    fun setAppUpdateEnabled(enabled: Boolean) {
+        prefs.appUpdateEnabled = enabled
+        appUpdateEnabled = enabled
+        if (!enabled) {
+            appUpdateAvailable = null
+        } else {
+            checkForAppUpdate(force = true)
+        }
+    }
+
+    fun setAppUpdateChannel(channel: String) {
+        val normalized = channel.trim().lowercase().takeIf { it == "beta" } ?: "stable"
+        prefs.appUpdateChannel = normalized
+        appUpdateChannel = normalized
+        appUpdateAvailable = null
+        prefs.appUpdateDismissedVersion = ""
+        checkForAppUpdate(force = true)
     }
 
     fun completeFirstLaunchOnboarding(

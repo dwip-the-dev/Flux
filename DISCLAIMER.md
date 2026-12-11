@@ -12,11 +12,11 @@ Flux is a media-client application (Android). It is software: a user
 interface plus data-layer "sources" that read **publicly served web
 pages and public APIs** (for example the HDHub4u and 4KHDHub sites,
 the Internet Archive and TMDB APIs, and the opt-in torrent-index
-sources for 1337x, YTS, Knaben, and UIndex), resolve stream links through third-party
+sources for YTS and Knaben), resolve stream links through third-party
 hosting and debrid/torrent services you configure yourself, and play
 the result in-app.
 
-The 1337x, YTS, Knaben, and UIndex integrations work like the other sources: they
+The YTS and Knaben integrations work like the other sources: they
 fetch listing metadata that those sites already serve publicly
 (titles, sizes, seed/peer counts, artwork URLs, and — on a torrent's
 own detail page/API payload — its magnet/info-hash) and hand it to

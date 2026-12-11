@@ -968,6 +968,21 @@ private fun StreamsBrowserOverlay(
         filteredFiles.mapNotNull { it.seeders }.maxOrNull() ?: 0
     }
 
+    // Stable LazyColumn keys: identity-based (infohash/url) with an
+    // occurrence suffix only for true duplicates. Index-based keys
+    // churn on every streamed batch insert, forcing full remeasures.
+    val itemKeys = remember(filteredFiles) {
+        val counts = mutableMapOf<String, Int>()
+        filteredFiles.map { f ->
+            val base = f.infoHash?.takeIf { it.isNotBlank() }
+                ?.let { "ih:${it.lowercase()}:${f.fileIdx ?: -1}" }
+                ?: "url:${f.url}|${f.sourceLabel}"
+            val n = counts.getOrDefault(base, 0)
+            counts[base] = n + 1
+            if (n == 0) base else "$base#$n"
+        }
+    }
+
     val headerBackdrop = rememberLayerBackdrop()
 
     Box(
@@ -1198,12 +1213,7 @@ private fun StreamsBrowserOverlay(
             } else {
                 itemsIndexed(
                     items = filteredFiles,
-                    key = { idx, f ->
-                        val base = f.infoHash?.takeIf { it.isNotBlank() }
-                            ?.let { "ih:${it.lowercase()}:${f.fileIdx ?: -1}" }
-                            ?: "url:${f.url}|${f.sourceLabel}"
-                        "$base#$idx"
-                    },
+                    key = { idx, _ -> itemKeys[idx] },
                     contentType = { _, _ -> "stream_card" },
                 ) { _, file ->
                     val isFastest = maxSeeders >= 10 && file.seeders == maxSeeders
