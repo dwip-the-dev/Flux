@@ -92,6 +92,78 @@ fun StillWatchingDialog(
     }
 }
 
+/**
+ * Stream info panel (engine / source host / duration / optional video format
+ * and torrent stats), styled like [ChaptersPanel]. Rows are pre-rendered
+ * label/value pairs so this stays a dumb, reusable overlay.
+ */
+@Composable
+fun StreamInfoPanel(
+    rows: List<Pair<String, String>>,
+    backdrop: Backdrop,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.36f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        LiquidGlassCard(
+            backdrop = backdrop,
+            cornerRadius = 26.dp,
+            frosted = true,
+            modifier = Modifier.fillMaxWidth(0.72f).clickable(enabled = false) {},
+        ) {
+            Column(
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.34f)).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Stream Info",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    LiquidGlassOrb(onClick = onDismiss, backdrop = backdrop, size = 34.dp) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                }
+                rows.forEach { (label, value) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.textMuted,
+                            modifier = Modifier.weight(0.32f),
+                        )
+                        Text(
+                            text = value,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(0.68f),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Chapter list panel; the current chapter is highlighted. */
 @Composable
 fun ChaptersPanel(

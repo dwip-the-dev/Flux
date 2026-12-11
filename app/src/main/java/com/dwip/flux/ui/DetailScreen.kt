@@ -59,6 +59,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -124,6 +126,7 @@ import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.ReleaseCalendar
 import com.dwip.flux.data.StreamOption
 import com.dwip.flux.data.TrailerItem
 import com.dwip.flux.data.TraktClient
@@ -135,6 +138,12 @@ import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.Backdrop
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 private enum class StreamSortOrder(val label: String) {
     BEST_MATCH("Best match"),
@@ -157,6 +166,8 @@ fun DetailScreen(
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onToggleWatchlist: (MediaItem) -> Unit,
+    isSubscribed: Boolean = false,
+    onToggleSubscribe: (MediaItem) -> Unit = {},
     onToggleWatched: (MediaItem) -> Unit = {},
     onToggleEpisodeWatched: (MediaItem, EpisodeItem) -> Unit = { _, _ -> },
     onSubmitRating: (MediaItem, Int) -> Unit = { _, _ -> },
@@ -439,6 +450,26 @@ fun DetailScreen(
                                 tint = Color.White,
                                 modifier = Modifier.size(22.dp),
                             )
+                        }
+
+                        if (item.kind == MediaKind.SERIES) {
+                            LiquidGlassOrb(
+                                onClick = { onToggleSubscribe(item) },
+                                backdrop = cardAmbientBackdrop,
+                                size = 50.dp,
+                                active = isSubscribed,
+                            ) {
+                                Icon(
+                                    imageVector = if (isSubscribed) Icons.Rounded.Notifications else Icons.Rounded.NotificationsNone,
+                                    contentDescription = if (isSubscribed) {
+                                        "Subscribed — tap to unsubscribe from new episode alerts"
+                                    } else {
+                                        "Subscribe for new episode alerts"
+                                    },
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                     }
 
@@ -1226,7 +1257,7 @@ private fun StreamsBrowserOverlay(
                 item {
                     Text(
                         text = if (state.matchedFiles.isEmpty()) {
-                            "No streams returned yet. Tap Refresh or enable stream addons in Settings."
+                            "No streams from your sources yet. Tap Refresh, or check your addons in Settings."
                         } else {
                             "No streams match the active filter."
                         },
@@ -1427,6 +1458,28 @@ private fun TrailerGlassCard(
     }
 }
 
+// EpisodeItem.released is a date string (Cinemeta truncates to yyyy-MM-dd).
+// A future date means the episode has not aired: flag it unaired so the row
+// can show a countdown chip and dim the artwork. Past/today/unparseable
+// dates keep the existing plain released-date subline.
+private fun episodeAirCountdown(released: String?): Pair<Boolean, String?> {
+    val raw = released?.trim()?.takeIf { it.isNotEmpty() } ?: return false to null
+    val zone = ZoneId.systemDefault()
+    val airDate = runCatching { LocalDate.parse(raw.take(10)) }.getOrNull()
+        ?: runCatching { OffsetDateTime.parse(raw).atZoneSameInstant(zone).toLocalDate() }.getOrNull()
+        ?: runCatching { Instant.parse(raw).atZone(zone).toLocalDate() }.getOrNull()
+        ?: return false to null
+    val days = ReleaseCalendar.daysUntil(
+        airDate.atStartOfDay(zone).toInstant().toEpochMilli(),
+        System.currentTimeMillis(),
+        zone,
+    )
+    if (days <= 0L) return false to null
+    val whenText = if (days == 1L) "Upcoming tomorrow" else "Upcoming in ${days}d"
+    val dateText = airDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US))
+    return true to "$whenText · $dateText"
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EpisodeGlassRow(
@@ -1443,6 +1496,7 @@ private fun EpisodeGlassRow(
 ) {
     val palette = LocalFluxPalette.current
     val haptics = LocalHapticFeedback.current
+    val (isUnaired, countdownLabel) = remember(episode.released) { episodeAirCountdown(episode.released) }
     val rowShape = RoundedCornerShape(18.dp)
     Box(
         modifier = Modifier
@@ -1482,7 +1536,9 @@ private fun EpisodeGlassRow(
                         model = episode.thumbnail,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = if (isUnaired) 0.45f else 1f },
                     )
                 } else {
                     Icon(Icons.Rounded.Movie, contentDescription = null, tint = palette.textMuted)
@@ -1528,6 +1584,7 @@ private fun EpisodeGlassRow(
                 val subLine = when {
                     isCurrentTarget && resumeProgress > 0.02f -> "Continue · ${(resumeProgress * 100).toInt()}%"
                     isCurrentTarget -> "Up Next"
+                    isUnaired -> null
                     else -> episode.released
                 }
                 subLine?.let {
@@ -1536,6 +1593,22 @@ private fun EpisodeGlassRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isCurrentTarget) palette.accentVariant else palette.textMuted,
                     )
+                }
+                countdownLabel?.let { label ->
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.accent.copy(alpha = 0.20f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accentVariant,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
                 episode.overview?.let { ov ->
                     Spacer(modifier = Modifier.height(2.dp))
@@ -1862,7 +1935,7 @@ private fun DownloadSourcesOverlay(
             if (matchingFiles.isEmpty() && !state.loadingStreams) {
                 item {
                     Text(
-                        text = "No downloadable streams found yet. Tap Refresh or enable more addons/plugins.",
+                        text = "No downloadable streams from your sources yet. Tap Refresh, or check your addons in Settings.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textMuted,
                         modifier = Modifier.padding(vertical = 24.dp),

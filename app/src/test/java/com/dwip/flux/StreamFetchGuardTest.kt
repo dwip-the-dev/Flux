@@ -1,13 +1,18 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.DownloadTask
+import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
 import com.dwip.flux.data.SourceId
 import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.ui.DownloadQueueReorder
+import com.dwip.flux.ui.PastedStream
 import com.dwip.flux.ui.PreferredSources
+import com.dwip.flux.ui.SeriesSubscriptions
 import com.dwip.flux.ui.StreamFetchGuard
+import com.dwip.flux.ui.StreamFilterRules
 import com.dwip.flux.ui.SubtitleLanguagePreference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -314,5 +319,195 @@ class StreamFetchGuardTest {
         assertSame(tasks, DownloadQueueReorder.reorder(tasks, "missing", 0))
         val single = listOf(task("only"))
         assertSame(single, DownloadQueueReorder.reorder(single, "only", 0))
+    }
+
+    // ---- stream filter rules (Stremio-style include/exclude) ----
+
+    private fun streamFile(
+        label: String,
+        quality: String? = null,
+        sourceLabel: String = "",
+        host: String = "",
+    ): FileLink = FileLink(
+        label = label,
+        url = "https://example.com/$label",
+        quality = quality,
+        sourceLabel = sourceLabel,
+        host = host,
+    )
+
+    @Test
+    fun `parseTerms splits on commas, trims, lowercases and drops blanks`() {
+        assertEquals(
+            listOf("1080p", "web-dl", "hevc"),
+            StreamFilterRules.parseTerms(" 1080p, WEB-DL,, hevc ,"),
+        )
+        assertEquals(listOf("1080p", "hdr"), StreamFilterRules.parseTerms("1080p;HDR"))
+        assertEquals(listOf("1080p"), StreamFilterRules.parseTerms("1080p,1080p"))
+        assertEquals(emptyList<String>(), StreamFilterRules.parseTerms(null))
+        assertEquals(emptyList<String>(), StreamFilterRules.parseTerms(""))
+        assertEquals(emptyList<String>(), StreamFilterRules.parseTerms(" , ; "))
+    }
+
+    @Test
+    fun `matches requires an include term in label quality or source label`() {
+        val file = streamFile("Movie.2024.1080p.WEB-DL", quality = "1080p", sourceLabel = "Torrentio")
+        assertTrue(StreamFilterRules.matches(file, listOf("web-dl"), emptyList()))
+        assertTrue(StreamFilterRules.matches(file, listOf("1080P"), emptyList()))
+        assertTrue(StreamFilterRules.matches(file, listOf("TORRENTIO"), emptyList()))
+        assertTrue(StreamFilterRules.matches(file, listOf("720p", "web-dl"), emptyList()))
+        assertFalse(StreamFilterRules.matches(file, listOf("720p"), emptyList()))
+        // Blank lists pass everything; host is not part of the haystack.
+        assertTrue(StreamFilterRules.matches(file, emptyList(), emptyList()))
+        assertFalse(
+            StreamFilterRules.matches(streamFile("a", host = "1080p-host"), listOf("1080p-host"), emptyList()),
+        )
+    }
+
+    @Test
+    fun `matches blocks any exclude term even when include matches`() {
+        val file = streamFile("Movie.2024.1080p.WEB-DL", quality = "1080p", sourceLabel = "Torrentio")
+        assertFalse(StreamFilterRules.matches(file, listOf("1080p"), listOf("web-dl")))
+        assertFalse(StreamFilterRules.matches(file, emptyList(), listOf("TORRENTIO")))
+        assertFalse(
+            StreamFilterRules.matches(streamFile("x", quality = "CAM"), emptyList(), listOf("cam")),
+        )
+        assertTrue(StreamFilterRules.matches(file, listOf("1080p"), listOf("720p", "cam")))
+        // keep() is the same predicate under filter-call-site wording.
+        assertEquals(
+            StreamFilterRules.matches(file, listOf("1080p"), listOf("cam")),
+            StreamFilterRules.keep(file, listOf("1080p"), listOf("cam")),
+        )
+    }
+
+    @Test
+    fun `filter applies include and exclude together`() {
+        val files = listOf(
+            streamFile("a.1080p", quality = "1080p"),
+            streamFile("b.720p", quality = "720p"),
+            streamFile("c.1080p.CAM", quality = "1080p"),
+        )
+        assertEquals(listOf("a.1080p"), StreamFilterRules.filter(files, "1080p", "cam").map { it.label })
+        assertSame(files, StreamFilterRules.filter(files, "", ""))
+        assertSame(files, StreamFilterRules.filter(files, null, null))
+    }
+
+    // ---- series subscriptions ----
+
+    private fun seriesItem(
+        id: String,
+        title: String,
+        imdbId: String? = null,
+        kind: MediaKind = MediaKind.SERIES,
+    ): MediaItem = MediaItem(id = id, title = title, poster = null, source = SourceId.CINEMETA, kind = kind, imdbId = imdbId)
+
+    @Test
+    fun `subscription key prefers non-blank imdbId and falls back to id`() {
+        assertEquals("tt123", SeriesSubscriptions.keyFor(seriesItem("x", "S", imdbId = "tt123")))
+        assertEquals("x", SeriesSubscriptions.keyFor(seriesItem("x", "S", imdbId = "")))
+        assertEquals("x", SeriesSubscriptions.keyFor(seriesItem("x", "S", imdbId = null)))
+    }
+
+    @Test
+    fun `subscription toggle adds removes and ignores blank keys`() {
+        assertEquals(setOf("tt1"), SeriesSubscriptions.toggled(emptySet(), "tt1"))
+        assertEquals(emptySet<String>(), SeriesSubscriptions.toggled(setOf("tt1"), "tt1"))
+        val keys = setOf("tt1")
+        assertSame(keys, SeriesSubscriptions.toggled(keys, "  "))
+    }
+
+    @Test
+    fun `subscription items materialize from cache sorted and skip unknown keys`() {
+        val cache = mapOf(
+            "tt2" to seriesItem("tt2", "Beta Show", imdbId = "tt2"),
+            "tt1" to seriesItem("tt1", "Alpha Show", imdbId = "tt1"),
+        )
+        val items = SeriesSubscriptions.itemsFor(setOf("tt2", "tt1", "tt-missing"), cache)
+        assertEquals(listOf("Alpha Show", "Beta Show"), items.map { it.title })
+    }
+
+    // ---- notifier subscribed candidates ----
+
+    @Test
+    fun `subscribed stub is a cinemeta series keyed by the subscription key`() {
+        val stub = EpisodeReleaseNotifier.subscribedStub("tt1234567")
+        assertEquals("tt1234567", stub.id)
+        assertEquals("tt1234567", stub.title)
+        assertEquals("tt1234567", stub.imdbId)
+        assertEquals(MediaKind.SERIES, stub.kind)
+        assertEquals(SourceId.CINEMETA, stub.source)
+        val bare = EpisodeReleaseNotifier.subscribedStub("custom:1")
+        assertEquals(null, bare.imdbId)
+        assertEquals(null, bare.poster)
+    }
+
+    @Test
+    fun `seriesCandidates puts subscribed first reusing known items over stubs`() {
+        val known = seriesItem("whatever", "Real Show", imdbId = "tt111")
+        val candidates = EpisodeReleaseNotifier.seriesCandidates(
+            baseItems = listOf(known),
+            subscribedKeys = setOf("tt111", "tt222"),
+        )
+        assertEquals(2, candidates.size)
+        // Known key reuses the real item (no stub duplicate); unknown key gets a stub.
+        assertEquals(setOf("tt222", "whatever"), candidates.map { it.id }.toSet())
+        assertEquals(listOf("Real Show", "tt222"), candidates.map { it.title }.sorted())
+    }
+
+    @Test
+    fun `seriesCandidates excludes subscribed movies blanks and respects the cap`() {
+        val movie = seriesItem("tt999", "Some Movie", imdbId = "tt999", kind = MediaKind.MOVIE)
+        assertTrue(
+            EpisodeReleaseNotifier.seriesCandidates(listOf(movie), setOf("tt999")).isEmpty(),
+        )
+        assertTrue(
+            EpisodeReleaseNotifier.seriesCandidates(emptyList(), setOf(" ", "")).isEmpty(),
+        )
+        val base = (1..30).map { seriesItem("tt$it", "Show $it", imdbId = "tt$it") }
+        val capped = EpisodeReleaseNotifier.seriesCandidates(base, setOf("tt-sub"))
+        assertEquals(25, capped.size)
+        assertEquals("tt-sub", capped.first().id)
+    }
+
+    // ---- pasted stream URLs ----
+
+    @Test
+    fun `pasted stream classifies magnets and http urls`() {
+        assertTrue(PastedStream.isMagnet(" magnet:?xt=urn:btih:abc"))
+        assertTrue(PastedStream.isHttp("https://example.com/x"))
+        assertTrue(PastedStream.isHttp("HTTP://example.com/x"))
+        assertFalse(PastedStream.isHttp("magnet:?xt=urn:btih:abc"))
+        assertFalse(PastedStream.isMagnet("https://example.com/x"))
+        assertFalse(PastedStream.isHttp("ftp://example.com/x"))
+    }
+
+    @Test
+    fun `pasted stream host strips port userinfo path and query`() {
+        assertEquals("cdn.example.com", PastedStream.hostFor("https://user@cdn.example.com:8443/a/b.mkv?x=1"))
+        assertEquals("example.com", PastedStream.hostFor("https://example.com"))
+        assertEquals("", PastedStream.hostFor("https://"))
+        assertEquals("", PastedStream.hostFor("magnet:?xt=urn:btih:abc"))
+    }
+
+    @Test
+    fun `pasted stream title uses magnet name then url tail then host`() {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        assertEquals(
+            "My Movie",
+            PastedStream.titleFor("magnet:?xt=urn:btih:$hash&dn=My%20Movie"),
+        )
+        assertEquals("Pasted magnet", PastedStream.titleFor("magnet:?xt=urn:btih:$hash"))
+        assertEquals(
+            "My Movie 2024.1080p.WEB DL",
+            PastedStream.titleFor("https://cdn.example.com/movies/My_Movie-2024.1080p.WEB-DL.mkv?token=abc"),
+        )
+        assertEquals("example.com", PastedStream.titleFor("https://example.com/"))
+        assertEquals("example.com", PastedStream.titleFor("https://example.com"))
+    }
+
+    @Test
+    fun `pasted stream hevc hint matches codec markers only`() {
+        assertTrue(PastedStream.looksHevc10Bit("https://x.example/Movie.X265.10bit.mkv"))
+        assertFalse(PastedStream.looksHevc10Bit("https://x.example/Movie.x264.1080p.mkv"))
     }
 }

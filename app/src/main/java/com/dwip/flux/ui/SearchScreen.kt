@@ -1,6 +1,9 @@
 package com.dwip.flux.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,9 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -22,6 +28,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,10 +47,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.SearchHistoryStore
@@ -66,8 +77,10 @@ fun SearchScreen(
     onLoadMore: () -> Unit = {},
     onItemClick: (MediaItem) -> Unit,
     onItemLongClick: ((MediaItem) -> Unit)? = null,
+    onOpenPastedUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val clipboardManager = LocalClipboardManager.current
     val palette = LocalFluxPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
     val context = LocalContext.current
@@ -75,6 +88,41 @@ fun SearchScreen(
     var history by remember { mutableStateOf(store.history()) }
     val gridState = rememberLazyGridState()
     val visibleItems = state.items.take(state.visibleLimit)
+
+    // Live suggestions while typing. The VM already debounces catalog
+    // searches (360ms, >=2 chars) into state.items, so catalog suggestions
+    // reuse that submit path verbatim; history matches are instantaneous.
+    // dismissedSuggestionsFor hides the dropdown for the exact query text
+    // that was submitted/selected; any further typing shows it again.
+    var dismissedSuggestionsFor by remember { mutableStateOf<String?>(null) }
+
+    fun submitSuggestion(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        dismissedSuggestionsFor = trimmed
+        keyboard?.hide()
+        store.record(trimmed)
+        history = store.history()
+        onSearch(trimmed)
+    }
+
+    val trimmedQuery = state.query.trim()
+    val historyMatches = remember(history, trimmedQuery) {
+        if (trimmedQuery.length < 2) {
+            emptyList()
+        } else {
+            history.filter {
+                it.contains(trimmedQuery, ignoreCase = true) &&
+                    !it.equals(trimmedQuery, ignoreCase = true)
+            }.take(4)
+        }
+    }
+    val catalogMatches = remember(state.items, state.searched, state.loading) {
+        if (state.searched && !state.loading) state.items.take(5) else emptyList()
+    }
+    val showSuggestions = dismissedSuggestionsFor != state.query &&
+        trimmedQuery.length >= 2 &&
+        (historyMatches.isNotEmpty() || catalogMatches.isNotEmpty() || state.loading)
 
     // A fresh search replaces items but gridState is retained, so without this the
     // new results would open at the old scroll index. Bump an epoch whenever a
@@ -124,13 +172,24 @@ fun SearchScreen(
             placeholder = "Movies, series, anime, IMDb ID…",
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.accentVariant) },
             trailingIcon = {
-                if (state.query.isNotEmpty()) {
-                    IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Rounded.Clear, contentDescription = "Clear", tint = palette.textMuted)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.query.isNotEmpty()) {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(Icons.Rounded.Clear, contentDescription = "Clear", tint = palette.textMuted)
+                        }
+                    }
+                    IconButton(onClick = {
+                        clipboardManager.getText()?.text?.trim()?.takeIf { it.isNotBlank() }?.let { pasted ->
+                            keyboard?.hide()
+                            onOpenPastedUrl(pasted)
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Link, contentDescription = "Play pasted link", tint = palette.textMuted)
                     }
                 }
             },
             onSubmit = {
+                dismissedSuggestionsFor = state.query.trim()
                 store.record(state.query)
                 history = store.history()
                 keyboard?.hide()
@@ -140,6 +199,73 @@ fun SearchScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
         )
+
+        if (showSuggestions) {
+            LiquidGlassCard(
+                backdrop = backdrop,
+                cornerRadius = 18.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 8.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (historyMatches.isNotEmpty()) {
+                        Text(
+                            text = "RECENT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                        historyMatches.forEach { tag ->
+                            SearchSuggestionRow(title = tag, subtitle = null, historyIcon = true) {
+                                submitSuggestion(tag)
+                            }
+                        }
+                    }
+                    if (catalogMatches.isNotEmpty()) {
+                        Text(
+                            text = "TITLES",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                        catalogMatches.forEach { item ->
+                            SearchSuggestionRow(
+                                title = item.title,
+                                subtitle = item.year?.takeIf { it.isNotBlank() },
+                                historyIcon = false,
+                            ) {
+                                submitSuggestion(item.title)
+                            }
+                        }
+                    }
+                    if (state.loading && catalogMatches.isEmpty()) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                color = palette.accentVariant,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Searching…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         Spacer(modifier = Modifier.height(12.dp))
 
@@ -319,6 +445,50 @@ fun SearchScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchSuggestionRow(
+    title: String,
+    subtitle: String?,
+    historyIcon: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClickLabel = "Search $title", onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = if (historyIcon) Icons.Rounded.History else Icons.Rounded.Search,
+            contentDescription = null,
+            tint = palette.textMuted,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            subtitle?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

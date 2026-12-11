@@ -22,15 +22,19 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,18 +54,26 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
+import com.dwip.flux.data.AiringRef
 import com.dwip.flux.data.DebridCloudFile
 import com.dwip.flux.data.DownloadStatus
 import com.dwip.flux.data.DownloadTask
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.LocalTorrentEntry
 import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.ReleaseCalendar
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.Backdrop
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Composable
 fun LibraryScreen(
@@ -93,6 +105,19 @@ fun LibraryScreen(
     onPauseDownload: (String) -> Unit = {},
     onResumeDownload: (String) -> Unit = {},
     onRemoveDownload: (String) -> Unit = {},
+    // Queue affordances. MainActivity wiring lands at integration:
+    // onMoveDownload -> vm.moveDownloadTask (exists). Pause/resume-all have
+    // no VM function yet, so they stay null (chips hidden) until one exists.
+    onMoveDownload: (String, Int) -> Unit = { _, _ -> },
+    onPauseAllDownloads: (() -> Unit)? = null,
+    onResumeAllDownloads: (() -> Unit)? = null,
+    // Calendar agenda (tab 5). calendarRefs are AiringRefs built by the
+    // integrator from followed series (see data/ReleaseCalendar);
+    // calendarItems maps the series key embedded in AiringRef.key
+    // (imdbId ?: id, before ":S..E..") to its MediaItem so a row can open
+    // DetailScreen via onItemClick. Unresolved rows render non-clickable.
+    calendarRefs: List<AiringRef> = emptyList(),
+    calendarItems: Map<String, MediaItem> = emptyMap(),
     onRemoveHistory: (String) -> Unit,
     onClearHistory: () -> Unit,
     onClearWatchlist: () -> Unit,
@@ -106,24 +131,29 @@ fun LibraryScreen(
     val completedRecords = remember(watchedRecords) {
         watchedRecords.filter { it.item.kind != com.dwip.flux.data.MediaKind.SERIES || it.isCompleted }
     }
+    val hasFollowedSeries = remember(watchlist, history, watchedRecords) {
+        (watchlist + history.map { it.item } + watchedRecords.map { it.item })
+            .any { it.kind == MediaKind.SERIES }
+    }
 
     LaunchedEffect(requestedTab) {
         if (requestedTab != null) {
-            tab = requestedTab.coerceIn(0, if (hasDebridCloud) 5 else 4)
+            tab = requestedTab.coerceIn(0, if (hasDebridCloud) 6 else 5)
             onTabConsumed()
         }
     }
 
     LaunchedEffect(hasDebridCloud, tab) {
-        // Tabs shrink from 6 to 5 when Debrid Cloud goes away; don't leave the
-        // stale index 5 selected (no chip would match it).
-        if (!hasDebridCloud && tab > 4) {
+        // Tabs: 0 Watchlist, 1 Ongoing, 2 Watched, 3 History, 4 Downloads,
+        // 5 Calendar, 6 Debrid Cloud (only when hasDebridCloud). When Debrid
+        // goes away index 6 matches no chip, so fall back to Downloads (4).
+        if (!hasDebridCloud && tab > 5) {
             tab = 4
         }
     }
 
     LaunchedEffect(tab, hasDebridCloud) {
-        if (tab == 5 && hasDebridCloud && debridCloudFiles.isEmpty() && !debridCloudLoading) {
+        if (tab == 6 && hasDebridCloud && debridCloudFiles.isEmpty() && !debridCloudLoading) {
             onRefreshDebridCloud()
         }
     }
@@ -143,7 +173,7 @@ fun LibraryScreen(
             Text("Library", style = MaterialTheme.typography.headlineMedium, color = Color.White)
             Spacer(modifier = Modifier.weight(1f))
             when {
-                tab == 5 && hasDebridCloud -> {
+                tab == 6 && hasDebridCloud -> {
                     LiquidGlassChip(
                         label = if (debridCloudLoading) "Loading…" else "Refresh",
                         selected = false,
@@ -176,6 +206,7 @@ fun LibraryScreen(
                 add("Watched (${completedRecords.size})")
                 add("History (${history.size})")
                 add("Downloads (${downloads.size})")
+                add("Calendar")
                 if (hasDebridCloud) add("Debrid Cloud (${debridCloudFiles.size})")
             }
             tabLabels.forEachIndexed { idx, label ->
@@ -509,7 +540,28 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        items(keyedDownloads, key = { it.first }) { (_, dl) ->
+                        item(key = "downloads_header") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Downloads (${downloads.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (onPauseAllDownloads != null) {
+                                    LiquidGlassChip(label = "Pause all", selected = false, onClick = onPauseAllDownloads, backdrop = backdrop)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                if (onResumeAllDownloads != null) {
+                                    LiquidGlassChip(label = "Resume all", selected = false, onClick = onResumeAllDownloads, backdrop = backdrop)
+                                }
+                            }
+                        }
+                        itemsIndexed(keyedDownloads, key = { it.first }) { index, (_, dl) ->
                             // No Role.Button on the container: every row contains
                             // play/pause/resume + delete LiquidGlassOrb buttons.
                             LiquidGlassCard(
@@ -593,6 +645,33 @@ fun LibraryScreen(
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        IconButton(
+                                            onClick = { onMoveDownload(dl.id, index - 1) },
+                                            enabled = index > 0,
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.KeyboardArrowUp,
+                                                contentDescription = "Move download up",
+                                                tint = if (index > 0) Color.White else palette.textMuted.copy(alpha = 0.35f),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onMoveDownload(dl.id, index + 1) },
+                                            enabled = index < keyedDownloads.lastIndex,
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Move download down",
+                                                tint = if (index < keyedDownloads.lastIndex) Color.White else palette.textMuted.copy(alpha = 0.35f),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     when (dl.status) {
                                         DownloadStatus.COMPLETED -> {
                                             LiquidGlassOrb(onClick = { onPlayDownload(dl) }, backdrop = backdrop, size = 36.dp, active = true) {
@@ -621,6 +700,17 @@ fun LibraryScreen(
                 }
             }
             5 -> {
+                CalendarAgendaTab(
+                    refs = calendarRefs,
+                    itemsByKey = calendarItems,
+                    hasFollowedSeries = hasFollowedSeries,
+                    backdrop = backdrop,
+                    onOpenWatchlist = { tab = 0 },
+                    onItemClick = onItemClick,
+                )
+            }
+
+            6 -> {
                 when {
                     debridCloudLoading && debridCloudFiles.isEmpty() -> {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -731,6 +821,253 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+}
+
+// Agenda-only calendar: followed-series airings grouped by day. A month
+// grid is omitted for now — followed-series refs are sparse, so a grid
+// would mostly render empty cells; revisit if refs gain denser data.
+@Composable
+private fun CalendarAgendaTab(
+    refs: List<AiringRef>,
+    itemsByKey: Map<String, MediaItem>,
+    hasFollowedSeries: Boolean,
+    backdrop: Backdrop,
+    onOpenWatchlist: () -> Unit,
+    onItemClick: (MediaItem) -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val zone = remember { ZoneId.systemDefault() }
+    val nowMs = remember(refs) { System.currentTimeMillis() }
+    val upcomingByDay = remember(refs, nowMs, zone) {
+        ReleaseCalendar.groupByDay(ReleaseCalendar.upcoming(refs, nowMs, horizonDays = 30), zone)
+    }
+    val recentByDay = remember(refs, nowMs, zone) {
+        val weekAgoMs = nowMs - 7L * 24L * 60L * 60L * 1000L
+        ReleaseCalendar.groupByDay(
+            refs.filter { it.airEpochMs < nowMs && it.airEpochMs >= weekAgoMs },
+            zone,
+        )
+    }
+    val dayFormatter = remember { DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US) }
+
+    if (upcomingByDay.isEmpty() && recentByDay.isEmpty()) {
+        Box(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!hasFollowedSeries) {
+                    Text(
+                        text = "No series to track yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "Calendar shows upcoming and recently aired episodes for series you follow. Bookmark a series in your Watchlist or start watching one, and its episodes will appear here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                    LiquidGlassChip(
+                        label = "Open Watchlist",
+                        selected = false,
+                        onClick = onOpenWatchlist,
+                        backdrop = backdrop,
+                    )
+                } else {
+                    Text(
+                        text = "Nothing scheduled right now",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "No dated episodes found for your followed series in the next 30 days or the past week. New seasons usually appear here once their air dates are published.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    fun itemFor(ref: AiringRef): MediaItem? =
+        itemsByKey[ref.key] ?: itemsByKey[ref.key.substringBefore(":S")]
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (upcomingByDay.isNotEmpty()) {
+            item(key = "cal_upcoming_header") {
+                Text(
+                    text = "Coming up",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            upcomingByDay.forEach { (day, dayRefs) ->
+                item(key = "cal_day_$day") {
+                    Text(
+                        text = calendarDayLabel(day, nowMs, zone, dayFormatter),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.accentVariant,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                items(dayRefs, key = { "${it.key}_${it.airEpochMs}" }) { ref ->
+                    CalendarAiringRow(
+                        ref = ref,
+                        item = itemFor(ref),
+                        nowMs = nowMs,
+                        zone = zone,
+                        backdrop = backdrop,
+                        onItemClick = onItemClick,
+                    )
+                }
+            }
+        }
+        if (recentByDay.isNotEmpty()) {
+            item(key = "cal_recent_header") {
+                Text(
+                    text = "Recently aired",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            recentByDay.entries.reversed().forEach { (day, dayRefs) ->
+                item(key = "cal_recent_day_$day") {
+                    Text(
+                        text = calendarDayLabel(day, nowMs, zone, dayFormatter),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.accentVariant,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                items(dayRefs, key = { "${it.key}_${it.airEpochMs}" }) { ref ->
+                    CalendarAiringRow(
+                        ref = ref,
+                        item = itemFor(ref),
+                        nowMs = nowMs,
+                        zone = zone,
+                        backdrop = backdrop,
+                        onItemClick = onItemClick,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalendarAiringRow(
+    ref: AiringRef,
+    item: MediaItem?,
+    nowMs: Long,
+    zone: ZoneId,
+    backdrop: Backdrop,
+    onItemClick: (MediaItem) -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val days = ReleaseCalendar.daysUntil(ref.airEpochMs, nowMs, zone)
+    val countdown = when {
+        days == 0L -> "Today"
+        days == 1L -> "Tomorrow"
+        days > 1L -> "in ${days}d"
+        days == -1L -> "Yesterday"
+        else -> "${-days}d ago"
+    }
+    val episodeLabel = listOfNotNull(
+        if (ref.season != null && ref.episode != null) {
+            "S${ref.season.toString().padStart(2, '0')}E${ref.episode.toString().padStart(2, '0')}"
+        } else {
+            null
+        },
+        ref.episodeTitle?.takeIf { it.isNotBlank() },
+    ).joinToString(" · ").ifBlank { "New episode" }
+
+    LiquidGlassCard(
+        backdrop = backdrop,
+        cornerRadius = 18.dp,
+        lightweight = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(enabled = item != null) { item?.let(onItemClick) },
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SubcomposeAsyncImage(
+                model = item?.backdrop ?: item?.poster,
+                contentDescription = ref.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(72.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceCard),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = ref.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = episodeLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.accentVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.accent.copy(alpha = 0.20f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = countdown,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (days >= 0L) palette.accentVariant else palette.textMuted,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+private fun calendarDayLabel(
+    day: LocalDate,
+    nowMs: Long,
+    zone: ZoneId,
+    formatter: DateTimeFormatter,
+): String {
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    val formatted = day.format(formatter)
+    return when (day) {
+        today -> "Today · $formatted"
+        today.plusDays(1) -> "Tomorrow · $formatted"
+        today.minusDays(1) -> "Yesterday · $formatted"
+        else -> formatted
     }
 }
 

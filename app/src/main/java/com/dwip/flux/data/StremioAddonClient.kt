@@ -956,17 +956,25 @@ object StremioAddonClient {
         item: MediaItem,
         season: Int? = null,
         episode: Int? = null,
+        // SubDL (v1 API) needs a free user API key; blank (the default,
+        // until Prefs/VM wiring passes one) disables that branch with no
+        // network call. See SubdlSubsSource.
+        subdlApiKey: String = "",
     ): List<SubtitleTrack> = coroutineScope {
-        val imdb = item.imdbId?.takeIf { it.startsWith("tt") } ?: item.id.takeIf { it.startsWith("tt") } ?: return@coroutineScope emptyList()
+        val imdb = item.imdbId?.takeIf { it.startsWith("tt") } ?: item.id.takeIf { it.startsWith("tt") }
         val stType = if (item.kind == MediaKind.MOVIE && season == null) "movie" else "series"
-        val subId = if (season != null && episode != null) "$imdb:$season:$episode" else imdb
+        val subId = if (imdb != null && season != null && episode != null) "$imdb:$season:$episode" else imdb
 
-        val targets = (
-            addons.filter { it.enabled && it.supportsSubtitles }.map { it.name to it.baseUrl.trimEnd('/') } +
-                listOf("OpenSubtitles v3" to "https://opensubtitles-v3.strem.io")
-            ).distinctBy { it.second }
+        val targets = if (imdb != null) {
+            (
+                addons.filter { it.enabled && it.supportsSubtitles }.map { it.name to it.baseUrl.trimEnd('/') } +
+                    listOf("OpenSubtitles v3" to "https://opensubtitles-v3.strem.io")
+                ).distinctBy { it.second }
+        } else {
+            emptyList()
+        }
 
-        targets.map { (srcName, baseUrl) ->
+        val addonDeferreds = targets.map { (srcName, baseUrl) ->
             async {
                 withTimeoutOrNull(7_000L) {
                     val res = runCatching { Http.get("$baseUrl/subtitles/$stType/$subId.json", acceptJson = true) }.getOrNull()
@@ -977,7 +985,16 @@ object StremioAddonClient {
                     }
                 }.orEmpty()
             }
-        }.awaitAll().flatten().distinctBy { it.url }
+        }
+        // SubDL appended after the addon/OpenSubtitles targets (existing
+        // ordering convention); its own 7s budget matches the others and
+        // a blank key short-circuits inside fetchSubtitles.
+        val subdlDeferred = async {
+            withTimeoutOrNull(7_000L) {
+                SubdlSubsSource.fetchSubtitles(item, season, episode, subdlApiKey)
+            }.orEmpty()
+        }
+        (addonDeferreds + subdlDeferred).awaitAll().flatten().distinctBy { it.url }
     }
 
     internal fun parseSubtitlesJson(rawJson: String, sourceLabel: String): List<SubtitleTrack> {
@@ -987,7 +1004,7 @@ object StremioAddonClient {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val url = o.optString("url").takeIf { it.startsWith("http") } ?: continue
-                val lang = o.optString("lang").ifBlank { "eng" }
+                val lang = o.optString("lang").takeIf { it.isNotBlank() && it != "null" } ?: "eng"
                 val id = o.optString("id").takeIf { it.isNotBlank() }
                 out += SubtitleTrack(url = url, lang = lang, id = id, source = sourceLabel)
             }
@@ -1090,14 +1107,18 @@ object StremioAddonClient {
                 val infoHash = s.optString("infoHash").trim().takeIf {
                     it.matches(Regex("^[a-fA-F0-9]{40}$")) || it.matches(Regex("^[a-zA-Z2-7]{32}$"))
                 }?.lowercase()
+                // Tolerant read: Android org.json optInt does not coerce numeric
+                // strings, so a string-typed "2" collapsed to 0 (wrong file)
+                // on-device while desktop tests passed. Junk now yields null
+                // (provider picks its default file) instead of file 0.
                 val fileIdx = if (s.has("fileIdx") && !s.isNull("fileIdx")) {
-                    s.optInt("fileIdx").takeIf { it >= 0 }
+                    s.optTolerantInt("fileIdx", -1).takeIf { it >= 0 }
                 } else null
                 if (direct == null && infoHash == null) continue
 
                 val behavior = s.optJSONObject("behaviorHints")
                 val fileName = behavior?.optString("filename")?.takeIf { it.isNotBlank() && it != "null" }
-                val videoBytes = behavior?.optLong("videoSize", 0L) ?: 0L
+                val videoBytes = (behavior?.optTolerantLong("videoSize", 0L) ?: 0L).coerceAtLeast(0L)
 
                 val namePart = s.optString("name").replace("\n", " ").trim()
                 val descPart = s.optString("description").ifBlank { s.optString("title") }.trim()
@@ -1138,7 +1159,7 @@ object StremioAddonClient {
                     (0 until subArr.length()).mapNotNull { idx ->
                         val sub = subArr.optJSONObject(idx) ?: return@mapNotNull null
                         val subUrl = sub.optString("url").takeIf { it.startsWith("http") } ?: return@mapNotNull null
-                        val subLang = sub.optString("lang").ifBlank { "eng" }
+                        val subLang = sub.optString("lang").takeIf { it.isNotBlank() && it != "null" } ?: "eng"
                         val subId = sub.optString("id").takeIf { it.isNotBlank() }
                         SubtitleTrack(url = subUrl, lang = subLang, id = subId)
                     }
@@ -1184,4 +1205,21 @@ object StremioAddonClient {
 
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).mapNotNull { optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }
+
+    /**
+     * Tolerant numeric reads for addon stream payloads (same rationale as
+     * DebridResolver's helpers): Android org.json `optInt`/`optLong` do not
+     * coerce numeric strings, so string-typed sizes/indices silently became
+     * 0 on-device. Reads via `opt()` -> `toString()` -> parse instead.
+     */
+    private fun JSONObject.optTolerantLong(key: String, defaultValue: Long = 0L): Long {
+        val raw = opt(key) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        val text = raw.toString().trim()
+        return text.toLongOrNull() ?: text.toDoubleOrNull()?.toLong() ?: defaultValue
+    }
+
+    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int =
+        optTolerantLong(key, defaultValue.toLong())
+            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 }

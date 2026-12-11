@@ -3,6 +3,9 @@ package com.dwip.flux
 import com.dwip.flux.data.AiringRef
 import com.dwip.flux.data.EpisodeItem
 import com.dwip.flux.data.EpisodeReleaseNotifier
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.SourceId
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -203,6 +206,69 @@ class EpisodeReleaseNotifierTest {
         assertEquals(listOf("early", "dup", "late"), due.map { it.key })
         // Earliest occurrence of the duplicated key wins.
         assertEquals(nowMs - 300L, due.first { it.key == "dup" }.airEpochMs)
+    }
+
+    // ---- seriesCandidates (subscribed series) ----
+
+    private fun series(
+        id: String,
+        title: String = "Show $id",
+        imdbId: String? = null,
+        kind: MediaKind = MediaKind.SERIES,
+    ): MediaItem = MediaItem(
+        id = id,
+        title = title,
+        poster = null,
+        source = SourceId.CINEMETA,
+        kind = kind,
+        imdbId = imdbId,
+    )
+
+    @Test
+    fun `seriesCandidates puts subscribed series first and stubs unknown keys`() {
+        val library = listOf(series("tt1", imdbId = "tt1"))
+        val candidates = EpisodeReleaseNotifier.seriesCandidates(
+            baseItems = library,
+            subscribedKeys = setOf("tt999"),
+        )
+
+        assertEquals(listOf("tt999", "tt1"), candidates.map { it.id })
+        val stub = candidates[0]
+        assertEquals(MediaKind.SERIES, stub.kind)
+        assertEquals("tt999", stub.imdbId)
+        assertEquals("tt999", stub.title)
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt999/img",
+            stub.poster,
+        )
+    }
+
+    @Test
+    fun `seriesCandidates reuses the library item for a subscribed key without duplicating`() {
+        val known = series("tt1", title = "Real Title", imdbId = "tt1")
+        val candidates = EpisodeReleaseNotifier.seriesCandidates(
+            baseItems = listOf(known),
+            subscribedKeys = setOf("tt1"),
+        )
+
+        assertEquals(1, candidates.size)
+        assertEquals("Real Title", candidates[0].title)
+    }
+
+    @Test
+    fun `seriesCandidates filters movies blanks and non-tt subscribed keys`() {
+        val candidates = EpisodeReleaseNotifier.seriesCandidates(
+            baseItems = listOf(
+                series("tt1", imdbId = "tt1"),
+                series("tt2", imdbId = "tt2", kind = MediaKind.MOVIE),
+            ),
+            subscribedKeys = setOf("", "  ", "tmdb:42"),
+        )
+
+        assertEquals(listOf("tmdb:42", "tt1"), candidates.map { it.id })
+        // Non-tt keys get no imdbId and no metahub poster stub.
+        assertNull(candidates[0].imdbId)
+        assertNull(candidates[0].poster)
     }
 
     @Test

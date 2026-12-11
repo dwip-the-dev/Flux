@@ -257,6 +257,12 @@ private fun FluxRoot(
             !(previousActiveLayer == RootLayer.PLAYER && activeLayer != RootLayer.PLAYER)
         SideEffect { previousActiveLayer = activeLayer }
 
+        // Calendar refs are built on demand when the Library tab opens
+        // (throttled inside the VM), not at every cold start.
+        LaunchedEffect(activeTab, activeLayer) {
+            if (activeTab == 2 && activeLayer == RootLayer.TABS) vm.refreshCalendarRefs()
+        }
+
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
         var showIntro by rememberSaveable { mutableStateOf(true) }
@@ -421,6 +427,8 @@ private fun FluxRoot(
                             onBack = vm::closeDetail,
                             onRetry = { detailState.item?.let(vm::openDetail) },
                             onToggleWatchlist = vm::toggleWatchlist,
+                            isSubscribed = activeDetailItem?.let { vm.isSubscribed(it) } ?: false,
+                            onToggleSubscribe = vm::toggleSubscribe,
                             onToggleWatched = vm::toggleWatched,
                             onToggleEpisodeWatched = vm::toggleEpisodeWatched,
                             onSubmitRating = vm::submitUserRating,
@@ -500,6 +508,7 @@ private fun FluxRoot(
                                             onLoadMore = vm::loadMoreSearchResults,
                                             onItemClick = vm::openDetail,
                                             onItemLongClick = { vm.openManualStreamsDirect(it) },
+                                            onOpenPastedUrl = vm::openPastedStreamUrl,
                                         )
 
                                         2 -> LibraryScreen(
@@ -530,6 +539,11 @@ private fun FluxRoot(
                                             onPauseDownload = vm::pauseDownload,
                                             onResumeDownload = vm::resumeDownload,
                                             onRemoveDownload = vm::removeDownload,
+                                            onMoveDownload = vm::moveDownloadTask,
+                                            onPauseAllDownloads = vm::pauseAllDownloads,
+                                            onResumeAllDownloads = vm::resumeAllDownloads,
+                                            calendarRefs = vm.calendarRefs,
+                                            calendarItems = vm.calendarItems,
                                             onRemoveHistory = vm::removeHistoryItem,
                                             onClearHistory = vm::clearHistory,
                                             onClearWatchlist = vm::clearWatchlist,
@@ -549,6 +563,8 @@ private fun FluxRoot(
                                             realDebridKey = vm.realDebridKey,
                                             torBoxKey = vm.torBoxKey,
                                             allDebridKey = vm.allDebridKey,
+                                            premiumizeKey = vm.premiumizeKey,
+                                            subdlApiKey = vm.subdlApiKey,
                                             hdhubOverride = vm.hdhubOverride,
                                             fourKOverride = vm.fourKOverride,
                                             ytsOverride = vm.ytsOverride,
@@ -556,6 +572,12 @@ private fun FluxRoot(
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,
                                             subtitleStyle = vm.subtitleStyle,
+                                            preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
+                                            streamIncludeText = vm.streamIncludeText,
+                                            streamExcludeText = vm.streamExcludeText,
+                                            safeModeEnabled = vm.safeModeEnabled,
+                                            preferredSourceLabels = vm.preferredSourceLabels,
+                                            enabledAddonNames = vm.addons.filter { it.enabled }.map { it.name },
                                             downloadConfig = vm.downloadConfig,
                                             traktClientId = vm.traktClientId,
                                             traktClientSecret = vm.traktClientSecret,
@@ -636,6 +658,8 @@ private fun FluxRoot(
                                             onVerifyServiceKey = vm::verifyServiceKey,
                                             onLoginAniListToken = vm::loginAniListWithToken,
                                             onSaveDebridConfig = vm::saveDebridConfig,
+                                            onSavePremiumizeKey = vm::savePremiumizeKey,
+                                            onSaveSubdlApiKey = vm::saveSubdlApiKey,
                                             onResetAddons = vm::resetAddons,
                                             onSaveUrls = vm::saveBaseUrls,
                                             onResetUrls = vm::resetBaseUrls,
@@ -643,6 +667,14 @@ private fun FluxRoot(
                                             onEngineChange = vm::setEngine,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
+                                            onPreferredSubtitleLanguageChange = { language ->
+                                                vm.updatePreferredSubtitleLanguage(language)
+                                            },
+                                            onStreamFilterChange = vm::updateStreamFilterRules,
+                                            onSafeModeChange = vm::updateSafeMode,
+                                            onToggleSourcePreferred = { label, preferred ->
+                                                vm.setSourcePreferred(label, preferred)
+                                            },
                                             onRunDiagnostics = vm::runDiagnostics,
                                         )
                                     }

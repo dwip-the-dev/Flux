@@ -454,15 +454,25 @@ class DownloadService : Service() {
             append: Boolean,
         ): Pair<String, OutputStream>? {
             if (existingLocalUri != null) {
-                if (existingLocalUri.startsWith("content://")) {
-                    val u = Uri.parse(existingLocalUri)
-                    val os = context.contentResolver.openOutputStream(u, if (append) "wa" else "w")
-                    if (os != null) return existingLocalUri to os
-                } else {
-                    val f = File(Uri.parse(existingLocalUri).path ?: existingLocalUri)
-                    f.parentFile?.mkdirs()
-                    return Uri.fromFile(f).toString() to FileOutputStream(f, append)
-                }
+                // A stale localUri (document/file deleted outside the app)
+                // makes openOutputStream throw / FileOutputStream fail.
+                // When not appending, fall through and create a fresh output
+                // instead of failing every retry against the dead URI; when
+                // appending, fail rather than silently restarting at offset 0
+                // in a new file (written/total already assume the old prefix).
+                val existing = runCatching {
+                    if (existingLocalUri.startsWith("content://")) {
+                        val u = Uri.parse(existingLocalUri)
+                        context.contentResolver.openOutputStream(u, if (append) "wa" else "w")
+                            ?.let { os -> existingLocalUri to os }
+                    } else {
+                        val f = File(Uri.parse(existingLocalUri).path ?: existingLocalUri)
+                        f.parentFile?.mkdirs()
+                        Uri.fromFile(f).toString() to FileOutputStream(f, append)
+                    }
+                }.getOrNull()
+                if (existing != null) return existing
+                if (append) return null
             }
 
             if (treeUriStr.startsWith("content://")) {

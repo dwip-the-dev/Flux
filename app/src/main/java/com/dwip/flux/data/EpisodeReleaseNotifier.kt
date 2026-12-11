@@ -62,6 +62,46 @@ object EpisodeReleaseNotifier {
      * notified yet, de-duplicated by [AiringRef.key] (earliest wins), sorted
      * ascending by air time.
      */
+    /**
+     * Minimal series stub for a subscribed key with no known [MediaItem] (not
+     * in watchlist/history): Cinemeta can still fetch its episodes by id.
+     * Mirrors the metahub poster stub used for migrated history records.
+     */
+    internal fun subscribedStub(key: String): MediaItem = MediaItem(
+        id = key,
+        title = key,
+        poster = if (key.startsWith("tt")) "https://images.metahub.space/poster/medium/$key/img" else null,
+        source = SourceId.CINEMETA,
+        kind = MediaKind.SERIES,
+        imdbId = key.takeIf { it.startsWith("tt") },
+    )
+
+    /**
+     * Ordered candidate series for episode checks: subscribed series first
+     * (so the [MAX_SERIES_TO_CHECK] cap cannot starve them), then [baseItems]
+     * (watchlist + history). A subscribed key that matches a known item reuses
+     * that item (real title/poster) instead of a stub; unknown keys get a
+     * [subscribedStub]. Series-only, de-duplicated by imdbId-or-id like the
+     * watchlist/history pipeline this replaces inline.
+     */
+    internal fun seriesCandidates(
+        baseItems: List<MediaItem>,
+        subscribedKeys: Set<String>,
+    ): List<MediaItem> {
+        fun keyOf(item: MediaItem): String =
+            item.imdbId?.takeIf { id -> id.isNotBlank() } ?: item.id
+        val byKey = baseItems.associateBy { keyOf(it) }
+        val subscribedItems = subscribedKeys.mapNotNull { rawKey ->
+            val key = rawKey.trim()
+            if (key.isBlank()) null else byKey[key] ?: subscribedStub(key)
+        }
+        return (subscribedItems + baseItems)
+            .filter { it.kind == MediaKind.SERIES }
+            .distinctBy { keyOf(it) }
+            .filter { it.imdbId?.isNotBlank() == true || it.id.isNotBlank() }
+            .take(MAX_SERIES_TO_CHECK)
+    }
+
     internal fun dueForNotification(
         refs: List<AiringRef>,
         notifiedKeys: Set<String>,
@@ -84,11 +124,11 @@ object EpisodeReleaseNotifier {
     }
 
     /**
-     * Checks the user's series (watchlist + history, capped) for episodes
-     * released within the last 24h and posts a notification per new episode
-     * (max [MAX_NOTIFICATIONS_PER_CHECK] per call). All due keys are marked
-     * notified so later launches do not re-post them. No-ops when the pref
-     * is disabled or, on API 33+, notification permission is not granted.
+     * Checks the user's series (subscribed + watchlist + history, capped) for
+     * episodes released within the last 24h and posts a notification per new
+     * episode (max [MAX_NOTIFICATIONS_PER_CHECK] per call). All due keys are
+     * marked notified so later launches do not re-post them. No-ops when the
+     * pref is disabled or, on API 33+, notification permission is not granted.
      */
     suspend fun checkAndNotify(context: Context, prefs: Prefs) {
         if (!prefs.episodeReleaseNotificationsEnabled) return
@@ -114,14 +154,13 @@ object EpisodeReleaseNotifier {
             return
         }
 
-        val seriesItems = (prefs.getWatchlist() + prefs.getHistory().map { it.item })
-            .filter { it.kind == MediaKind.SERIES }
-            .distinctBy { it.imdbId?.takeIf { id -> id.isNotBlank() } ?: it.id }
-            .filter { it.imdbId?.isNotBlank() == true || it.id.isNotBlank() }
-            .take(MAX_SERIES_TO_CHECK)
+        val seriesItems = seriesCandidates(
+            baseItems = prefs.getWatchlist() + prefs.getHistory().map { it.item },
+            subscribedKeys = prefs.subscribedSeriesKeys,
+        )
         if (seriesItems.isEmpty()) return
         // Stamp only once there is actually work to check for: stamping on
-        // an empty watchlist/history throttled the first real check for 6h
+        // an empty candidate set throttled the first real check for 6h
         // after the user added their first series.
         prefs.episodeLastCheckAtMs = throttleNowMs
 
@@ -134,7 +173,10 @@ object EpisodeReleaseNotifier {
             val refs = runCatching {
                 // CinemetaSource's detail entry point is `detail` (there is no fetchDetail).
                 val detail = CinemetaSource.detail(item)
-                refsFromEpisodes(seriesKey, item.title, detail.episodes)
+                // Subscribed stubs carry the key as title; prefer the fetched
+                // title so notifications name the show, not its tt-id.
+                val detailTitle = detail.item.title.takeIf { it.isNotBlank() } ?: item.title
+                refsFromEpisodes(seriesKey, detailTitle, detail.episodes)
             }.getOrDefault(emptyList())
             allRefs += refs
         }

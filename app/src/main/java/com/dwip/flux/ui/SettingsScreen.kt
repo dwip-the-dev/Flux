@@ -183,6 +183,8 @@ fun SettingsScreen(
     realDebridKey: String,
     torBoxKey: String,
     allDebridKey: String,
+    premiumizeKey: String = "",
+    subdlApiKey: String = "",
     hdhubOverride: String,
     fourKOverride: String,
     ytsOverride: String = "",
@@ -190,6 +192,12 @@ fun SettingsScreen(
     autoPlayBest: Boolean,
     engineMode: PlaybackEngineMode,
     subtitleStyle: SubtitleStyleConfig,
+    preferredSubtitleLanguage: String = "en",
+    streamIncludeText: String = "",
+    streamExcludeText: String = "",
+    safeModeEnabled: Boolean = false,
+    preferredSourceLabels: List<String> = emptyList(),
+    enabledAddonNames: List<String> = emptyList(),
     downloadConfig: DownloadConfig,
     traktClientId: String,
     traktClientSecret: String,
@@ -269,6 +277,8 @@ fun SettingsScreen(
     onAddGenericSite: (String, String) -> Unit = { _, _ -> },
     onRemoveGenericSite: (String) -> Unit = {},
     onSaveDebridConfig: (String, String, String, String) -> Unit,
+    onSavePremiumizeKey: (String) -> Unit = {},
+    onSaveSubdlApiKey: (String) -> Unit = {},
     onResetAddons: () -> Unit,
     onSaveUrls: (String, String, String, String) -> Unit,
     onResetUrls: () -> Unit,
@@ -276,6 +286,10 @@ fun SettingsScreen(
     onEngineChange: (PlaybackEngineMode) -> Unit,
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
     onResetSubtitleStyle: () -> Unit,
+    onPreferredSubtitleLanguageChange: (String) -> Unit = {},
+    onStreamFilterChange: (String, String) -> Unit = { _, _ -> },
+    onSafeModeChange: (Boolean) -> Unit = {},
+    onToggleSourcePreferred: (String, Boolean) -> Unit = { _, _ -> },
     onRunDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -444,6 +458,14 @@ fun SettingsScreen(
                 anilistMessage = anilistMessage,
                 sourceToggles = sourceToggles,
                 onToggleSource = onToggleSource,
+                streamIncludeText = streamIncludeText,
+                streamExcludeText = streamExcludeText,
+                safeModeEnabled = safeModeEnabled,
+                preferredSourceLabels = preferredSourceLabels,
+                enabledAddonNames = enabledAddonNames,
+                onStreamFilterChange = onStreamFilterChange,
+                onSafeModeChange = onSafeModeChange,
+                onToggleSourcePreferred = onToggleSourcePreferred,
                 genericSites = genericSites,
                 onAddGenericSite = onAddGenericSite,
                 onRemoveGenericSite = onRemoveGenericSite,
@@ -461,6 +483,8 @@ fun SettingsScreen(
                 realDebridKey = realDebridKey,
                 torBoxKey = torBoxKey,
                 allDebridKey = allDebridKey,
+                premiumizeKey = premiumizeKey,
+                onSavePremiumizeKey = onSavePremiumizeKey,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onSave = onSaveDebridConfig,
@@ -480,10 +504,14 @@ fun SettingsScreen(
 
             SettingsDestination.SUBTITLES -> SubtitlesPanel(
                 style = subtitleStyle,
+                preferredSubtitleLanguage = preferredSubtitleLanguage,
+                subdlApiKey = subdlApiKey,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onUpdate = onUpdateSubtitleStyle,
                 onReset = onResetSubtitleStyle,
+                onPreferredLanguageChange = onPreferredSubtitleLanguageChange,
+                onSaveSubdlApiKey = onSaveSubdlApiKey,
             )
 
             SettingsDestination.MIRRORS -> MirrorsPanel(
@@ -1502,6 +1530,14 @@ private fun TraktPanel(
     anilistMessage: String? = null,
     sourceToggles: Map<String, Boolean> = emptyMap(),
     onToggleSource: (String, Boolean) -> Unit = { _, _ -> },
+    streamIncludeText: String = "",
+    streamExcludeText: String = "",
+    safeModeEnabled: Boolean = false,
+    preferredSourceLabels: List<String> = emptyList(),
+    enabledAddonNames: List<String> = emptyList(),
+    onStreamFilterChange: (String, String) -> Unit = { _, _ -> },
+    onSafeModeChange: (Boolean) -> Unit = {},
+    onToggleSourcePreferred: (String, Boolean) -> Unit = { _, _ -> },
     genericSites: List<Pair<String, String>> = emptyList(),
     onAddGenericSite: (String, String) -> Unit = { _, _ -> },
     onRemoveGenericSite: (String) -> Unit = {},
@@ -1851,6 +1887,14 @@ private fun TraktPanel(
             SourcesSection(
                 sourceToggles = sourceToggles,
                 onToggleSource = onToggleSource,
+                streamIncludeText = streamIncludeText,
+                streamExcludeText = streamExcludeText,
+                safeModeEnabled = safeModeEnabled,
+                preferredSourceLabels = preferredSourceLabels,
+                enabledAddonNames = enabledAddonNames,
+                onStreamFilterChange = onStreamFilterChange,
+                onSafeModeChange = onSafeModeChange,
+                onToggleSourcePreferred = onToggleSourcePreferred,
                 appUpdateMessage = appUpdateMessage,
                 appUpdateChecking = appUpdateChecking,
                 onCheckForAppUpdate = onCheckForAppUpdate,
@@ -1971,10 +2015,19 @@ private fun TraktPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SourcesSection(
     sourceToggles: Map<String, Boolean>,
     onToggleSource: (String, Boolean) -> Unit,
+    streamIncludeText: String = "",
+    streamExcludeText: String = "",
+    safeModeEnabled: Boolean = false,
+    preferredSourceLabels: List<String> = emptyList(),
+    enabledAddonNames: List<String> = emptyList(),
+    onStreamFilterChange: (String, String) -> Unit = { _, _ -> },
+    onSafeModeChange: (Boolean) -> Unit = {},
+    onToggleSourcePreferred: (String, Boolean) -> Unit = { _, _ -> },
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
@@ -1987,6 +2040,15 @@ private fun SourcesSection(
     var siteNameText by rememberSaveable { mutableStateOf("") }
     var siteBaseUrlText by rememberSaveable { mutableStateOf("") }
     var siteUrlError by rememberSaveable { mutableStateOf<String?>(null) }
+    // Stream-filter drafts, seeded from the persisted rules; saved explicitly.
+    var includeText by remember(streamIncludeText) { mutableStateOf(streamIncludeText) }
+    var excludeText by remember(streamExcludeText) { mutableStateOf(streamExcludeText) }
+    val preferredSourceOptions = remember(enabledAddonNames) {
+        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben") + enabledAddonNames)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+    }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
         unfocusedBorderColor = palette.border,
@@ -2059,6 +2121,88 @@ private fun SourcesSection(
                     onCheckedChange = { onToggleSource("knaben", it) },
                     backdrop = backdrop,
                 )
+            }
+
+            SettingsHairline()
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Preferred sources", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Text(
+                    "Streams from preferred sources are shown first.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted,
+                )
+                if (preferredSourceOptions.isEmpty()) {
+                    Text("No sources available.", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                } else {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        preferredSourceOptions.forEach { label ->
+                            val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
+                            LiquidGlassChip(
+                                label = label,
+                                selected = selected,
+                                onClick = { onToggleSourcePreferred(label, !selected) },
+                                backdrop = backdrop,
+                            )
+                        }
+                    }
+                }
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Safe Mode", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text(
+                        "Skip plugin/activity extensions that can crash — addons and indexers still work",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = safeModeEnabled,
+                    onCheckedChange = onSafeModeChange,
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Stream filters", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Text(
+                    "Comma-separated keywords matched against release names, quality and source. " +
+                        "Include keeps only matching streams; exclude hides matching ones. Blank shows everything.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted,
+                )
+                OutlinedTextField(
+                    value = includeText,
+                    onValueChange = { includeText = it },
+                    label = { Text("Include keywords") },
+                    placeholder = { Text("e.g. 2160p, hevc") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = excludeText,
+                    onValueChange = { excludeText = it },
+                    label = { Text("Exclude keywords") },
+                    placeholder = { Text("e.g. cam, telecine") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                LiquidGlassButton(
+                    onClick = { onStreamFilterChange(includeText, excludeText) },
+                    backdrop = backdrop,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Save stream filters", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
             }
 
             SettingsHairline()
@@ -2525,6 +2669,8 @@ private fun DebridPanel(
     realDebridKey: String,
     torBoxKey: String,
     allDebridKey: String,
+    premiumizeKey: String = "",
+    onSavePremiumizeKey: (String) -> Unit = {},
     backdrop: Backdrop,
     onBack: () -> Unit,
     onSave: (String, String, String, String) -> Unit,
@@ -2537,6 +2683,7 @@ private fun DebridPanel(
     var rdText by remember(realDebridKey) { mutableStateOf(realDebridKey) }
     var tbText by remember(torBoxKey) { mutableStateOf(torBoxKey) }
     var adText by remember(allDebridKey) { mutableStateOf(allDebridKey) }
+    var pmText by remember(premiumizeKey) { mutableStateOf(premiumizeKey) }
     var savedMsg by remember { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -2621,6 +2768,15 @@ private fun DebridPanel(
                             Text(if (debridVerifyBusy) "Verifying…" else "Verify")
                         }
                     }
+                    OutlinedTextField(
+                        value = pmText,
+                        onValueChange = { pmText = it; savedMsg = false },
+                        label = { Text("Premiumize API Key") },
+                        placeholder = { Text("Optional API key") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     debridVerifyMessage?.let { msg ->
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
                     }
@@ -2631,6 +2787,7 @@ private fun DebridPanel(
                         LiquidGlassButton(
                             onClick = {
                                 onSave(tsText, rdText, tbText, adText)
+                                onSavePremiumizeKey(pmText)
                                 savedMsg = true
                             },
                             backdrop = backdrop,
@@ -2738,11 +2895,17 @@ private fun PlaybackPanel(
 @Composable
 private fun SubtitlesPanel(
     style: SubtitleStyleConfig,
+    preferredSubtitleLanguage: String = "en",
+    subdlApiKey: String = "",
     backdrop: Backdrop,
     onBack: () -> Unit,
     onUpdate: (SubtitleStyleConfig) -> Unit,
     onReset: () -> Unit,
+    onPreferredLanguageChange: (String) -> Unit = {},
+    onSaveSubdlApiKey: (String) -> Unit = {},
 ) {
+    var subdlText by remember(subdlApiKey) { mutableStateOf(subdlApiKey) }
+    var subdlSaved by remember { mutableStateOf(false) }
     val palette = LocalFluxPalette.current
     val swatches = listOf(
         "White" to 0xFFFFFFFFL,
@@ -2750,6 +2913,29 @@ private fun SubtitlesPanel(
         "Cyan" to 0xFF7CE7FFL,
         "Green" to 0xFF6EE7B7L,
     )
+    // ISO 639-1 codes understood by SubtitleLanguagePreference.canonical().
+    val preferredSubtitleLanguages = listOf(
+        "en" to "English", "es" to "Spanish", "fr" to "French", "de" to "German",
+        "hi" to "Hindi", "ar" to "Arabic", "pt" to "Portuguese", "ja" to "Japanese",
+        "ko" to "Korean", "ru" to "Russian", "it" to "Italian", "zh" to "Chinese",
+        "bn" to "Bengali", "bg" to "Bulgarian", "tr" to "Turkish", "nl" to "Dutch",
+        "pl" to "Polish", "sv" to "Swedish", "da" to "Danish", "fi" to "Finnish",
+        "no" to "Norwegian", "cs" to "Czech", "hu" to "Hungarian", "el" to "Greek",
+        "he" to "Hebrew", "id" to "Indonesian", "ms" to "Malay", "ml" to "Malayalam",
+        "th" to "Thai", "vi" to "Vietnamese", "uk" to "Ukrainian", "fa" to "Persian",
+        "ur" to "Urdu", "ta" to "Tamil", "te" to "Telugu", "mr" to "Marathi",
+        "pa" to "Punjabi",
+    )
+    // A stored language outside the list above still gets its own chip.
+    val currentLanguageCode = SubtitleLanguagePreference.canonical(preferredSubtitleLanguage)
+    val subtitleLanguageOptions = if (
+        currentLanguageCode.isNotBlank() &&
+        preferredSubtitleLanguages.none { SubtitleLanguagePreference.canonical(it.first) == currentLanguageCode }
+    ) {
+        preferredSubtitleLanguages + (currentLanguageCode to currentLanguageCode.uppercase())
+    } else {
+        preferredSubtitleLanguages
+    }
 
     // Slider drag state: labels/preview read these live, but persist (onUpdate -> prefs)
     // only once in onValueChangeFinished instead of on every drag tick.
@@ -2831,6 +3017,59 @@ private fun SubtitlesPanel(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Preferred Language", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(
+                            "Subtitles in this language are ordered first when picking a track.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            subtitleLanguageOptions.forEach { (code, name) ->
+                                LiquidGlassChip(
+                                    label = name,
+                                    selected = SubtitleLanguagePreference.canonical(code) ==
+                                        SubtitleLanguagePreference.canonical(preferredSubtitleLanguage),
+                                    onClick = { onPreferredLanguageChange(code) },
+                                    backdrop = backdrop,
+                                )
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Subdl API Key", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(
+                            "Optional free key from subdl.com/panel/api — adds Subdl as another subtitle source alongside OpenSubtitles.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = subdlText,
+                                onValueChange = { subdlText = it; subdlSaved = false },
+                                label = { Text("Subdl API Key") },
+                                placeholder = { Text("Optional") },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color.White,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = {
+                                onSaveSubdlApiKey(subdlText)
+                                subdlSaved = true
+                            }) {
+                                Text(if (subdlSaved) "Saved" else "Save")
+                            }
+                        }
+                    }
+
+                    SettingsHairline()
+
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Font Size", style = MaterialTheme.typography.titleMedium, color = Color.White)

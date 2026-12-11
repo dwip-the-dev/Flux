@@ -73,9 +73,10 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MusicNote
@@ -117,6 +118,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -158,11 +161,16 @@ import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.SongIdClient
 import com.dwip.flux.data.SubtitleEdgeStyle
 import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.PreferredSubtitleHint
+import com.dwip.flux.data.SeekbarTimeMode
+import com.dwip.flux.data.SeekbarTimePolicy
+import com.dwip.flux.data.SelectedVideoFormat
 import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.StreamInfoPolicy
 import com.dwip.flux.data.SubtitlePreferenceAction
 import com.dwip.flux.data.SubtitlePreferencePolicy
 import com.dwip.flux.data.SubtitleTrackCandidate
@@ -325,13 +333,43 @@ fun PlayerScreen(
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
     var showChapters by remember { mutableStateOf(false) }
+    var showStreamInfo by remember { mutableStateOf(false) }
     var syncByEarOpen by remember { mutableStateOf(false) }
+    // Player lock (Nuvio-style): while true, the transport overlay is hidden,
+    // a tap-anywhere blocker (near the end of the root Box) absorbs touches,
+    // and every gesture handler below checks this flag first. The small
+    // "Locked · tap to unlock" chip rendered with that blocker is the only
+    // visible affordance besides tapping anywhere.
+    var controlsLocked by remember { mutableStateOf(false) }
+    // Seekbar time label mode (tap the time text to cycle) and the ticking
+    // wall clock shown in the top bar while controls are visible.
+    var seekbarTimeMode by remember { mutableStateOf(SeekbarTimeMode.ELAPSED) }
+    var wallClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // Press-and-hold speed state held in explicit state objects so the
+    // long-lived gesture detectors (pointerInput(Unit)) always see the
+    // current value instead of a stale captured Boolean.
+    val holdSpeedActiveState = remember { mutableStateOf(false) }
+    // Exo-only selected video format for the stream-info panel; keyed so an
+    // engine/source switch clears the previous engine's stale values.
+    var selectedVideoFormat by remember(currentOption.url, activeEngine) {
+        mutableStateOf<SelectedVideoFormat?>(null)
+    }
     // Back closes only the topmost open picker (sync > track > server), playback
     // continues. Disabled when no picker is open, so MainActivity's PLAYER-layer
-    // BackHandler still exits the player.
-    BackHandler(enabled = syncByEarOpen || showChapters || showTrackPicker || showServerPicker) {
+    // BackHandler still exits the player. Locked exception: the first back
+    // press only unlocks; a second back press (now unlocked, handler disabled)
+    // exits the player via MainActivity's handler.
+    BackHandler(
+        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showTrackPicker || showServerPicker,
+    ) {
         when {
+            controlsLocked -> {
+                controlsLocked = false
+                showControls = true
+                controlsInteractionTick++
+            }
             syncByEarOpen -> syncByEarOpen = false
+            showStreamInfo -> showStreamInfo = false
             showChapters -> showChapters = false
             showTrackPicker -> showTrackPicker = false
             else -> showServerPicker = false
@@ -411,6 +449,61 @@ fun PlayerScreen(
 
     fun togglePlayPauseIntent() = applyPausedIntent(playIntent)
 
+    // Press-and-hold speed: start swaps the engine to 2x through the same
+    // setSpeedFn binding the speed button uses; stop restores the *current*
+    // base speed (so a speed-button change made with a second finger during
+    // the hold is kept instead of being overwritten by the pre-hold value).
+    // Updated-state delegates keep these lambdas correct when called from
+    // the long-lived gesture detectors captured at first composition.
+    val latestSetSpeedFn by rememberUpdatedState(setSpeedFn)
+    val latestSpeedForHold by rememberUpdatedState(speed)
+    val latestControlsLockedForHold by rememberUpdatedState(controlsLocked)
+
+    fun startHoldSpeed() {
+        if (latestControlsLockedForHold || holdSpeedActiveState.value) return
+        holdSpeedActiveState.value = true
+        latestSetSpeedFn(HoldSpeedPolicy.SPEED)
+    }
+
+    fun stopHoldSpeed() {
+        if (!holdSpeedActiveState.value) return
+        holdSpeedActiveState.value = false
+        latestSetSpeedFn(SeekbarTimePolicy.effectiveSpeed(latestSpeedForHold))
+    }
+
+    fun setControlsLocked(locked: Boolean) {
+        controlsLocked = locked
+        if (locked) {
+            stopHoldSpeed()
+            gestureHudVisible = false
+            // Close every modal/picker so nothing interactive survives under
+            // the tap-anywhere unlock blocker.
+            showServerPicker = false
+            showTrackPicker = false
+            showChapters = false
+            showStreamInfo = false
+            syncByEarOpen = false
+            showStillWatching = false
+            showPauseCurtain = false
+        } else {
+            showControls = true
+            controlsInteractionTick++
+        }
+    }
+
+    // If the screen leaves composition mid-hold (finger still down), hand the
+    // base speed back before the engine bindings are torn down.
+    DisposableEffect(Unit) {
+        onDispose {
+            if (holdSpeedActiveState.value) {
+                holdSpeedActiveState.value = false
+                runCatching {
+                    latestSetSpeedFn(SeekbarTimePolicy.effectiveSpeed(latestSpeedForHold))
+                }
+            }
+        }
+    }
+
     // Shared fatal-error path used by both engines and the stall watchdog.
     val handleEngineFatalError: (String) -> Unit = { err ->
         val canFailover = session.activeIndex + 1 < session.options.size || session.sourceFiles.size > 1
@@ -464,6 +557,25 @@ fun PlayerScreen(
                     w.attributes = lp
                 }
             }
+        }
+    }
+
+    // Wall clock for the top bar (15s tick is plenty for an HH:mm readout and
+    // costs less than the 500ms engine position polls already driving this).
+    LaunchedEffect(Unit) {
+        while (true) {
+            wallClockMs = System.currentTimeMillis()
+            delay(15_000L)
+        }
+    }
+
+    // Locking re-hides the system bars. Android still transiently reveals them
+    // on a swipe (BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE set above); the unlock
+    // blocker keeps those touches from reaching player controls meanwhile.
+    LaunchedEffect(controlsLocked) {
+        if (controlsLocked) {
+            val controller = activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -561,7 +673,7 @@ fun PlayerScreen(
     LaunchedEffect(currentOption.url) {
         while (true) {
             delay(1_000L)
-            if (isPlaying && playIntent && !isBuffering && !showStillWatching) {
+            if (isPlaying && playIntent && !isBuffering && !showStillWatching && !controlsLocked) {
                 stillWatchingAccumMs += 1_000L
                 if (StillWatchingPolicy.shouldPrompt(stillWatchingAccumMs, stillWatchingPrompted) &&
                     PlaybackIntentPolicy.shouldPauseForStillWatching(playIntent, showStillWatching)
@@ -620,8 +732,8 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, showChapters, showStillWatching, syncByEarOpen) {
-        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !showChapters && !showStillWatching && !syncByEarOpen) {
+    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showStillWatching, syncByEarOpen, controlsLocked) {
+        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showStillWatching && !syncByEarOpen && !controlsLocked) {
             delay(4_500L)
             showControls = false
         }
@@ -638,8 +750,8 @@ fun PlayerScreen(
     }
 
     // Paused for 5s -> Detail Curtain overlay ("You're watching")
-    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, showChapters, showStillWatching, syncByEarOpen, isScrubbing) {
-        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !showChapters && !showStillWatching && !syncByEarOpen && !isScrubbing) {
+    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showStillWatching, syncByEarOpen, isScrubbing, controlsLocked) {
+        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showStillWatching && !syncByEarOpen && !isScrubbing && !controlsLocked) {
             delay(5_000L)
             showControls = false
             showPauseCurtain = true
@@ -711,6 +823,7 @@ fun PlayerScreen(
                         }
                     },
                     onTracksChanged = { tracks = it },
+                    onVideoFormatChanged = { selectedVideoFormat = it },
                     onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
                         Log.w("FluxPlayer", "ExoPlayer unsupported codec/audio ($audioHint), switching to libmpv automatically")
@@ -827,66 +940,108 @@ fun PlayerScreen(
             }
         }
 
-        // Gesture layer (Tap = show/hide HUD · Double-tap L/R = -10s / +10s · Swipe L/R = Brightness / Volume)
+        // Gesture layer (Tap = show/hide HUD · Double-tap L/R = -10s / +10s ·
+        // Press-and-hold = temporary 2x · Swipe L/R = Brightness / Volume).
+        // While locked every handler is inert except tap-to-unlock: onTap and
+        // onDoubleTap unlock (a double-tap never seeks), long-press and drag
+        // do nothing. The full-screen unlock blocker near the end of this Box
+        // normally intercepts locked touches first; these checks are the
+        // handler-level gate for anything that still reaches this layer.
         val latestPositionMs by rememberUpdatedState(positionMs)
         val latestDurationMs by rememberUpdatedState(durationMs)
         val latestMaxVolume by rememberUpdatedState(maxVolume)
+        val latestControlsLocked by rememberUpdatedState(controlsLocked)
         var dragLeftSide by remember { mutableStateOf(true) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures(
-                        onTap = { showControls = !showControls },
+                        // Release of the press restores the pre-hold speed. A
+                        // short tap/double-tap releases before any long-press
+                        // fired, so stopHoldSpeed() is a no-op there and tap /
+                        // double-tap recognition is unaffected; the long-press
+                        // timeout (~500ms stationary) is what separates a hold
+                        // from the first half of a double-tap.
+                        onPress = {
+                            // finally guarantees the restore even if the
+                            // detector cancels this press scope on up/cancel.
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                stopHoldSpeed()
+                            }
+                        },
+                        onLongPress = {
+                            if (!latestControlsLocked) startHoldSpeed()
+                        },
+                        onTap = {
+                            if (latestControlsLocked) {
+                                setControlsLocked(false)
+                            } else {
+                                showControls = !showControls
+                            }
+                        },
                         onDoubleTap = { offset ->
-                            val isLeft = offset.x < size.width / 2f
-                            val delta = if (isLeft) -10_000L else 10_000L
-                            val target = (latestPositionMs + delta).coerceIn(
-                                0L,
-                                latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
-                            )
-                            seekToFn(target)
-                            controlsInteractionTick++
-                            seekPulseLabel = if (isLeft) "-10s" else "+10s"
+                            if (latestControlsLocked) {
+                                setControlsLocked(false)
+                            } else {
+                                val isLeft = offset.x < size.width / 2f
+                                val delta = if (isLeft) -10_000L else 10_000L
+                                val target = (latestPositionMs + delta).coerceIn(
+                                    0L,
+                                    latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
+                                )
+                                seekToFn(target)
+                                controlsInteractionTick++
+                                seekPulseLabel = if (isLeft) "-10s" else "+10s"
+                            }
                         },
                     )
                 }
                 .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragStart = { startOffset ->
-                            controlsInteractionTick++
-                            dragLeftSide = startOffset.x < size.width / 2f
-                            gestureHudIsBrightness = dragLeftSide
-                            if (dragLeftSide) {
-                                val current = activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: brightnessLevel
-                                brightnessLevel = current
-                                gestureHudValue = current
-                            } else {
-                                val volFrac = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / latestMaxVolume.toFloat()
-                                volumeLevel = volFrac
-                                gestureHudValue = volFrac
+                            if (!latestControlsLocked) {
+                                // A real drag wins over a hold in progress:
+                                // end the 2x boost before brightness/volume.
+                                stopHoldSpeed()
+                                controlsInteractionTick++
+                                dragLeftSide = startOffset.x < size.width / 2f
+                                gestureHudIsBrightness = dragLeftSide
+                                if (dragLeftSide) {
+                                    val current = activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: brightnessLevel
+                                    brightnessLevel = current
+                                    gestureHudValue = current
+                                } else {
+                                    val volFrac = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / latestMaxVolume.toFloat()
+                                    volumeLevel = volFrac
+                                    gestureHudValue = volFrac
+                                }
+                                gestureHudVisible = true
                             }
-                            gestureHudVisible = true
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
-                            if (dragLeftSide) {
-                                val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
-                                brightnessLevel = next
-                                gestureHudValue = next
-                                activity?.window?.let { w ->
-                                    val lp = w.attributes
-                                    lp.screenBrightness = next
-                                    w.attributes = lp
+                            if (!latestControlsLocked) {
+                                val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
+                                if (dragLeftSide) {
+                                    val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
+                                    brightnessLevel = next
+                                    gestureHudValue = next
+                                    activity?.window?.let { w ->
+                                        val lp = w.attributes
+                                        lp.screenBrightness = next
+                                        w.attributes = lp
+                                    }
+                                } else {
+                                    val next = (volumeLevel + delta).coerceIn(0f, 1f)
+                                    volumeLevel = next
+                                    gestureHudValue = next
+                                    val targetInt = (next * latestMaxVolume).roundToInt().coerceIn(0, latestMaxVolume)
+                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
                                 }
-                            } else {
-                                val next = (volumeLevel + delta).coerceIn(0f, 1f)
-                                volumeLevel = next
-                                gestureHudValue = next
-                                val targetInt = (next * latestMaxVolume).roundToInt().coerceIn(0, latestMaxVolume)
-                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
+                                gestureHudVisible = true
                             }
-                            gestureHudVisible = true
                         },
                     )
                 },
@@ -895,7 +1050,7 @@ fun PlayerScreen(
         // Top-Middle Liquid Glass Brightness & Volume Value Meter HUD
         val hudTopMargin by animateDpAsState(if (showControls) 66.dp else 18.dp, label = "hudTopMargin")
         AnimatedVisibility(
-            visible = gestureHudVisible,
+            visible = gestureHudVisible && !controlsLocked,
             enter = fadeIn() + scaleIn(initialScale = 0.9f),
             exit = fadeOut() + scaleOut(targetScale = 0.9f),
             modifier = Modifier
@@ -936,6 +1091,28 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
                     )
+                }
+            }
+        }
+
+        // Press-and-hold 2x indicator (visible only while the finger is down)
+        AnimatedVisibility(
+            visible = holdSpeedActiveState.value && !controlsLocked,
+            enter = fadeIn() + scaleIn(initialScale = 0.9f),
+            exit = fadeOut() + scaleOut(targetScale = 0.9f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 72.dp),
+        ) {
+            LiquidGlassCard(backdrop = glassBackdrop, cornerRadius = 100.dp, frosted = true) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.FastForward, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Text("2×", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1128,7 +1305,7 @@ fun PlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStillWatching,
+            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStreamInfo && !showStillWatching && !controlsLocked,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
@@ -1215,7 +1392,7 @@ fun PlayerScreen(
 
         // Floating "Sync by ear" Compact Glass Overlay directly over live video (Screenshot 3)
         AnimatedVisibility(
-            visible = syncByEarOpen,
+            visible = syncByEarOpen && !controlsLocked,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
@@ -1339,7 +1516,7 @@ fun PlayerScreen(
 
         // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere restores & resumes playback — Screenshot 5)
         AnimatedVisibility(
-            visible = showPauseCurtain,
+            visible = showPauseCurtain && !controlsLocked,
             enter = fadeIn(tween(450)),
             exit = fadeOut(tween(220)),
             modifier = Modifier.fillMaxSize(),
@@ -1357,8 +1534,10 @@ fun PlayerScreen(
                         ),
                     )
                     .clickable(interactionSource = null, indication = null) {
-                        showPauseCurtain = false
-                        togglePlayPauseIntent()
+                        if (!controlsLocked) {
+                            showPauseCurtain = false
+                            togglePlayPauseIntent()
+                        }
                     },
             ) {
                 PauseDetailInfoBlock(
@@ -1372,9 +1551,11 @@ fun PlayerScreen(
             }
         }
 
-        // Apple Liquid Glass Transport Controls Overlay
+        // Apple Liquid Glass Transport Controls Overlay. While locked it is
+        // hidden entirely (the unlock blocker below takes its touches); a
+        // player error still reappears as soon as the user unlocks.
         AnimatedVisibility(
-            visible = showControls || playerError != null,
+            visible = (showControls || playerError != null) && !controlsLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -1425,6 +1606,15 @@ fun PlayerScreen(
                                 color = palette.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            // Wall-clock time while controls are visible
+                            // (this whole top bar only composes then).
+                            Text(
+                                text = SeekbarTimePolicy.formatClockTime(wallClockMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.72f),
+                                maxLines = 1,
                             )
                         }
                     }
@@ -1526,17 +1716,55 @@ fun PlayerScreen(
                     LiquidGlassOrb(
                         onClick = {
                             controlsInteractionTick++
+                            // Forward the currently selected/preferred subtitle and
+                            // IntroDB segments so external players keep context.
+                            val preferredSub = activeExternalSub
+                                ?: allSubtitles.firstOrNull {
+                                    SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
+                                }
+                            val introSeg = session.introSkipData.intro
+                            val outroSeg = session.introSkipData.outro
                             val playerSpecs = listOf(
-                                ExternalPlayerIntents.vlcSpec(title = session.item.title, startMs = positionMs),
-                                ExternalPlayerIntents.mxSpec(title = session.item.title, startMs = positionMs),
-                                ExternalPlayerIntents.Spec(
-                                    packageName = ExternalPlayerIntents.MX_PRO_PACKAGE,
-                                    extras = ExternalPlayerIntents.mxSpec(
-                                        title = session.item.title,
-                                        startMs = positionMs,
-                                    ).extras,
+                                ExternalPlayerIntents.vlcSpec(
+                                    title = session.item.title,
+                                    startMs = positionMs,
+                                    subtitleUrl = preferredSub?.url,
+                                    subtitleLanguage = preferredSub?.lang,
+                                    introStartMs = introSeg?.startMs,
+                                    introEndMs = introSeg?.endMs,
+                                    outroStartMs = outroSeg?.startMs,
+                                    outroEndMs = outroSeg?.endMs,
                                 ),
-                                ExternalPlayerIntents.mpvSpec(title = session.item.title, startMs = positionMs),
+                                ExternalPlayerIntents.mxSpec(
+                                    title = session.item.title,
+                                    startMs = positionMs,
+                                    subtitleUrl = preferredSub?.url,
+                                    subtitleLanguage = preferredSub?.lang,
+                                    introStartMs = introSeg?.startMs,
+                                    introEndMs = introSeg?.endMs,
+                                    outroStartMs = outroSeg?.startMs,
+                                    outroEndMs = outroSeg?.endMs,
+                                ),
+                                ExternalPlayerIntents.mxSpec(
+                                    title = session.item.title,
+                                    startMs = positionMs,
+                                    subtitleUrl = preferredSub?.url,
+                                    subtitleLanguage = preferredSub?.lang,
+                                    introStartMs = introSeg?.startMs,
+                                    introEndMs = introSeg?.endMs,
+                                    outroStartMs = outroSeg?.startMs,
+                                    outroEndMs = outroSeg?.endMs,
+                                ).copy(packageName = ExternalPlayerIntents.MX_PRO_PACKAGE),
+                                ExternalPlayerIntents.mpvSpec(
+                                    title = session.item.title,
+                                    startMs = positionMs,
+                                    subtitleUrl = preferredSub?.url,
+                                    subtitleLanguage = preferredSub?.lang,
+                                    introStartMs = introSeg?.startMs,
+                                    introEndMs = introSeg?.endMs,
+                                    outroStartMs = outroSeg?.startMs,
+                                    outroEndMs = outroSeg?.endMs,
+                                ),
                             )
                             var launched = false
                             for (spec in playerSpecs) {
@@ -1547,6 +1775,14 @@ fun PlayerScreen(
                                     spec.extras.forEach { (k, v) ->
                                         // VLC/MX expect "position" as a numeric extra; String extras are ignored.
                                         if (k == "position") putExtra(k, v.toLongOrNull() ?: 0L) else putExtra(k, v)
+                                    }
+                                    // MX/mpv take subtitles as Uri-array extras (the
+                                    // string map can't express them; VLC already got
+                                    // "subtitles_location" via spec extras above).
+                                    if (pkg != ExternalPlayerIntents.VLC_PACKAGE && !spec.subtitleUrl.isNullOrBlank()) {
+                                        val subUri = Uri.parse(spec.subtitleUrl)
+                                        putExtra("subs", arrayOf(subUri))
+                                        putExtra("subs.enable", arrayOf(subUri))
                                     }
                                 }
                                 if (runCatching { context.startActivity(intent) }.isSuccess) {
@@ -1744,13 +1980,53 @@ fun PlayerScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        // Tap cycles elapsed -> remaining -> estimated finish
+                        // (speed-aware ends-at uses the hold-to-speed boost
+                        // while a press-and-hold is active).
                         Text(
-                            text = "${formatTime(shownPositionMs)} / ${formatTime(durationMs)}",
+                            text = SeekbarTimePolicy.label(
+                                mode = seekbarTimeMode,
+                                positionMs = shownPositionMs,
+                                durationMs = durationMs,
+                                speed = HoldSpeedPolicy.effectiveSpeed(holdSpeedActiveState.value, speed),
+                                nowEpochMs = wallClockMs,
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.90f),
+                            maxLines = 1,
+                            modifier = Modifier
+                                .semantics { contentDescription = "Time display. Tap to change time display." }
+                                .clickable(interactionSource = null, indication = null) {
+                                    if (!controlsLocked) {
+                                        seekbarTimeMode = SeekbarTimePolicy.next(seekbarTimeMode)
+                                        controlsInteractionTick++
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            LiquidGlassOrb(
+                                onClick = {
+                                    setControlsLocked(true)
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                            ) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "Lock controls", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            LiquidGlassOrb(
+                                onClick = {
+                                    showStreamInfo = true
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                                active = showStreamInfo,
+                            ) {
+                                Icon(Icons.Rounded.Info, contentDescription = "Stream info", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
                             LiquidGlassOrb(
                                 onClick = {
                                     speed = when (speed) {
@@ -2009,7 +2285,7 @@ fun PlayerScreen(
         }
 
         // 3-Column Subtitles & Audio Picker Menu (Screenshot 2)
-        if (showStillWatching) {
+        if (showStillWatching && !controlsLocked) {
             StillWatchingDialog(
                 backdrop = glassBackdrop,
                 onContinue = {
@@ -2029,6 +2305,38 @@ fun PlayerScreen(
                     stillWatchingPrompted = false
                     onBack()
                 },
+            )
+        }
+
+        if (showStreamInfo && !controlsLocked) {
+            // Minimal stream info: engine, source host and duration always;
+            // the Exo-selected video format and torrent stats only when the
+            // data actually exists (loopback URL + live torrent stats flow).
+            val streamInfoRows = buildList {
+                add(
+                    "Engine" to when (activeEngine) {
+                        ActiveEngine.EXO -> "ExoPlayer"
+                        ActiveEngine.MPV -> "libmpv"
+                        ActiveEngine.VLC -> "libVLC"
+                    },
+                )
+                add("Source" to StreamInfoPolicy.hostOf(currentOption.url).ifBlank { "—" })
+                add("Duration" to if (durationMs > 0L) formatTime(durationMs) else "Unknown")
+                if (activeEngine == ActiveEngine.EXO) {
+                    StreamInfoPolicy.formatVideoSummary(selectedVideoFormat)?.let { summary ->
+                        add("Video" to summary)
+                    }
+                }
+                if (StreamInfoPolicy.isLoopbackUrl(currentOption.url)) {
+                    torrentStats?.let { st ->
+                        add("Torrent" to "${st.phase} · ${st.compactBadge()}")
+                    }
+                }
+            }
+            StreamInfoPanel(
+                rows = streamInfoRows,
+                backdrop = glassBackdrop,
+                onDismiss = { showStreamInfo = false },
             )
         }
 
@@ -2646,6 +2954,47 @@ fun PlayerScreen(
                 }
             }
         }
+
+        // Locked tap-anywhere-to-unlock layer, composed last so it sits above
+        // every control/picker. It absorbs all touches (buttons, gestures and
+        // the pause curtain underneath stay inert); any tap unlocks. The chip
+        // is the only visible affordance while locked.
+        if (controlsLocked) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(interactionSource = null, indication = null) {
+                        setControlsLocked(false)
+                    },
+            ) {
+                LiquidGlassCard(
+                    backdrop = glassBackdrop,
+                    cornerRadius = 100.dp,
+                    frosted = true,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 18.dp)
+                        .clickable(interactionSource = null, indication = null) {
+                            setControlsLocked(false)
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = Color.White, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "Locked · tap to unlock",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2776,11 +3125,4 @@ private fun TrackRowItem(
     }
 }
 
-internal fun formatTime(ms: Long): String {
-    if (ms <= 0L) return "0:00"
-    val totalSec = ms / 1000L
-    val h = totalSec / 3600L
-    val m = (totalSec % 3600L) / 60L
-    val s = totalSec % 60L
-    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
+internal fun formatTime(ms: Long): String = SeekbarTimePolicy.formatMediaTime(ms)

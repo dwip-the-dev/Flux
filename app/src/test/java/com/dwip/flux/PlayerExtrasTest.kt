@@ -1,11 +1,16 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.PreferredSubtitleHint
+import com.dwip.flux.data.SeekbarTimeMode
+import com.dwip.flux.data.SeekbarTimePolicy
+import com.dwip.flux.data.SelectedVideoFormat
 import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.StreamInfoPolicy
 import com.dwip.flux.data.SubtitlePreferenceAction
 import com.dwip.flux.data.SubtitlePreferencePolicy
 import com.dwip.flux.data.SubtitleTrackCandidate
@@ -13,6 +18,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.util.TimeZone
 import org.junit.Test
 
 class PlayerExtrasTest {
@@ -437,6 +443,175 @@ class PlayerExtrasTest {
             SubtitlePreferencePolicy.resolve(false, hint, emptyList()),
         )
         assertNull(SubtitlePreferencePolicy.findMatch(null, candidates))
+    }
+
+    // ---------- SeekbarTimePolicy ----------
+
+    private val utc: TimeZone = TimeZone.getTimeZone("UTC")
+
+    @Test
+    fun `seekbar mode cycles elapsed remaining ends-at elapsed`() {
+        assertEquals(SeekbarTimeMode.REMAINING, SeekbarTimePolicy.next(SeekbarTimeMode.ELAPSED))
+        assertEquals(SeekbarTimeMode.ENDS_AT, SeekbarTimePolicy.next(SeekbarTimeMode.REMAINING))
+        assertEquals(SeekbarTimeMode.ELAPSED, SeekbarTimePolicy.next(SeekbarTimeMode.ENDS_AT))
+    }
+
+    @Test
+    fun `seekbar labels render elapsed and remaining against duration`() {
+        // 62s elapsed of 184s: remaining is 122s = 2:02.
+        assertEquals(
+            "1:02 / 3:04",
+            SeekbarTimePolicy.label(SeekbarTimeMode.ELAPSED, 62_000L, 184_000L, 1f, 0L, utc),
+        )
+        assertEquals(
+            "-2:02 / 3:04",
+            SeekbarTimePolicy.label(SeekbarTimeMode.REMAINING, 62_000L, 184_000L, 1f, 0L, utc),
+        )
+    }
+
+    @Test
+    fun `remaining clamps at zero past the end and with negative position`() {
+        assertEquals(0L, SeekbarTimePolicy.remainingMs(200_000L, 184_000L))
+        assertEquals(184_000L, SeekbarTimePolicy.remainingMs(-5_000L, 184_000L))
+        assertEquals(
+            "-0:00 / 3:04",
+            SeekbarTimePolicy.label(SeekbarTimeMode.REMAINING, 999_000L, 184_000L, 1f, 0L, utc),
+        )
+    }
+
+    @Test
+    fun `unknown duration falls back to elapsed label for remaining and ends-at`() {
+        val elapsed = SeekbarTimePolicy.label(SeekbarTimeMode.ELAPSED, 62_000L, 0L, 1f, 0L, utc)
+        assertEquals("1:02 / 0:00", elapsed)
+        assertEquals(
+            elapsed,
+            SeekbarTimePolicy.label(SeekbarTimeMode.REMAINING, 62_000L, 0L, 1f, 0L, utc),
+        )
+        assertEquals(
+            elapsed,
+            SeekbarTimePolicy.label(SeekbarTimeMode.ENDS_AT, 62_000L, -1L, 1f, 0L, utc),
+        )
+        assertNull(SeekbarTimePolicy.finishEpochMs(0L, 0L, 0L, 1f))
+        assertEquals(0L, SeekbarTimePolicy.remainingMs(62_000L, 0L))
+    }
+
+    @Test
+    fun `ends-at is speed-aware and formats as Ends HH colon mm`() {
+        // One hour remaining at epoch 0 UTC: 1x -> 01:00, 2x -> 00:30, 0.5x -> 02:00.
+        assertEquals(
+            "Ends 01:00",
+            SeekbarTimePolicy.label(SeekbarTimeMode.ENDS_AT, 0L, 3_600_000L, 1f, 0L, utc),
+        )
+        assertEquals(
+            "Ends 00:30",
+            SeekbarTimePolicy.label(SeekbarTimeMode.ENDS_AT, 0L, 3_600_000L, 2f, 0L, utc),
+        )
+        assertEquals(
+            "Ends 02:00",
+            SeekbarTimePolicy.label(SeekbarTimeMode.ENDS_AT, 0L, 3_600_000L, 0.5f, 0L, utc),
+        )
+        assertEquals(
+            1_800_000L,
+            SeekbarTimePolicy.finishEpochMs(0L, 0L, 3_600_000L, 2f),
+        )
+        // Half the media already played: only the other half counts.
+        assertEquals(
+            1_800_000L,
+            SeekbarTimePolicy.finishEpochMs(0L, 1_800_000L, 3_600_000L, 1f),
+        )
+    }
+
+    @Test
+    fun `ends-at wraps past midnight via the clock formatter`() {
+        // 23:00 UTC + 2h remaining at 1x -> 01:00 next day.
+        val elevenPmUtc = 23L * 3_600_000L
+        assertEquals(
+            "Ends 01:00",
+            SeekbarTimePolicy.label(SeekbarTimeMode.ENDS_AT, 0L, 7_200_000L, 1f, elevenPmUtc, utc),
+        )
+        assertEquals("23:41", SeekbarTimePolicy.formatClockTime((23L * 3600L + 41L * 60L) * 1000L, utc))
+        assertEquals("00:00", SeekbarTimePolicy.formatClockTime(0L, utc))
+    }
+
+    @Test
+    fun `effective speed sanitizes non-finite and non-positive speeds`() {
+        assertEquals(1f, SeekbarTimePolicy.effectiveSpeed(0f), 0f)
+        assertEquals(1f, SeekbarTimePolicy.effectiveSpeed(-2f), 0f)
+        assertEquals(1f, SeekbarTimePolicy.effectiveSpeed(Float.NaN), 0f)
+        assertEquals(1f, SeekbarTimePolicy.effectiveSpeed(Float.POSITIVE_INFINITY), 0f)
+        assertEquals(1.25f, SeekbarTimePolicy.effectiveSpeed(1.25f), 0f)
+        // Invalid speed in ends-at behaves as 1x.
+        assertEquals(
+            3_600_000L,
+            SeekbarTimePolicy.finishEpochMs(0L, 0L, 3_600_000L, Float.NaN),
+        )
+    }
+
+    @Test
+    fun `formatMediaTime truncates sub-second negatives and formats hours`() {
+        assertEquals("0:00", SeekbarTimePolicy.formatMediaTime(0L))
+        assertEquals("0:00", SeekbarTimePolicy.formatMediaTime(999L))
+        assertEquals("0:00", SeekbarTimePolicy.formatMediaTime(-5_000L))
+        assertEquals("1:01:01", SeekbarTimePolicy.formatMediaTime(3_661_000L))
+        assertEquals("10:00", SeekbarTimePolicy.formatMediaTime(600_000L))
+    }
+
+    @Test
+    fun `hold speed overrides base speed at two x and releases to sanitized base`() {
+        assertEquals(2f, HoldSpeedPolicy.SPEED, 0f)
+        assertEquals(2f, HoldSpeedPolicy.effectiveSpeed(holdActive = true, baseSpeed = 1.25f), 0f)
+        assertEquals(2f, HoldSpeedPolicy.effectiveSpeed(holdActive = true, baseSpeed = 0f), 0f)
+        assertEquals(1.25f, HoldSpeedPolicy.effectiveSpeed(holdActive = false, baseSpeed = 1.25f), 0f)
+        assertEquals(1f, HoldSpeedPolicy.effectiveSpeed(holdActive = false, baseSpeed = Float.NaN), 0f)
+    }
+
+    // ---------- StreamInfoPolicy ----------
+
+    @Test
+    fun `hostOf strips scheme userinfo port path and query`() {
+        assertEquals("CDN.Example.com", StreamInfoPolicy.hostOf("https://user:pass@CDN.Example.com:8443/a/b.mkv?x=1"))
+        assertEquals("cdn.example.com", StreamInfoPolicy.hostOf("https://cdn.example.com/movie.mkv"))
+        assertEquals("[::1]", StreamInfoPolicy.hostOf("http://[::1]:54321/stream/abc.mkv"))
+        assertEquals("", StreamInfoPolicy.hostOf(""))
+        assertEquals("", StreamInfoPolicy.hostOf("https://"))
+        assertEquals("movie.mkv", StreamInfoPolicy.hostOf("movie.mkv"))
+    }
+
+    @Test
+    fun `isLoopbackUrl only matches exact loopback hosts`() {
+        assertTrue(StreamInfoPolicy.isLoopbackUrl("http://127.0.0.1:54321/stream"))
+        assertTrue(StreamInfoPolicy.isLoopbackUrl("http://LOCALHOST:8090/play"))
+        assertTrue(StreamInfoPolicy.isLoopbackUrl("http://[::1]:54321/stream"))
+        assertFalse(StreamInfoPolicy.isLoopbackUrl("http://127.0.0.1.evil.example/movie.mkv"))
+        assertFalse(StreamInfoPolicy.isLoopbackUrl("https://cdn.example.com/movie.mkv"))
+        assertFalse(StreamInfoPolicy.isLoopbackUrl("movie.mkv"))
+    }
+
+    @Test
+    fun `formatVideoSummary joins known fields and omits unknowns`() {
+        assertEquals(
+            "1920x1080 · 23.976 fps · 8.0 Mbps",
+            StreamInfoPolicy.formatVideoSummary(
+                SelectedVideoFormat(width = 1920, height = 1080, frameRate = 23.976f, bitrateBps = 8_000_000),
+            ),
+        )
+        assertEquals(
+            "1280x720 · 24 fps · 850 kbps",
+            StreamInfoPolicy.formatVideoSummary(
+                SelectedVideoFormat(width = 1280, height = 720, frameRate = 24f, bitrateBps = 850_000),
+            ),
+        )
+        assertEquals(
+            "29.97 fps",
+            StreamInfoPolicy.formatVideoSummary(SelectedVideoFormat(frameRate = 29.97f)),
+        )
+        assertNull(StreamInfoPolicy.formatVideoSummary(null))
+        assertNull(StreamInfoPolicy.formatVideoSummary(SelectedVideoFormat()))
+        assertNull(
+            StreamInfoPolicy.formatVideoSummary(
+                SelectedVideoFormat(width = 1920, height = 0, frameRate = Float.NaN),
+            ),
+        )
     }
 
     @Test

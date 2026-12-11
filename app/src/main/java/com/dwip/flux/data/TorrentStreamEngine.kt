@@ -408,6 +408,15 @@ object TorrentStreamEngine {
             cleanupOwned(token, handle, torrentDir, null)
             return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
         }
+        // Caller cancellation (not stop()) does not move sessionSeq: without
+        // this check a coroutine cancelled during the blocking metadata fetch
+        // could still publish activeStream + stats job below and leak a
+        // downloading torrent with no owner, because the polling loop's
+        // delay() is the first suspension point that would notice.
+        if (!isActive) {
+            cleanupOwned(token, handle, torrentDir, null)
+            throw CancellationException("Torrent stream cancelled.")
+        }
         val streamToken = java.util.UUID.randomUUID().toString()
         activeStream = ActiveStream(
             handle = handle,
@@ -436,7 +445,11 @@ object TorrentStreamEngine {
         try {
         while (token == sessionSeq.get() && System.currentTimeMillis() < hardDeadlineMs) {
             val nowMs = System.currentTimeMillis()
-            val hasFirst = handle.havePiece(firstPiece)
+            // A concurrent stop() can invalidate the handle between the token
+            // check and this native call; treat a throw as "not ready" so the
+            // loop exits via the token check instead of escaping with the
+            // just-published activeStream/stats job still attached.
+            val hasFirst = runCatching { handle.havePiece(firstPiece) }.getOrDefault(false)
             val st = runCatching { handle.status() }.getOrNull()
             val pollProgress = st?.progress() ?: lastProgressValue
             if (pollProgress != lastProgressValue) {
@@ -492,7 +505,11 @@ object TorrentStreamEngine {
             cleanupOwned(token, handle, torrentDir, attachedStatsJob)
             return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
         }
-        if (!handle.havePiece(firstPiece)) {
+        if (!isActive) {
+            cleanupOwned(token, handle, torrentDir, attachedStatsJob)
+            throw CancellationException("Torrent stream cancelled.")
+        }
+        if (!runCatching { handle.havePiece(firstPiece) }.getOrDefault(false)) {
             // Owner-local cleanup only: the global stopActiveOnly() here could race a
             // newer stream that claimed the engine between the token check above and
             // this call, and delete the newer session's in-flight directory.

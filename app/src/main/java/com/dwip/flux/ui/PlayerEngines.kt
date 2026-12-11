@@ -160,6 +160,7 @@ import com.dwip.flux.data.SubtitleEdgeStyle
 import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.SelectedVideoFormat
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.SubtitleFontStyle
 import com.dwip.flux.data.SubtitleStyleConfig
@@ -201,6 +202,10 @@ internal fun ExoEngineView(
     startPaused: Boolean,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
+    // Selected video track's TrackFormat (width/height/fps/bitrate) for the
+    // stream-info panel; kept off PlayerTrackInfo so video never leaks into
+    // the audio/subtitle picker lists (which treat !isAudio as subtitle).
+    onVideoFormatChanged: (SelectedVideoFormat?) -> Unit = {},
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
     onDecoderUnsupported: (String?) -> Unit,
     onFatalError: (String) -> Unit,
@@ -241,6 +246,7 @@ internal fun ExoEngineView(
     // Updated-state delegates so long-lived player listeners/closures never capture stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnVideoFormatChanged by rememberUpdatedState(onVideoFormatChanged)
     val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
     val latestOnFatalError by rememberUpdatedState(onFatalError)
@@ -326,7 +332,11 @@ internal fun ExoEngineView(
         )
     }
 
-    LaunchedEffect(player) {
+    // Keyed on speed too (was player-only): a base-speed change must reach
+    // the engine even if the direct setSpeedFn binding lagged; re-applying
+    // the same value the speed button already set is idempotent. This does
+    // not fight press-and-hold 2x, which never changes the speed state.
+    LaunchedEffect(player, speed) {
         runCatching { player.setPlaybackSpeed(latestSpeed) }
     }
 
@@ -414,6 +424,23 @@ internal fun ExoEngineView(
                     }
                 }
                 latestOnTracksChanged(list)
+                val selectedVideoFormat = tracks.groups
+                    .firstOrNull { it.type == C.TRACK_TYPE_VIDEO }
+                    ?.let { grp ->
+                        (0 until grp.length)
+                            .firstOrNull { grp.isTrackSelected(it) }
+                            ?.let { grp.getTrackFormat(it) }
+                    }
+                latestOnVideoFormatChanged(
+                    selectedVideoFormat?.let { fmt ->
+                        SelectedVideoFormat(
+                            width = fmt.width,
+                            height = fmt.height,
+                            frameRate = fmt.frameRate,
+                            bitrateBps = fmt.bitrate,
+                        )
+                    },
+                )
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -738,6 +765,13 @@ internal fun MpvEngineView(
                 latestOnStateUpdate(!snap.paused, snap.buffering, snap.posMs, snap.durMs)
             }
         }
+    }
+
+    // Mirror the VLC engine's speed sync: previously mpv only got speed via
+    // the speed button's direct setSpeedFn call and FILE_LOADED, so a state
+    // change without that call (e.g. a lagging binding) never landed.
+    LaunchedEffect(speed) {
+        if (speed > 0f) hostView.setSpeed(speed.toDouble())
     }
 
     LaunchedEffect(resizeMode) {
