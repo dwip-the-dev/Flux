@@ -1541,7 +1541,7 @@ fun PlayerScreen(
                                 size = 36.dp,
                                 active = chapters.isNotEmpty(),
                             ) {
-                                Icon(Icons.Rounded.List, contentDescription = "Chapters", tint = Color.White, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Menu, contentDescription = "Chapters", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                             LiquidGlassOrb(
                                 onClick = {
@@ -2443,7 +2443,7 @@ fun PlayerScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.Hearing, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                     Text("Night mode audio", style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                     Text(
                                         text = if (playerAudioConfig.nightMode) "On" else "Off",
@@ -2829,18 +2829,6 @@ private fun ExoEngineView(
                     }
                 }
                 latestOnTracksChanged(list)
-                runCatching {
-                    val rawChapters = player.currentMediaItem?.mediaMetadata?.chapters.orEmpty().map { ch ->
-                        PlayerChapter(
-                            title = ch.title?.toString().orEmpty(),
-                            startMs = ch.startTimeMs,
-                            endMs = ch.endTimeMs,
-                        )
-                    }
-                    latestOnChaptersChanged(
-                        ChapterList.normalize(rawChapters, player.duration.coerceAtLeast(0L))
-                    )
-                }
             }
 
             override fun onPlayerError(error: PlaybackException) {

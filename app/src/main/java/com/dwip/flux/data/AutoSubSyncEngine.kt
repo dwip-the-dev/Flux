@@ -621,7 +621,7 @@ object AutoSubSyncEngine {
                 } else {
                     engine.reset()
                     val probabilities = engine.speechProbabilities(pcm16k)
-                    if (probabilities.isNullOrEmpty()) null else maxPoolSileroProbs(probabilities, numBins)
+                    if (probabilities == null || probabilities.isEmpty()) null else maxPoolSileroProbs(probabilities, numBins)
                 }
             }.getOrNull()
         }

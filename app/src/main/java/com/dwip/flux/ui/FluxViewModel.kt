@@ -435,7 +435,6 @@ class FluxViewModel : ViewModel() {
 
     var appUpdateMessage by mutableStateOf<String?>(null)
         private set
-        private set
 
     var requestedLibraryTab by mutableStateOf<Int?>(null)
         private set
@@ -509,7 +508,6 @@ class FluxViewModel : ViewModel() {
     var subtitleStyle by mutableStateOf(SubtitleStyleConfig())
 
     var playerAudioConfig by mutableStateOf(PlayerAudioConfig.DEFAULT)
-        private set
         private set
 
     var diagnosticState by mutableStateOf(DiagnosticState())
