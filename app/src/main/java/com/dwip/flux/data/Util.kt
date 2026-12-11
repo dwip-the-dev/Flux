@@ -28,7 +28,7 @@ fun JSONObject.optTolerantDouble(key: String, default: Double = 0.0): Double = w
 }
 
 object Util {
-    private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:(?:60|50|30|120)fps?)?(?![a-z0-9])")
+    private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:\\d{2,3}(?:fps?)?)?(?![a-z0-9])")
     private val yearRegex = Regex("(?<![0-9])((?:19|20)\\d{2})(?![0-9])")
     private val sizeRegex = Regex("(?i)(\\d+(?:\\.\\d+)?\\s?[GM]B)")
     private val seriesRegex = Regex("(?i)(season\\s*\\d+|\\bs\\d{1,2}\\b|all episodes|complete series|web series|full series)")

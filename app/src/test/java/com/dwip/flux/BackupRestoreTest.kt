@@ -50,7 +50,7 @@ class BackupRestoreTest {
 
     @Test
     fun `int and long distinction preserved`() {
-        val parsed = roundTrip(mapOf("i" to 42, "l" to 42L, "bigL" to 9_999_999_999L))
+        val parsed = roundTrip(mapOf<String, Any?>("i" to 42, "l" to 42L, "bigL" to 9_999_999_999L))
 
         assertTrue("i should be Int but was ${parsed.entries["i"]?.javaClass}",
             parsed.entries["i"] is Int)
