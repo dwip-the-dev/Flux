@@ -128,6 +128,23 @@ object TorrentStallPolicy {
     fun pieceWaitExpired(nowMs: Long, waitStartMs: Long, timeoutMs: Long = 45_000L): Boolean =
         nowMs - waitStartMs > timeoutMs
 
+    /** Absolute cap for waiting on one piece, even if other pieces keep arriving. */
+    const val MAX_PIECE_WAIT_MS = 180_000L
+
+    /**
+     * Give up on the piece the player is waiting for only when the download
+     * has made no progress anywhere for [pieceWaitTimeoutMs], or after the
+     * absolute cap. Previously a fixed 45s per-piece wait aborted the HTTP
+     * response mid-stream even while the swarm was actively downloading.
+     */
+    fun pieceWaitShouldGiveUp(
+        nowMs: Long,
+        pieceWaitStartMs: Long,
+        lastProgressChangeMs: Long,
+    ): Boolean =
+        nowMs - lastProgressChangeMs > pieceWaitTimeoutMs() ||
+            nowMs - pieceWaitStartMs > MAX_PIECE_WAIT_MS
+
     fun shouldExtendFirstPieceWait(
         elapsedMs: Long,
         peers: Int,
@@ -136,6 +153,32 @@ object TorrentStallPolicy {
         nowMs: Long,
     ): Boolean = elapsedMs < 90_000L && peers > 0 &&
         (progress > 0f || nowMs - lastProgressChangeMs < 10_000L)
+}
+
+/**
+ * Session tuning for the streaming libtorrent session.
+ *
+ * Values stay near libtorrent's own defaults (peer_timeout 120s,
+ * inactivity_timeout 600s, request_timeout 60s, connection_speed 30/s,
+ * torrent_connect_boost 30, connections_limit 200, max_out_request_queue
+ * 500, unchoke_slots_limit 8) with modest boosts for fast start. The
+ * previous "aggressive" values (peer 5s, inactivity 10s, request 3s,
+ * connection_speed 120/s, 500 connections, 1500-deep request queue)
+ * made libtorrent snub and disconnect most peers once the initial burst
+ * ended: peer count and speed decayed steadily until playback failed.
+ * Note request_timeout is a ceiling: the effective snub timeout is
+ * min(measured peer latency, this setting), so 3s snubbed every peer
+ * slower than 3s.
+ */
+object TorrentSessionTuning {
+    const val CONNECTIONS_LIMIT = 300
+    const val CONNECTION_SPEED_PER_SEC = 60
+    const val TORRENT_CONNECT_BOOST = 50
+    const val UNCHOKE_SLOTS = 12
+    const val MAX_OUT_REQUEST_QUEUE = 700
+    const val REQUEST_TIMEOUT_SEC = 30
+    const val PEER_TIMEOUT_SEC = 60
+    const val INACTIVITY_TIMEOUT_SEC = 300
 }
 
 /**
@@ -181,19 +224,19 @@ object TorrentStreamEngine {
                 downloadRateLimit(0)
                 uploadRateLimit(0)
                 activeDownloads(6)
-                connectionsLimit(500)
+                connectionsLimit(TorrentSessionTuning.CONNECTIONS_LIMIT)
                 setEnableDht(true)
                 setEnableLsd(true)
                 setMaxMetadataSize(8 * 1024 * 1024)
-                setInteger(settings_pack.int_types.connection_speed.swigValue(), 120)
-                setInteger(settings_pack.int_types.torrent_connect_boost.swigValue(), 80)
-                setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), 16)
-                setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1500)
+                setInteger(settings_pack.int_types.connection_speed.swigValue(), TorrentSessionTuning.CONNECTION_SPEED_PER_SEC)
+                setInteger(settings_pack.int_types.torrent_connect_boost.swigValue(), TorrentSessionTuning.TORRENT_CONNECT_BOOST)
+                setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), TorrentSessionTuning.UNCHOKE_SLOTS)
+                setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), TorrentSessionTuning.MAX_OUT_REQUEST_QUEUE)
                 setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), 2000)
                 setInteger(settings_pack.int_types.aio_threads.swigValue(), 8)
-                setInteger(settings_pack.int_types.request_timeout.swigValue(), 3)
-                setInteger(settings_pack.int_types.peer_timeout.swigValue(), 5)
-                setInteger(settings_pack.int_types.inactivity_timeout.swigValue(), 10)
+                setInteger(settings_pack.int_types.request_timeout.swigValue(), TorrentSessionTuning.REQUEST_TIMEOUT_SEC)
+                setInteger(settings_pack.int_types.peer_timeout.swigValue(), TorrentSessionTuning.PEER_TIMEOUT_SEC)
+                setInteger(settings_pack.int_types.inactivity_timeout.swigValue(), TorrentSessionTuning.INACTIVITY_TIMEOUT_SEC)
                 setBoolean(settings_pack.bool_types.allow_multiple_connections_per_ip.swigValue(), true)
                 setBoolean(settings_pack.bool_types.prioritize_partial_pieces.swigValue(), true)
                 setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), true)
@@ -586,21 +629,21 @@ object TorrentStreamEngine {
 
                 val waitStartMs = System.currentTimeMillis()
                 var lastRefreshMs = waitStartMs
+                var lastProgress = runCatching { handle.status().progress() }.getOrDefault(0f)
+                var lastProgressChangeMs = waitStartMs
                 var pieceWaitTimedOut = false
                 while (!handle.havePiece(pieceIdx) && activeHandle == handle && handle.isValid) {
                     synchronized(pieceLock) {
                         pieceLock.wait(120L)
                     }
                     val waitNowMs = System.currentTimeMillis()
-                    if (TorrentStallPolicy.pieceWaitExpired(
-                            waitNowMs, waitStartMs, TorrentStallPolicy.pieceWaitTimeoutMs()
-                        )
-                    ) {
-                        pieceWaitTimedOut = true
-                        break
-                    }
                     if (waitNowMs - lastRefreshMs >= 5_000L) {
                         lastRefreshMs = waitNowMs
+                        val prog = runCatching { handle.status().progress() }.getOrNull()
+                        if (prog != null && prog != lastProgress) {
+                            lastProgress = prog
+                            lastProgressChangeMs = waitNowMs
+                        }
                         for (ahead in 0..15) {
                             val p = pieceIdx + ahead
                             if (p > lastPiece) break
@@ -609,6 +652,13 @@ object TorrentStreamEngine {
                                 handle.setPieceDeadline(p, ahead * 40)
                             }
                         }
+                    }
+                    if (TorrentStallPolicy.pieceWaitShouldGiveUp(
+                            waitNowMs, waitStartMs, lastProgressChangeMs
+                        )
+                    ) {
+                        pieceWaitTimedOut = true
+                        break
                     }
                 }
                 if (pieceWaitTimedOut) break

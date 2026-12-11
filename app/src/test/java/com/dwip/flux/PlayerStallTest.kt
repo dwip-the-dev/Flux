@@ -1,6 +1,7 @@
 package com.dwip.flux
 
 import com.dwip.flux.ui.PlayerStallWatchdog
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,6 +55,29 @@ class PlayerStallTest {
                 nowMs = 1_000_000L,
                 lastProgressMs = 0L,
             ),
+        )
+    }
+
+    @Test
+    fun `local torrent server URLs get the longer stall window`() {
+        assertEquals(
+            45_000L,
+            PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1:54321/stream/abc.mkv"),
+        )
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1/path"))
+    }
+
+    @Test
+    fun `remote URLs keep the default stall window`() {
+        assertEquals(
+            20_000L,
+            PlayerStallWatchdog.stallAfterMsFor("https://cdn.example.com/movie.mkv"),
+        )
+        // A look-alike host that merely starts with the loopback digits is remote.
+        assertEquals(
+            20_000L,
+            PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1.evil.example/movie.mkv"),
         )
     }
 

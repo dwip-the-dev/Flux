@@ -13,8 +13,8 @@ android {
         applicationId = "com.dwip.flux"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.0-beta.4"
+        versionCode = 7
+        versionName = "0.1.0-beta.5"
         val traktClientIdValue = providers.gradleProperty("TRAKT_CLIENT_ID").getOrElse("")
             .ifBlank { System.getenv("TRAKT_CLIENT_ID") ?: "" }
         val traktClientSecretValue = providers.gradleProperty("TRAKT_CLIENT_SECRET").getOrElse("")
@@ -91,8 +91,13 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
-            // No pickFirsts: mpv is the sole shipper of its native libs today, so any future
-            // duplicate should fail the build loudly instead of silently picking a copy.
+            // libVLC and the mpv/libtorrent AARs each bundle their own
+            // libc++_shared.so; both are the same NDK C++ runtime ABI, so
+            // keep the first copy instead of failing the merge.
+            pickFirsts += listOf(
+                "lib/arm64-v8a/libc++_shared.so",
+                "lib/armeabi-v7a/libc++_shared.so",
+            )
         }
     }
 }
