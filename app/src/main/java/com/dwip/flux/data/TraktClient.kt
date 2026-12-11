@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -61,12 +62,48 @@ object TraktClient {
 
     /**
      * Resolves browser-OAuth credentials: trimmed user-entered values
-     * first, baked-in defaults as fallback. Null when either is missing.
+     * first, baked-in defaults as fallback. Only the Client ID is
+     * required — with no secret the PKCE public-client flow is used
+     * (Trakt's current recommended flow); a non-blank secret selects
+     * the classic confidential-client exchange instead. Null only
+     * when no Client ID resolves.
      */
     fun resolveBrowserCredentials(clientId: String, clientSecret: String): Pair<String, String>? {
         val cid = clientId.trim().ifBlank { DEFAULT_CLIENT_ID.trim() }
+        if (cid.isBlank()) return null
         val sec = clientSecret.trim().ifBlank { DEFAULT_CLIENT_SECRET.trim() }
-        return if (cid.isBlank() || sec.isBlank()) null else cid to sec
+        return cid to sec
+    }
+
+    /** PKCE code verifier: 96 hex chars from 48 random bytes (RFC 7636 length 43-128). */
+    fun createCodeVerifier(): String {
+        val bytes = ByteArray(48)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /** S256 code challenge: base64url-no-padding of SHA-256(verifier ASCII). */
+    fun codeChallengeFor(verifier: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(verifier.trim().toByteArray(Charsets.US_ASCII))
+        return base64UrlEncode(digest)
+    }
+
+    private fun base64UrlEncode(data: ByteArray): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        val sb = StringBuilder((data.size + 2) / 3 * 4)
+        var i = 0
+        while (i < data.size) {
+            val b0 = data[i].toInt() and 0xFF
+            val b1 = if (i + 1 < data.size) data[i + 1].toInt() and 0xFF else 0
+            val b2 = if (i + 2 < data.size) data[i + 2].toInt() and 0xFF else 0
+            sb.append(alphabet[b0 ushr 2])
+            sb.append(alphabet[((b0 and 0x03) shl 4) or (b1 ushr 4)])
+            if (i + 1 < data.size) sb.append(alphabet[((b1 and 0x0F) shl 2) or (b2 ushr 6)])
+            if (i + 2 < data.size) sb.append(alphabet[b2 and 0x3F])
+            i += 3
+        }
+        return sb.toString()
     }
     private const val PAGE_LIMIT = 250
     private const val MAX_WATCHED_PAGES = 5
@@ -343,12 +380,18 @@ object TraktClient {
      * browser, Trakt redirects back to [REDIRECT_URI] with `?code=`
      * (and the echoed [state] for CSRF validation).
      */
-    fun buildAuthorizeUrl(clientId: String, state: String): String {
+    fun buildAuthorizeUrl(clientId: String, state: String, codeChallenge: String? = null): String {
         val encId = URLEncoder.encode(clientId.trim(), "UTF-8")
         val encRedirect = URLEncoder.encode(REDIRECT_URI, "UTF-8")
         val encState = URLEncoder.encode(state.trim(), "UTF-8")
-        return "https://trakt.tv/oauth/authorize?response_type=code" +
+        val base = "https://trakt.tv/oauth/authorize?response_type=code" +
             "&client_id=$encId&redirect_uri=$encRedirect&state=$encState"
+        val challenge = codeChallenge?.trim().orEmpty()
+        return if (challenge.isBlank()) {
+            base
+        } else {
+            base + "&code_challenge=${URLEncoder.encode(challenge, "UTF-8")}&code_challenge_method=S256"
+        }
     }
 
     /** Random OAuth `state` nonce (128-bit hex) persisted across the browser round-trip. */
@@ -384,11 +427,15 @@ object TraktClient {
         clientSecret: String,
         code: String,
         redirectUri: String = REDIRECT_URI,
+        codeVerifier: String? = null,
     ): TraktTokenPoll {
         val payload = JSONObject()
             .put("code", code.trim())
             .put("client_id", clientId.trim())
-            .put("client_secret", clientSecret.trim())
+            .apply {
+                if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
+                if (!codeVerifier.isNullOrBlank()) put("code_verifier", codeVerifier.trim())
+            }
             .put("redirect_uri", redirectUri)
             .put("grant_type", "authorization_code")
             .toString()
