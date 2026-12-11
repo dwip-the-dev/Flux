@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,7 +32,7 @@ import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.dwip.flux.ui.glass.LiquidGlassOrb
-import com.kashif_e.backdrop.backdrops.Backdrop
+import com.kashif_e.backdrop.Backdrop
 
 /** Playback-session reminder shown after long continuous playback. */
 @Composable
