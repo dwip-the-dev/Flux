@@ -133,7 +133,7 @@ class WikimediaCommonsSourceTest {
             }
             """.trimIndent()
         )
-        val best = WikimediaCommonsSource.pickBestDerivative(info)
+        val best = requireNotNull(WikimediaCommonsSource.pickBestDerivative(info))
         assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.h264.mp4", best.first)
         assertEquals(333L, best.second)
 
@@ -156,7 +156,7 @@ class WikimediaCommonsSourceTest {
             }
             """.trimIndent()
         )
-        val webmBest = WikimediaCommonsSource.pickBestDerivative(webmOnly)
+        val webmBest = requireNotNull(WikimediaCommonsSource.pickBestDerivative(webmOnly))
         assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.1080p.webm", webmBest.first)
         assertEquals(222L, webmBest.second)
 
@@ -176,7 +176,7 @@ class WikimediaCommonsSourceTest {
             }
             """.trimIndent()
         )
-        val original = WikimediaCommonsSource.pickBestDerivative(tooWide)
+        val original = requireNotNull(WikimediaCommonsSource.pickBestDerivative(tooWide))
         assertEquals("https://upload.wikimedia.org/wikipedia/commons/original/Big_Buck_Bunny.webm", original.first)
         assertEquals(999999L, original.second)
 
@@ -193,7 +193,7 @@ class WikimediaCommonsSourceTest {
             }
             """.trimIndent()
         )
-        val unsized = WikimediaCommonsSource.pickBestDerivative(noSizes)
+        val unsized = requireNotNull(WikimediaCommonsSource.pickBestDerivative(noSizes))
         assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.360p.webm", unsized.first)
         assertEquals(0L, unsized.second)
         assertNull(WikimediaCommonsSource.pickBestDerivative(JSONObject("""{"derivatives":[]}""")))
