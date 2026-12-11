@@ -27,6 +27,7 @@ import com.dwip.flux.data.FourKhdhubSource
 import com.dwip.flux.data.Hdhub4uSource
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
+import com.dwip.flux.data.Http
 import com.dwip.flux.data.IntroSkipClient
 import com.dwip.flux.data.IntroSkipData
 import com.dwip.flux.data.MediaDetail
@@ -36,6 +37,7 @@ import com.dwip.flux.data.NuvioPluginClient
 import com.dwip.flux.data.NuvioPluginConfig
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.ResolveResult
+import com.dwip.flux.data.ServiceLogin
 import com.dwip.flux.data.SimklAndListsClient
 import com.dwip.flux.data.SimklPinCode
 import com.dwip.flux.data.SourceId
@@ -43,6 +45,7 @@ import com.dwip.flux.data.Sources
 import com.dwip.flux.data.StreamOption
 import com.dwip.flux.data.StremioAddonClient
 import com.dwip.flux.data.StremioAddonConfig
+import com.dwip.flux.data.StremioCoreSync
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TmdbPersonClient
@@ -53,6 +56,7 @@ import com.dwip.flux.data.TraktRefreshedTokens
 import com.dwip.flux.data.TraktTokenPoll
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -178,6 +182,40 @@ data class AddonInstallState(
     val isError: Boolean = false,
 )
 
+/**
+ * Pure dedupe policy for auto-failover: the same failing source must not
+ * trigger another failover within [minIntervalMs], so a stall watchdog that
+ * fires repeatedly (or interleaves with engine errors) cannot loop.
+ */
+object FailoverGuard {
+    fun shouldFailover(
+        lastAtMs: Long,
+        lastKey: String?,
+        nowMs: Long,
+        key: String?,
+        minIntervalMs: Long = 5_000L,
+    ): Boolean {
+        if (key.isNullOrBlank()) return true
+        if (lastKey == null) return true
+        if (lastKey == key && (nowMs - lastAtMs) < minIntervalMs) return false
+        return true
+    }
+}
+
+/**
+ * Pure identity policy for async stream/detail fetches: a captured result may
+ * only be applied while its sequence is still the latest fetch and the detail
+ * screen still shows the item it was fetched for.
+ */
+object StreamFetchGuard {
+    fun isCurrent(
+        capturedSeq: Int,
+        currentSeq: Int,
+        capturedItemId: String?,
+        currentItemId: String?,
+    ): Boolean = capturedSeq == currentSeq && !capturedItemId.isNullOrBlank() && capturedItemId == currentItemId
+}
+
 class FluxViewModel : ViewModel() {
     private val prefs = FluxApp.instance.prefs
     private val resolver = FluxApp.instance.resolver
@@ -188,15 +226,23 @@ class FluxViewModel : ViewModel() {
     private var playerSourceJob: Job? = null
     private var traktPollJob: Job? = null
     private var simklPollJob: Job? = null
+    private var stremioLoginJob: Job? = null
+    private var debridVerifyJob: Job? = null
     private var previewJob: Job? = null
     private var bingePrefetchJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var searchExecJob: Job? = null
     private var searchPaginationJob: Job? = null
     private var manualStreamJob: Job? = null
+    private var streamFetchSeq = 0
+    private var resolveSeq = 0
+    private var resolveJob: Job? = null
     private val syncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var prefetchedNextEpisode: PrefetchedEpisodeStream? = null
     private var lastPrefetchRequestedKey: String? = null
+    private var lastFailoverAtMs = 0L
+    private var lastFailoverKey: String? = null
+    private var lastKnownDurationMs = 0L
     // Throttle for savePlaybackProgress: the player polls ~every 500ms, and an
     // unguarded call scrobbled (2 HTTP calls) + rewrote prefs on every tick.
     private var lastProgressPersistMs: Long = 0L
@@ -255,6 +301,27 @@ class FluxViewModel : ViewModel() {
         private set
 
     var simklStatusMessage by mutableStateOf<String?>(null)
+        private set
+
+    var stremioCoreConnected by mutableStateOf(prefs.isStremioCoreConnected)
+        private set
+
+    var stremioCoreBusy by mutableStateOf(false)
+        private set
+
+    var stremioCoreMessage by mutableStateOf<String?>(null)
+        private set
+
+    var debridVerifyBusy by mutableStateOf(false)
+        private set
+
+    var debridVerifyMessage by mutableStateOf<String?>(null)
+        private set
+
+    var anilistConnected by mutableStateOf(prefs.isAniListConnected)
+        private set
+
+    var anilistMessage by mutableStateOf<String?>(null)
         private set
 
     var customLists by mutableStateOf<List<CustomListConfig>>(emptyList())
@@ -460,6 +527,11 @@ class FluxViewModel : ViewModel() {
         } else {
             loadHome(silent = false)
         }
+    }
+
+    override fun onCleared() {
+        TorrentStreamEngine.stop()
+        super.onCleared()
     }
 
     fun setHomeFilter(filter: HomeFilter) {
@@ -835,6 +907,7 @@ class FluxViewModel : ViewModel() {
             resumeProgressPct = initPlan?.progressPct ?: (movieHist?.progress ?: 0f),
             loading = true,
         )
+        val targetId = item.id
         viewModelScope.launch {
             try {
                 if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
@@ -847,6 +920,7 @@ class FluxViewModel : ViewModel() {
                         similar = buildSimilar(fetched.item),
                     )
                     detailCache[cacheKey] = detail
+                    if (detailState.item?.id != targetId) return@launch
                     val seasons = detail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
                     val plan = resolveTargetEpisodePlan(detail.item, detail)
                     detailState = detailState.copy(
@@ -866,6 +940,7 @@ class FluxViewModel : ViewModel() {
                     val fetched = Sources.by(item.source).detail(item)
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
+                    if (detailState.item?.id != targetId) return@launch
                     detailState = detailState.copy(
                         item = detail.item,
                         detail = detail,
@@ -873,8 +948,12 @@ class FluxViewModel : ViewModel() {
                         loading = false,
                     )
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                detailState = detailState.copy(loading = false, error = e.message ?: "Failed to load details")
+                if (detailState.item?.id == targetId) {
+                    detailState = detailState.copy(loading = false, error = e.message ?: "Failed to load details")
+                }
             }
         }
     }
@@ -1032,6 +1111,8 @@ class FluxViewModel : ViewModel() {
     fun closeDetail() {
         manualStreamJob?.cancel()
         streamFetchJob?.cancel()
+        resolveJob?.cancel()
+        resolveSeq++
         detailState = DetailUiState()
     }
 
@@ -1102,6 +1183,8 @@ class FluxViewModel : ViewModel() {
         autoPlay: Boolean,
     ) {
         streamFetchJob?.cancel()
+        val mySeq = ++streamFetchSeq
+        fun isMine() = StreamFetchGuard.isCurrent(mySeq, streamFetchSeq, item.id, detailState.item?.id)
         detailState = detailState.copy(
             loadingStreams = true,
             matchedFiles = if (episode != null) emptyList() else detailState.matchedFiles,
@@ -1138,6 +1221,7 @@ class FluxViewModel : ViewModel() {
                 }
             }
             if (!shouldPublish) return
+            if (!isMine()) return
             detailState = detailState.copy(matchedFiles = snapshot)
             playerSession?.let { cur ->
                 if (cur.item.id == item.id) {
@@ -1206,22 +1290,24 @@ class FluxViewModel : ViewModel() {
                 accumulated.addAll(sorted)
                 sorted
             }
-            detailState = detailState.copy(
-                matchedFiles = finalFiles,
-                loadingStreams = false,
-                resolveError = if (finalFiles.isEmpty() && openSheet) {
-                    "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, or 4KHDHub."
-                } else null,
-            )
-            playerSession?.let { cur ->
-                if (cur.item.id == item.id) {
-                    playerSession = cur.copy(sourceFiles = finalFiles)
+            if (isMine()) {
+                detailState = detailState.copy(
+                    matchedFiles = finalFiles,
+                    loadingStreams = false,
+                    resolveError = if (finalFiles.isEmpty() && openSheet) {
+                        "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, or 4KHDHub."
+                    } else null,
+                )
+                playerSession?.let { cur ->
+                    if (cur.item.id == item.id) {
+                        playerSession = cur.copy(sourceFiles = finalFiles)
+                    }
                 }
-            }
 
-            if (autoPlay && !didAutoPlay && finalFiles.isNotEmpty()) {
-                didAutoPlay = true
-                resolveAndPlay(finalFiles.first(), forceChooser = false, episodeLabel = episodeLabel)
+                if (autoPlay && !didAutoPlay && finalFiles.isNotEmpty()) {
+                    didAutoPlay = true
+                    resolveAndPlay(finalFiles.first(), forceChooser = false, episodeLabel = episodeLabel)
+                }
             }
         }
     }
@@ -1254,25 +1340,33 @@ class FluxViewModel : ViewModel() {
                 resolvedOptions = emptyList(),
                 resolveError = null,
             )
-            viewModelScope.launch {
+            resolveJob?.cancel()
+            val myToken = ++resolveSeq
+            resolveJob = viewModelScope.launch {
                 when (
                     val res = DebridResolver.resolveTorrent(
                         file = file,
                         config = prefs.debridConfig(),
                         onLog = { line ->
-                            detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                            if (myToken == resolveSeq) {
+                                detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                            }
                         },
                     )
                 ) {
                     is ResolveResult.Success -> {
-                        detailState = detailState.copy(resolvedOptions = res.options, resolveError = null)
-                        if (autoPlayBest && !forceChooser && res.options.isNotEmpty()) {
-                            launchPlayer(item, res.options, 0, episodeLabel)
+                        if (myToken == resolveSeq && detailState.item?.id == item.id) {
+                            detailState = detailState.copy(resolvedOptions = res.options, resolveError = null)
+                            if (autoPlayBest && !forceChooser && res.options.isNotEmpty()) {
+                                launchPlayer(item, res.options, 0, episodeLabel)
+                            }
                         }
                     }
                     is ResolveResult.Failure -> {
-                        val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
-                        detailState = detailState.copy(matchedFiles = cleaned, resolveError = res.message)
+                        if (myToken == resolveSeq && detailState.item?.id == item.id) {
+                            val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
+                            detailState = detailState.copy(matchedFiles = cleaned, resolveError = res.message)
+                        }
                     }
                 }
             }
@@ -1301,28 +1395,36 @@ class FluxViewModel : ViewModel() {
             resolvedOptions = emptyList(),
             resolveError = null,
         )
-        viewModelScope.launch {
+        resolveJob?.cancel()
+        val myToken = ++resolveSeq
+        resolveJob = viewModelScope.launch {
             val result = resolver.resolve(
                 fileUrl = file.url,
                 referer = item.id.takeIf { it.startsWith("http") },
                 hintPrefersMpv = file.likelyHevc10Bit,
                 onLog = { line: String ->
-                    detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                    if (myToken == resolveSeq) {
+                        detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                    }
                 },
             )
             when (result) {
                 is ResolveResult.Success -> {
-                    detailState = detailState.copy(
-                        resolvedOptions = result.options,
-                        resolveError = null,
-                    )
-                    if (autoPlayBest && !forceChooser && result.options.isNotEmpty()) {
-                        launchPlayer(item, result.options, 0, episodeLabel)
+                    if (myToken == resolveSeq && detailState.item?.id == item.id) {
+                        detailState = detailState.copy(
+                            resolvedOptions = result.options,
+                            resolveError = null,
+                        )
+                        if (autoPlayBest && !forceChooser && result.options.isNotEmpty()) {
+                            launchPlayer(item, result.options, 0, episodeLabel)
+                        }
                     }
                 }
                 is ResolveResult.Failure -> {
-                    val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
-                    detailState = detailState.copy(matchedFiles = cleaned, resolveError = result.message)
+                    if (myToken == resolveSeq && detailState.item?.id == item.id) {
+                        val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
+                        detailState = detailState.copy(matchedFiles = cleaned, resolveError = result.message)
+                    }
                 }
             }
         }
@@ -1381,6 +1483,8 @@ class FluxViewModel : ViewModel() {
     }
 
     fun dismissStreamSheet() {
+        resolveJob?.cancel()
+        resolveSeq++
         if (playerSession == null) {
             TorrentStreamEngine.stop()
         }
@@ -1399,6 +1503,7 @@ class FluxViewModel : ViewModel() {
         index: Int,
         episodeLabel: String? = detailState.activeEpisodeLabel,
     ) {
+        if (options.isEmpty()) return
         failedFailoverKeys.clear()
         val resumeMs = history.firstOrNull { it.item.id == item.id && (episodeLabel == null || it.episodeLabel == episodeLabel) && !it.isNextUp }?.positionMs ?: 0L
         val detail = detailState.detail
@@ -1472,6 +1577,16 @@ class FluxViewModel : ViewModel() {
      */
     fun tryAutoFailover(failedReason: String, resumeAtMs: Long) {
         val session = playerSession ?: return
+        val failKey = session.options.getOrNull(session.activeIndex)?.url
+            ?: "${session.item.id}|${session.episodeLabel}"
+        val nowMs = System.currentTimeMillis()
+        if (!FailoverGuard.shouldFailover(lastFailoverAtMs, lastFailoverKey, nowMs, failKey)) {
+            playerSession = session.copy(failoverBanner = failedReason)
+            return
+        }
+        lastFailoverAtMs = nowMs
+        lastFailoverKey = failKey
+
         val curOpt = session.options.getOrNull(session.activeIndex)
         if (curOpt != null) failedFailoverKeys += curOpt.url
 
@@ -1752,6 +1867,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun savePlaybackProgress(item: MediaItem, positionMs: Long, durationMs: Long, episodeLabel: String? = null) {
+        if (durationMs > 0L) lastKnownDurationMs = durationMs
         val ratio = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()) else 0f
         val parsedSeason = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toIntOrNull() }
         val parsedEp = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(2)?.toIntOrNull() }
@@ -1875,6 +1991,12 @@ class FluxViewModel : ViewModel() {
 
         if (throttled) return
 
+        playerSession?.let { session ->
+            if (session.item.id == item.id && (episodeLabel == null || episodeLabel == session.episodeLabel)) {
+                playerSession = session.copy(resumePositionMs = positionMs.coerceAtLeast(0L))
+            }
+        }
+
         val currentEntry = HistoryEntry(
             item = item,
             positionMs = positionMs.coerceAtLeast(0L),
@@ -1981,7 +2103,7 @@ class FluxViewModel : ViewModel() {
     fun closePip(posMs: Long) {
         val session = playerSession
         if (session != null && posMs > 5_000L) {
-            savePlaybackProgress(session.item, posMs, 0L, session.episodeLabel)
+            savePlaybackProgress(session.item, posMs, lastKnownDurationMs.takeIf { it > 0L } ?: 0L, session.episodeLabel)
         }
         closePlayer()
     }
@@ -3000,6 +3122,157 @@ class FluxViewModel : ViewModel() {
         simklConnected = false
         simklPinCode = null
         simklStatusMessage = "Disconnected from Simkl"
+    }
+
+    // -------------------------------------------------------------------------
+    // Fast login: Stremio Core (email/password), debrid key verify, AniList token
+    // -------------------------------------------------------------------------
+
+    fun loginStremioCore(email: String, password: String) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || password.isEmpty()) {
+            stremioCoreMessage = "Enter your Stremio email and password."
+            return
+        }
+        stremioLoginJob?.cancel()
+        stremioCoreBusy = true
+        stremioCoreMessage = "Signing in to Stremio…"
+        stremioLoginJob = viewModelScope.launch {
+            try {
+                // The password is only sent in this request body; it is never
+                // stored in prefs/state and never included in messages/logs.
+                val result = runCatching {
+                    Http.request(
+                        url = "${StremioCoreSync.AUTH_BASE}/login",
+                        method = "POST",
+                        body = StremioCoreSync.loginPayload(cleanEmail, password),
+                        contentType = "application/json",
+                    )
+                }
+                result
+                    .onSuccess { resp ->
+                        val session = if (resp.code in 200..299) {
+                            StremioCoreSync.parseAuthResponse(resp.body)
+                        } else {
+                            null
+                        }
+                        if (session != null) {
+                            prefs.stremioCoreAuthKey = session.authKey
+                            prefs.stremioCoreEmail = cleanEmail
+                            stremioCoreConnected = true
+                            stremioCoreMessage = "Signed in to Stremio as $cleanEmail"
+                        } else if (resp.code in 200..299) {
+                            stremioCoreMessage = "Stremio sign-in failed: no session returned."
+                        } else {
+                            stremioCoreMessage = "Stremio sign-in failed (HTTP ${resp.code})."
+                        }
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        stremioCoreMessage =
+                            "Stremio sign-in failed: ${err.message ?: "network error"}"
+                    }
+            } finally {
+                stremioCoreBusy = false
+            }
+        }
+    }
+
+    fun disconnectStremioCore() {
+        stremioLoginJob?.cancel()
+        prefs.stremioCoreAuthKey = ""
+        prefs.stremioCoreEmail = ""
+        stremioCoreConnected = false
+        stremioCoreBusy = false
+        stremioCoreMessage = "Disconnected from Stremio"
+    }
+
+    fun verifyServiceKey(provider: String, key: String) {
+        val cleanKey = key.trim()
+        if (cleanKey.isBlank()) {
+            debridVerifyMessage = "Paste an API key first."
+            return
+        }
+        val normalized = provider.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+        val label = when (normalized) {
+            "realdebrid" -> "Real-Debrid"
+            "torbox" -> "TorBox"
+            "alldebrid" -> "AllDebrid"
+            else -> null
+        }
+        if (label == null) {
+            debridVerifyMessage = "Unknown provider — pick Real-Debrid, TorBox or AllDebrid."
+            return
+        }
+        debridVerifyJob?.cancel()
+        debridVerifyBusy = true
+        debridVerifyMessage = "Checking $label key…"
+        debridVerifyJob = viewModelScope.launch {
+            try {
+                val (url, headers) = when (normalized) {
+                    "torbox" -> ServiceLogin.torBoxUserRequest(cleanKey)
+                    "alldebrid" -> ServiceLogin.allDebridPingRequest(cleanKey)
+                    else -> ServiceLogin.realDebridUserRequest(cleanKey)
+                }
+                val result = runCatching {
+                    Http.request(url = url, method = "GET", headers = headers)
+                }
+                result
+                    .onSuccess { resp ->
+                        val ok = resp.code in 200..299 && when (normalized) {
+                            "torbox" -> ServiceLogin.parseTorBoxUser(resp.body)
+                            "alldebrid" -> ServiceLogin.parseAllDebridPing(resp.body)
+                            else -> ServiceLogin.parseRealDebridUser(resp.body)
+                        }
+                        if (ok) {
+                            // Verify also persists a valid key into the existing
+                            // debrid prefs fields (and VM state), so Settings'
+                            // Verify button acts as a save too.
+                            when (normalized) {
+                                "torbox" -> {
+                                    prefs.torBoxKey = cleanKey
+                                    torBoxKey = prefs.torBoxKey
+                                }
+                                "alldebrid" -> {
+                                    prefs.allDebridKey = cleanKey
+                                    allDebridKey = prefs.allDebridKey
+                                }
+                                else -> {
+                                    prefs.realDebridKey = cleanKey
+                                    realDebridKey = prefs.realDebridKey
+                                }
+                            }
+                            debridVerifyMessage = "$label key OK"
+                        } else {
+                            debridVerifyMessage = "$label key rejected (HTTP ${resp.code})"
+                        }
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        debridVerifyMessage =
+                            "$label key check failed: ${err.message ?: "network error"}"
+                    }
+            } finally {
+                debridVerifyBusy = false
+            }
+        }
+    }
+
+    fun loginAniListWithToken(token: String) {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) {
+            anilistMessage = "Paste an AniList access token first."
+            return
+        }
+        prefs.anilistAccessToken = cleanToken
+        anilistConnected = prefs.isAniListConnected
+        anilistMessage = "AniList token saved"
+    }
+
+    fun disconnectAniList() {
+        prefs.anilistAccessToken = ""
+        anilistConnected = false
+        anilistMessage = "Disconnected from AniList"
     }
 
     fun addCustomList(title: String, provider: CustomListProvider, urlOrSlug: String) {

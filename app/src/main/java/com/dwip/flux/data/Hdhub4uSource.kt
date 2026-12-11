@@ -4,6 +4,7 @@ import okio.ByteString.Companion.decodeBase64
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.Calendar
 
@@ -107,14 +108,7 @@ object Hdhub4uSource : Source {
         val q = URLEncoder.encode(query, "UTF-8")
 
         for (api in SEARCH_APIS) {
-            val url = buildString {
-                append(api)
-                append("?q=").append(q)
-                append("&query_by=post_title,category,stars,director,imdb_id")
-                append("&query_by_weights=4,2,2,2,4")
-                append("&sort_by=sort_by_date:desc")
-                append("&limit=40&highlight_fields=none&use_cache=true&page=1")
-            }
+            val url = buildSearchUrl(api, query)
 
             val page = runCatching {
                 Http.get(url, referer = "$base/", origin = base, acceptJson = true)
@@ -132,9 +126,11 @@ object Hdhub4uSource : Source {
         if (htmlPage != null && htmlPage.code in 200..299 && !isCloudflareChallenge(htmlPage.body)) {
             val doc = Jsoup.parse(htmlPage.body, htmlPage.url)
             val parsed = parseCards(doc, base)
-            val homeFirst = runCatching { home().firstOrNull()?.id }.getOrNull()
-            if (parsed.isNotEmpty() && parsed.first().id != homeFirst) {
-                return parsed
+            if (parsed.isNotEmpty()) {
+                val homeIds = runCatching { home().map { it.id }.toSet() }.getOrDefault(emptySet())
+                if (!isHomeRedirect(parsed, homeIds, query)) {
+                    return parsed
+                }
             }
         }
 
@@ -200,6 +196,68 @@ object Hdhub4uSource : Source {
         return matching
     }
 
+    /**
+     * Home-redirect heuristic for the HTML search fallback (`/?s=...`), which
+     * may ignore the query and serve the homepage listing instead.
+     *
+     * Rules:
+     * - Empty [results] -> `true` (treat as redirect / no usable results).
+     * - Let overlap = results whose id is in [homeIds]. If
+     *   `overlap < max(2, results.size / 2)` -> `false` (not a redirect);
+     *   this replaces the old first-item-only check, so a list that merely
+     *   shares its first (or a single) item with home is accepted.
+     * - If overlap reaches that threshold -> `true`, UNLESS every result
+     *   title contains at least one query token longer than 2 chars
+     *   (tokens are letter/digit runs from [query], matched
+     *   case-insensitively as substrings), in which case the overlap is
+     *   explained by the query itself -> `false`. If [query] yields no
+     *   token longer than 2 chars, this exception cannot apply.
+     */
+    internal fun isHomeRedirect(results: List<MediaItem>, homeIds: Set<String>, query: String): Boolean {
+        if (results.isEmpty()) return true
+        val overlap = results.count { it.id in homeIds }
+        if (overlap < maxOf(2, results.size / 2)) return false
+        val tokens = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length > 2 }
+        if (tokens.isEmpty()) return true
+        val everyTitleMatchesQuery = results.all { item ->
+            val title = item.title.lowercase()
+            tokens.any { token -> token in title }
+        }
+        return !everyTitleMatchesQuery
+    }
+
+    /**
+     * Typesense search URL for [query]. The query is form-encoded with
+     * [URLEncoder], which percent-encodes `\` and `"` (as `%5C`/`%22`) as
+     * well as `&`/`=`, so a hostile title cannot break out of the `q`
+     * parameter or inject extra parameters. [Http] only exposes GET, so
+     * this URL query (not a JSON body) is the production transport.
+     */
+    internal fun buildSearchUrl(api: String, query: String): String {
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        return buildString {
+            append(api)
+            append("?q=").append(encodedQuery)
+            append("&query_by=post_title,category,stars,director,imdb_id")
+            append("&query_by_weights=4,2,2,2,4")
+            append("&sort_by=sort_by_date:desc")
+            append("&limit=40&highlight_fields=none&use_cache=true&page=1")
+        }
+    }
+
+    /** Escapes `\` and `"` for embedding inside a JSON string literal (backslash first). */
+    internal fun escapeJsonString(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    /**
+     * JSON-body equivalent of the search query, built with
+     * [JSONObject.put] so `\`/`"` (and control chars) in [query] are
+     * escaped by the JSON writer rather than by string concatenation.
+     * Pinned by tests; the live transport remains [buildSearchUrl].
+     */
+    internal fun buildSearchJsonBody(query: String): String =
+        JSONObject().put("q", query).toString()
+
     internal fun parseSearchJson(rawJson: String, activeBase: String): List<MediaItem> {
         val items = mutableListOf<MediaItem>()
         runCatching {
@@ -214,7 +272,7 @@ object Hdhub4uSource : Source {
                 items += MediaItem(
                     id = permalink,
                     title = title,
-                    poster = doc.optString("post_thumbnail").takeIf { it.startsWith("http") },
+                    poster = usablePosterOrNull(doc.optString("post_thumbnail")),
                     source = id,
                     year = Util.yearOf(title),
                     quality = Util.qualityOf(title),
@@ -225,6 +283,43 @@ object Hdhub4uSource : Source {
         }
         return items
     }
+
+    private val posterAttrs = listOf("src", "data-src", "data-lazy-src", "data-original")
+    private val posterBadTokens = listOf("placeholder", "blank.gif", "loader", "spinner")
+
+    private fun isUsablePosterCandidate(url: String): Boolean {
+        if (url.isBlank()) return false
+        val lower = url.lowercase()
+        if (lower.startsWith("data:")) return false
+        return posterBadTokens.none { lower.contains(it) }
+    }
+
+    /**
+     * First usable poster for [img], trying `src`, `data-src`, `data-lazy-src`,
+     * then `data-original`. Each candidate is checked on both its raw
+     * attribute and its [Element.absUrl] resolution (against the document
+     * base, so protocol-relative and root-relative values become absolute);
+     * blank, `data:` and placeholder/blank.gif/loader/spinner candidates
+     * (case-insensitive) are skipped. Returns an absolute http(s) URL or null.
+     */
+    internal fun extractPosterUrl(img: Element): String? {
+        for (attr in posterAttrs) {
+            val raw = img.attr(attr).trim()
+            if (!isUsablePosterCandidate(raw)) continue
+            val resolved = img.absUrl(attr).trim()
+            if (isUsablePosterCandidate(resolved) && resolved.startsWith("http", ignoreCase = true)) {
+                return resolved
+            }
+            if (raw.startsWith("http", ignoreCase = true)) return raw
+        }
+        return null
+    }
+
+    /** [raw] as a poster URL if it is absolute http(s) and not a placeholder/data URI, else null. */
+    internal fun usablePosterOrNull(raw: String?): String? =
+        raw?.trim()?.takeIf {
+            it.startsWith("http", ignoreCase = true) && isUsablePosterCandidate(it)
+        }
 
     internal fun parseCards(doc: Document, activeBase: String): List<MediaItem> {
         val seen = HashSet<String>()
@@ -244,10 +339,7 @@ object Hdhub4uSource : Source {
             if (title.length < 3) return@forEach
             if (title.contains("logo", ignoreCase = true) || title.contains("telegram", ignoreCase = true)) return@forEach
 
-            val poster = img.attr("src")
-                .ifBlank { img.attr("data-src") }
-                .ifBlank { img.attr("data-lazy-src") }
-                .takeIf { it.startsWith("http") }
+            val poster = extractPosterUrl(img)
 
             val href = Util.rewriteHost(rawHref, activeBase)
             if (!seen.add(href)) return@forEach
@@ -285,9 +377,10 @@ object Hdhub4uSource : Source {
                 ?: item.title,
         )
 
-        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
-            ?.takeIf { it.startsWith("http") }
-            ?: item.poster
+        val ogImageEl = doc.selectFirst("meta[property=og:image]")
+        val ogImage = ogImageEl?.absUrl("content")?.takeIf { it.isNotBlank() }
+            ?: ogImageEl?.attr("content")
+        val poster = usablePosterOrNull(ogImage) ?: item.poster
 
         val synopsis = doc.select(".ipc-list-card__content")
             .map { it.text().trim() }

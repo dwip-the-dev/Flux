@@ -154,7 +154,7 @@ class StreamResolver {
                         page.directUrl?.let {
                             addOption(options, StreamOption(labelForDirect(it), it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
                         }
-                        val target = decodeHubCdn(page.body)
+                        val target = decodeHubCdn(page.body, page.url)
                         if (target != null) {
                             if (Util.isDirectMedia(target)) {
                                 addOption(options, StreamOption("HubCloud · CDN", target, prefersMpv = hintPrefersMpv || shouldPreferMpv(target)))
@@ -581,9 +581,11 @@ class StreamResolver {
         pageUrl: String,
         note: (String) -> Unit = {},
     ): String? {
-        val encrypted = extractEncryptedString(html)
-        if (encrypted != null) {
-            val decoded = decodeChain(encrypted)
+        // Pattern-anchored candidates first, then long base64 runs: a decoy
+        // blob must not shadow the real payload, and a decodable JSON with
+        // none of o/blog_url/wp_http1 must not stop the search.
+        for (candidate in extractEncryptedCandidates(html)) {
+            val decoded = decodeChain(candidate)
             if (decoded != null) {
                 val o = decoded.optString("o").trim()
                 if (o.isNotBlank()) {
@@ -625,6 +627,7 @@ class StreamResolver {
                     }
                 }
             }
+            // Decoded JSON had no usable o/blog_url/wp_http1 target: try next candidate.
         }
 
         Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']").find(html)?.groupValues?.get(1)
@@ -634,13 +637,28 @@ class StreamResolver {
         return hubMatches.lastOrNull()?.value
     }
 
-    internal fun extractEncryptedString(html: String): String? {
+    internal fun extractEncryptedCandidates(html: String): List<String> {
+        // Pattern order first (document order within each pattern), then long
+        // base64 runs in document order; LinkedHashSet gives distinctness and
+        // excludes long runs already captured by a pattern.
+        val seen = LinkedHashSet<String>()
         for (pattern in EXTRACTION_PATTERNS) {
-            val match = pattern.find(html)?.groupValues?.get(1)
-            if (!match.isNullOrBlank()) return match
+            for (match in pattern.findAll(html)) {
+                if (match.groupValues.size > 1) {
+                    val value = match.groupValues[1]
+                    if (value.isNotBlank()) seen.add(value)
+                }
+            }
         }
-        return LONG_B64_RE.findAll(html).lastOrNull()?.value
+        for (match in LONG_B64_RE.findAll(html)) {
+            val value = match.value
+            if (value.isNotBlank()) seen.add(value)
+        }
+        return seen.toList()
     }
+
+    internal fun extractEncryptedString(html: String): String? =
+        extractEncryptedCandidates(html).firstOrNull()
 
     internal fun decodeChain(payload: String): JSONObject? {
         fun attempt(transform: () -> String): JSONObject? =
@@ -651,7 +669,16 @@ class StreamResolver {
             ?: attempt { atob(atob(atob(payload))) }
     }
 
-    private fun atob(value: String): String = value.decodeBase64()?.utf8().orEmpty()
+    private fun atob(value: String): String {
+        // Accept base64url transport (-_ instead of +/) and missing padding;
+        // undecodable input still yields "" per the existing contract.
+        val normalized = value.replace('-', '+').replace('_', '/')
+        val padded = when (val remainder = normalized.length % 4) {
+            0 -> normalized
+            else -> normalized + "=".repeat(4 - remainder)
+        }
+        return padded.decodeBase64()?.utf8().orEmpty()
+    }
 
     private fun rot13(value: String): String = buildString(value.length) {
         for (char in value) {
@@ -665,21 +692,34 @@ class StreamResolver {
         }
     }
 
-    internal fun decodeHubCdn(html: String): String? {
-        val reurl = Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']")
+    private fun resolveUrlAgainstBase(baseUrl: String?, value: String): String {
+        if (baseUrl.isNullOrBlank()) return value
+        if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) return value
+        return baseUrl.toHttpUrlOrNull()?.resolve(value)?.toString() ?: value
+    }
+
+    internal fun decodeHubCdn(html: String): String? = decodeHubCdn(html, null)
+
+    internal fun decodeHubCdn(html: String, baseUrl: String?): String? {
+        val reurlRaw = Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']")
             .find(html)?.groupValues?.get(1)
 
-        if (!reurl.isNullOrBlank()) {
+        if (!reurlRaw.isNullOrBlank()) {
+            val reurl = resolveUrlAgainstBase(baseUrl, reurlRaw)
             if (reurl.contains("/dl/?link=")) {
-                reurl.toHttpUrlOrNull()?.queryParameter("link")?.let { return it }
+                reurl.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.isNotBlank() }
+                    ?.let { return resolveUrlAgainstBase(baseUrl, it) }
             }
 
-            val encoded = Regex("[?&]r=([A-Za-z0-9+/=_-]+)").find(reurl)?.groupValues?.get(1)
+            // Extract ?r= from the raw value: resolving first could canonicalize
+            // (percent-encode) base64 characters in the query and corrupt it.
+            val encoded = Regex("[?&]r=([A-Za-z0-9+/=_-]+)").find(reurlRaw)?.groupValues?.get(1)
             if (encoded != null) {
                 val decoded = atob(encoded)
-                val link = Regex("[?&]link=(.+)$").find(decoded)?.groupValues?.get(1)
-                val target = link?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                    ?: decoded
+                val link = decoded.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.isNotBlank() }
+                    ?: Regex("[?&]link=(.+)$").find(decoded)?.groupValues?.get(1)
+                        ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                val target = resolveUrlAgainstBase(baseUrl, link ?: decoded)
                 if (target.startsWith("http")) return target
             }
 
@@ -687,7 +727,7 @@ class StreamResolver {
         }
 
         Regex("<a\\s+id=[\"']vd[\"']\\s+href=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.get(1)?.let { return it }
+            .find(html)?.groupValues?.get(1)?.let { return resolveUrlAgainstBase(baseUrl, it) }
 
         return Regex("https?://[^\\s\"'<>]*googleusercontent\\.com[^\\s\"'<>]*")
             .find(html)?.value

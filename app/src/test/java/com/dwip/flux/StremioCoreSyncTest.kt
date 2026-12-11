@@ -1,0 +1,359 @@
+package com.dwip.flux
+
+import com.dwip.flux.data.CoreLibraryItem
+import com.dwip.flux.data.StremioCoreSync
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StremioCoreSyncTest {
+
+    @Test
+    fun `parseAuthResponse parses authKey user id and email`() {
+        val session = StremioCoreSync.parseAuthResponse(
+            """
+            {
+              "authKey": "key123abc",
+              "user": {
+                "id": "u42",
+                "email": "user@example.com",
+                "fbid": "fb-999"
+              }
+            }
+            """.trimIndent(),
+        )
+
+        assertEquals("key123abc", session?.authKey)
+        assertEquals("u42", session?.userId)
+        assertEquals("user@example.com", session?.email)
+    }
+
+    @Test
+    fun `parseAuthResponse returns null for missing blank or malformed authKey`() {
+        assertNull(StremioCoreSync.parseAuthResponse("""{"user": {"id": "u1", "email": "a@b.c"}}"""))
+        assertNull(StremioCoreSync.parseAuthResponse("""{"authKey": "   ", "user": {"id": "u1"}}"""))
+        assertNull(StremioCoreSync.parseAuthResponse("""{"authKey": "", "user": {"id": "u1"}}"""))
+        assertNull(StremioCoreSync.parseAuthResponse("""{"authKey": null, "user": {"id": "u1"}}"""))
+        assertNull(StremioCoreSync.parseAuthResponse("not json"))
+        assertNull(StremioCoreSync.parseAuthResponse(""))
+        assertNull(StremioCoreSync.parseAuthResponse("{}"))
+    }
+
+    @Test
+    fun `parseAuthResponse tolerates alternate user id fields and missing user fields`() {
+        // user._id fallback, wrapped in a result object.
+        val wrapped = StremioCoreSync.parseAuthResponse(
+            """{"result": {"authKey": "k9", "user": {"_id": "u9"}}}""",
+        )
+        assertEquals("k9", wrapped?.authKey)
+        assertEquals("u9", wrapped?.userId)
+        assertNull(wrapped?.email)
+
+        val noUser = StremioCoreSync.parseAuthResponse("""{"authKey": "k9"}""")
+        assertEquals("k9", noUser?.authKey)
+        assertNull(noUser?.userId)
+        assertNull(noUser?.email)
+    }
+
+    @Test
+    fun `loginPayload contains trimmed email and untrimmed password without auth header strings`() {
+        val payload = StremioCoreSync.loginPayload("  user@example.com ", "  pass word  ")
+        val body = JSONObject(payload)
+
+        assertEquals("user@example.com", body.optString("email"))
+        assertEquals("  pass word  ", body.optString("password"))
+        assertFalse(payload.contains("Authorization"))
+        assertFalse(payload.contains("Bearer"))
+        assertFalse(payload.contains("authKey"))
+    }
+
+    @Test
+    fun `registerPayload contains trimmed email and untrimmed password without auth header strings`() {
+        val payload = StremioCoreSync.registerPayload("  new@example.com ", "  s3cret  ")
+        val body = JSONObject(payload)
+
+        assertEquals("new@example.com", body.optString("email"))
+        assertEquals("  s3cret  ", body.optString("password"))
+        assertFalse(payload.contains("Authorization"))
+        assertFalse(payload.contains("Bearer"))
+        assertFalse(payload.contains("authKey"))
+    }
+
+    @Test
+    fun `authHeaders returns bearer header and empty map for blank key`() {
+        assertEquals(
+            mapOf("Authorization" to "Bearer key123abc"),
+            StremioCoreSync.authHeaders("key123abc"),
+        )
+        assertEquals(
+            mapOf("Authorization" to "Bearer key123abc"),
+            StremioCoreSync.authHeaders("  key123abc  "),
+        )
+        assertTrue(StremioCoreSync.authHeaders("").isEmpty())
+        assertTrue(StremioCoreSync.authHeaders("   ").isEmpty())
+    }
+
+    @Test
+    fun `base constants match public auth and core endpoints`() {
+        assertEquals("https://www.strem.io/api/auth", StremioCoreSync.AUTH_BASE)
+        assertEquals("https://www.strem.io/sync/stremio-core/api", StremioCoreSync.CORE_BASE)
+        assertEquals("libraryItem", StremioCoreSync.LIBRARY_COLLECTION)
+    }
+
+    @Test
+    fun `datastoreGetPayload builds json-rpc envelope with get command and keys`() {
+        val payload = StremioCoreSync.datastoreGetPayload(
+            requestId = 42L,
+            collection = "libraryItem",
+            keys = listOf("tt0111161", "tt0068646"),
+        )
+        val envelope = JSONObject(payload)
+
+        assertEquals(42L, envelope.optLong("id"))
+        assertEquals("datastore", envelope.optString("method"))
+        val params = envelope.optJSONObject("params")
+        assertEquals("libraryItem", params?.optString("collection"))
+        assertEquals("get", params?.optString("command"))
+        assertEquals(
+            listOf("tt0111161", "tt0068646"),
+            params?.optJSONArray("keys")?.toStringList(),
+        )
+        assertFalse(params?.has("changes") ?: true)
+    }
+
+    @Test
+    fun `datastorePutPayload builds put envelope and converts lastWatched ms to seconds`() {
+        val payload = StremioCoreSync.datastorePutPayload(
+            requestId = 7L,
+            collection = "libraryItem",
+            changes = listOf(
+                CoreLibraryItem(
+                    id = "tt0111161",
+                    removed = false,
+                    name = "The Shawshank Redemption",
+                    lastWatchedMs = 1_700_000_000_123L,
+                    progressMs = 3_600_000L,
+                    durationMs = 8_520_000L,
+                    videoId = "tt0111161",
+                ),
+            ),
+        )
+        val envelope = JSONObject(payload)
+
+        assertEquals(7L, envelope.optLong("id"))
+        assertEquals("datastore", envelope.optString("method"))
+        val params = envelope.optJSONObject("params")
+        assertEquals("libraryItem", params?.optString("collection"))
+        assertEquals("put", params?.optString("command"))
+
+        val changes = params?.optJSONArray("changes")
+        assertEquals(1, changes?.length())
+        val change = changes?.optJSONObject(0)
+        assertEquals("tt0111161", change?.optString("_id"))
+        assertFalse(change?.optBoolean("removed") ?: true)
+        val state = change?.optJSONObject("state")
+        assertEquals(3_600_000L, state?.optLong("timeOffset"))
+        assertEquals(8_520_000L, state?.optLong("duration"))
+        // 1_700_000_000_123 ms -> 1_700_000_000 seconds (sub-second truncated).
+        assertEquals(1_700_000_000L, state?.optLong("lastWatched"))
+    }
+
+    @Test
+    fun `datastorePutPayload omits null state fields and omits state when all null`() {
+        val payload = StremioCoreSync.datastorePutPayload(
+            requestId = 8L,
+            collection = "libraryItem",
+            changes = listOf(
+                CoreLibraryItem(
+                    id = "tt0111161",
+                    removed = false,
+                    progressMs = 1_000L,
+                    durationMs = null,
+                    lastWatchedMs = null,
+                ),
+                CoreLibraryItem(
+                    id = "tt0068646",
+                    removed = true,
+                    progressMs = null,
+                    durationMs = null,
+                    lastWatchedMs = null,
+                ),
+                CoreLibraryItem(id = "   ", removed = false, progressMs = 5L),
+            ),
+        )
+        val params = JSONObject(payload).optJSONObject("params")
+        val changes = params?.optJSONArray("changes")
+
+        // The blank-id item is skipped.
+        assertEquals(2, changes?.length())
+
+        val first = changes?.optJSONObject(0)
+        assertEquals("tt0111161", first?.optString("_id"))
+        val state = first?.optJSONObject("state")
+        assertEquals(1_000L, state?.optLong("timeOffset"))
+        assertFalse(state?.has("duration") ?: true)
+        assertFalse(state?.has("lastWatched") ?: true)
+
+        val removed = changes?.optJSONObject(1)
+        assertEquals("tt0068646", removed?.optString("_id"))
+        assertTrue(removed?.optBoolean("removed") ?: false)
+        assertFalse(removed?.has("state") ?: true)
+    }
+
+    @Test
+    fun `parseDatastoreItems parses watched and removed items from result array`() {
+        val json = """
+            {
+              "id": 1,
+              "result": [
+                {
+                  "_id": "tt0111161",
+                  "name": "The Shawshank Redemption",
+                  "type": "movie",
+                  "poster": "https://example.com/posters/tt0111161.jpg",
+                  "posterShape": "poster",
+                  "year": 1994,
+                  "imdbRating": "9.3",
+                  "genres": ["Drama"],
+                  "releaseInfo": "1994",
+                  "removed": false,
+                  "state": {
+                    "lastWatched": 1700000000,
+                    "timeWatched": 3600,
+                    "timeOffset": 3600000,
+                    "duration": 8520000,
+                    "video_id": "tt0111161",
+                    "overallTimeWatched": 3600,
+                    "timesWatched": 2,
+                    "watched": true
+                  }
+                },
+                {
+                  "_id": "tt0068646",
+                  "name": "The Godfather",
+                  "type": "movie",
+                  "removed": true,
+                  "state": {
+                    "lastWatched": 1700000000000,
+                    "timeOffset": 1000,
+                    "duration": 10500000,
+                    "video_id": "tt0068646"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val items = StremioCoreSync.parseDatastoreItems(json)
+        assertEquals(2, items.size)
+
+        val watched = items[0]
+        assertEquals("tt0111161", watched.id)
+        assertFalse(watched.removed)
+        assertEquals("The Shawshank Redemption", watched.name)
+        assertEquals("movie", watched.type)
+        assertEquals("https://example.com/posters/tt0111161.jpg", watched.poster)
+        assertEquals("1994", watched.year)
+        assertEquals(1_700_000_000_000L, watched.lastWatchedMs)
+        assertEquals(3_600_000L, watched.progressMs)
+        assertEquals(8_520_000L, watched.durationMs)
+        assertEquals("tt0111161", watched.videoId)
+
+        val removed = items[1]
+        assertEquals("tt0068646", removed.id)
+        assertTrue(removed.removed)
+        assertEquals("The Godfather", removed.name)
+        assertEquals("movie", removed.type)
+        assertNull(removed.poster)
+        assertNull(removed.year)
+        assertEquals(1_700_000_000_000L, removed.lastWatchedMs)
+        assertEquals(1_000L, removed.progressMs)
+        assertEquals(10_500_000L, removed.durationMs)
+        assertEquals("tt0068646", removed.videoId)
+    }
+
+    @Test
+    fun `parseDatastoreItems converts lastWatched seconds and passes through millisecond values`() {
+        val json = """
+            {"result": [
+              {"_id": "tt1", "removed": false, "state": {"lastWatched": 1700000000}},
+              {"_id": "tt2", "removed": false, "state": {"lastWatched": 1700000000000}},
+              {"_id": "tt3", "removed": false, "state": {"lastWatched": "1690000000"}}
+            ]}
+        """.trimIndent()
+
+        val items = StremioCoreSync.parseDatastoreItems(json)
+        assertEquals(3, items.size)
+        // Seconds (< 100_000_000_000) are multiplied by 1000.
+        assertEquals(1_700_000_000_000L, items[0].lastWatchedMs)
+        // Already-milliseconds values are left unchanged.
+        assertEquals(1_700_000_000_000L, items[1].lastWatchedMs)
+        // Numeric strings are tolerated the same way.
+        assertEquals(1_690_000_000_000L, items[2].lastWatchedMs)
+    }
+
+    @Test
+    fun `parseDatastoreItems accepts top-level array and skips blank id and junk items`() {
+        val json = """
+            [
+              {"_id": "tt1", "name": "One", "removed": false},
+              {"_id": "   ", "name": "Blank Id", "removed": false},
+              {"name": "No Id", "removed": false},
+              "junk",
+              {"id": "tt2", "name": "Two", "removed": "true", "year": "2001"}
+            ]
+        """.trimIndent()
+
+        val items = StremioCoreSync.parseDatastoreItems(json)
+        assertEquals(2, items.size)
+        assertEquals("tt1", items[0].id)
+        assertEquals("One", items[0].name)
+        assertFalse(items[0].removed)
+        assertNull(items[0].lastWatchedMs)
+        assertNull(items[0].progressMs)
+        assertNull(items[0].durationMs)
+        assertNull(items[0].videoId)
+
+        // Falls back to `id` when `_id` is absent; string booleans parse.
+        assertEquals("tt2", items[1].id)
+        assertTrue(items[1].removed)
+        assertEquals("2001", items[1].year)
+    }
+
+    @Test
+    fun `parseDatastorePutResult accepts success object and boolean true and rejects others`() {
+        assertTrue(StremioCoreSync.parseDatastorePutResult("""{"result": {"success": true}}"""))
+        assertTrue(StremioCoreSync.parseDatastorePutResult("""{"result": true}"""))
+        assertTrue(StremioCoreSync.parseDatastorePutResult("""{"id": 3, "result": {"success": true}}"""))
+
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": {"success": false}}"""))
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": false}"""))
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": {}}"""))
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{}"""))
+    }
+
+    @Test
+    fun `malformed inputs parse to empty false and null without throwing`() {
+        assertTrue(StremioCoreSync.parseDatastoreItems("not json").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("   ").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("{}").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("""{"result": {"success": true}}""").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("""{"result": "nope"}""").isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems("""{"result": []}""").isEmpty())
+
+        assertFalse(StremioCoreSync.parseDatastorePutResult("not json"))
+        assertFalse(StremioCoreSync.parseDatastorePutResult(""))
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": ["""))
+
+        assertNull(StremioCoreSync.parseAuthResponse("not json"))
+        assertNull(StremioCoreSync.parseAuthResponse("""[{"authKey": "k"}]"""))
+    }
+
+    private fun JSONArray.toStringList(): List<String> =
+        (0 until length()).map { optString(it) }
+}

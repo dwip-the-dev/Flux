@@ -6,8 +6,12 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.TypedValue
@@ -17,6 +21,7 @@ import android.view.TextureView
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
@@ -118,6 +123,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as Media3Item
@@ -138,6 +146,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.SubcomposeAsyncImage
 import com.dwip.flux.R
 import com.dwip.flux.data.AutoSubSyncEngine
+import com.dwip.flux.data.ExternalPlayerIntents
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.IdentifiedSong
@@ -173,6 +182,21 @@ import kotlin.math.roundToInt
 
 private enum class ActiveEngine { EXO, MPV }
 
+/**
+ * Pure stall policy for the parent watchdog in [PlayerScreen]: playback is stalled
+ * only while the engine reports buffering, the user intends playback, and the
+ * position has made no progress for longer than [stallAfterMs].
+ */
+object PlayerStallWatchdog {
+    fun isStalled(
+        buffering: Boolean,
+        playing: Boolean,
+        nowMs: Long,
+        lastProgressMs: Long,
+        stallAfterMs: Long = 20_000L,
+    ): Boolean = buffering && playing && (nowMs - lastProgressMs) > stallAfterMs
+}
+
 private data class PlayerTrackInfo(
     val id: String,
     val label: String,
@@ -204,7 +228,43 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     val playerScope = rememberCoroutineScope()
-    val currentOption = session.options.getOrNull(session.activeIndex) ?: return
+    val currentOptionOrNull = session.options.getOrNull(session.activeIndex)
+    if (currentOptionOrNull == null) {
+        // No playable option (empty list or stale index): surface an error instead of
+        // composing an engine with a fake/blank URL. Happy path below is unchanged.
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "No playable source available",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFFFF7A7A),
+                )
+                Text(
+                    text = "This source has no playable options. Go back and try another source.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .clickable { onBack() }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text("Back", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                }
+            }
+        }
+        return
+    }
+    val currentOption = currentOptionOrNull
     val torrentStats by TorrentStreamEngine.statsFlow.collectAsState()
     var vadSyncBusy by remember(currentOption.url) { mutableStateOf(false) }
     var vadSyncMessage by remember(currentOption.url) { mutableStateOf<String?>(null) }
@@ -224,13 +284,24 @@ fun PlayerScreen(
         mutableStateOf(initialEngine)
     }
     var showControls by remember { mutableStateOf(true) }
+    var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
     var syncByEarOpen by remember { mutableStateOf(false) }
+    // Back closes only the topmost open picker (sync > track > server), playback
+    // continues. Disabled when no picker is open, so MainActivity's PLAYER-layer
+    // BackHandler still exits the player.
+    BackHandler(enabled = syncByEarOpen || showTrackPicker || showServerPicker) {
+        when {
+            syncByEarOpen -> syncByEarOpen = false
+            showTrackPicker -> showTrackPicker = false
+            else -> showServerPicker = false
+        }
+    }
     var isBuffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
-    var positionMs by remember { mutableLongStateOf(session.resumePositionMs) }
+    var positionMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember(currentOption.url) { mutableStateOf(false) }
@@ -246,8 +317,11 @@ fun PlayerScreen(
     var landscape by remember { mutableStateOf(true) }
     var tracks by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerTrackInfo>>(emptyList()) }
     var seekPulseLabel by remember { mutableStateOf<String?>(null) }
+    var lastProgressAtMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var firedStallKey by remember { mutableStateOf<String?>(null) }
+    var firedStallPosMs by remember { mutableLongStateOf(-1L) }
 
-    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
     var gestureHudIsBrightness by remember { mutableStateOf(false) }
     var gestureHudVisible by remember { mutableStateOf(false) }
@@ -267,6 +341,26 @@ fun PlayerScreen(
     var selectTrackFn by remember { mutableStateOf<(PlayerTrackInfo?, Boolean) -> Unit>({ _, _ -> }) }
     var selectExternalSubFn by remember { mutableStateOf<(SubtitleTrack) -> Unit>({}) }
 
+    // Shared fatal-error path used by both engines and the stall watchdog.
+    val handleEngineFatalError: (String) -> Unit = { err ->
+        val canFailover = session.activeIndex + 1 < session.options.size || session.sourceFiles.size > 1
+        if (canFailover && !session.switchingSource) {
+            playerError = null
+            isBuffering = true
+            onTryAutoFailover(err, positionMs)
+        } else {
+            playerError = err
+            isBuffering = false
+        }
+    }
+    val latestHandleEngineFatalError by rememberUpdatedState(handleEngineFatalError)
+    val latestSession by rememberUpdatedState(session)
+    val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
+    val latestPositionMsForSave by rememberUpdatedState(positionMs)
+    val latestDurationMsForSave by rememberUpdatedState(durationMs)
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
+    val latestTogglePlayPause by rememberUpdatedState(togglePlayPause)
+
     val allSubtitles = remember(currentOption.subtitles, session.externalSubtitles) {
         (currentOption.subtitles + session.externalSubtitles).distinctBy { it.url }
     }
@@ -282,10 +376,71 @@ fun PlayerScreen(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
 
         onDispose {
-            onSaveProgress(session.item, positionMs, durationMs, session.episodeLabel)
+            latestOnSaveProgress(latestSession.item, latestPositionMsForSave, latestDurationMsForSave, latestSession.episodeLabel)
             controller?.show(WindowInsetsCompat.Type.systemBars())
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    // Pause on backgrounding (except PiP); auto-resume only if we paused it ourselves.
+    // A manual pause before backgrounding leaves wasPlayingBeforePause=false, so ON_RESUME is a no-op.
+    val lifecycleOwner = activity as? LifecycleOwner
+    var wasPlayingBeforePause by remember { mutableStateOf(false) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (activity?.isInPictureInPictureMode == true) {
+                        wasPlayingBeforePause = false
+                    } else if (latestIsPlaying) {
+                        wasPlayingBeforePause = true
+                        latestTogglePlayPause()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasPlayingBeforePause) {
+                        wasPlayingBeforePause = false
+                        latestTogglePlayPause()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    // Next episode must not inherit the previous episode's position/duration.
+    LaunchedEffect(session.item.id, session.episodeLabel) {
+        positionMs = session.resumePositionMs
+        durationMs = 0L
+        bufferedMs = 0L
+    }
+
+    // Stall watchdog: both engines report buffering+position via onStateUpdate, so a
+    // polling parent loop can fail over when intended playback makes no progress.
+    // lastProgressAtMs is refreshed on real progress (onStateUpdate) and whenever we
+    // are not in buffering+playing, so the 20s window measures continuous intended buffering.
+    LaunchedEffect(currentOption.url) {
+        firedStallKey = null
+        firedStallPosMs = -1L
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(1_000L)
+            if (!isPlaying || !isBuffering) {
+                lastProgressAtMs = SystemClock.elapsedRealtime()
+                continue
+            }
+            val nowMs = SystemClock.elapsedRealtime()
+            if (PlayerStallWatchdog.isStalled(isBuffering, isPlaying, nowMs, lastProgressAtMs)) {
+                val stallKey = "${currentOption.url}@${positionMs / 2_000L}"
+                if (firedStallKey != stallKey && playerError == null && !latestSession.switchingSource) {
+                    firedStallKey = stallKey
+                    firedStallPosMs = positionMs
+                    latestHandleEngineFatalError("Playback stalled — switching…")
+                }
+            }
         }
     }
 
@@ -297,7 +452,7 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, isPlaying, isScrubbing, showServerPicker, showTrackPicker, syncByEarOpen) {
+    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, syncByEarOpen) {
         if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !syncByEarOpen) {
             delay(4_500L)
             showControls = false
@@ -364,14 +519,23 @@ fun PlayerScreen(
                     subtitleStyle = subtitleStyle,
                     resumePositionMs = if (session.activeIndex == 0 || positionMs > 5_000L) positionMs else 0L,
                     resizeMode = resizeMode,
+                    speed = speed,
                     onStateUpdate = { playing, buffering, pos, buf, dur ->
+                        if (playing && pos != positionMs) {
+                            lastProgressAtMs = SystemClock.elapsedRealtime()
+                            val firedPos = firedStallPosMs
+                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
+                                firedStallKey = null
+                                firedStallPosMs = -1L
+                            }
+                        }
                         isPlaying = playing
                         isBuffering = buffering
-                        if (!isScrubbing) positionMs = pos
-                        bufferedMs = buf
+                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
+                        bufferedMs = buf.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
-                            onSaveProgress(session.item, pos, dur, session.episodeLabel)
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
                     onTracksChanged = { tracks = it },
@@ -382,17 +546,7 @@ fun PlayerScreen(
                         isBuffering = true
                         activeEngine = ActiveEngine.MPV
                     },
-                    onFatalError = { err ->
-                        val canFailover = session.activeIndex + 1 < session.options.size || session.sourceFiles.size > 1
-                        if (canFailover && !session.switchingSource) {
-                            playerError = null
-                            isBuffering = true
-                            onTryAutoFailover(err, positionMs)
-                        } else {
-                            playerError = err
-                            isBuffering = false
-                        }
-                    },
+                    onFatalError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
                         togglePlayPause = toggle
                         seekToFn = seek
@@ -412,27 +566,26 @@ fun PlayerScreen(
                     preferredAudioHint = preferredAudioHint,
                     activeExternalSub = activeExternalSub,
                     resizeMode = resizeMode,
+                    speed = speed,
                     onStateUpdate = { playing, buffering, pos, dur ->
+                        if (playing && pos != positionMs) {
+                            lastProgressAtMs = SystemClock.elapsedRealtime()
+                            val firedPos = firedStallPosMs
+                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
+                                firedStallKey = null
+                                firedStallPosMs = -1L
+                            }
+                        }
                         isPlaying = playing
                         isBuffering = buffering
-                        if (!isScrubbing) positionMs = pos
+                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
-                            onSaveProgress(session.item, pos, dur, session.episodeLabel)
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
                     onTracksChanged = { tracks = it },
-                    onError = { err ->
-                        val canFailover = session.activeIndex + 1 < session.options.size || session.sourceFiles.size > 1
-                        if (canFailover && !session.switchingSource) {
-                            playerError = null
-                            isBuffering = true
-                            onTryAutoFailover(err, positionMs)
-                        } else {
-                            playerError = err
-                            isBuffering = false
-                        }
-                    },
+                    onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
                         togglePlayPause = toggle
                         seekToFn = seek
@@ -463,6 +616,7 @@ fun PlayerScreen(
                                 latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
                             )
                             seekToFn(target)
+                            controlsInteractionTick++
                             seekPulseLabel = if (isLeft) "-10s" else "+10s"
                         },
                     )
@@ -557,7 +711,9 @@ fun PlayerScreen(
 
         // Buffering + P2P Swarm Progress Indicator (shifts clear of Play/Pause orb when HUD is open)
         val bufOffset by animateDpAsState(if (showControls && playerError == null) 142.dp else 0.dp, label = "bufOffset")
-        if (isBuffering && playerError == null) {
+        // isPlaying is intended playback (engines fold playWhenReady/!paused into it),
+        // so a user pause during buffering hides the spinner instead of leaving it stuck.
+        if (isBuffering && isPlaying && playerError == null) {
             LiquidGlassCard(
                 backdrop = glassBackdrop,
                 cornerRadius = 22.dp,
@@ -748,7 +904,10 @@ fun PlayerScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 activeSkipSegment?.let { seg ->
                     LiquidGlassButton(
-                        onClick = { seekToFn(seg.endMs + 250L) },
+                        onClick = {
+                            seekToFn((seg.endMs + 250L).coerceAtLeast(0L))
+                            controlsInteractionTick++
+                        },
                         backdrop = glassBackdrop,
                         primaryWhite = false,
                     ) {
@@ -1111,10 +1270,22 @@ fun PlayerScreen(
 
                     LiquidGlassOrb(
                         onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                            val vlcIntent = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(Uri.parse(currentOption.url), "video/*")
+                                setPackage(ExternalPlayerIntents.VLC_PACKAGE)
+                                ExternalPlayerIntents.vlcSpec(title = session.item.title, startMs = positionMs)
+                                    .extras.forEach { (k, v) ->
+                                        // VLC/MX expect "position" as a numeric extra; String extras are ignored.
+                                        if (k == "position") putExtra(k, v.toLongOrNull() ?: 0L) else putExtra(k, v)
+                                    }
                             }
-                            runCatching { context.startActivity(Intent.createChooser(intent, "Open in player")) }
+                            val vlcResult = runCatching { context.startActivity(vlcIntent) }
+                            if (vlcResult.isFailure) {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(currentOption.url), "video/*")
+                                }
+                                runCatching { context.startActivity(Intent.createChooser(intent, "Open in player")) }
+                            }
                         },
                         backdrop = glassBackdrop,
                         size = 40.dp,
@@ -1146,7 +1317,7 @@ fun PlayerScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(playerError!!, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF7A7A))
+                            Text(playerError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF7A7A))
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LiquidGlassButton(
                                     onClick = {
@@ -1166,8 +1337,11 @@ fun PlayerScreen(
                                 if (session.options.size > 1) {
                                     LiquidGlassButton(
                                         onClick = {
-                                            playerError = null
-                                            onSwitchOption((session.activeIndex + 1) % session.options.size)
+                                            val optionCount = session.options.size
+                                            if (optionCount > 0) {
+                                                playerError = null
+                                                onSwitchOption((session.activeIndex + 1).coerceAtLeast(0) % optionCount)
+                                            }
                                         },
                                         backdrop = glassBackdrop,
                                     ) {
@@ -1184,7 +1358,10 @@ fun PlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         LiquidGlassOrb(
-                            onClick = { seekToFn((positionMs - 10_000L).coerceAtLeast(0L)) },
+                            onClick = {
+                                seekToFn((positionMs - 10_000L).coerceAtLeast(0L))
+                                controlsInteractionTick++
+                            },
                             backdrop = glassBackdrop,
                             size = 54.dp,
                         ) {
@@ -1206,7 +1383,10 @@ fun PlayerScreen(
                         }
 
                         LiquidGlassOrb(
-                            onClick = { seekToFn(positionMs + 10_000L) },
+                            onClick = {
+                                seekToFn((positionMs + 10_000L).coerceAtLeast(0L))
+                                controlsInteractionTick++
+                            },
                             backdrop = glassBackdrop,
                             size = 54.dp,
                         ) {
@@ -1283,6 +1463,7 @@ fun PlayerScreen(
                                         else -> 1.0f
                                     }
                                     setSpeedFn(speed)
+                                    controlsInteractionTick++
                                 },
                                 backdrop = glassBackdrop,
                                 size = 36.dp,
@@ -1305,6 +1486,7 @@ fun PlayerScreen(
                                         AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                                         else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     }
+                                    controlsInteractionTick++
                                 },
                                 backdrop = glassBackdrop,
                                 size = 36.dp,
@@ -1418,7 +1600,7 @@ fun PlayerScreen(
                                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Sources", tint = Color.White, modifier = Modifier.size(16.dp))
                                     }
                                 }
-                                items(availableProviders) { prov ->
+                                items(availableProviders.withIndex().toList(), key = { "p_${it.index}_${it.value}" }) { (_, prov) ->
                                     val sel = selectedProviderFilter == prov
                                     Box(
                                         modifier = Modifier
@@ -1444,7 +1626,7 @@ fun PlayerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             if (visibleFiles.isNotEmpty()) {
-                                items(visibleFiles, key = { "${it.sourceLabel}_${it.url}" }) { file ->
+                                items(visibleFiles.withIndex().toList(), key = { "${it.index}_${it.value.sourceLabel}_${it.value.url}" }) { (_, file) ->
                                     val isCur = currentOption.url == file.directUrl || currentOption.label.contains(file.label.take(18))
                                     val isFast = maxSeeds >= 10 && file.seeders == maxSeeds
                                     Column(
@@ -1491,8 +1673,8 @@ fun PlayerScreen(
                                     }
                                 }
                             } else {
-                                items(session.options.indices.toList()) { idx ->
-                                    val opt = session.options[idx]
+                                items(session.options.indices.toList(), key = { it }) optionsItem@{ idx ->
+                                    val opt = session.options.getOrNull(idx) ?: return@optionsItem
                                     val active = idx == session.activeIndex
                                     Row(
                                         modifier = Modifier
@@ -1669,7 +1851,7 @@ fun PlayerScreen(
                                                 )
                                             }
                                         }
-                                        items(langGroups.keys.toList()) { langName ->
+                                        items(langGroups.keys.toList(), key = { it }) { langName ->
                                             val count = langGroups[langName]?.size ?: 0
                                             val sel = selectedLang == langName
                                             Row(
@@ -1727,7 +1909,7 @@ fun PlayerScreen(
                                         )
                                     } else {
                                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            items(subList, key = { it.id }) { opt ->
+                                            items(subList.withIndex().toList(), key = { "${it.index}_${it.value.id}" }) { (_, opt) ->
                                                 val sel = opt.selected
                                                 Row(
                                                     modifier = Modifier
@@ -1740,12 +1922,14 @@ fun PlayerScreen(
                                                             shape = RoundedCornerShape(16.dp),
                                                         )
                                                         .clickable {
-                                                            if (opt.track != null) {
+                                                            val pickedTrack = opt.track
+                                                            val pickedExternal = opt.external
+                                                            if (pickedTrack != null && tracks.any { it.id == pickedTrack.id }) {
                                                                 activeExternalSub = null
-                                                                selectTrackFn(opt.track, false)
-                                                            } else if (opt.external != null) {
-                                                                activeExternalSub = opt.external
-                                                                selectExternalSubFn(opt.external)
+                                                                selectTrackFn(pickedTrack, false)
+                                                            } else if (pickedExternal != null && allSubtitles.any { it.url == pickedExternal.url }) {
+                                                                activeExternalSub = pickedExternal
+                                                                selectExternalSubFn(pickedExternal)
                                                             }
                                                             showTrackPicker = false
                                                         }
@@ -1911,7 +2095,7 @@ fun PlayerScreen(
                                                                 speedRatio = sync.speedRatio,
                                                             )
                                                             val tmpFile = File(context.cacheDir, "vad_synced_${System.currentTimeMillis()}.srt")
-                                                            withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) }
+                                                            runCatching { withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) } }
                                                             val syncedTrack = chosenSub.copy(
                                                                 url = "file://${tmpFile.absolutePath}",
                                                                 source = "${chosenSub.source} · VAD Synced",
@@ -1981,12 +2165,14 @@ fun PlayerScreen(
                                         Text("Only 1 default audio stream available.", style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
                                     }
                                 } else {
-                                    items(audioTracks, key = { "a_${it.id}" }) { trk ->
+                                    items(audioTracks.withIndex().toList(), key = { "a_${it.index}_${it.value.id}" }) { (_, trk) ->
                                         TrackRowItem(
                                             label = if (trk.supported) trk.label else "${trk.label} · Auto libmpv",
                                             selected = trk.selected,
                                             onClick = {
-                                                selectTrackFn(trk, true)
+                                                if (tracks.any { it.id == trk.id }) {
+                                                    selectTrackFn(trk, true)
+                                                }
                                                 showTrackPicker = false
                                             },
                                         )
@@ -2138,6 +2324,7 @@ private fun ExoEngineView(
     subtitleStyle: SubtitleStyleConfig,
     resumePositionMs: Long,
     resizeMode: Int,
+    speed: Float,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onDecoderUnsupported: (String?) -> Unit,
@@ -2175,24 +2362,42 @@ private fun ExoEngineView(
     var latestTracks by remember { mutableStateOf<Tracks>(Tracks.EMPTY) }
     var lastRequestedAudioHint by remember { mutableStateOf<String?>(null) }
 
+    // Updated-state delegates so long-lived player listeners/closures never capture stale params.
+    val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
+    val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
+    val latestOnFatalError by rememberUpdatedState(onFatalError)
+    val latestOnBindControls by rememberUpdatedState(onBindControls)
+    val latestUrl by rememberUpdatedState(url)
+    val latestIsHls by rememberUpdatedState(isHls)
+    val latestSpeed by rememberUpdatedState(speed)
+
     LaunchedEffect(player) {
-        onBindControls(
-            { if (player.isPlaying) player.pause() else player.play() },
-            { pos -> player.seekTo(pos) },
-            { spd -> player.setPlaybackSpeed(spd) },
+        latestOnBindControls(
+            {
+                runCatching { if (player.isPlaying) player.pause() else player.play() }
+            },
+            { pos ->
+                runCatching { player.seekTo(pos.coerceAtLeast(0L)) }
+            },
+            { spd ->
+                if (spd.isFinite() && spd > 0f) {
+                    runCatching { player.setPlaybackSpeed(spd) }
+                }
+            },
             { track, isAudio ->
                 val trackType = if (isAudio) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
                 if (isAudio && track != null && !track.supported) {
                     // Unsupported audio codec (e.g. AC3/EAC3/DTS) -> hand off seamlessly to libmpv at current timestamp
                     lastRequestedAudioHint = track.langHint ?: track.label
-                    onDecoderUnsupported(lastRequestedAudioHint)
+                    latestOnDecoderUnsupported(lastRequestedAudioHint)
                 } else if (track == null) {
                     player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(trackType, true)
                         .build()
                 } else {
                     val grp = latestTracks.groups.getOrNull(track.exoGroupIndex)
-                    if (grp != null) {
+                    if (grp != null && track.exoTrackIndex in 0 until grp.length) {
                         if (isAudio) lastRequestedAudioHint = track.langHint ?: track.label
                         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(trackType, false)
@@ -2214,8 +2419,8 @@ private fun ExoEngineView(
                     extSub.url.contains(".ass", true) || extSub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
                     else -> MimeTypes.APPLICATION_SUBRIP
                 }
-                val itemBuilder = Media3Item.Builder().setUri(url)
-                if (isHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                val itemBuilder = Media3Item.Builder().setUri(latestUrl)
+                if (latestIsHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 itemBuilder.setSubtitleConfigurations(
                     listOf(
                         Media3Item.SubtitleConfiguration.Builder(Uri.parse(extSub.url))
@@ -2234,6 +2439,10 @@ private fun ExoEngineView(
                 player.prepare()
             },
         )
+    }
+
+    LaunchedEffect(player) {
+        runCatching { player.setPlaybackSpeed(latestSpeed) }
     }
 
     LaunchedEffect(url) {
@@ -2268,8 +2477,10 @@ private fun ExoEngineView(
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                onStateUpdate(
-                    player.isPlaying,
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
                     playbackState == Player.STATE_BUFFERING,
                     player.currentPosition.coerceAtLeast(0L),
                     player.bufferedPosition.coerceAtLeast(0L),
@@ -2278,8 +2489,10 @@ private fun ExoEngineView(
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                onStateUpdate(
-                    isPlaying,
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
                     player.playbackState == Player.STATE_BUFFERING,
                     player.currentPosition.coerceAtLeast(0L),
                     player.bufferedPosition.coerceAtLeast(0L),
@@ -2315,7 +2528,7 @@ private fun ExoEngineView(
                         }
                     }
                 }
-                onTracksChanged(list)
+                latestOnTracksChanged(list)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -2332,9 +2545,9 @@ private fun ExoEngineView(
                     msg.contains("Decoder init failed", ignoreCase = true)
 
                 if (isCodecCapError) {
-                    onDecoderUnsupported(lastRequestedAudioHint)
+                    latestOnDecoderUnsupported(lastRequestedAudioHint)
                 } else {
-                    onFatalError("${error.errorCodeName}: ${error.message ?: "Playback error"}")
+                    latestOnFatalError("${error.errorCodeName}: ${error.message ?: "Playback error"}")
                 }
             }
         }
@@ -2347,20 +2560,25 @@ private fun ExoEngineView(
 
     LaunchedEffect(player) {
         while (true) {
-            onStateUpdate(
-                player.isPlaying,
-                player.playbackState == Player.STATE_BUFFERING,
-                player.currentPosition.coerceAtLeast(0L),
-                player.bufferedPosition.coerceAtLeast(0L),
-                player.duration.coerceAtLeast(0L),
-            )
+            // Player may be released concurrently on dispose; a poll tick must never crash.
+            runCatching {
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
+                    player.playbackState == Player.STATE_BUFFERING,
+                    player.currentPosition.coerceAtLeast(0L),
+                    player.bufferedPosition.coerceAtLeast(0L),
+                    player.duration.coerceAtLeast(0L),
+                )
+            }
             delay(500L)
         }
     }
 
     AndroidView(
         factory = { ctx ->
-            (LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as PlayerView).apply {
+            ((LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as? PlayerView) ?: PlayerView(ctx)).apply {
                 useController = false
                 isClickable = false
                 isFocusable = false
@@ -2407,6 +2625,7 @@ private fun MpvEngineView(
     preferredAudioHint: String?,
     activeExternalSub: SubtitleTrack?,
     resizeMode: Int,
+    speed: Float,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onError: (String) -> Unit,
@@ -2423,12 +2642,60 @@ private fun MpvEngineView(
     val hostView = remember { FluxMpvHostView(context) }
     val pendingResumeSec = remember(url) { if (resumePositionMs > 5_000L) resumePositionMs / 1000.0 else 0.0 }
 
+    // Updated-state delegates so the long-lived MPV observer never captures stale params.
+    val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
+    val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnError by rememberUpdatedState(onError)
+    val latestOnBindControls by rememberUpdatedState(onBindControls)
+    val latestPreferredAudioHint by rememberUpdatedState(preferredAudioHint)
+    val latestActiveExternalSub by rememberUpdatedState(activeExternalSub)
+    val latestPendingResumeSec by rememberUpdatedState(pendingResumeSec)
+    val latestSpeed by rememberUpdatedState(speed)
+    var seekedInitial by remember { mutableStateOf(false) }
+
+    LaunchedEffect(url) { seekedInitial = false }
+
+    val mpvAudioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
+    val legacyFocusListener = remember { AudioManager.OnAudioFocusChangeListener { } }
+    var audioFocusRequest by remember { mutableStateOf<AudioFocusRequest?>(null) }
+
+    @Suppress("DEPRECATION")
+    fun requestAudioFocus() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build(),
+                    )
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                    .also { audioFocusRequest = it }
+                mpvAudioManager.requestAudioFocus(request)
+            } else {
+                mpvAudioManager.requestAudioFocus(legacyFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun abandonAudioFocus() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { mpvAudioManager.abandonAudioFocusRequest(it) }
+            } else {
+                mpvAudioManager.abandonAudioFocus(legacyFocusListener)
+            }
+        }
+    }
+
     DisposableEffect(hostView) {
         var paused = false
         var buffering = true
         var posMs = resumePositionMs
         var durMs = 0L
-        var seekedInitial = false
 
         val observer = object : MPV.EventObserver {
             override fun eventProperty(property: String) {}
@@ -2442,17 +2709,17 @@ private fun MpvEngineView(
                     "paused-for-cache" -> buffering = value
                 }
                 scope.launch(Dispatchers.Main) {
-                    onStateUpdate(!paused, buffering, posMs, durMs)
+                    latestOnStateUpdate(!paused, buffering, posMs, durMs)
                 }
             }
 
             override fun eventProperty(property: String, value: Double) {
                 when (property) {
-                    "time-pos" -> posMs = (value * 1000.0).toLong().coerceAtLeast(0L)
-                    "duration" -> durMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                    "time-pos" -> posMs = if (value.isFinite()) (value * 1000.0).toLong().coerceAtLeast(0L) else posMs
+                    "duration" -> durMs = if (value.isFinite()) (value * 1000.0).toLong().coerceAtLeast(0L) else durMs
                 }
                 scope.launch(Dispatchers.Main) {
-                    onStateUpdate(!paused, buffering, posMs, durMs)
+                    latestOnStateUpdate(!paused, buffering, posMs, durMs)
                 }
             }
 
@@ -2460,35 +2727,43 @@ private fun MpvEngineView(
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         buffering = false
-                        if (pendingResumeSec > 5.0 && !seekedInitial) {
+                        requestAudioFocus()
+                        if (latestPendingResumeSec > 5.0 && !seekedInitial) {
                             seekedInitial = true
-                            hostView.seekSec(pendingResumeSec)
+                            hostView.seekSec(latestPendingResumeSec)
                         }
-                        if (!preferredAudioHint.isNullOrBlank()) {
+                        if (latestSpeed > 0f) {
+                            hostView.setSpeed(latestSpeed.toDouble())
+                        }
+                        val audioHint = latestPreferredAudioHint
+                        if (!audioHint.isNullOrBlank()) {
                             val matchingAudio = hostView.readTracks().firstOrNull { trk ->
                                 trk.isAudio && (
-                                    trk.label.contains(preferredAudioHint, ignoreCase = true) ||
-                                        trk.langHint?.contains(preferredAudioHint, ignoreCase = true) == true
+                                    trk.label.contains(audioHint, ignoreCase = true) ||
+                                        trk.langHint?.contains(audioHint, ignoreCase = true) == true
                                     )
                             }
                             if (matchingAudio != null) {
                                 hostView.setAudioTrack(matchingAudio.id) { updated ->
-                                    scope.launch(Dispatchers.Main) { onTracksChanged(updated) }
+                                    scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                                 }
                             }
                         }
-                        if (activeExternalSub != null) {
-                            hostView.addExternalSubtitle(activeExternalSub) { updated ->
-                                scope.launch(Dispatchers.Main) { onTracksChanged(updated) }
+                        val extSub = latestActiveExternalSub
+                        if (extSub != null) {
+                            hostView.addExternalSubtitle(extSub) { updated ->
+                                scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                             }
                         }
-                        val loadedDurMs = runCatching { (hostView.mpv.getPropertyDouble("duration") ?: 0.0) * 1000.0 }
-                            .getOrDefault(0.0).toLong().coerceAtLeast(0L)
+                        val loadedDurMs = runCatching { hostView.mpv.getPropertyDouble("duration") ?: 0.0 }
+                            .getOrDefault(0.0)
+                            .let { if (it.isFinite()) it * 1000.0 else 0.0 }
+                            .toLong().coerceAtLeast(0L)
                         if (loadedDurMs > 0L) durMs = loadedDurMs
                         val extracted = hostView.readTracks()
                         scope.launch(Dispatchers.Main) {
-                            onTracksChanged(extracted)
-                            onStateUpdate(!paused, false, posMs, durMs)
+                            latestOnTracksChanged(extracted)
+                            latestOnStateUpdate(!paused, false, posMs, durMs)
                         }
                     }
                     MPV.mpvEvent.MPV_EVENT_END_FILE -> {
@@ -2500,7 +2775,7 @@ private fun MpvEngineView(
                             val detail = errCode?.let { runCatching { hostView.mpv.errorString(it) }.getOrNull() }
                             val msg = if (!detail.isNullOrBlank()) "libmpv: $detail" else "libmpv could not play this stream"
                             scope.launch(Dispatchers.Main) {
-                                onError(msg)
+                                latestOnError(msg)
                             }
                         }
                     }
@@ -2508,8 +2783,8 @@ private fun MpvEngineView(
             }
         }
 
-        hostView.mpv.addObserver(observer)
-        onBindControls(
+        runCatching { hostView.mpv.addObserver(observer) }
+        latestOnBindControls(
             { hostView.togglePause() },
             { targetMs -> hostView.seekSec(targetMs / 1000.0) },
             { spd -> hostView.setSpeed(spd.toDouble()) },
@@ -2517,24 +2792,25 @@ private fun MpvEngineView(
                 if (isAudio) {
                     if (track != null) {
                         hostView.setAudioTrack(track.id) { updated ->
-                            scope.launch(Dispatchers.Main) { onTracksChanged(updated) }
+                            scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                         }
                     }
                 } else {
                     hostView.setSubtitleTrack(track?.id ?: "no") { updated ->
-                        scope.launch(Dispatchers.Main) { onTracksChanged(updated) }
+                        scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                     }
                 }
             },
             { extSub ->
                 hostView.addExternalSubtitle(extSub) { updated ->
-                    scope.launch(Dispatchers.Main) { onTracksChanged(updated) }
+                    scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                 }
             },
         )
 
         onDispose {
-            hostView.mpv.removeObserver(observer)
+            abandonAudioFocus()
+            runCatching { hostView.mpv.removeObserver(observer) }
             hostView.releaseMpv()
         }
     }
@@ -2546,7 +2822,7 @@ private fun MpvEngineView(
             delay(500L)
             val snap = hostView.readTimingSnapshot()
             if (snap != null) {
-                onStateUpdate(!snap.paused, snap.buffering, snap.posMs, snap.durMs)
+                latestOnStateUpdate(!snap.paused, snap.buffering, snap.posMs, snap.durMs)
             }
         }
     }
@@ -2588,21 +2864,23 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     private var attachedSurface: Surface? = null
 
     init {
-        mpv.setConfigDir(context.filesDir.path)
-        mpv.setCacheDir(context.cacheDir.path)
-        mpv.setOptionString("vo", "gpu")
-        mpv.setOptionString("hwdec", "auto-copy")
-        mpv.setOptionString("ao", "audiotrack,opensles")
-        mpv.setOptionString("audio-channels", "stereo")
-        mpv.setOptionString("ytdl", "no")
-        mpv.setOptionString("tls-verify", "no")
-        mpv.setOptionString("force-window", "no")
-        mpv.setOptionString("idle", "once")
-        mpv.setPropertyBoolean("keep-open", true)
-        mpv.observeProperty("pause", MPV.mpvFormat.MPV_FORMAT_FLAG)
-        mpv.observeProperty("paused-for-cache", MPV.mpvFormat.MPV_FORMAT_FLAG)
-        mpv.observeProperty("time-pos", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
-        mpv.observeProperty("duration", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
+        runCatching {
+            mpv.setConfigDir(context.filesDir.path)
+            mpv.setCacheDir(context.cacheDir.path)
+            mpv.setOptionString("vo", "gpu")
+            mpv.setOptionString("hwdec", "auto-copy")
+            mpv.setOptionString("ao", "audiotrack,opensles")
+            mpv.setOptionString("audio-channels", "stereo")
+            mpv.setOptionString("ytdl", "no")
+            mpv.setOptionString("tls-verify", "no")
+            mpv.setOptionString("force-window", "no")
+            mpv.setOptionString("idle", "once")
+            mpv.setPropertyBoolean("keep-open", true)
+            mpv.observeProperty("pause", MPV.mpvFormat.MPV_FORMAT_FLAG)
+            mpv.observeProperty("paused-for-cache", MPV.mpvFormat.MPV_FORMAT_FLAG)
+            mpv.observeProperty("time-pos", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
+            mpv.observeProperty("duration", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
+        }
 
         // TextureView renders via GPU into Compose GraphicsLayer so Liquid Glass refracts live video frames
         val textureView = TextureView(context).apply {
@@ -2612,7 +2890,7 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                    val surf = Surface(st)
+                    val surf = runCatching { Surface(st) }.getOrNull() ?: return
                     attachedSurface = surf
                     exec {
                         mpv.attachSurface(surf)
@@ -2636,9 +2914,14 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
                             mpv.setPropertyString("force-window", "no")
                             mpv.detachSurface()
                         }
-                        runCatching { surf?.release() }
                     }
-                    return true
+                    // Returning false transfers SurfaceTexture ownership to us: release it
+                    // (and the wrapping Surface) only after the queued detach has run.
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        runCatching { surf?.release() }
+                        runCatching { st.release() }
+                    }, 150L)
+                    return false
                 }
 
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
@@ -2649,16 +2932,20 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     private fun exec(block: () -> Unit) {
         if (released.get()) return
-        scope.launch {
-            if (!released.get()) runCatching(block).onFailure { Log.w("FluxMpv", "op failed", it) }
-        }
+        runCatching {
+            scope.launch {
+                if (!released.get()) runCatching(block).onFailure { Log.w("FluxMpv", "op failed", it) }
+            }
+        }.onFailure { Log.w("FluxMpv", "exec dispatch failed", it) }
     }
 
     fun readTimingSnapshot(): MpvTimingSnapshot? {
         if (released.get()) return null
         return runCatching {
-            val pos = ((mpv.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
-            val dur = ((mpv.getPropertyDouble("duration") ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+            val posSec = mpv.getPropertyDouble("time-pos") ?: 0.0
+            val durSec = mpv.getPropertyDouble("duration") ?: 0.0
+            val pos = (if (posSec.isFinite()) posSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
+            val dur = (if (durSec.isFinite()) durSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
             val paused = mpv.getPropertyBoolean("pause") == true
             val cache = mpv.getPropertyBoolean("paused-for-cache") == true
             MpvTimingSnapshot(paused = paused, buffering = cache, posMs = pos, durMs = dur)
@@ -2687,7 +2974,7 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     fun readTracks(): List<PlayerTrackInfo> {
         if (released.get()) return emptyList()
         return runCatching {
-            val count = mpv.getPropertyInt("track-list/count") ?: 0
+            val count = (mpv.getPropertyInt("track-list/count") ?: 0).coerceIn(0, 128)
             buildList {
                 for (i in 0 until count) {
                     val type = mpv.getPropertyString("track-list/$i/type").orEmpty()
@@ -2705,28 +2992,34 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun setAudioTrack(id: String, onUpdated: (List<PlayerTrackInfo>) -> Unit = {}) = exec {
-        val intId = id.toIntOrNull()
-        if (intId != null) {
-            mpv.setPropertyInt("aid", intId)
-        } else {
-            mpv.setPropertyString("aid", id)
+        if (readTracks().any { it.isAudio && it.id == id }) {
+            val intId = id.toIntOrNull()
+            if (intId != null) {
+                mpv.setPropertyInt("aid", intId)
+            } else {
+                mpv.setPropertyString("aid", id)
+            }
+            runCatching { mpv.command("seek", "0", "relative") }
         }
-        runCatching { mpv.command("seek", "0", "relative") }
         onUpdated(readTracks())
     }
 
     fun setSubtitleTrack(id: String, onUpdated: (List<PlayerTrackInfo>) -> Unit = {}) = exec {
-        val intId = id.toIntOrNull()
-        if (intId != null) {
-            mpv.setPropertyInt("sid", intId)
-        } else {
-            mpv.setPropertyString("sid", id)
+        if (id == "no" || readTracks().any { !it.isAudio && it.id == id }) {
+            val intId = id.toIntOrNull()
+            if (intId != null) {
+                mpv.setPropertyInt("sid", intId)
+            } else {
+                mpv.setPropertyString("sid", id)
+            }
         }
         onUpdated(readTracks())
     }
 
     fun addExternalSubtitle(sub: SubtitleTrack, onUpdated: (List<PlayerTrackInfo>) -> Unit = {}) = exec {
-        mpv.command("sub-add", sub.url, "select", "${sub.lang.uppercase()} · ${sub.source}", sub.lang)
+        if (sub.url.isNotBlank()) {
+            mpv.command("sub-add", sub.url, "select", "${sub.lang.uppercase()} · ${sub.source}", sub.lang)
+        }
         onUpdated(readTracks())
     }
 
@@ -2752,10 +3045,12 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun seekSec(sec: Double) {
-        exec { mpv.command("seek", sec.toString(), "absolute") }
+        if (!sec.isFinite()) return
+        exec { mpv.command("seek", sec.coerceAtLeast(0.0).toString(), "absolute") }
     }
 
     fun setSpeed(speed: Double) {
+        if (!speed.isFinite() || speed <= 0.0) return
         exec { mpv.setPropertyDouble("speed", speed) }
     }
 
@@ -2781,12 +3076,14 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     fun releaseMpv() {
         if (!released.compareAndSet(false, true)) return
         surfaceReady.cancel()
-        scope.launch {
-            try {
-                runCatching { mpv.detachSurface() }
-                runCatching { mpv.close() }
-            } finally {
-                dispatcher.close()
+        runCatching {
+            scope.launch {
+                try {
+                    runCatching { mpv.detachSurface() }
+                    runCatching { mpv.close() }
+                } finally {
+                    dispatcher.close()
+                }
             }
         }
     }

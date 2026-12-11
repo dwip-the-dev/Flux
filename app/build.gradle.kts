@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -24,7 +25,7 @@ android {
             // (storeFile/storePassword/keyAlias/keyPassword). Absent file = unsigned release.
             val keystorePropsFile = rootProject.file("keystore.properties")
             if (keystorePropsFile.exists()) {
-                val props = java.util.Properties().apply { load(keystorePropsFile.inputStream()) }
+                val props = Properties().apply { load(keystorePropsFile.inputStream()) }
                 storeFile = file(props.getProperty("storeFile") ?: "")
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")

@@ -197,11 +197,12 @@ fun SearchScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(12.dp))
+                                val visibleHistory = history.take(8)
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    history.forEach { tag ->
+                                    visibleHistory.forEach { tag ->
                                         LiquidGlassChip(
                                             label = tag,
                                             selected = false,
@@ -212,6 +213,14 @@ fun SearchScreen(
                                                 onSearch(tag)
                                             },
                                             backdrop = backdrop,
+                                        )
+                                    }
+                                    if (history.size > visibleHistory.size) {
+                                        Text(
+                                            text = "+${history.size - visibleHistory.size} more",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textMuted,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
                                         )
                                     }
                                 }
@@ -253,7 +262,11 @@ fun SearchScreen(
             visibleItems.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "No results for \"${state.query}\" in ${state.mode.label}",
+                        text = if (state.query.isBlank()) {
+                            "No results in ${state.mode.label}"
+                        } else {
+                            "No results for \"${state.query}\" in ${state.mode.label}"
+                        },
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textMuted,
                     )

@@ -440,6 +440,24 @@ class Prefs(context: Context) {
     val isSimklConnected: Boolean
         get() = simklAccessToken.isNotBlank() && simklClientId.isNotBlank()
 
+    var stremioCoreAuthKey: String
+        get() = prefs.getString(KEY_STREMIO_CORE_AUTH_KEY, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_STREMIO_CORE_AUTH_KEY, value.trim()).apply()
+
+    var stremioCoreEmail: String
+        get() = prefs.getString(KEY_STREMIO_CORE_EMAIL, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_STREMIO_CORE_EMAIL, value.trim()).apply()
+
+    var anilistAccessToken: String
+        get() = prefs.getString(KEY_ANILIST_ACCESS_TOKEN, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_ANILIST_ACCESS_TOKEN, value.trim()).apply()
+
+    val isStremioCoreConnected: Boolean
+        get() = stremioCoreAuthKey.isNotBlank()
+
+    val isAniListConnected: Boolean
+        get() = anilistAccessToken.isNotBlank()
+
     fun getCustomLists(): List<CustomListConfig> =
         CustomListConfig.listFromJson(prefs.getString(pKey(KEY_CUSTOM_LISTS), null))
 
@@ -542,6 +560,9 @@ class Prefs(context: Context) {
         private const val KEY_CLOUDSTREAM_ENABLED = "cloudstream_enabled"
         private const val KEY_SIMKL_CLIENT_ID = "simkl_client_id"
         private const val KEY_SIMKL_ACCESS_TOKEN = "simkl_access_token"
+        private const val KEY_STREMIO_CORE_AUTH_KEY = "stremio_core_auth_key"
+        private const val KEY_STREMIO_CORE_EMAIL = "stremio_core_email"
+        private const val KEY_ANILIST_ACCESS_TOKEN = "anilist_access_token"
         private const val KEY_CUSTOM_LISTS = "custom_lists_v1"
         private const val KEY_ACTIVE_PROFILE = "active_profile_id_v1"
         private const val KEY_PROFILES = "household_profiles_v1"

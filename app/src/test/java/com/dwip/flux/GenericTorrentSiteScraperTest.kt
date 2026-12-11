@@ -1,0 +1,384 @@
+package com.dwip.flux
+
+import com.dwip.flux.data.GenericTorrentSiteScraper
+import com.dwip.flux.data.TorrentSearchHit
+import com.dwip.flux.data.TorrentSiteConfig
+import com.dwip.flux.data.TorrentSiteParser
+import org.jsoup.Jsoup
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GenericTorrentSiteScraperTest {
+
+    private val base = "https://example.com"
+
+    // Valid 40-char hex info hashes used inside the fixture magnets.
+    private val hashA = "0123456789abcdef0123456789abcdef01234567"
+    private val hashB = "fedcba9876543210fedcba9876543210fedcba98"
+
+    @Test
+    fun `default config parses table rows with inline magnet, detail-only row, and skips junk row`() {
+        val html = """
+            <html><body>
+            <table>
+              <thead><tr><th>Title</th><th>Seeders</th><th>Leechers</th><th>Size</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><a href="/torrent/111/alpha-movie-2024-1080p/">Alpha Movie 2024 1080p BluRay</a>
+                      <a href="magnet:?xt=urn:btih:$hashA&dn=Alpha+Movie">Magnet</a></td>
+                  <td><span class="seed">1,234</span></td>
+                  <td><span class="leech">56</span></td>
+                  <td>1.4 GB</td>
+                </tr>
+                <tr>
+                  <td><a href="/torrent/222/beta-show-720p/">Beta Show 720p WEB-DL</a></td>
+                  <td><span class="seeders">42</span></td>
+                  <td><span class="leechers">7</span></td>
+                  <td>700 MB</td>
+                </tr>
+                <tr>
+                  <td>Newsletter signup without any link</td>
+                  <td>300</td>
+                </tr>
+              </tbody>
+            </table>
+            </body></html>
+        """.trimIndent()
+
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+
+        // Junk row (no anchor) is skipped; the two real rows survive.
+        assertEquals(2, hits.size)
+
+        val alpha = hits[0]
+        assertEquals("Alpha Movie 2024 1080p BluRay", alpha.title)
+        assertEquals("$base/torrent/111/alpha-movie-2024-1080p/", alpha.detailUrl)
+        assertNotNull(alpha.magnetUri)
+        assertTrue(alpha.magnetUri!!.startsWith("magnet:?xt=urn:btih:$hashA"))
+        assertEquals(hashA, alpha.infoHash)
+        // Seed/leecher counts come from the .seed/.leech class heuristic.
+        assertEquals(1234, alpha.seeders)
+        assertEquals(56, alpha.leechers)
+        assertEquals("1.4 GB", alpha.sizeLabel)
+        assertEquals(1503238553L, alpha.sizeBytes)
+
+        val beta = hits[1]
+        assertEquals("Beta Show 720p WEB-DL", beta.title)
+        assertEquals("$base/torrent/222/beta-show-720p/", beta.detailUrl)
+        // Detail-link-only row: no inline magnet, enrichment happens in search().
+        assertNull(beta.magnetUri)
+        assertNull(beta.infoHash)
+        assertEquals(42, beta.seeders)
+        assertEquals(7, beta.leechers)
+        assertEquals("700 MB", beta.sizeLabel)
+        assertEquals(734003200L, beta.sizeBytes)
+    }
+
+    @Test
+    fun `custom selectors parse an alternate layout`() {
+        val html = """
+            <html><body>
+              <div class="res">
+                <a class="t" href="/x/1">Gamma Movie 2024 2160p</a>
+                <span class="s">9,876</span><span class="l">12</span><span class="z">2 TB</span>
+              </div>
+              <div class="res">
+                <a class="t" href="/x/2">Delta Show 2023 720p</a>
+                <span class="s">5</span><span class="l">0</span><span class="z">512 KB</span>
+              </div>
+              <div class="other">
+                <a href="/x/3">Not A Result 2024 1080p</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val config = TorrentSiteConfig(
+            rowSelector = ".res",
+            titleLinkSelector = "a.t",
+            seedersSelector = ".s",
+            leechersSelector = ".l",
+            sizeSelector = ".z",
+        )
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            config,
+        )
+
+        assertEquals(2, hits.size)
+
+        val gamma = hits[0]
+        assertEquals("Gamma Movie 2024 2160p", gamma.title)
+        assertEquals("$base/x/1", gamma.detailUrl)
+        assertEquals(9876, gamma.seeders)
+        assertEquals(12, gamma.leechers)
+        assertEquals("2 TB", gamma.sizeLabel)
+        assertEquals(2199023255552L, gamma.sizeBytes)
+
+        val delta = hits[1]
+        assertEquals("Delta Show 2023 720p", delta.title)
+        assertEquals("$base/x/2", delta.detailUrl)
+        assertEquals(5, delta.seeders)
+        assertEquals(0, delta.leechers)
+        assertEquals("512 KB", delta.sizeLabel)
+        assertEquals(524288L, delta.sizeBytes)
+    }
+
+    @Test
+    fun `magnet-only row takes its title from the heading not the magnet anchor text`() {
+        val html = """
+            <html><body>
+            <table><tbody>
+              <tr>
+                <td><h3>Epsilon Movie 2024 1080p</h3>
+                    <a href="magnet:?xt=urn:btih:$hashB">Magnet</a></td>
+                <td><span class="seed">88</span></td>
+                <td>900 MB</td>
+              </tr>
+            </tbody></table>
+            </body></html>
+        """.trimIndent()
+
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+
+        assertEquals(1, hits.size)
+        assertEquals("Epsilon Movie 2024 1080p", hits[0].title)
+        assertNull(hits[0].detailUrl)
+        assertEquals(hashB, hits[0].infoHash)
+        assertEquals(88, hits[0].seeders)
+        assertEquals(943718400L, hits[0].sizeBytes)
+    }
+
+    @Test
+    fun `parseDetailMagnet default finds first magnet and preserves it raw`() {
+        val magnet = "magnet:?xt=urn:btih:$hashA"
+        val html = """
+            <html><body>
+              <a href="/download/alpha">Download</a>
+              <a href="$magnet">Magnet Download</a>
+              <a href="magnet:?xt=urn:btih:$hashB">Second Magnet</a>
+            </body></html>
+        """.trimIndent()
+
+        val result = TorrentSiteParser.parseDetailMagnet(
+            Jsoup.parse(html, "$base/torrent/111/"),
+            TorrentSiteConfig(),
+        )
+        assertEquals(magnet, result)
+
+        // Scheme matching is case-insensitive; the raw href is returned as-is.
+        val upper = "MAGNET:?xt=urn:btih:$hashB"
+        val upperResult = TorrentSiteParser.parseDetailMagnet(
+            Jsoup.parse("<html><body><a href=\"$upper\">M</a></body></html>", "$base/"),
+            TorrentSiteConfig(),
+        )
+        assertEquals(upper, upperResult)
+    }
+
+    @Test
+    fun `parseDetailMagnet configured selector picks its anchor only`() {
+        val chosen = "magnet:?xt=urn:btih:$hashA&dn=Chosen"
+        val html = """
+            <html><body>
+              <a class="mag" href="$chosen">Chosen Magnet</a>
+              <a href="magnet:?xt=urn:btih:$hashB">Other Magnet</a>
+            </body></html>
+        """.trimIndent()
+
+        val result = TorrentSiteParser.parseDetailMagnet(
+            Jsoup.parse(html, "$base/"),
+            TorrentSiteConfig(magnetLinkSelector = "a.mag"),
+        )
+        assertEquals(chosen, result)
+
+        // A configured selector landing on a non-magnet anchor yields null,
+        // not some other magnet elsewhere on the page.
+        val strictHtml = """
+            <html><body>
+              <a class="dl" href="/download/alpha">Download</a>
+              <a href="magnet:?xt=urn:btih:$hashB">Unrelated Magnet</a>
+            </body></html>
+        """.trimIndent()
+        val strictResult = TorrentSiteParser.parseDetailMagnet(
+            Jsoup.parse(strictHtml, "$base/"),
+            TorrentSiteConfig(magnetLinkSelector = "a.dl"),
+        )
+        assertNull(strictResult)
+    }
+
+    @Test
+    fun `parseDetailMagnet returns null when the page has no magnet`() {
+        val html = """
+            <html><body>
+              <a href="https://example.com/files/alpha.mkv">Direct File</a>
+              <a href="/torrent/111/">Back To Detail</a>
+            </body></html>
+        """.trimIndent()
+
+        assertNull(
+            TorrentSiteParser.parseDetailMagnet(
+                Jsoup.parse(html, "$base/"),
+                TorrentSiteConfig(),
+            ),
+        )
+        assertNull(
+            TorrentSiteParser.parseDetailMagnet(
+                Jsoup.parse(html, "$base/"),
+                TorrentSiteConfig(magnetLinkSelector = "a.mag"),
+            ),
+        )
+        assertNull(
+            TorrentSiteParser.parseDetailMagnet(
+                Jsoup.parse("", "$base/"),
+                TorrentSiteConfig(),
+            ),
+        )
+    }
+
+    @Test
+    fun `parseSizeBytes handles TB GB MB KB and rejects garbage`() {
+        // 1024-based: 1.4 * 1024^3 truncated, matching Util.sizeToBytes.
+        assertEquals(1503238553L, TorrentSiteParser.parseSizeBytes("1.4 GB"))
+        assertEquals(734003200L, TorrentSiteParser.parseSizeBytes("700 MB"))
+        assertEquals(2199023255552L, TorrentSiteParser.parseSizeBytes("2 TB"))
+        assertEquals(524288L, TorrentSiteParser.parseSizeBytes("512 KB"))
+
+        // No space / lowercase / surrounding text are all fine.
+        assertEquals(1503238553L, TorrentSiteParser.parseSizeBytes("1.4GB"))
+        assertEquals(734003200L, TorrentSiteParser.parseSizeBytes("  700 mb  "))
+        assertEquals(734003200L, TorrentSiteParser.parseSizeBytes("Size: 700 MB approx"))
+
+        // Garbage: no number+unit token.
+        assertNull(TorrentSiteParser.parseSizeBytes("hello"))
+        assertNull(TorrentSiteParser.parseSizeBytes(""))
+        assertNull(TorrentSiteParser.parseSizeBytes(null))
+        assertNull(TorrentSiteParser.parseSizeBytes("123"))
+        assertNull(TorrentSiteParser.parseSizeBytes("1.4 XB"))
+        assertNull(TorrentSiteParser.parseSizeBytes("GB"))
+    }
+
+    @Test
+    fun `toFileLink is null without magnet or hash and maps fields with a magnet`() {
+        val noMagnet = TorrentSearchHit(
+            title = "No Magnet Movie 2024 1080p",
+            detailUrl = "$base/torrent/999/",
+            magnetUri = null,
+            infoHash = null,
+            seeders = 10,
+            leechers = 2,
+            sizeBytes = 734003200L,
+            sizeLabel = "700 MB",
+        )
+        assertNull(noMagnet.toFileLink("Custom Index"))
+
+        val magnet = "magnet:?xt=urn:btih:$hashA&dn=Alpha+Movie"
+        val withMagnet = TorrentSearchHit(
+            title = "Alpha Movie 2024 1080p BluRay",
+            detailUrl = "$base/torrent/111/",
+            magnetUri = magnet,
+            infoHash = hashA,
+            seeders = 1234,
+            leechers = 56,
+            sizeBytes = 1503238553L,
+            sizeLabel = "1.4 GB",
+        )
+        val link = withMagnet.toFileLink("Custom Index")
+        assertNotNull(link)
+        assertEquals("Alpha Movie 2024 1080p BluRay", link!!.label)
+        assertEquals(magnet, link.url)
+        assertEquals(hashA, link.infoHash)
+        assertEquals(1234, link.seeders)
+        assertEquals(56, link.leechers)
+        assertEquals("1.4 GB", link.size)
+        assertEquals("1080p", link.quality)
+        assertEquals("Custom Index", link.host)
+        assertEquals("Custom Index", link.sourceLabel)
+        assertNull(link.directUrl)
+        assertTrue(link.isTorrent)
+    }
+
+    @Test
+    fun `toFileLink derives hash from magnet and builds magnet from hash-only hits`() {
+        // Magnet present, infoHash field missing: hash is extracted.
+        val magnetOnly = TorrentSearchHit(
+            title = "Beta Show 720p WEB-DL",
+            detailUrl = null,
+            magnetUri = "magnet:?xt=urn:btih:$hashB",
+            infoHash = null,
+            seeders = null,
+            leechers = null,
+            sizeBytes = null,
+            sizeLabel = null,
+        )
+        val magnetLink = magnetOnly.toFileLink("Custom Index")
+        assertNotNull(magnetLink)
+        assertEquals(hashB, magnetLink!!.infoHash)
+        assertEquals("magnet:?xt=urn:btih:$hashB", magnetLink.url)
+        assertEquals("720p", magnetLink.quality)
+
+        // Hash only: a magnet URI is built with the title as display name.
+        val hashOnly = TorrentSearchHit(
+            title = "Gamma Movie 2024 2160p",
+            detailUrl = "$base/x/1",
+            magnetUri = null,
+            infoHash = hashA,
+            seeders = 3,
+            leechers = null,
+            sizeBytes = null,
+            sizeLabel = null,
+        )
+        val hashLink = hashOnly.toFileLink("Custom Index")
+        assertNotNull(hashLink)
+        assertTrue(hashLink!!.url.startsWith("magnet:?xt=urn:btih:$hashA"))
+        assertTrue(hashLink.url.contains("Gamma"))
+        assertEquals(hashA, hashLink.infoHash)
+        assertEquals("4K", hashLink.quality)
+    }
+
+    @Test
+    fun `buildSearchUrl encodes the query and normalizes a trailing-slash base`() {
+        val withSlash = GenericTorrentSiteScraper("$base/", TorrentSiteConfig(), "Custom Index")
+        val withoutSlash = GenericTorrentSiteScraper(base, TorrentSiteConfig(), "Custom Index")
+
+        // URLEncoder form encoding with '+' folded to %20; '/', '?', '&'
+        // are percent-encoded so they cannot reshape the path/query.
+        val expected = "$base/search/a%20b%26c%2Fd%3F/1/"
+        assertEquals(expected, withSlash.buildSearchUrl("a b&c/d?"))
+        assertEquals(expected, withoutSlash.buildSearchUrl("a b&c/d?"))
+
+        val customPath = GenericTorrentSiteScraper(
+            "$base/",
+            TorrentSiteConfig(searchPath = "/?s={query}"),
+            "Custom Index",
+        )
+        assertEquals("$base/?s=a%20b", customPath.buildSearchUrl("a b"))
+    }
+
+    @Test
+    fun `config defaults are the generic patterns and scraper keeps public params`() {
+        val config = TorrentSiteConfig()
+        assertEquals("table tbody tr, .torrent-row, .result-row", config.rowSelector)
+        assertNull(config.titleLinkSelector)
+        assertNull(config.magnetLinkSelector)
+        assertNull(config.seedersSelector)
+        assertNull(config.leechersSelector)
+        assertNull(config.sizeSelector)
+        assertEquals("/search/{query}/1/", config.searchPath)
+
+        val scraper = GenericTorrentSiteScraper(base, config, "Custom Index")
+        assertEquals(base, scraper.baseUrl)
+        assertEquals(config, scraper.config)
+        assertEquals("Custom Index", scraper.sourceLabel)
+    }
+}

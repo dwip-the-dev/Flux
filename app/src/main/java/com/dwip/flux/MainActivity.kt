@@ -45,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -53,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import com.dwip.flux.ui.NetflixFluxIntroOverlay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,10 +116,13 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         if (activeFullscreenPlayer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
-                val params = PictureInPictureParams.Builder()
+                val builder = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setAutoEnterEnabled(true)
+                        .setSeamlessResizeEnabled(true)
+                }
+                enterPictureInPictureMode(builder.build())
             }
         }
     }
@@ -177,6 +182,20 @@ private fun FluxRoot(
         LaunchedEffect(activeLayer) {
             onFullscreenPlayerChanged(activeLayer == RootLayer.PLAYER)
         }
+
+        // M2 (PiP double-playback): AnimatedContent keeps the outgoing PLAYER
+        // layer composed until its exit animation finishes, so the docked mini
+        // player must not create its ExoPlayer until that layer is disposed
+        // (which also releases the fullscreen player). The PLAYER branch below
+        // maintains playerLayerComposed via SideEffect/DisposableEffect, so
+        // playback resumes on the real exit completion, not a guessed delay.
+        // previousActiveLayer covers the first frame after leaving PLAYER,
+        // before those effects have refreshed for the new layer.
+        var playerLayerComposed by remember { mutableStateOf(false) }
+        var previousActiveLayer by remember { mutableStateOf(activeLayer) }
+        val playerExitSettled = !playerLayerComposed &&
+            !(previousActiveLayer == RootLayer.PLAYER && activeLayer != RootLayer.PLAYER)
+        SideEffect { previousActiveLayer = activeLayer }
 
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
@@ -243,6 +262,10 @@ private fun FluxRoot(
                     RootLayer.PLAYER -> {
                         val session = playerSession
                         if (session != null) {
+                            SideEffect { playerLayerComposed = true }
+                            DisposableEffect(Unit) {
+                                onDispose { playerLayerComposed = false }
+                            }
                             PlayerScreen(
                                 session = session,
                                 subtitleStyle = vm.subtitleStyle,
@@ -474,6 +497,9 @@ private fun FluxRoot(
                                             onUpdateProfile = vm::updateProfile,
                                             onDeleteProfile = vm::deleteProfile,
                                             onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
+                                            onLoginStremioCore = vm::loginStremioCore,
+                                            onVerifyServiceKey = vm::verifyServiceKey,
+                                            onLoginAniListToken = vm::loginAniListWithToken,
                                             onSaveDebridConfig = vm::saveDebridConfig,
                                             onResetAddons = vm::resetAddons,
                                             onSaveUrls = vm::saveBaseUrls,
@@ -540,8 +566,11 @@ private fun FluxRoot(
             }
 
             if (playerSession != null && playerSession.isPipDocked) {
+                // Container composes instantly; only ExoPlayer creation inside
+                // is deferred until the fullscreen PLAYER layer has exited.
                 InAppPipMiniPlayer(
                     session = playerSession,
+                    playbackReady = playerExitSettled,
                     onExpand = vm::expandPipToFull,
                     onClose = vm::closePip,
                 )

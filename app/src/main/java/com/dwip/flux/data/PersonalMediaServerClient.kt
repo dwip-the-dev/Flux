@@ -30,6 +30,25 @@ data class ServerItem(
 )
 
 /**
+ * Result of a successful Emby/Jellyfin/MediaBrowser username+password login.
+ * [accessToken] must only ever be sent in auth headers (see
+ * [PersonalMediaServerClient.authHeaders]), never in a URL.
+ */
+data class ServerLoginResult(
+    val accessToken: String,
+    val userId: String? = null,
+    val userName: String? = null,
+    val serverId: String? = null,
+)
+
+/** A Plex PIN created via `https://plex.tv/api/v2/pins`, awaiting user authorisation. */
+data class PlexPin(
+    val id: Int,
+    val code: String,
+    val expiresInSec: Int? = null,
+)
+
+/**
  * Personal media server clients (Plex / Emby / Jellyfin / MediaBrowser),
  * reimplemented from the public HTTP/JSON API shapes of those servers.
  *
@@ -55,6 +74,112 @@ object PersonalMediaServerClient {
             )
         }
     }
+
+    // ------------------------------------------------- Emby/Jellyfin login
+    // MEDIA_BROWSER behaves as Emby for login: the same AuthenticateByName
+    // endpoint, payload and X-Emby-Authorization header apply to EMBY,
+    // JELLYFIN and MEDIA_BROWSER kinds.
+
+    fun embyAuthenticateUrl(baseUrl: String): String =
+        "${normalizeBaseUrl(baseUrl)}/Users/AuthenticateByName"
+
+    /**
+     * Body for [embyAuthenticateUrl]: `{"Username": ..., "Pw": ...}`.
+     * `Username` is trimmed; `Pw` is sent exactly as typed (passwords may
+     * legitimately contain leading/trailing spaces, so it is NOT trimmed).
+     * Only the `Pw` field is sent — Emby/Jellyfin accept `Pw`; no `Password`
+     * alias is included. The password goes in the POST body only, never a URL.
+     */
+    fun embyLoginPayload(username: String, password: String): String =
+        JSONObject()
+            .put("Username", username.trim())
+            .put("Pw", password)
+            .toString()
+
+    /**
+     * Pre-login authorisation header (no token yet), following the
+     * Emby/Jellyfin `MediaBrowser` auth-header convention:
+     * `MediaBrowser Client="...", Device="...", DeviceId="...", Version="..."`.
+     */
+    fun embyLoginHeaders(deviceId: String = "FluxAndroid"): Map<String, String> {
+        val cleanDeviceId = deviceId.trim().ifBlank { "FluxAndroid" }
+        return mapOf(
+            "X-Emby-Authorization" to
+                "MediaBrowser Client=\"Flux\", Device=\"Android\", " +
+                "DeviceId=\"$cleanDeviceId\", Version=\"1.0\"",
+        )
+    }
+
+    /** Parses `{AccessToken, User:{Id, Name}, ServerId}`; blank/missing token or malformed JSON -> null. */
+    fun parseEmbyLoginResponse(json: String?): ServerLoginResult? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            val root = JSONObject(json)
+            val token = root.optStringOrNull("AccessToken")?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val user = root.optJSONObject("User")
+            ServerLoginResult(
+                accessToken = token,
+                userId = user?.optStringOrNull("Id"),
+                userName = user?.optStringOrNull("Name"),
+                serverId = root.optStringOrNull("ServerId"),
+            )
+        }.getOrNull()
+    }
+
+    // ------------------------------------------------------------------ Plex PIN auth
+    // Standard Plex PIN flow against the public https://plex.tv/api/v2/pin shapes:
+    // create a PIN, send the user to [plexPinCodeUrl] to authorise it, then poll
+    // [plexPinPollUrl] until an authToken appears. The resulting token is only
+    // ever sent in headers (see authHeaders), never placed in a built URL.
+
+    const val PLEX_API_BASE = "https://plex.tv/api/v2"
+
+    fun plexPinCreateUrl(): String = "$PLEX_API_BASE/pins?strong=true"
+
+    fun plexClientHeaders(clientId: String): Map<String, String> = mapOf(
+        "X-Plex-Client-Identifier" to clientId.trim(),
+        "X-Plex-Product" to "Flux",
+        "X-Plex-Platform" to "Android",
+        "Accept" to "application/json",
+    )
+
+    /**
+     * Parses `{id, code, expiresIn}`. `expiresIn` (and `id`) may arrive as a
+     * JSON number or a string number, so both shapes are tolerated.
+     * Missing/blank code, missing id, or malformed JSON -> null.
+     */
+    fun parsePlexPin(json: String?): PlexPin? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            val root = JSONObject(json)
+            val id = (root.opt("id") as? Number)?.toInt()
+                ?: root.optString("id").trim().toIntOrNull()
+                ?: return null
+            val code = root.optStringOrNull("code")?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val expiresInSec = root.optString("expiresIn").trim().toIntOrNull()
+                ?: (root.opt("expiresIn") as? Number)?.toInt()
+            PlexPin(id = id, code = code, expiresInSec = expiresInSec)
+        }.getOrNull()
+    }
+
+    fun plexPinPollUrl(pinId: Int): String = "$PLEX_API_BASE/pins/$pinId"
+
+    /** Extracts `authToken` from a poll response; absent/blank (still pending or error) -> null. */
+    fun parsePlexPinPoll(json: String?): String? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            JSONObject(json).optStringOrNull("authToken")?.trim()
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /**
+     * URL the user opens to enter [PlexPin.code] on the Plex site — the standard
+     * Plex authorisation step. Carries the short-lived PIN code only, never a token.
+     */
+    fun plexPinCodeUrl(pin: PlexPin): String = "https://www.plex.tv/link?pin=${pin.code}"
 
     // ------------------------------------------------------------------ Plex URLs
 

@@ -484,20 +484,58 @@ object DebridResolver {
         }
     }.getOrDefault(false)
 
+    /**
+     * Tolerant numeric read for cloud payloads. Android's org.json `optLong`/`optInt`
+     * do NOT coerce numeric strings (they return the default), unlike the desktop
+     * json-java used in unit tests — so a string-typed size/id silently became 0, or
+     * dropped the TorBox/AllDebrid entry when its id defaulted to -1, on-device only.
+     * Reading via `opt()` -> `toString()` -> parse normalizes JSON numbers, numeric
+     * strings and decimal strings alike; non-numeric junk degrades to the default.
+     */
+    private fun JSONObject.optTolerantLong(key: String, defaultValue: Long = 0L): Long {
+        val raw = opt(key) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        val text = raw.toString().trim()
+        return text.toLongOrNull() ?: text.toDoubleOrNull()?.toLong() ?: defaultValue
+    }
+
+    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int =
+        optTolerantLong(key, defaultValue.toLong())
+            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+
+    /**
+     * Cloud status is display-only in these parsers (no ready/downloaded branch here;
+     * `unrestrictCloudFile` keys off link presence), so preserve the payload's casing
+     * (AllDebrid "Ready" vs Real-Debrid "downloaded") and only trim whitespace /
+     * substitute the fallback when blank or missing — plain `optString(key, fallback)`
+     * returns "" for a present-but-blank status, bypassing the fallback.
+     */
+    private fun JSONObject.optCloudStatus(key: String, fallback: String): String =
+        optString(key).trim().takeIf { it.isNotBlank() } ?: fallback
+
     fun parseRealDebridTorrents(json: String): List<DebridCloudFile> {
         val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val id = o.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val id = o.optString("id").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val links = o.optJSONArray("links")
-            val lockedLink = if (links != null && links.length() > 0) links.optString(0).takeIf { it.startsWith("http") } else null
+            var lockedLink: String? = null
+            if (links != null) {
+                for (j in 0 until links.length()) {
+                    val candidate = links.optString(j).trim()
+                    if (candidate.startsWith("http")) {
+                        lockedLink = candidate
+                        break
+                    }
+                }
+            }
             DebridCloudFile(
                 id = id,
                 provider = DebridProvider.REAL_DEBRID,
                 kind = DebridItemKind.TORRENT,
-                name = o.optString("filename", id),
-                bytes = o.optLong("bytes", 0L),
-                status = o.optString("status", "unknown"),
+                name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
+                bytes = o.optTolerantLong("bytes", 0L),
+                status = o.optCloudStatus("status", "unknown"),
                 addedIso = o.optString("added").takeIf { it.isNotBlank() },
                 lockedLink = lockedLink,
                 infoHash = o.optString("hash").takeIf { it.isNotBlank() },
@@ -509,13 +547,13 @@ object DebridResolver {
         val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val id = o.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val id = o.optString("id").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             DebridCloudFile(
                 id = id,
                 provider = DebridProvider.REAL_DEBRID,
                 kind = DebridItemKind.DOWNLOAD,
-                name = o.optString("filename", id),
-                bytes = o.optLong("filesize", 0L),
+                name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
+                bytes = o.optTolerantLong("filesize", 0L),
                 status = "ready",
                 addedIso = o.optString("generated").takeIf { it.isNotBlank() },
                 directUrl = o.optString("download").takeIf { it.startsWith("http") },
@@ -528,20 +566,20 @@ object DebridResolver {
         val videoExts = setOf(".mkv", ".mp4", ".avi", ".mov", ".webm", ".ts", ".m4v")
         return (0 until data.length()).mapNotNull { i ->
             val o = data.optJSONObject(i) ?: return@mapNotNull null
-            val id = o.optLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
+            val id = o.optTolerantLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
             val files = o.optJSONArray("files")
             var chosenFileId = 0
             var bestSize = -1L
             if (files != null) {
                 for (j in 0 until files.length()) {
                     val f = files.optJSONObject(j) ?: continue
-                    val fname = f.optString("name").lowercase()
-                    val fsize = f.optLong("size", 0L)
+                    val fname = f.optString("name").trim().lowercase()
+                    val fsize = f.optTolerantLong("size", 0L)
                     val isVideo = videoExts.any { fname.endsWith(it) }
                     val score = if (isVideo) fsize + 1_000_000_000_000L else fsize
                     if (score > bestSize) {
                         bestSize = score
-                        chosenFileId = f.optInt("id", j)
+                        chosenFileId = f.optTolerantInt("id", j)
                     }
                 }
             }
@@ -549,9 +587,9 @@ object DebridResolver {
                 id = id,
                 provider = DebridProvider.TORBOX,
                 kind = DebridItemKind.TORRENT,
-                name = o.optString("name", id),
-                bytes = o.optLong("size", 0L),
-                status = o.optString("download_state", "cached"),
+                name = o.optString("name").trim().takeIf { it.isNotBlank() } ?: id,
+                bytes = o.optTolerantLong("size", 0L),
+                status = o.optCloudStatus("download_state", "cached"),
                 addedIso = o.optString("updated_at").takeIf { it.isNotBlank() },
                 infoHash = o.optString("hash").takeIf { it.isNotBlank() },
                 fileId = chosenFileId,
@@ -566,16 +604,16 @@ object DebridResolver {
         val videoExts = setOf(".mkv", ".mp4", ".avi", ".mov", ".webm", ".ts", ".m4v")
         return (0 until magnets.length()).mapNotNull { i ->
             val o = magnets.optJSONObject(i) ?: return@mapNotNull null
-            val id = o.optLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
+            val id = o.optTolerantLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
             val links = o.optJSONArray("links")
             var bestLink: String? = null
             var bestScore = -1L
             if (links != null) {
                 for (j in 0 until links.length()) {
                     val l = links.optJSONObject(j) ?: continue
-                    val url = l.optString("link").takeIf { it.startsWith("http") } ?: continue
-                    val fname = l.optString("filename").lowercase()
-                    val fsize = l.optLong("size", 0L)
+                    val url = l.optString("link").trim().takeIf { it.startsWith("http") } ?: continue
+                    val fname = l.optString("filename").trim().lowercase()
+                    val fsize = l.optTolerantLong("size", 0L)
                     val score = if (videoExts.any { fname.endsWith(it) }) fsize + 1_000_000_000_000L else fsize
                     if (score > bestScore) {
                         bestScore = score
@@ -587,9 +625,9 @@ object DebridResolver {
                 id = id,
                 provider = DebridProvider.ALLDEBRID,
                 kind = DebridItemKind.TORRENT,
-                name = o.optString("filename", id),
-                bytes = o.optLong("size", 0L),
-                status = o.optString("status", "Ready"),
+                name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
+                bytes = o.optTolerantLong("size", 0L),
+                status = o.optCloudStatus("status", "Ready"),
                 addedIso = o.optString("completionDate").takeIf { it.isNotBlank() },
                 lockedLink = bestLink,
                 infoHash = o.optString("hash").takeIf { it.isNotBlank() },

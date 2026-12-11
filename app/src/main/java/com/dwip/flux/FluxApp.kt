@@ -11,8 +11,11 @@ import com.dwip.flux.data.Http
 import com.dwip.flux.data.NuvioPluginClient
 import com.dwip.flux.data.Prefs
 import com.dwip.flux.data.StreamResolver
+import com.dwip.flux.data.TmdbSource
 import com.dwip.flux.data.TorrentStreamEngine
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class FluxApp : Application(), ImageLoaderFactory {
     lateinit var prefs: Prefs
@@ -28,7 +31,26 @@ class FluxApp : Application(), ImageLoaderFactory {
         TorrentStreamEngine.init(cacheDir)
         prefs = Prefs(this)
         prefs.syncSources()
+        TmdbSource.apiKeyProvider = { prefs.tmdbApiKey }
         DownloadService.initFromPrefs(this)
+        // Persist crash diagnostics, then DELEGATE to the previous handler so the
+        // process still crashes visibly (no swallowed crash / swallow-loop).
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                CrashLogWriter.appendCrashLog(
+                    cacheDir,
+                    CrashLogWriter.formatCrashReport(thread.name, error, System.currentTimeMillis())
+                )
+            }
+            runCatching { TorrentStreamEngine.stop() }
+            if (previous != null) {
+                previous.uncaughtException(thread, error)
+            } else {
+                android.os.Process.killProcess(android.os.Process.myPid())
+                kotlin.system.exitProcess(10)
+            }
+        }
     }
 
     override fun newImageLoader(): ImageLoader =
@@ -53,5 +75,75 @@ class FluxApp : Application(), ImageLoaderFactory {
     companion object {
         lateinit var instance: FluxApp
             private set
+    }
+}
+
+/**
+ * Crash diagnostics persisted to `<cacheDir>/crash.log` so crashes are
+ * debuggable from the device.
+ *
+ * The uncaught-exception handler installed in [FluxApp.onCreate] writes a
+ * report here and then delegates to the previous handler, so the process
+ * still crashes visibly instead of entering a swallow-loop.
+ */
+object CrashLogWriter {
+    const val MAX_REPORT_CHARS = 64_000
+    const val MAX_LOG_BYTES: Long = 256_000L
+    const val LOG_FILE_NAME = "crash.log"
+
+    private val lock = Any()
+
+    /**
+     * Header (timestamp + thread) + outermost headline + full stack trace
+     * including the cause chain. Over-long reports keep the head
+     * (header/headline) and the END of the trace, joined by a
+     * `...[truncated]` marker, within [MAX_REPORT_CHARS]. Never throws.
+     */
+    fun formatCrashReport(threadName: String?, throwable: Throwable, timestampMs: Long): String {
+        val header = "=== Crash timestampMs=$timestampMs thread=${threadName ?: "unknown"} ===\n"
+        // Repeated before the trace so the outermost exception survives truncation.
+        val headline = runCatching { throwable.toString() }
+            .getOrDefault(throwable.javaClass.name)
+        return runCatching {
+            val writer = StringWriter()
+            val printer = PrintWriter(writer)
+            throwable.printStackTrace(printer)
+            printer.flush()
+            val full = header + headline + "\n" + writer.toString()
+            if (full.length <= MAX_REPORT_CHARS) {
+                full
+            } else {
+                val marker = "...[truncated]\n"
+                val headLimit = minOf(header.length + headline.length + 1, MAX_REPORT_CHARS / 8)
+                val head = full.take(headLimit)
+                val tailBudget = (MAX_REPORT_CHARS - head.length - marker.length).coerceAtLeast(0)
+                head + marker + full.takeLast(tailBudget)
+            }
+        }.getOrElse {
+            runCatching {
+                header + throwable.javaClass.name + ": " + throwable.message.orEmpty()
+            }.getOrDefault(header + "Unknown crash")
+                .take(MAX_REPORT_CHARS)
+        }
+    }
+
+    /**
+     * Appends [report] to `crash.log` under [cacheDir]. The file is deleted
+     * first once it exceeds [MAX_LOG_BYTES], keeping the log bounded. All
+     * errors are swallowed: diagnostics must never crash the crash path.
+     */
+    fun appendCrashLog(cacheDir: File, report: String) {
+        runCatching {
+            synchronized(lock) {
+                runCatching {
+                    if (!cacheDir.exists()) cacheDir.mkdirs()
+                    val logFile = File(cacheDir, LOG_FILE_NAME)
+                    if (logFile.exists() && logFile.length() > MAX_LOG_BYTES) {
+                        logFile.delete()
+                    }
+                    logFile.appendText(report + "\n\n")
+                }
+            }
+        }
     }
 }

@@ -65,12 +65,13 @@ object CinemetaSource {
                 }
                 val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
                 val year = Util.yearOf(releaseInfo.orEmpty()) ?: releaseInfo?.take(4)
+                val isTtId = Regex("^tt\\d+$").matches(imdb)
                 val poster = m.optString("poster").takeIf { it.startsWith("http") }
-                    ?: "https://images.metahub.space/poster/medium/$imdb/img"
+                    ?: if (isTtId) "https://images.metahub.space/poster/medium/$imdb/img" else null
                 val backdrop = m.optString("background").takeIf { it.startsWith("http") }
-                    ?: "https://images.metahub.space/background/medium/$imdb/img"
+                    ?: if (isTtId) "https://images.metahub.space/background/medium/$imdb/img" else null
                 val logo = m.optString("logo").takeIf { it.startsWith("http") }
-                    ?: "https://images.metahub.space/logo/medium/$imdb/img"
+                    ?: if (isTtId) "https://images.metahub.space/logo/medium/$imdb/img" else null
                 val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" }
                 val genres = m.optJSONArray("genres")?.toStringList()
                     ?: m.optJSONArray("genre")?.toStringList()
@@ -90,7 +91,7 @@ object CinemetaSource {
                     genres = genres,
                     overview = overview,
                     // Only genuine tt-ids are imdbIds; "tmdb:27205"/kitsu ids stay in id only.
-                    imdbId = imdb.takeIf { Regex("^tt\\d+$").matches(it) },
+                    imdbId = imdb.takeIf { isTtId },
                 )
             }
         }
@@ -130,8 +131,8 @@ object CinemetaSource {
             ?: fallback.logo
         val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" } ?: fallback.rating
         val runtime = m.optString("runtime").takeIf { it.isNotBlank() && it != "null" }
-        val genres = m.optJSONArray("genres")?.toStringList()
-            ?: m.optJSONArray("genre")?.toStringList()
+        val genres = m.optJSONArray("genres")?.toStringList()?.takeIf { it.isNotEmpty() }
+            ?: m.optJSONArray("genre")?.toStringList()?.takeIf { it.isNotEmpty() }
             ?: fallback.genres
         val cast = m.optJSONArray("cast")?.toStringList() ?: emptyList()
         val extraCast = m.optJSONObject("app_extras")?.optJSONArray("cast")?.let { arr ->
@@ -225,7 +226,7 @@ object CinemetaSource {
             backdrop = backdrop,
             files = emptyList(),
             runtime = runtime,
-            cast = if (cast.isNotEmpty()) cast else extraCast.map { it.name },
+            cast = (if (cast.isNotEmpty()) cast else extraCast.map { it.name }).distinct(),
             castMembers = extraCast,
             directors = directors,
             writers = writers,

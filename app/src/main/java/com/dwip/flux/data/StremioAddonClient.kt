@@ -32,6 +32,27 @@ data class StremioCatalogRef(
     }
 }
 
+data class CatalogExtra(
+    val name: String,
+    val isRequired: Boolean = false,
+    val options: List<String> = emptyList(),
+)
+
+data class StremioCatalogInfo(
+    val id: String,
+    val type: String,
+    val name: String?,
+    val extra: List<CatalogExtra> = emptyList(),
+)
+
+data class MetaLink(
+    val name: String?,
+    val type: String?,
+    val category: String?,
+    val url: String?,
+    val id: String?,
+)
+
 data class StremioAddonConfig(
     val id: String,
     val name: String,
@@ -538,6 +559,97 @@ object StremioAddonClient {
             catalogs = cats,
         )
     }
+
+    // Stremio addon protocol parity helpers, reimplemented from the public
+    // manifest/catalog/meta JSON formats.
+
+    fun parseCatalogInfos(manifestJson: JSONObject): List<StremioCatalogInfo> = runCatching {
+        val catArr = manifestJson.optJSONArray("catalogs") ?: return@runCatching emptyList()
+        val out = mutableListOf<StremioCatalogInfo>()
+        for (i in 0 until catArr.length()) {
+            val c = catArr.optJSONObject(i) ?: continue
+            val id = c.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val type = c.optString("type").takeIf { it.isNotBlank() } ?: continue
+            val name = c.optString("name").takeIf { it.isNotBlank() && it != "null" }
+            val extras = mutableListOf<CatalogExtra>()
+            c.optJSONArray("extra")?.let { extraArr ->
+                for (j in 0 until extraArr.length()) {
+                    val e = extraArr.optJSONObject(j) ?: continue
+                    val eName = e.optString("name").takeIf { it.isNotBlank() } ?: continue
+                    extras += CatalogExtra(
+                        name = eName,
+                        isRequired = e.optBoolean("isRequired", false),
+                        options = e.optJSONArray("options")?.toStringList().orEmpty(),
+                    )
+                }
+            }
+            out += StremioCatalogInfo(id = id, type = type, name = name, extra = extras)
+        }
+        out
+    }.getOrDefault(emptyList())
+
+    fun catalogExtrasOf(manifestJson: JSONObject, catalogId: String): List<CatalogExtra> =
+        parseCatalogInfos(manifestJson).firstOrNull { it.id == catalogId }?.extra.orEmpty()
+
+    fun buildCatalogUrl(
+        baseUrl: String,
+        querySuffix: String,
+        catalogType: String,
+        catalogId: String,
+        extra: Map<String, String> = emptyMap(),
+    ): String {
+        val cleanBase = baseUrl.trimEnd('/')
+        val segments = mutableListOf(
+            encodeCatalogSegment(catalogType),
+            encodeCatalogSegment(catalogId),
+        )
+        extra.forEach { (key, value) ->
+            val k = key.trim()
+            val v = value.trim()
+            if (k.isBlank() || v.isBlank() || v.equals("null", true)) return@forEach
+            // "=" is the literal key/value joiner; key and value are encoded separately.
+            segments += "${encodeCatalogSegment(k)}=${encodeCatalogSegment(v)}"
+        }
+        val suffix = querySuffix.takeIf { it.isNotBlank() }
+            ?.let { if (it.startsWith("?")) it else "?$it" }.orEmpty()
+        return "$cleanBase/catalog/${segments.joinToString("/")}.json$suffix"
+    }
+
+    private fun encodeCatalogSegment(raw: String): String =
+        URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
+    fun parseMetaLinks(metaJson: JSONObject): List<MetaLink> = runCatching {
+        // Accept a meta response ({ "meta": { "links": [...] } }) or the meta object directly.
+        val meta = metaJson.optJSONObject("meta") ?: metaJson
+        val arr = meta.optJSONArray("links") ?: return@runCatching emptyList()
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            fun field(key: String): String? =
+                o.optString(key).takeIf { it.isNotBlank() && it != "null" }
+            val link = MetaLink(
+                name = field("name"),
+                type = field("type"),
+                category = field("category"),
+                url = field("url"),
+                id = field("id"),
+            )
+            link.takeIf {
+                it.name != null || it.type != null || it.category != null ||
+                    it.url != null || it.id != null
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseConfigurable(manifestJson: JSONObject): Boolean = runCatching {
+        manifestJson.optJSONObject("behaviorHints")?.optBoolean("configurable", false) ?: false
+    }.getOrDefault(false)
+
+    /** Addon landing/config convention: `<baseUrl>/configure`. */
+    fun configUrlFor(baseUrl: String): String = baseUrl.trimEnd('/') + "/configure"
+
+    fun genreOptionsOf(manifestJson: JSONObject, catalogId: String): List<String> =
+        catalogExtrasOf(manifestJson, catalogId)
+            .firstOrNull { it.name.equals("genre", true) }?.options.orEmpty()
 
     suspend fun installFromUrl(rawUrl: String): Result<StremioAddonConfig> = runCatching {
         when (val res = installAnyFromUrl(rawUrl).getOrThrow()) {
