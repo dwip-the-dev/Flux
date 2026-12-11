@@ -35,6 +35,14 @@ object DeviceCapabilities {
 
     val current: DeviceVideoCapabilities by lazy { detect() }
 
+    // Hoisted: checkStreamCompatibility runs per stream card and per sort
+    // comparison; compiling these patterns on every call caused visible
+    // scroll/sort stutter in the stream sheet.
+    private val dvP7Regex = Regex("(?i)(?:dv\\s*p(?:rofile)?\\s*7|p7\\b|dolby\\s*vision.*profile\\s*7|uhd\\.bluray.*\\bdv\\b|\\bdv\\b.*remux)")
+    private val anyDvRegex = Regex("(?i)(?:\\bdv\\b|dolby\\s*vision|dovi)")
+    private val av1Regex = Regex("(?i)\\bav1\\b")
+    private val trueHdRegex = Regex("(?i)(?:truehd|true-hd|dts-hd|dts:x|dtsx)")
+
     private fun detect(): DeviceVideoCapabilities = runCatching {
         val allDecoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder }
         val decoders = allDecoders.filter { it.isHardwareDecoder() }
@@ -94,12 +102,12 @@ object DeviceCapabilities {
         caps: DeviceVideoCapabilities = current,
     ): StreamCompatibility {
         val text = "$label ${quality.orEmpty()}".lowercase()
-        val isDvP7 = Regex("(?i)(?:dv\\s*p(?:rofile)?\\s*7|p7\\b|dolby\\s*vision.*profile\\s*7|uhd\\.bluray.*\\bdv\\b|\\bdv\\b.*remux)").containsMatchIn(text) &&
+        val isDvP7 = dvP7Regex.containsMatchIn(text) &&
             !text.contains("hdr10") && !text.contains("p8")
-        val isAnyDv = Regex("(?i)(?:\\bdv\\b|dolby\\s*vision|dovi)").containsMatchIn(text) &&
+        val isAnyDv = anyDvRegex.containsMatchIn(text) &&
             !text.contains("hdr")
-        val isAv1 = Regex("(?i)\\bav1\\b").containsMatchIn(text)
-        val isTrueHd = Regex("(?i)(?:truehd|true-hd|dts-hd|dts:x|dtsx)").containsMatchIn(text)
+        val isAv1 = av1Regex.containsMatchIn(text)
+        val isTrueHd = trueHdRegex.containsMatchIn(text)
         val is4k10 = (quality?.contains("4K", true) == true || text.contains("2160p")) &&
             Util.isLikelyHevc10Bit(text)
 

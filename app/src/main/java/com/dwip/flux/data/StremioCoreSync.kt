@@ -197,6 +197,93 @@ object StremioCoreSync {
         return cleaned.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
     }
 
+    private val authKeyInTextRegex = Regex("\"auth_?key\"\\s*:\\s*\"([^\"]+)\"")
+    private val emailInTextRegex = Regex("\"email\"\\s*:\\s*\"([^\"]+@[^\"]+)\"")
+
+    /**
+     * Extracts a session from an arbitrary stored JSON blob. Current
+     * stremio-core web builds persist the whole profile (including auth)
+     * as one nested localStorage value rather than flat `user`/`authKey`
+     * keys, so this walks nested objects/arrays looking for the first
+     * `authKey` string (email/_id are taken from the object holding it).
+     * Falls back to scanning the raw text for truncated/non-JSON values.
+     */
+    fun extractSessionFromStoredText(text: String?): CoreSession? {
+        val trimmed = text?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        val parsed = try {
+            when {
+                trimmed.startsWith("{") -> searchSession(JSONObject(trimmed))
+                trimmed.startsWith("[") -> searchSession(JSONArray(trimmed))
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (parsed != null) return parsed
+        val authKey = authKeyInTextRegex.find(trimmed)?.groupValues?.get(1)
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return CoreSession(
+            authKey = authKey,
+            email = emailInTextRegex.find(trimmed)?.groupValues?.get(1),
+        )
+    }
+
+    /**
+     * Extracts a session from a full localStorage dump (`{key: value}`
+     * JSON) produced by the WebView sign-in fallback. Each stored value is
+     * tried as a nested session blob first, then auth-looking keys are
+     * tried as raw authKey values. Returns null when nothing in the dump
+     * looks like a signed-in session (e.g. guest mode).
+     */
+    fun parseStoredLocalStorageDump(dumpJson: String?): CoreSession? {
+        val root = try {
+            if (dumpJson.isNullOrBlank()) null else JSONObject(dumpJson)
+        } catch (_: Exception) {
+            null
+        } ?: return extractSessionFromStoredText(dumpJson)
+        val entries = mutableListOf<Pair<String, String>>()
+        for (key in root.keys()) {
+            val value = root.optString(key)
+            if (value.isNotBlank() && value != "null") entries += key to value
+        }
+        for ((_, value) in entries) {
+            extractSessionFromStoredText(value)?.let { return it }
+        }
+        for ((key, value) in entries) {
+            if (key.contains("auth", ignoreCase = true)) {
+                parseStoredAuthKeyRaw(value)?.let { return CoreSession(authKey = it) }
+            }
+        }
+        return null
+    }
+
+    private fun searchSession(node: Any?): CoreSession? {
+        return when (node) {
+            is JSONObject -> {
+                val authKey = flexibleString(node, "authKey") ?: flexibleString(node, "auth_key")
+                if (!authKey.isNullOrBlank()) {
+                    return CoreSession(
+                        authKey = authKey,
+                        userId = flexibleString(node, "_id") ?: flexibleString(node, "id"),
+                        email = flexibleString(node, "email"),
+                    )
+                }
+                for (name in node.keys()) {
+                    searchSession(node.opt(name))?.let { return it }
+                }
+                null
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    searchSession(node.opt(i))?.let { return it }
+                }
+                null
+            }
+            else -> null
+        }
+    }
+
     // ------------------------------------------------------------------
     // Datastore payloads
     // ------------------------------------------------------------------

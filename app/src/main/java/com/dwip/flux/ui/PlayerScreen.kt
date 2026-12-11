@@ -1016,12 +1016,12 @@ fun PlayerScreen(
                             onNextEpisodeClick()
                         },
                         backdrop = glassBackdrop,
-                        primaryWhite = true,
+                        primaryWhite = false,
                     ) {
-                        Icon(Icons.Rounded.SkipNext, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.SkipNext, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Text(
                             text = "Next · ${session.nextEpisodeLabel}",
-                            color = Color.Black,
+                            color = Color.White,
                             fontWeight = FontWeight.Bold,
                         )
                     }

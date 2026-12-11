@@ -1,8 +1,10 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -940,7 +942,9 @@ object StremioAddonClient {
                     }
                 }.orEmpty()
                 if (body.isNotBlank()) {
-                    val parsed = parseStreamsJson(body, addon.name)
+                    // Large addon payloads: parsing on the caller's (Main)
+                    // thread froze the stream-selection sheet.
+                    val parsed = withContext(Dispatchers.Default) { parseStreamsJson(body, addon.name) }
                     if (parsed.isNotEmpty()) onBatch(parsed)
                 }
             }

@@ -10,6 +10,7 @@
 
     <application
         android:name="com.dwip.flux.FluxApp"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"

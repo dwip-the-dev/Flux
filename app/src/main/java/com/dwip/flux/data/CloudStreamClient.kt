@@ -12,9 +12,11 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import dalvik.system.DexClassLoader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
@@ -143,8 +145,11 @@ object CloudStreamClient {
 
         active.map { plugin ->
             async {
+                // Plugin search/load/link extraction runs blocking JS and
+                // network calls; on the caller's (Main) dispatcher that
+                // froze the stream-selection sheet for seconds at a time.
                 val links = withTimeoutOrNull(14_000L) {
-                    executePlugin(plugin, item, season, episode)
+                    withContext(Dispatchers.IO) { executePlugin(plugin, item, season, episode) }
                 }.orEmpty()
                 if (links.isNotEmpty()) onBatch(links)
             }

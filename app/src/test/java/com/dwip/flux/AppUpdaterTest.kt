@@ -202,12 +202,17 @@ class AppUpdaterTest {
         assertEquals(0, AppUpdater.compareVersions("v1.2.0", "1.2"))
         assertEquals(0, AppUpdater.compareVersions("01.02", "1.2"))
 
-        // Non-numeric suffixes (and their digits) are ignored entirely.
-        assertEquals(0, AppUpdater.compareVersions("1.2-beta1", "1.2"))
-        assertEquals(0, AppUpdater.compareVersions("1.2", "1.2-beta1"))
-        assertEquals(0, AppUpdater.compareVersions("1.2-beta1", "1.2.0"))
-        assertEquals(0, AppUpdater.compareVersions("1.2-rc.2", "1.2"))
+        // Prerelease suffixes rank below the release of the same core, and
+        // compare token-wise (numeric tokens numerically).
+        assertTrue(AppUpdater.compareVersions("1.2-beta1", "1.2") < 0)
+        assertTrue(AppUpdater.compareVersions("1.2", "1.2-beta1") > 0)
+        assertTrue(AppUpdater.compareVersions("1.2-beta1", "1.2.0") < 0)
+        assertTrue(AppUpdater.compareVersions("1.2-rc.2", "1.2") < 0)
         assertTrue(AppUpdater.compareVersions("1.2.1", "1.2-beta1") > 0)
+        assertTrue(AppUpdater.compareVersions("0.1.0-beta.5", "0.1.0-beta.4") > 0)
+        assertTrue(AppUpdater.compareVersions("0.1.0-beta.4", "0.1.0-beta.5") < 0)
+        assertTrue(AppUpdater.compareVersions("0.1.0-beta.10", "0.1.0-beta.2") > 0)
+        assertEquals(0, AppUpdater.compareVersions("0.1.0-beta.5", "0.1.0-beta.5"))
 
         // Other non-digit separators split numeric components the same way.
         assertEquals(0, AppUpdater.compareVersions("1_2_0", "1.2.0"))
@@ -229,6 +234,10 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isNewer(current = "1.2.0", candidate = "1.2.0"))
         assertFalse(AppUpdater.isNewer(current = "1.2.0", candidate = "1.1.9"))
         assertFalse(AppUpdater.isNewer(current = "1.2.0", candidate = "1.2-beta1"))
+        // Regression: same-core beta bumps must be detected as updates.
+        assertTrue(AppUpdater.isNewer(current = "0.1.0-beta.4", candidate = "0.1.0-beta.5"))
+        assertTrue(AppUpdater.isNewer(current = "0.1.0-beta.5", candidate = "0.1.0"))
+        assertFalse(AppUpdater.isNewer(current = "0.1.0-beta.5", candidate = "0.1.0-beta.4"))
         assertFalse(AppUpdater.isNewer(current = "1.2.0", candidate = ""))
         assertFalse(AppUpdater.isNewer(current = "1.2.0", candidate = "   "))
     }

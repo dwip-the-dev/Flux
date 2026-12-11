@@ -1,7 +1,9 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.TorrentSessionTuning
 import com.dwip.flux.data.TorrentStallPolicy
+import com.dwip.flux.data.Util
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -154,6 +156,23 @@ class TorrentStabilityTest {
         assertTrue(TorrentSessionTuning.CONNECTIONS_LIMIT in 1..400)
         assertTrue(TorrentSessionTuning.MAX_OUT_REQUEST_QUEUE in 1..1000)
         assertTrue(TorrentSessionTuning.UNCHOKE_SLOTS in 1..16)
+    }
+
+    @Test
+    fun `sortStreams matches fileComparator ordering exactly`() {
+        val links = listOf(
+            FileLink(label = "Movie 2024 2160p WEB-DL", url = "http://a/1", quality = "2160p", size = "8 GB", seeders = 5),
+            FileLink(label = "Movie 2024 1080p BluRay x264", url = "http://a/2", quality = "1080p", size = "2 GB", seeders = 500),
+            FileLink(label = "Movie 2024 1080p DV P7 REMUX TrueHD", url = "http://a/3", quality = "1080p", size = "20 GB", seeders = 900),
+            FileLink(label = "Movie 2024 720p HDR10", url = "magnet:?xt=urn:btih:abc", quality = "720p", size = "900 MB", seeders = 50, infoHash = "abc123"),
+            FileLink(label = "⚡ Movie 2024 1080p", url = "magnet:?xt=urn:btih:def", quality = "1080p", size = "1.5 GB", seeders = 10, infoHash = "def456"),
+            FileLink(label = "Movie 2024 1080p DIRECT", url = "http://cdn/x.mkv", quality = "1080p", size = "3 GB", seeders = null, directUrl = "http://cdn/x.mkv"),
+        )
+        for (decodes4k in listOf(true, false)) {
+            val expected = links.sortedWith(Util.fileComparator(decodes4k))
+            val actual = Util.sortStreams(links, decodes4k)
+            assertEquals(expected, actual)
+        }
     }
 
     @Test

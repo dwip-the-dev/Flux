@@ -389,6 +389,59 @@ class StremioCoreSyncTest {
         assertNull(StremioCoreSync.parseStoredAuthKeyRaw(null))
     }
 
+    @Test
+    fun `extractSessionFromStoredText finds authKey nested in a core profile blob`() {
+        val session = StremioCoreSync.extractSessionFromStoredText(
+            """{"profile":{"auth":{"user":{"_id":"u7","email":"core@example.com","authKey":"COREKEY1"}},"settings":{}}}"""
+        )
+        assertEquals("COREKEY1", session?.authKey)
+        assertEquals("u7", session?.userId)
+        assertEquals("core@example.com", session?.email)
+
+        // Guest/anonymous profile: no authKey anywhere.
+        assertNull(
+            StremioCoreSync.extractSessionFromStoredText(
+                """{"profile":{"auth":null,"settings":{"theme":"dark"}}}"""
+            )
+        )
+        assertNull(StremioCoreSync.extractSessionFromStoredText(""))
+        assertNull(StremioCoreSync.extractSessionFromStoredText(null))
+        assertNull(StremioCoreSync.extractSessionFromStoredText("not json at all"))
+    }
+
+    @Test
+    fun `parseStoredLocalStorageDump extracts session from a full storage dump`() {
+        val dump = JSONObject()
+            .put("settings", """{"theme":"dark"}""")
+            .put(
+                "ctx",
+                """{"profile":{"auth":{"user":{"email":"dump@example.com","authKey":"DUMPKEY9"}}}}""",
+            )
+            .toString()
+        val session = StremioCoreSync.parseStoredLocalStorageDump(dump)
+        assertEquals("DUMPKEY9", session?.authKey)
+        assertEquals("dump@example.com", session?.email)
+
+        // Flat legacy layout inside the dump still works.
+        val legacy = JSONObject()
+            .put("user", """{"authKey":"LEGACY1","email":"leg@example.com"}""")
+            .toString()
+        assertEquals("LEGACY1", StremioCoreSync.parseStoredLocalStorageDump(legacy)?.authKey)
+
+        // Raw authKey entry (JSON-stringified) under an auth-ish key.
+        val raw = JSONObject().put("authKey", "\"RAWKEY42\"").toString()
+        assertEquals("RAWKEY42", StremioCoreSync.parseStoredLocalStorageDump(raw)?.authKey)
+
+        // Guest dump: nothing signed in.
+        val guest = JSONObject()
+            .put("ctx", """{"profile":{"auth":null}}""")
+            .put("settings", """{"theme":"dark"}""")
+            .toString()
+        assertNull(StremioCoreSync.parseStoredLocalStorageDump(guest))
+        assertNull(StremioCoreSync.parseStoredLocalStorageDump(""))
+        assertNull(StremioCoreSync.parseStoredLocalStorageDump(null))
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).map { optString(it) }
 }
