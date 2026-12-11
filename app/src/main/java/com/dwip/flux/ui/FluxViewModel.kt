@@ -2426,8 +2426,8 @@ class FluxViewModel : ViewModel() {
             "yts" -> prefs.ytsSourceEnabled = enabled
             "knaben" -> prefs.knabenSourceEnabled = enabled
             "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
-            "app_updates" -> setAppUpdateEnabled(enabled)
-            "app_beta" -> setAppUpdateChannel(if (enabled) "beta" else "stable")
+            "app_updates" -> updateAppUpdateEnabled(enabled)
+            "app_beta" -> updateAppUpdateChannel(if (enabled) "beta" else "stable")
             else -> return
         }
         sourceToggles = sourceToggles + (sourceKey to enabled)
@@ -3482,7 +3482,7 @@ class FluxViewModel : ViewModel() {
         appUpdateAvailable = null
     }
 
-    fun setAppUpdateEnabled(enabled: Boolean) {
+    fun updateAppUpdateEnabled(enabled: Boolean) {
         prefs.appUpdateEnabled = enabled
         appUpdateEnabled = enabled
         if (!enabled) {
@@ -3492,7 +3492,7 @@ class FluxViewModel : ViewModel() {
         }
     }
 
-    fun setAppUpdateChannel(channel: String) {
+    fun updateAppUpdateChannel(channel: String) {
         val normalized = channel.trim().lowercase().takeIf { it == "beta" } ?: "stable"
         prefs.appUpdateChannel = normalized
         appUpdateChannel = normalized
