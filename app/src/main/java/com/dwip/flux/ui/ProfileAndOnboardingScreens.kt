@@ -550,17 +550,21 @@ fun ProfileScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.textMuted,
                     )
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh sync",
-                        tint = Color.White,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clickable {
+                    // Only shown when a tracker is connected: with neither
+                    // connected there is nothing to refresh, so the previous
+                    // always-visible icon was a dead 20.dp tap target.
+                    if (traktConnected || simklConnected) {
+                        LiquidGlassOrb(
+                            onClick = {
                                 if (traktConnected) onSyncTraktNow()
                                 else if (simklConnected) onSyncSimklNow()
                             },
-                    )
+                            backdrop = backdrop,
+                            size = 40.dp,
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh sync", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
             }
 

@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -187,4 +188,179 @@ data class PlayerAudioConfig(
     companion object {
         val DEFAULT: PlayerAudioConfig = PlayerAudioConfig()
     }
+}
+
+/**
+ * Intent-based play/pause decisions.
+ *
+ * Engine state reaches the UI through ~500ms polls, so a decision based on
+ * the last *reported* playing state can invert: e.g. the user pauses, then
+ * within one poll interval the still-watching loop still sees "playing" and
+ * its toggle resumes playback behind the dialog (and Continue then pauses
+ * again). Callers therefore track intended playback optimistically (updated
+ * synchronously on every user/automatic toggle) and ask this policy whether
+ * an engine call is needed to reach a target paused state. Applying a target
+ * state is idempotent — never toggle when the intent is already on target.
+ */
+object PlaybackIntentPolicy {
+
+    /** True when an automatic pause is warranted: playback is intended. */
+    fun shouldPause(intendedPlaying: Boolean): Boolean = intendedPlaying
+
+    /** True when an automatic resume is warranted: playback is not intended. */
+    fun shouldResume(intendedPlaying: Boolean): Boolean = !intendedPlaying
+
+    /**
+     * True when the engine must be told to change state to reach [paused]:
+     * currently intended-playing matches a pause target, currently
+     * intended-paused matches a resume target. False when the intent is
+     * already on target (the engine call would be a redundant toggle risk).
+     */
+    fun shouldApplyPaused(intendedPlaying: Boolean, paused: Boolean): Boolean =
+        intendedPlaying == paused
+
+    /**
+     * Still-watching prompt pause guard: pause only if playback is still
+     * intended (the user has not paused since the last engine poll) and no
+     * prompt is already showing.
+     */
+    fun shouldPauseForStillWatching(intendedPlaying: Boolean, promptShowing: Boolean): Boolean =
+        intendedPlaying && !promptShowing
+
+    /**
+     * Still-watching Continue guard: resume only if playback is currently
+     * intended-paused (by the prompt). If the user/engine already resumed,
+     * Continue must not toggle back to paused.
+     */
+    fun shouldResumeAfterStillWatching(intendedPlaying: Boolean): Boolean = !intendedPlaying
+}
+
+/**
+ * Cross-engine identity of a user-chosen built-in subtitle track. Track ids
+ * are engine-local (ExoPlayer uses `group:track`, libmpv/VLC use stream ids
+ * in different namespaces), so [label]/[langHint] are the portable keys and
+ * [trackId] is only a tie-breaker between otherwise equal candidates.
+ */
+data class PreferredSubtitleHint(
+    val trackId: String? = null,
+    val label: String? = null,
+    val langHint: String? = null,
+)
+
+/** Minimal subtitle-track descriptor the preference policy matches against. */
+data class SubtitleTrackCandidate(
+    val id: String,
+    val label: String,
+    val langHint: String? = null,
+)
+
+/** What a fresh engine should do about subtitle selection for a preference. */
+sealed class SubtitlePreferenceAction {
+    /** No preference, or no candidate matched: leave the engine default alone. */
+    object Keep : SubtitlePreferenceAction()
+
+    /** The user turned subtitles off: disable the text track type. */
+    object TurnOff : SubtitlePreferenceAction()
+
+    /** Auto-select the candidate track with this (engine-local) id. */
+    data class Select(val trackId: String) : SubtitlePreferenceAction()
+}
+
+/**
+ * Resolves a persisted built-in subtitle choice ([PreferredSubtitleHint] +
+ * subs-off flag) against the track list of a freshly loaded engine.
+ *
+ * Matching is score-based because the same container track is labelled
+ * differently per engine (e.g. ExoPlayer "English · EN", libmpv
+ * "English · EN", VLC just the track name "English", with language carried
+ * as a code in one engine and a display name in another):
+ *
+ * - normalized label equality: +100
+ * - canonical language equality (code/name aliases unified): +80
+ * - label token overlap with the hint label/language: +10/token, max +30
+ * - exact track id: tie-breaker only, never sufficient on its own (ids are
+ *   in different namespaces across engines, so an id-only "match" on a new
+ *   engine would be a coin flip)
+ *
+ * The best candidate must reach [MIN_MATCH_SCORE] or the engine default is
+ * kept. Subs-off always wins over a hint.
+ */
+object SubtitlePreferencePolicy {
+
+    const val MIN_MATCH_SCORE = 40
+
+    fun resolve(
+        subsOff: Boolean,
+        hint: PreferredSubtitleHint?,
+        candidates: List<SubtitleTrackCandidate>,
+    ): SubtitlePreferenceAction {
+        if (subsOff) return SubtitlePreferenceAction.TurnOff
+        val match = findMatch(hint, candidates) ?: return SubtitlePreferenceAction.Keep
+        return SubtitlePreferenceAction.Select(match.id)
+    }
+
+    fun findMatch(
+        hint: PreferredSubtitleHint?,
+        candidates: List<SubtitleTrackCandidate>,
+    ): SubtitleTrackCandidate? {
+        if (hint == null || candidates.isEmpty()) return null
+        val scored = candidates.map { it to score(hint, it) }
+        val bestScore = scored.maxOfOrNull { it.second } ?: return null
+        if (bestScore < MIN_MATCH_SCORE) return null
+        val best = scored.filter { it.second == bestScore }.map { it.first }
+        // Exact id breaks ties (same-engine reloads); otherwise keep engine order.
+        return best.firstOrNull { it.id == hint.trackId } ?: best.first()
+    }
+
+    private fun score(hint: PreferredSubtitleHint, candidate: SubtitleTrackCandidate): Int {
+        val hintLabel = normalize(hint.label)
+        val candidateLabel = normalize(candidate.label)
+        val candidateLang = canonicalLanguage(candidate.langHint)
+        val languageKeys = listOfNotNull(
+            canonicalLanguage(hint.langHint),
+            canonicalLanguage(hint.label),
+        ).filter { it.isNotEmpty() }.toSet()
+
+        var score = 0
+        val labelEqual = hintLabel.isNotEmpty() && candidateLabel == hintLabel
+        if (labelEqual) score += 100
+        if (candidateLang.isNotEmpty() && candidateLang in languageKeys) score += 80
+        if (!labelEqual) {
+            val hintTokens = (hintLabel.split(' ') + languageKeys + normalize(hint.langHint).split(' '))
+                .filter { it.isNotEmpty() && it != "und" }.toSet()
+            val candidateTokens = (candidateLabel.split(' ') + candidateLang.split(' '))
+                .filter { it.isNotEmpty() && it != "und" }.toSet()
+            score += (hintTokens.intersect(candidateTokens).size * 10).coerceAtMost(30)
+        }
+        return score
+    }
+
+    private fun normalize(raw: String?): String =
+        raw.orEmpty().trim().lowercase(Locale.US)
+            .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+            .trim().replace(Regex("""\s+"""), " ")
+
+    /** Unifies common ISO codes and English display names ("en" == "English"). */
+    private fun canonicalLanguage(raw: String?): String {
+        val normalized = normalize(raw)
+        if (normalized == "und" || normalized == "unknown") return ""
+        return LANGUAGE_ALIASES[normalized] ?: normalized
+    }
+
+    private val LANGUAGE_ALIASES = mapOf(
+        "en" to "english", "eng" to "english", "english" to "english",
+        "es" to "spanish", "spa" to "spanish", "spanish" to "spanish",
+        "fr" to "french", "fre" to "french", "fra" to "french", "french" to "french",
+        "de" to "german", "ger" to "german", "deu" to "german", "german" to "german",
+        "ar" to "arabic", "ara" to "arabic", "arabic" to "arabic",
+        "hi" to "hindi", "hin" to "hindi", "hindi" to "hindi",
+        "ja" to "japanese", "jpn" to "japanese", "japanese" to "japanese",
+        "ko" to "korean", "kor" to "korean", "korean" to "korean",
+        "pt" to "portuguese", "por" to "portuguese", "portuguese" to "portuguese",
+        "ru" to "russian", "rus" to "russian", "russian" to "russian",
+        "it" to "italian", "ita" to "italian", "italian" to "italian",
+        "bn" to "bengali", "ben" to "bengali", "bengali" to "bengali",
+        "bg" to "bulgarian", "bul" to "bulgarian", "bulgarian" to "bulgarian",
+        "zh" to "chinese", "zho" to "chinese", "chi" to "chinese", "chinese" to "chinese",
+    )
 }

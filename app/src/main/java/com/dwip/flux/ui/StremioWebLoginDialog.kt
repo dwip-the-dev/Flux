@@ -41,11 +41,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.dwip.flux.data.StremioCoreSync
 
-/** Only Stremio hosts may load in the login WebView or call the JS bridge. */
-private fun isStremioHost(url: String?): Boolean {
-    if (url.isNullOrBlank()) return false
-    val host = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+/**
+ * Only https Stremio hosts may load in the login WebView or call the JS
+ * bridge. Plain http is rejected even for a Stremio hostname: a downgrade
+ * (MITM) page on http://app.strem.io must never be able to feed a stored
+ * session to the bridge. app.strem.io itself is loaded over https and
+ * serves its login over https, so this does not affect the login flow.
+ * Pure string parsing (no Android Uri) so it is unit-testable.
+ */
+internal fun isStremioHost(url: String?): Boolean {
+    val host = stremioHttpsHost(url) ?: return false
     return host == "strem.io" || host.endsWith(".strem.io")
+}
+
+private fun stremioHttpsHost(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return null
+    if (!trimmed.substring(0, schemeEnd).equals("https", ignoreCase = true)) return null
+    val authority = trimmed.substring(schemeEnd + 3)
+        .takeWhile { it != '/' && it != '?' && it != '#' }
+    // Strip userinfo (https://app.strem.io@evil.example/) before the host check.
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.startsWith("[")) return null // IP-literal hosts never match anyway.
+    return hostPort.substringBefore(':').trim().lowercase().takeIf { it.isNotBlank() }
 }
 
 // Builds a {key: value} dump of localStorage and hands it to the bridge,

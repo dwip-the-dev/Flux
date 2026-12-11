@@ -159,8 +159,13 @@ import com.dwip.flux.data.SongIdClient
 import com.dwip.flux.data.SubtitleEdgeStyle
 import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.PlayerAudioConfig
+import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.SubtitlePreferenceAction
+import com.dwip.flux.data.SubtitlePreferencePolicy
+import com.dwip.flux.data.SubtitleTrackCandidate
 import com.dwip.flux.data.SubtitleFontStyle
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
@@ -245,6 +250,7 @@ fun PlayerScreen(
     playerAudioConfig: PlayerAudioConfig = PlayerAudioConfig.DEFAULT,
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
+    preferredSubtitleLanguage: String = "en",
     onSwitchOption: (Int) -> Unit,
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
     onTryAutoFailover: (String, Long) -> Unit = { _, _ -> },
@@ -343,6 +349,15 @@ fun PlayerScreen(
     var isScrubbing by remember(currentOption.url) { mutableStateOf(false) }
     var scrubFraction by remember(currentOption.url) { mutableFloatStateOf(0f) }
     var preferredAudioHint by remember(currentOption.url) { mutableStateOf<String?>(null) }
+    // Built-in subtitle choice + subs-off, kept per episode (not per url) so
+    // failover to another source of the same episode keeps the choice; the
+    // label/lang keys in the hint are portable across files and engines.
+    var preferredSubHint by remember(session.item.id, session.episodeLabel) { mutableStateOf<PreferredSubtitleHint?>(null) }
+    var subsOff by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    // Handle of the last (engine,url,hint) combination already auto-applied,
+    // so later track reports (e.g. from the user's own manual pick) don't
+    // fight a fresh selection. Keyed per episode like the hint itself.
+    var subPrefHandledKey by remember(session.item.id, session.episodeLabel) { mutableStateOf<String?>(null) }
     var subDelaySec by remember(currentOption.url) { mutableStateOf(0.0) }
     var stillWatchingAccumMs by remember(currentOption.url) { mutableLongStateOf(0L) }
     var stillWatchingPrompted by remember(currentOption.url) { mutableStateOf(false) }
@@ -381,6 +396,20 @@ fun PlayerScreen(
     var setSpeedFn by remember { mutableStateOf<(Float) -> Unit>({}) }
     var selectTrackFn by remember { mutableStateOf<(PlayerTrackInfo?, Boolean) -> Unit>({ _, _ -> }) }
     var selectExternalSubFn by remember { mutableStateOf<(SubtitleTrack) -> Unit>({}) }
+    var setPausedFn by remember { mutableStateOf<(Boolean) -> Unit>({}) }
+
+    // Intent-first play/pause: record the intent synchronously (engine polls
+    // lag up to 500ms and would otherwise resurrect the old intent), then
+    // tell the engine only when the intent actually changes state. This is
+    // what keeps toggle-based callers (still-watching loop, lifecycle,
+    // Continue) from inverting a pause the user just made.
+    fun applyPausedIntent(paused: Boolean) {
+        val shouldApply = PlaybackIntentPolicy.shouldApplyPaused(playIntent, paused)
+        playIntent = !paused
+        if (shouldApply) setPausedFn(paused)
+    }
+
+    fun togglePlayPauseIntent() = applyPausedIntent(playIntent)
 
     // Shared fatal-error path used by both engines and the stall watchdog.
     val handleEngineFatalError: (String) -> Unit = { err ->
@@ -406,8 +435,8 @@ fun PlayerScreen(
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
     val latestPositionMsForSave by rememberUpdatedState(positionMs)
     val latestDurationMsForSave by rememberUpdatedState(durationMs)
-    val latestIsPlaying by rememberUpdatedState(isPlaying)
-    val latestTogglePlayPause by rememberUpdatedState(togglePlayPause)
+    val latestPlayIntent by rememberUpdatedState(playIntent)
+    val latestApplyPausedIntent by rememberUpdatedState({ paused: Boolean -> applyPausedIntent(paused) })
 
     val allSubtitles = remember(currentOption.subtitles, session.externalSubtitles) {
         (currentOption.subtitles + session.externalSubtitles).distinctBy { it.url }
@@ -448,15 +477,21 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     if (activity?.isInPictureInPictureMode == true) {
                         wasPlayingBeforePause = false
-                    } else if (latestIsPlaying) {
+                    } else if (PlaybackIntentPolicy.shouldPause(latestPlayIntent)) {
+                        // Intent-based, not last-reported isPlaying: a manual
+                        // pause <500ms ago (poll lag) must not be toggled back
+                        // to playing in the background, and a manual resume
+                        // must not be left playing while backgrounded.
                         wasPlayingBeforePause = true
-                        latestTogglePlayPause()
+                        latestApplyPausedIntent(true)
+                    } else {
+                        wasPlayingBeforePause = false
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     if (wasPlayingBeforePause) {
                         wasPlayingBeforePause = false
-                        latestTogglePlayPause()
+                        latestApplyPausedIntent(false)
                     }
                 }
                 else -> Unit
@@ -517,16 +552,62 @@ fun PlayerScreen(
 
     // Still-watching prompt: accumulate actual playing time (not buffering)
     // and pause once the threshold is crossed until the user confirms.
+    // The pause is intent-based: if the user paused within the last engine
+    // poll (<500ms ago, isPlaying still reports playing) a toggle here would
+    // RESUME behind the dialog and Continue would then re-pause. Guarding
+    // on the optimistic playIntent (and applying via setPaused) makes the
+    // prompt a no-op in that window; accumulation also requires intent so
+    // the lag tick doesn't count paused time.
     LaunchedEffect(currentOption.url) {
         while (true) {
             delay(1_000L)
-            if (isPlaying && !isBuffering && !showStillWatching) {
+            if (isPlaying && playIntent && !isBuffering && !showStillWatching) {
                 stillWatchingAccumMs += 1_000L
-                if (StillWatchingPolicy.shouldPrompt(stillWatchingAccumMs, stillWatchingPrompted)) {
+                if (StillWatchingPolicy.shouldPrompt(stillWatchingAccumMs, stillWatchingPrompted) &&
+                    PlaybackIntentPolicy.shouldPauseForStillWatching(playIntent, showStillWatching)
+                ) {
                     stillWatchingPrompted = true
                     showStillWatching = true
-                    latestTogglePlayPause()
+                    latestApplyPausedIntent(true)
                 }
+            }
+        }
+    }
+
+    // Re-apply the built-in subtitle choice / subs-off when tracks arrive on
+    // a fresh engine (or source). External subs take precedence: MPV
+    // re-adds them on FILE_LOADED and VLC passes them as a load-time option,
+    // while Exo has no such path, so Exo re-selects here when nothing is
+    // currently selected. The handled-key guard makes this run once per
+    // (engine,url,hint) combination; a manual pick changes the hint/subsOff
+    // key parts, re-running the effect, where the already-selected match
+    // (or an already-off track type) makes the re-selection a no-op.
+    LaunchedEffect(tracks, activeEngine, currentOption.url, preferredSubHint, subsOff, activeExternalSub) {
+        if (tracks.isEmpty()) return@LaunchedEffect
+        val handledKey = "${activeEngine.name}|${currentOption.url}|$preferredSubHint|$subsOff|${activeExternalSub?.url}"
+        if (subPrefHandledKey == handledKey) return@LaunchedEffect
+        val extSub = activeExternalSub
+        if (extSub != null) {
+            if (activeEngine == ActiveEngine.EXO && tracks.none { it.selected && !it.isAudio }) {
+                selectExternalSubFn(extSub)
+            }
+            subPrefHandledKey = handledKey
+            return@LaunchedEffect
+        }
+        val candidates = tracks.filter { !it.isAudio }
+            .map { SubtitleTrackCandidate(id = it.id, label = it.label, langHint = it.langHint) }
+        when (val action = SubtitlePreferencePolicy.resolve(subsOff, preferredSubHint, candidates)) {
+            SubtitlePreferenceAction.TurnOff -> {
+                if (candidates.isNotEmpty()) subPrefHandledKey = handledKey
+                if (tracks.any { it.selected && !it.isAudio }) selectTrackFn(null, false)
+            }
+            is SubtitlePreferenceAction.Select -> {
+                subPrefHandledKey = handledKey
+                val match = tracks.firstOrNull { !it.isAudio && it.id == action.trackId }
+                if (match != null && !match.selected) selectTrackFn(match, false)
+            }
+            SubtitlePreferenceAction.Keep -> {
+                if (candidates.isNotEmpty()) subPrefHandledKey = handledKey
             }
         }
     }
@@ -640,12 +721,13 @@ fun PlayerScreen(
                         activeEngine = ActiveEngine.MPV
                     },
                     onFatalError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
+                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
                         togglePlayPause = toggle
                         seekToFn = seek
                         setSpeedFn = spd
                         selectTrackFn = selectTrk
                         selectExternalSubFn = selectExt
+                        setPausedFn = setPaused
                     },
                 )
             } else if (activeEngine == ActiveEngine.MPV) {
@@ -677,6 +759,10 @@ fun PlayerScreen(
                         if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
+                        // libmpv reports no cache-ahead position here; mirror the
+                        // played position so a previous engine's bufferedMs
+                        // (e.g. ExoPlayer near-end) doesn't stay stuck on screen.
+                        bufferedMs = pos.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
                             onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
@@ -685,12 +771,13 @@ fun PlayerScreen(
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
                     onError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
+                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
                         togglePlayPause = toggle
                         seekToFn = seek
                         setSpeedFn = spd
                         selectTrackFn = selectTrk
                         selectExternalSubFn = selectExt
+                        setPausedFn = setPaused
                     },
                 )
             } else {
@@ -717,6 +804,9 @@ fun PlayerScreen(
                         if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
+                        // libVLC reports no cache-ahead position here; mirror
+                        // the played position (see the libmpv note above).
+                        bufferedMs = pos.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
                             onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
@@ -725,12 +815,13 @@ fun PlayerScreen(
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
                     onFatalError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
+                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
                         togglePlayPause = toggle
                         seekToFn = seek
                         setSpeedFn = spd
                         selectTrackFn = selectTrk
                         selectExternalSubFn = selectExt
+                        setPausedFn = setPaused
                     },
                 )
             }
@@ -1267,7 +1358,7 @@ fun PlayerScreen(
                     )
                     .clickable(interactionSource = null, indication = null) {
                         showPauseCurtain = false
-                        togglePlayPause()
+                        togglePlayPauseIntent()
                     },
             ) {
                 PauseDetailInfoBlock(
@@ -1570,7 +1661,7 @@ fun PlayerScreen(
                         }
 
                         LiquidGlassOrb(
-                            onClick = { togglePlayPause() },
+                            onClick = { togglePlayPauseIntent() },
                             backdrop = glassBackdrop,
                             size = 72.dp,
                             active = true,
@@ -1585,7 +1676,12 @@ fun PlayerScreen(
 
                         LiquidGlassOrb(
                             onClick = {
-                                seekToFn((positionMs + 10_000L).coerceAtLeast(0L))
+                                // Clamp to the known duration like the double-tap
+                                // seek: an unclamped seek past the end ends
+                                // playback (ENDED) instead of landing on the
+                                // final frame.
+                                val target = (positionMs + 10_000L).coerceAtLeast(0L)
+                                seekToFn(if (durationMs > 0L) target.coerceAtMost(durationMs) else target)
                                 controlsInteractionTick++
                             },
                             backdrop = glassBackdrop,
@@ -1920,7 +2016,12 @@ fun PlayerScreen(
                     stillWatchingAccumMs = StillWatchingPolicy.accumulatedAfterPrompt()
                     stillWatchingPrompted = false
                     showStillWatching = false
-                    latestTogglePlayPause()
+                    // Resume only if still intended-paused: if playback was
+                    // already resumed (e.g. the prompt's pause lost the race
+                    // above), a toggle here would pause again under the user.
+                    if (PlaybackIntentPolicy.shouldResumeAfterStillWatching(playIntent)) {
+                        applyPausedIntent(false)
+                    }
                 },
                 onStop = {
                     showStillWatching = false
@@ -2091,6 +2192,9 @@ fun PlayerScreen(
                                                         selectedLangTouched = true
                                                         selectedLang = "None"
                                                         activeExternalSub = null
+                                                        // Persist subs-off so a fresh engine re-applies it.
+                                                        subsOff = true
+                                                        preferredSubHint = null
                                                         selectTrackFn(null, false)
                                                     }
                                                     .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -2181,9 +2285,21 @@ fun PlayerScreen(
                                                             val pickedExternal = opt.external
                                                             if (pickedTrack != null && tracks.any { it.id == pickedTrack.id && it.isAudio == pickedTrack.isAudio }) {
                                                                 activeExternalSub = null
+                                                                // Persist the built-in choice (id/label/lang) so a
+                                                                // fresh engine auto-selects the matching track.
+                                                                preferredSubHint = PreferredSubtitleHint(
+                                                                    trackId = pickedTrack.id,
+                                                                    label = pickedTrack.label,
+                                                                    langHint = pickedTrack.langHint,
+                                                                )
+                                                                subsOff = false
                                                                 selectTrackFn(pickedTrack, false)
                                                             } else if (pickedExternal != null && allSubtitles.any { it.url == pickedExternal.url }) {
                                                                 activeExternalSub = pickedExternal
+                                                                // External subs are carried by activeExternalSub
+                                                                // (re-applied per engine); clear the built-in hint.
+                                                                preferredSubHint = null
+                                                                subsOff = false
                                                                 if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                                 selectExternalSubFn(pickedExternal)
                                                             }
@@ -2317,7 +2433,9 @@ fun PlayerScreen(
                                             .border(0.85.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(14.dp))
                                             .clickable(enabled = !vadSyncBusy) {
                                                 val chosenSub = activeExternalSub
-                                                    ?: allSubtitles.firstOrNull { it.lang.contains("en", true) }
+                                                    ?: allSubtitles.firstOrNull {
+                                                        SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
+                                                    }
                                                     ?: allSubtitles.firstOrNull()
                                                 if (chosenSub == null) {
                                                     vadSyncMessage = "Select an online subtitle track first for Auto-Sync."
@@ -2509,6 +2627,11 @@ fun PlayerScreen(
                                                 selected = trk.selected,
                                                 onClick = {
                                                     if (tracks.any { it.id == trk.id && it.isAudio == trk.isAudio }) {
+                                                        // Record like the subtitle hint: libmpv applies
+                                                        // preferredAudioHint on load, so the audio choice
+                                                        // survives an engine switch (previously only the
+                                                        // ExoPlayer unsupported-codec path recorded it).
+                                                        preferredAudioHint = trk.langHint ?: trk.label
                                                         selectTrackFn(trk, true)
                                                     }
                                                     showTrackPicker = false

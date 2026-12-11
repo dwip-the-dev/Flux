@@ -371,6 +371,15 @@ class TmdbSourceTest {
     }
 
     @Test
+    fun `bounded get is used only when no bearer header is needed`() {
+        // v3/blank keys need no custom header, so fetchPage may use the
+        // bounded Http.get client; JWT keys must use Http.request.
+        assertTrue(TmdbSource.canUseBoundedGet(v3Key))
+        assertTrue(TmdbSource.canUseBoundedGet(""))
+        assertFalse(TmdbSource.canUseBoundedGet(jwtKey))
+    }
+
+    @Test
     fun `malformed inputs return empty lists and fallback detail`() {
         val malformed = listOf("", "   ", "not json", "{", "[", "123", "<html>503</html>", "{}")
         for (input in malformed) {

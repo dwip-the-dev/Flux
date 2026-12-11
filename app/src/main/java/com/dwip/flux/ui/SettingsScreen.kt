@@ -969,6 +969,19 @@ private fun AddonsPanel(
             SettingsSectionLabel("Installed Addons")
         }
 
+        if (addons.isEmpty()) {
+            item {
+                LiquidGlassCard(backdrop = backdrop, cornerRadius = 20.dp, lightweight = true) {
+                    Text(
+                        text = "No addons installed yet. Paste a manifest URL above to add your first addon.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+        }
+
         items(addons, key = { it.id }) { addon ->
             InstalledAddonCard(
                 addon = addon,
@@ -1666,9 +1679,9 @@ private fun TraktPanel(
                                 }
                                 AnimatedVisibility(visible = traktManualOpen) {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                                            if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                            Text("Pair via trakt.tv/activate", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                            if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                            Text("Pair via trakt.tv/activate", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
                                         if (deviceCode != null) {
                                             Text("Code: ${deviceCode.userCode} (${deviceCode.verificationUrl})", style = MaterialTheme.typography.labelLarge, color = Color.White)
@@ -1752,8 +1765,8 @@ private fun TraktPanel(
                                 AnimatedVisibility(visible = simklManualOpen) {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(value = simklSecretText, onValueChange = { simklSecretText = it }, label = { Text("Simkl Client Secret (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                                            Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                            Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
                                         OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                                         LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {

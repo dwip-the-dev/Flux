@@ -256,15 +256,18 @@ object KnabenSource : Source {
     private fun scalarField(obj: JSONObject, key: String): String? =
         obj.optString(key).takeIf { it.isNotBlank() && it != "null" }
 
+    // optTolerantLong, not raw optLong: Android org.json does not coerce
+    // numeric strings (desktop test json does, masking this on-device), so
+    // string-encoded counts/sizes would silently fall back to the default.
     private fun intField(obj: JSONObject, key: String): Int? {
         if (!obj.has(key) || obj.isNull(key)) return null
-        val v = obj.optLong(key, -1L)
+        val v = obj.optTolerantLong(key, -1L)
         return if (v in 0L..Int.MAX_VALUE.toLong()) v.toInt() else null
     }
 
     private fun longField(obj: JSONObject, key: String): Long? {
         if (!obj.has(key) || obj.isNull(key)) return null
-        val v = obj.optLong(key, 0L)
+        val v = obj.optTolerantLong(key, 0L)
         return v.takeIf { it > 0L }
     }
 

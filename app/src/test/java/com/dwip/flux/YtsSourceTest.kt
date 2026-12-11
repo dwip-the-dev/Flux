@@ -254,6 +254,19 @@ class YtsSourceTest {
     }
 
     @Test
+    fun `failure cache expires only after the retry window`() {
+        val retryMs = 10 * 60 * 1000L
+        val t0 = 1_000_000L
+        // Success caches carry failedAtMs == 0 and never expire.
+        assertFalse(YtsSource.failureCacheExpired(0L, t0 + retryMs * 10))
+        assertFalse(YtsSource.failureCacheExpired(t0, t0))
+        assertFalse(YtsSource.failureCacheExpired(t0, t0 + retryMs - 1))
+        assertTrue(YtsSource.failureCacheExpired(t0, t0 + retryMs))
+        // A backwards-moving clock must not expire the cache early.
+        assertFalse(YtsSource.failureCacheExpired(t0, t0 - 1))
+    }
+
+    @Test
     fun `source is registered and id round-trips`() {
         assertEquals(SourceId.YTS, SourceId.from("yts"))
         assertEquals(SourceId.YTS, Sources.by(SourceId.YTS).id)

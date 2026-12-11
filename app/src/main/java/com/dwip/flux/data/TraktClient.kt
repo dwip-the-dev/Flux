@@ -238,7 +238,7 @@ object TraktClient {
             put("redirect_uri", redirectUri)
             put("grant_type", "refresh_token")
         }.toString()
-        val res = runCatching {
+        val res = try {
             Http.request(
                 url = "$API/oauth/token",
                 method = "POST",
@@ -246,7 +246,11 @@ object TraktClient {
                 body = payload,
                 contentType = "application/json",
             )
-        }.getOrNull() ?: return null
+        } catch (err: CancellationException) {
+            throw err
+        } catch (_: Exception) {
+            return null
+        }
         if (res.code !in 200..299) return null
         val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return null
         val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return null
@@ -296,6 +300,7 @@ object TraktClient {
                     contentType = "application/json",
                 )
             }.getOrElse { err ->
+                if (err is CancellationException) throw err
                 lastResult = Http.ApiResponse(code = 599, url = url, body = err.message.orEmpty())
                 if (attempt < maxRetries) {
                     delay(1_200L * (attempt + 1))
@@ -390,7 +395,13 @@ object TraktClient {
                 val user = fetchUsername(clientId, access)
                 TraktTokenPoll.Success(access, refresh, user)
             }
-            400 -> TraktTokenPoll.Pending
+            // Trakt answers a still-waiting poll with 400, so a bare 400 stays
+            // Pending; only a positively non-pending error fails fast (see
+            // devicePoll400FailureReason) instead of polling silently to the
+            // caller's deadline (e.g. invalid_client with wrong credentials).
+            400 -> devicePoll400FailureReason(res.body)
+                ?.let { TraktTokenPoll.Failed("$it (HTTP ${res.code})") }
+                ?: TraktTokenPoll.Pending
             404 -> failed("Invalid Trakt device code")
             409 -> failed("Code already used")
             410 -> failed("Code expired")
@@ -405,7 +416,13 @@ object TraktClient {
         if (res.code in 200..299) {
             JSONObject(res.body).optJSONObject("user")?.optString("username")?.takeIf { it.isNotBlank() }
         } else null
-    }.getOrNull()
+    }.getOrElse { err ->
+        // Do not swallow cancellation (runCatching would): callers such as
+        // pollDeviceToken deliberately rethrow it, and a cancelled poll must
+        // not still return Success with a null username.
+        if (err is CancellationException) throw err
+        null
+    }
 
     /**
      * Browser OAuth authorize URL (Nuvio-style flow): open in the system
@@ -466,12 +483,54 @@ object TraktClient {
             null
         } else {
             val obj = JSONObject(json)
-            obj.optString("error_description").takeIf { it.isNotBlank() }
-                ?: obj.optString("error").takeIf { it.isNotBlank() }
-                ?: obj.optString("message").takeIf { it.isNotBlank() }
+            // org.json optString renders a JSON null as the literal "null";
+            // that must fall through to the next field, not surface as text.
+            fun field(name: String): String? = obj.optString(name).trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            field("error_description") ?: field("error") ?: field("message")
         }
     } catch (_: Exception) {
         null
+    }
+
+    /** Raw OAuth `error` code (`authorization_pending`, `invalid_client`, ...), lowercased. */
+    internal fun parseTokenErrorCode(json: String): String? = try {
+        if (json.isBlank()) {
+            null
+        } else {
+            JSONObject(json).optString("error").trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                ?.lowercase()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private val DEVICE_POLL_PENDING_CODES = setOf("authorization_pending", "slow_down")
+
+    /**
+     * Failure text for an HTTP 400 from the device-token poll, or null when
+     * the poll must stay Pending (conservative).
+     *
+     * Trakt answers a still-waiting poll with 400, so a bare 400 is pending
+     * by default. Only a positively non-pending error fails fast: the raw
+     * `error` code must be present and not authorization_pending/slow_down
+     * (a prose `error_description` accompanying a pending code must never
+     * fail the poll), or — with no raw code — the [parseTokenError] text
+     * itself must not be/mention a pending code. Opaque or malformed 400
+     * bodies yield null and keep the old poll-to-deadline behavior.
+     */
+    internal fun devicePoll400FailureReason(body: String): String? {
+        val code = parseTokenErrorCode(body)
+        if (code != null && code in DEVICE_POLL_PENDING_CODES) return null
+        val text = parseTokenError(body) ?: return null
+        val normalized = text.trim().lowercase()
+        if (normalized in DEVICE_POLL_PENDING_CODES ||
+            "authorization_pending" in normalized || "slow_down" in normalized
+        ) {
+            return null
+        }
+        return text
     }
 
     suspend fun exchangeAuthorizationCode(

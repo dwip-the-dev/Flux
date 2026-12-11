@@ -242,6 +242,25 @@ class HdhubHardeningTest {
         assertFalse(FourKhdhubSource.episodeFileMatches("1080p WEB-DL", season = 1, episode = 5))
     }
 
+    // ---- Mirror base() failure-cache retry ----
+
+    @Test
+    fun `failure caches expire after ten minutes, success caches never do`() {
+        val retryMs = 10 * 60 * 1000L
+        val t0 = 1_000_000L
+        val checks = listOf(
+            Hdhub4uSource::failureCacheExpired,
+            FourKhdhubSource::failureCacheExpired,
+        )
+        for (expired in checks) {
+            assertFalse(expired(0L, t0 + retryMs * 10))
+            assertFalse(expired(t0, t0))
+            assertFalse(expired(t0, t0 + retryMs - 1))
+            assertTrue(expired(t0, t0 + retryMs))
+            assertFalse(expired(t0, t0 - 1))
+        }
+    }
+
     // ---- FourKhdhub base/card hardening ----
 
     @Test

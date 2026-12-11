@@ -47,8 +47,22 @@ object ArchiveOrgSource : Source {
 
     internal fun homeQuery(): String = "mediatype:(movies)"
 
+    // Lucene characters with structural meaning in this query shape:
+    // `\` escapes, `:` starts a field clause, `()` groups, `"` starts a
+    // phrase, `[]`/`{}` are ranges, `^` boosts, `~` fuzzifies and `*?`
+    // are wildcards. Ordinary title punctuation (hyphen, apostrophe, `&`)
+    // is left alone, so plain titles produce byte-identical queries.
+    private val LUCENE_SPECIALS = setOf('\\', ':', '(', ')', '"', '[', ']', '{', '}', '^', '~', '*', '?', '!')
+
+    internal fun escapeLucene(value: String): String = buildString {
+        for (c in value) {
+            if (c in LUCENE_SPECIALS) append('\\')
+            append(c)
+        }
+    }
+
     internal fun titleSearchQuery(query: String): String =
-        "title:(${query.trim()}) AND mediatype:(movies OR shorts OR television)"
+        "title:(${escapeLucene(query.trim())}) AND mediatype:(movies OR shorts OR television)"
 
     internal fun buildSearchUrl(query: String, rows: Int): String {
         val q = encode(query.trim())
