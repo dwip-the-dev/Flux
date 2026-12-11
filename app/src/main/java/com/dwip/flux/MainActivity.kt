@@ -158,7 +158,9 @@ private fun FluxRoot(
     vm: FluxViewModel = viewModel(),
 ) {
     FluxTheme(preset = vm.themePreset) {
-        var activeTab by remember { mutableIntStateOf(0) }
+        // Saveable so recreation (rotation/process restore) keeps the tab
+        // the user was on instead of always landing back on Home.
+        var activeTab by rememberSaveable { mutableIntStateOf(0) }
         var heroArtworkUrl by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(incomingDeepLink) {
@@ -188,11 +190,17 @@ private fun FluxRoot(
                 // download-config paths fire from DETAIL while a mini is docked over
                 // it): the deep-link guard in the VM already avoids switching when
                 // any session exists, and the download paths close DETAIL themselves.
-                if (vm.playerSession?.isPipDocked != true) {
-                    vm.closePlayer()
+                // Re-check at effect time: playback may have started between
+                // the deep link being handled and this effect running, and a
+                // just-started fullscreen player must not be yanked away.
+                val session = vm.playerSession
+                if (session == null || session.isPipDocked) {
+                    if (session?.isPipDocked != true) {
+                        vm.closePlayer()
+                    }
+                    vm.closeDetail()
+                    activeTab = 3
                 }
-                vm.closeDetail()
-                activeTab = 3
                 vm.consumeDeepLinkNavigation()
             }
         }
@@ -264,12 +272,12 @@ private fun FluxRoot(
         val predictiveBackCallback = remember {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackStarted(backEvent: BackEventCompat) {
-                    predictiveEdge = backEvent.edgeType
+                    predictiveEdge = backEvent.swipeEdge
                     predictiveProgress = backEvent.progress.coerceIn(0f, 1f)
                 }
 
                 override fun handleOnBackProgressed(backEvent: BackEventCompat) {
-                    predictiveEdge = backEvent.edgeType
+                    predictiveEdge = backEvent.swipeEdge
                     predictiveProgress = backEvent.progress.coerceIn(0f, 1f)
                 }
 

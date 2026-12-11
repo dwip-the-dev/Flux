@@ -1,5 +1,6 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.FourKhdhubSource
 import com.dwip.flux.data.Hdhub4uSource
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.SourceId
@@ -167,5 +168,109 @@ class HdhubHardeningTest {
     fun `escapeJsonString escapes backslash before quote`() {
         assertEquals("a\\\"b\\\\c", Hdhub4uSource.escapeJsonString("a\"b\\c"))
         assertEquals("Pushpa 2", Hdhub4uSource.escapeJsonString("Pushpa 2"))
+    }
+
+    // ---- parseSearchJson malformed hits ----
+
+    @Test
+    fun `parseSearchJson skips a non-object hit instead of truncating the rest`() {
+        val json = """
+            {
+              "hits": [
+                {"document": {"permalink": "https://new2.hdhub4u.free/alpha-2024/", "post_title": "Alpha (2024) 1080p"}},
+                "junk",
+                {"document": {"permalink": "https://new2.hdhub4u.free/beta-2024/", "post_title": "Beta (2024) 720p"}}
+              ]
+            }
+        """.trimIndent()
+
+        val items = Hdhub4uSource.parseSearchJson(json, "https://new17.hdhub4u.cl")
+
+        // getJSONObject would throw on "junk" and the outer runCatching would
+        // silently drop Beta; optJSONObject skips only the junk hit.
+        assertEquals(2, items.size)
+        assertEquals("Alpha (2024) 1080p", items[0].title)
+        assertEquals("Beta (2024) 720p", items[1].title)
+    }
+
+    // ---- findForMeta title/episode matching (Hdhub4u + FourKhdhub) ----
+
+    @Test
+    fun `titleMatchesQuery short titles require a whole-phrase match`() {
+        // No >2-char words: the old `all {}` on the empty list matched anything.
+        assertTrue(Hdhub4uSource.titleMatchesQuery("Up (2009)", "Up", "Up"))
+        assertFalse(Hdhub4uSource.titleMatchesQuery("Super Mario Bros (2023)", "Up", "Up"))
+        assertTrue(FourKhdhubSource.titleMatchesQuery("It (2017)", "It", "It"))
+        assertFalse(FourKhdhubSource.titleMatchesQuery("Winter Storm (2020)", "It", "It"))
+        // Normal titles keep the substring/long-word behaviour.
+        assertTrue(Hdhub4uSource.titleMatchesQuery("Pushpa 2 (2024)", "Pushpa 2", "Pushpa 2"))
+        assertTrue(FourKhdhubSource.titleMatchesQuery("Alpha Movie (2024)", "Alpha Movie", "Alpha Movie"))
+        assertFalse(FourKhdhubSource.titleMatchesQuery("Beta Film (2024)", "Alpha Movie", "Alpha Movie"))
+    }
+
+    @Test
+    fun `hdhub episodeFileMatches gates on explicit Season labels`() {
+        // parseDetail prefixes the season heading, so this label carries its
+        // season in words: S02E05 must not be handed the Season 1 file.
+        assertFalse(Hdhub4uSource.episodeFileMatches("Season 1 · Episode 5 Download", season = 2, episode = 5))
+        assertTrue(Hdhub4uSource.episodeFileMatches("Season 1 · Episode 5 Download", season = 1, episode = 5))
+        assertTrue(Hdhub4uSource.episodeFileMatches("Season 1 · Episode 5 Download", season = null, episode = 5))
+        // SxxExx labels still require both numbers.
+        assertFalse(Hdhub4uSource.episodeFileMatches("Show S01E05 1080p", season = 2, episode = 5))
+        assertTrue(Hdhub4uSource.episodeFileMatches("Show S01E05 1080p", season = 1, episode = 5))
+        // Unmarked season: episode marker alone decides (existing design).
+        assertTrue(Hdhub4uSource.episodeFileMatches("E05 Download", season = 2, episode = 5))
+        // No/wrong episode marker never matches.
+        assertFalse(Hdhub4uSource.episodeFileMatches("Episode 15", season = 1, episode = 5))
+        assertFalse(Hdhub4uSource.episodeFileMatches("720p WEB-DL", season = 1, episode = 5))
+    }
+
+    @Test
+    fun `4khdhub episodeFileMatches accepts spaced episode markers and gates season`() {
+        // The old pattern had no \s* between marker and number, so the spaced
+        // forms a badge can carry never matched.
+        assertTrue(FourKhdhubSource.episodeFileMatches("Episode 5 · 1080p", season = 2, episode = 5))
+        assertTrue(FourKhdhubSource.episodeFileMatches("EP 05 · 720p", season = null, episode = 5))
+        assertTrue(FourKhdhubSource.episodeFileMatches("E05 1080p", season = 1, episode = 5))
+        assertFalse(FourKhdhubSource.episodeFileMatches("Episode 15", season = 1, episode = 5))
+        // An explicit wrong season in words must no longer slip past via the
+        // old "no Sxx token present" bypass.
+        assertFalse(FourKhdhubSource.episodeFileMatches("Season 1 Episode 5 · 1080p", season = 2, episode = 5))
+        assertTrue(FourKhdhubSource.episodeFileMatches("Season 1 Episode 5 · 1080p", season = 1, episode = 5))
+        assertFalse(FourKhdhubSource.episodeFileMatches("S01E05 1080p", season = 2, episode = 5))
+        assertTrue(FourKhdhubSource.episodeFileMatches("S02E05 1080p", season = 2, episode = 5))
+        assertFalse(FourKhdhubSource.episodeFileMatches("1080p WEB-DL", season = 1, episode = 5))
+    }
+
+    // ---- FourKhdhub base/card hardening ----
+
+    @Test
+    fun `4khdhub isCloudflareChallenge detects interstitials only`() {
+        assertTrue(FourKhdhubSource.isCloudflareChallenge("<html><head><title>Just a moment...</title></head>"))
+        assertTrue(FourKhdhubSource.isCloudflareChallenge("<title>Attention Required! | Cloudflare</title>"))
+        assertFalse(FourKhdhubSource.isCloudflareChallenge("<html><body><a class=\"movie-card\">Real Listing</a></body></html>"))
+        assertFalse(FourKhdhubSource.isCloudflareChallenge(""))
+    }
+
+    @Test
+    fun `4khdhub parseCards title-less first card does not poison dedup`() {
+        val html = """
+            <html><body>
+              <a href="/dup-movie/" class="movie-card">
+                <img src="https://img.example/untitled.jpg" />
+              </a>
+              <a href="/dup-movie/" class="movie-card">
+                <h3 class="movie-card-title">Dup Movie</h3>
+                <img src="https://img.example/dup.jpg" alt="Dup Movie" />
+              </a>
+            </body></html>
+        """.trimIndent()
+
+        val items = FourKhdhubSource.parseCards(Jsoup.parse(html, "https://4khdhub.one/"))
+
+        // Dedup ran before the title check, so the untitled first card used
+        // to block the titled duplicate for the same href entirely.
+        assertEquals(1, items.size)
+        assertEquals("Dup Movie", items[0].title)
     }
 }

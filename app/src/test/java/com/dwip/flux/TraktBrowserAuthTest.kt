@@ -122,4 +122,49 @@ class TraktBrowserAuthTest {
         assertNull(TraktClient.resolveBrowserCredentials("", "only-secret"))
         assertNull(TraktClient.resolveBrowserCredentials("  ", "  "))
     }
+
+    @Test
+    fun `resolveBrowserCredentialsFor never pairs a user id with the baked secret`() {
+        // User's own ID + blank secret must stay blank (PKCE public-client flow),
+        // not inherit the baked-in secret that belongs to the default Client ID.
+        assertEquals(
+            "user-id" to "",
+            TraktClient.resolveBrowserCredentialsFor("user-id", "", "baked-id", "baked-secret"),
+        )
+        assertEquals(
+            "user-id" to "user-secret",
+            TraktClient.resolveBrowserCredentialsFor("user-id", "user-secret", "baked-id", "baked-secret"),
+        )
+        // No user ID: the baked pair is used together; an orphan user secret is ignored.
+        assertEquals(
+            "baked-id" to "baked-secret",
+            TraktClient.resolveBrowserCredentialsFor("", "orphan-secret", "baked-id", "baked-secret"),
+        )
+        assertEquals(
+            "baked-id" to "",
+            TraktClient.resolveBrowserCredentialsFor("", "", "baked-id", ""),
+        )
+        assertNull(TraktClient.resolveBrowserCredentialsFor("", "orphan-secret", "", "baked-secret"))
+    }
+
+    @Test
+    fun `redirect params fall back to the fragment when the query has none`() {
+        val frag = "flux://trakt-auth#code=frag123&state=xyz789"
+        assertEquals("frag123", TraktClient.parseRedirectCode(frag))
+        assertEquals("xyz789", TraktClient.parseRedirectState(frag))
+
+        val denied = "flux://trakt-auth#error=access_denied"
+        assertEquals("access_denied", TraktClient.parseRedirectError(denied))
+
+        // Query wins over fragment; a blank query value falls back to the fragment.
+        assertEquals(
+            "QUERY",
+            TraktClient.parseRedirectCode("flux://trakt-auth?code=QUERY#code=FRAGMENT"),
+        )
+        assertEquals(
+            "FRAGMENT",
+            TraktClient.parseRedirectCode("flux://trakt-auth?code=#code=FRAGMENT"),
+        )
+        assertNull(TraktClient.parseRedirectCode("flux://trakt-auth#state=only"))
+    }
 }

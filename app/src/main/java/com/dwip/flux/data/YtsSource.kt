@@ -57,7 +57,8 @@ object YtsSource : Source {
 
         for (candidate in MIRRORS) {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
-            if (page.code in 200..399 && page.body.isNotBlank() && !isChallenge(page.body)) {
+            if (page.code in 200..399 && page.body.isNotBlank() && !isChallenge(page.body) &&
+                acceptsMirrorRedirect(candidate, page.url)) {
                 val resolved = page.url.trimEnd('/').ifBlank { candidate }
                 cachedBase = resolved
                 return resolved
@@ -130,6 +131,22 @@ object YtsSource : Source {
     }
 
     internal fun normalizedBase(raw: String): String = raw.trim().trimEnd('/')
+
+    /**
+     * Whether the final (post-redirect) URL of a mirror probe may be cached
+     * as the base: same host as the candidate, or a YTS/accel.li host (the
+     * known redirect targets, e.g. yts.ag -> yts.pw). A parked/compromised
+     * redirect to an unrelated host must not poison the cached base — every
+     * later API call would go there. Mirrors the host guard in
+     * Hdhub4uSource.base()/FourKhdhubSource.base().
+     */
+    internal fun acceptsMirrorRedirect(candidate: String, resolvedUrl: String): Boolean {
+        val host = Util.hostOf(resolvedUrl.trim())
+        if (host.isBlank()) return false
+        return host.equals(Util.hostOf(candidate), ignoreCase = true) ||
+            host.contains("yts", ignoreCase = true) ||
+            host.contains("accel.li", ignoreCase = true)
+    }
 
     // Narrow on purpose (mirrors Hdhub4uSource.isCloudflareChallenge):
     // legitimate Cloudflare-fronted YTS pages embed challenge scripts,
@@ -250,8 +267,11 @@ object YtsSource : Source {
     private fun movieRefOf(movie: JSONObject): String? {
         val numericId = movie.optInt("id", 0)
         if (numericId > 0) return numericId.toString()
-        return scalarField(movie, "slug")
-            ?: scalarField(movie, "imdb_code")
+        // movie_details.json only accepts movie_id/imdb_id (see buildDetailsUrl):
+        // an imdb_code still resolves there, but a slug sent as movie_id does
+        // not, so prefer the IMDb code and keep the slug only as a last resort.
+        return scalarField(movie, "imdb_code")
+            ?: scalarField(movie, "slug")
     }
 
     private fun movieArray(json: String): org.json.JSONArray? = runCatching {

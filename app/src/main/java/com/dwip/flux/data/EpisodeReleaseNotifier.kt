@@ -104,12 +104,15 @@ object EpisodeReleaseNotifier {
         // Throttle: this runs at every cold start; without a bound it would
         // re-fetch Cinemeta details for up to 25 series on each launch.
         val throttleNowMs = System.currentTimeMillis()
-        if (prefs.episodeLastCheckAtMs > 0L &&
-            throttleNowMs - prefs.episodeLastCheckAtMs < 6L * 60L * 60L * 1000L
+        // A last-check timestamp in the future (clock moved backwards after
+        // a forward correction) must not throttle forever: only a past
+        // timestamp inside the window suppresses this check.
+        val lastCheckMs = prefs.episodeLastCheckAtMs
+        if (lastCheckMs in 1L..throttleNowMs &&
+            throttleNowMs - lastCheckMs < 6L * 60L * 60L * 1000L
         ) {
             return
         }
-        prefs.episodeLastCheckAtMs = throttleNowMs
 
         val seriesItems = (prefs.getWatchlist() + prefs.getHistory().map { it.item })
             .filter { it.kind == MediaKind.SERIES }
@@ -117,6 +120,10 @@ object EpisodeReleaseNotifier {
             .filter { it.imdbId?.isNotBlank() == true || it.id.isNotBlank() }
             .take(MAX_SERIES_TO_CHECK)
         if (seriesItems.isEmpty()) return
+        // Stamp only once there is actually work to check for: stamping on
+        // an empty watchlist/history throttled the first real check for 6h
+        // after the user added their first series.
+        prefs.episodeLastCheckAtMs = throttleNowMs
 
         val nowMs = System.currentTimeMillis()
         val notifiedKeys: Set<String> = prefs.episodeNotifiedKeys

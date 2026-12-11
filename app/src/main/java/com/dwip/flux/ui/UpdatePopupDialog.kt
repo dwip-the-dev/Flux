@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.BackHandler
 import com.dwip.flux.data.AppRelease
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -43,6 +44,9 @@ fun UpdatePopupDialog(
     onViewRelease: () -> Unit,
     backdrop: Backdrop,
 ) {
+    // Back dismisses the popup instead of falling through to the root
+    // predictive-back callback (which would pop the layer underneath).
+    BackHandler { onDismiss() }
     Box(
         modifier = Modifier
             .fillMaxSize()

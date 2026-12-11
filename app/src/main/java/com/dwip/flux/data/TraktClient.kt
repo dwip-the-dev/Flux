@@ -1,6 +1,7 @@
 package com.dwip.flux.data
 
 import com.dwip.flux.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -61,18 +62,34 @@ object TraktClient {
     val DEFAULT_CLIENT_SECRET: String = BuildConfig.TRAKT_CLIENT_SECRET
 
     /**
-     * Resolves browser-OAuth credentials: trimmed user-entered values
-     * first, baked-in defaults as fallback. Only the Client ID is
+     * Resolves browser-OAuth credentials: a user-entered Client ID uses
+     * only the user-entered secret; baked-in defaults are used together
+     * as fallback. Only the Client ID is
      * required — with no secret the PKCE public-client flow is used
      * (Trakt's current recommended flow); a non-blank secret selects
      * the classic confidential-client exchange instead. Null only
      * when no Client ID resolves.
      */
-    fun resolveBrowserCredentials(clientId: String, clientSecret: String): Pair<String, String>? {
-        val cid = clientId.trim().ifBlank { DEFAULT_CLIENT_ID.trim() }
-        if (cid.isBlank()) return null
-        val sec = clientSecret.trim().ifBlank { DEFAULT_CLIENT_SECRET.trim() }
-        return cid to sec
+    fun resolveBrowserCredentials(clientId: String, clientSecret: String): Pair<String, String>? =
+        resolveBrowserCredentialsFor(clientId, clientSecret, DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+
+    /**
+     * A user-entered Client ID must never be paired with the baked-in default
+     * secret (that secret belongs to the default Client ID): with their own ID
+     * and a blank secret the user gets the PKCE public-client flow instead.
+     * Baked defaults are only used together, when no user ID was entered.
+     */
+    internal fun resolveBrowserCredentialsFor(
+        clientId: String,
+        clientSecret: String,
+        defaultClientId: String,
+        defaultClientSecret: String,
+    ): Pair<String, String>? {
+        val userId = clientId.trim()
+        if (userId.isNotBlank()) return userId to clientSecret.trim()
+        val bakedId = defaultClientId.trim()
+        if (bakedId.isBlank()) return null
+        return bakedId to defaultClientSecret.trim()
     }
 
     /** PKCE code verifier: 96 hex chars from 48 random bytes (RFC 7636 length 43-128). */
@@ -256,7 +273,10 @@ object TraktClient {
         var attemptedRefresh = false
         var lastResult: Http.ApiResponse? = null
 
-        for (attempt in 0..maxRetries) {
+        // +1: a successful 401 refresh must still get its retry even when it
+        // happens on the last regular attempt (otherwise the refreshed token
+        // is persisted but the caller only sees the stale 401).
+        for (attempt in 0..(maxRetries + 1)) {
             if (method != "GET") {
                 writeMutex.withLock {
                     val elapsed = System.currentTimeMillis() - lastWriteRequestAtMs
@@ -338,17 +358,29 @@ object TraktClient {
         deviceCode: String,
     ): TraktTokenPoll {
         val payload = JSONObject()
-            .put("code", deviceCode)
+            .put("code", deviceCode.trim())
             .put("client_id", clientId.trim())
-            .put("client_secret", clientSecret.trim())
+            .apply {
+                if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
+            }
             .toString()
-        val res = Http.request(
-            url = "$API/oauth/device/token",
-            method = "POST",
-            headers = baseHeaders(clientId),
-            body = payload,
-            contentType = "application/json",
-        )
+        // A network failure mid-poll must not crash the caller's polling loop:
+        // report Pending and let its deadline bound the retries.
+        val res = runCatching {
+            Http.request(
+                url = "$API/oauth/device/token",
+                method = "POST",
+                headers = baseHeaders(clientId),
+                body = payload,
+                contentType = "application/json",
+            )
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            return TraktTokenPoll.Pending
+        }
+        val errorText = parseTokenError(res.body)
+        fun failed(fallback: String): TraktTokenPoll =
+            TraktTokenPoll.Failed(errorText?.let { "$it (HTTP ${res.code})" } ?: fallback)
         return when (res.code) {
             in 200..299 -> {
                 val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return TraktTokenPoll.Failed("Invalid Trakt token JSON")
@@ -359,12 +391,12 @@ object TraktClient {
                 TraktTokenPoll.Success(access, refresh, user)
             }
             400 -> TraktTokenPoll.Pending
-            404 -> TraktTokenPoll.Failed("Invalid Trakt device code")
-            409 -> TraktTokenPoll.Failed("Code already used")
-            410 -> TraktTokenPoll.Failed("Code expired")
-            418 -> TraktTokenPoll.Failed("Authorization denied on Trakt")
+            404 -> failed("Invalid Trakt device code")
+            409 -> failed("Code already used")
+            410 -> failed("Code expired")
+            418 -> failed("Authorization denied on Trakt")
             429 -> TraktTokenPoll.Pending
-            else -> TraktTokenPoll.Failed("HTTP ${res.code}")
+            else -> failed("HTTP ${res.code}")
         }
     }
 
@@ -402,18 +434,24 @@ object TraktClient {
     }
 
     fun parseRedirectParam(uri: String, name: String): String? {
-        val query = uri.substringAfter("?", "").substringBefore("#")
-        if (query.isBlank()) return null
-        for (part in query.split("&")) {
-            val eq = part.indexOf('=')
-            if (eq <= 0) continue
-            if (part.substring(0, eq) == name) {
-                val raw = part.substring(eq + 1)
-                val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
-                return decoded.trim().takeIf { it.isNotBlank() }
+        fun paramFrom(section: String?): String? {
+            if (section.isNullOrBlank()) return null
+            for (part in section.split("&")) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                if (part.substring(0, eq) == name) {
+                    val raw = part.substring(eq + 1)
+                    val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+                    decoded.trim().takeIf { it.isNotBlank() }?.let { return it }
+                }
             }
+            return null
         }
-        return null
+
+        // Query wins; some browsers/servers deliver the OAuth response in the
+        // fragment instead (mirrors SimklAndListsClient.parseRedirectCode).
+        paramFrom(uri.substringAfter("?", "").substringBefore("#"))?.let { return it }
+        return paramFrom(uri.substringAfter("#", ""))
     }
 
     fun parseRedirectCode(uri: String): String? = parseRedirectParam(uri, "code")
@@ -453,13 +491,20 @@ object TraktClient {
             .put("redirect_uri", redirectUri)
             .put("grant_type", "authorization_code")
             .toString()
-        val res = Http.request(
-            url = "$API/oauth/token",
-            method = "POST",
-            headers = baseHeaders(clientId),
-            body = payload,
-            contentType = "application/json",
-        )
+        // Callers launch this without a try/catch: surface network failures as
+        // Failed instead of letting the exception crash the auth coroutine.
+        val res = runCatching {
+            Http.request(
+                url = "$API/oauth/token",
+                method = "POST",
+                headers = baseHeaders(clientId),
+                body = payload,
+                contentType = "application/json",
+            )
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            return TraktTokenPoll.Failed("Network error: ${err.message ?: "request failed"}")
+        }
         return if (res.code in 200..299) {
             val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return TraktTokenPoll.Failed("Invalid token response")
             val access = obj.optString("access_token")
@@ -578,8 +623,17 @@ object TraktClient {
 
             val (mCode, mBody) = moviesDef.await()
             val (sCode, sBody) = showsDef.await()
+            // A failed watched sync must fail the whole snapshot: returning
+            // empty sets here would make the caller replace its saved watched
+            // library with nothing (e.g. on a transient HTTP 503).
             if (mCode == 401 || sCode == 401) {
                 error("Trakt token unauthorized or expired (HTTP 401). Please reconnect.")
+            }
+            if (mCode !in 200..299) {
+                error("Trakt watched movies sync failed (HTTP $mCode). Please try again.")
+            }
+            if (sCode !in 200..299) {
+                error("Trakt watched shows sync failed (HTTP $sCode). Please try again.")
             }
 
             val hiddenIds = hiddenDef.await().let { res ->
@@ -602,7 +656,10 @@ object TraktClient {
             val mergedHistory = mergePlaybackAndOngoingSeeds(playbackHistory, ongoingSeeds)
 
             TraktSyncSnapshot(
-                username = userDef.await(),
+                // userDef raced the sync calls with the pre-refresh token; if it
+                // came back empty, retry once with whatever token is current now
+                // so an expired-at-launch token does not wipe the saved username.
+                username = userDef.await() ?: fetchUsername(clientId, currentToken),
                 watchedIds = watchedMovies,
                 watchedEpisodes = watchedShowsMap,
                 ratings = ratings,

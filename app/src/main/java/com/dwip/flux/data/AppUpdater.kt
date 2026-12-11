@@ -118,8 +118,8 @@ object AppUpdater {
         if (preA == null && preB == null) return 0
         if (preA == null) return 1
         if (preB == null) return -1
-        val tokensA = preA.split('.', '-', '_').filter { it.isNotEmpty() }
-        val tokensB = preB.split('.', '-', '_').filter { it.isNotEmpty() }
+        val tokensA = prereleaseTokens(preA)
+        val tokensB = prereleaseTokens(preB)
         val tokenCount = maxOf(tokensA.size, tokensB.size)
         for (i in 0 until tokenCount) {
             val x = tokensA.getOrNull(i) ?: return -1
@@ -136,6 +136,25 @@ object AppUpdater {
             if (diff != 0) return diff
         }
         return 0
+    }
+
+    // Splits a prerelease into comparable tokens, breaking each dotted
+    // segment into alternating letter/digit runs: "beta.10" and "beta10"
+    // both become ["beta", "10"], so undotted numeric suffixes still
+    // compare numerically (beta2 < beta10) instead of lexically.
+    private fun prereleaseTokens(prerelease: String): List<String> {
+        val out = mutableListOf<String>()
+        for (token in prerelease.split('.', '-', '_')) {
+            if (token.isEmpty()) continue
+            var i = 0
+            while (i < token.length) {
+                var j = i + 1
+                while (j < token.length && token[j].isDigit() == token[i].isDigit()) j++
+                out += token.substring(i, j)
+                i = j
+            }
+        }
+        return out
     }
 
     // Splits "0.1.0-beta.5" into ("0.1.0-", "beta.5"); the core keeps its
@@ -172,7 +191,11 @@ object AppUpdater {
             val page = Http.get(fetchUrl(channel), acceptJson = true)
             if (page.code !in 200..299 || page.body.isBlank()) return null
             return if (channel.trim().equals("beta", ignoreCase = true)) {
-                parseReleasesJson(page.body).firstOrNull()
+                // GitHub orders by publish date, not version: a later-published
+                // maintenance hotfix on an older line must not shadow a higher
+                // beta. Take the maximum by version comparison instead.
+                parseReleasesJson(page.body)
+                    .maxWithOrNull { a, b -> compareVersions(a.versionName, b.versionName) }
             } else {
                 parseLatestJson(page.body)
             }
@@ -195,6 +218,7 @@ object AppUpdater {
         apkUrl: String,
         target: java.io.File,
         onProgress: (Float) -> Unit,
+        shouldAbort: () -> Boolean = { false },
     ): Boolean {
         val request = okhttp3.Request.Builder()
             .url(apkUrl)
@@ -213,6 +237,14 @@ object AppUpdater {
                         while (true) {
                             val read = input.read(buf)
                             if (read <= 0) break
+                            // Blocking IO is not interrupted by coroutine
+                            // cancellation; poll the caller between chunks so
+                            // a dismissed download stops instead of running
+                            // to completion in the background.
+                            if (shouldAbort()) {
+                                runCatching { target.delete() }
+                                return false
+                            }
                             out.write(buf, 0, read)
                             downloaded += read
                             if (total > 0L) {

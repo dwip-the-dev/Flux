@@ -53,7 +53,10 @@ object PublicDomainReviewSource : Source {
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".srt", ".vtt", ".ass", ".torrent",
     )
     private val ACF_POSTER_KEYS = listOf("poster", "film_poster", "image")
-    private val TRAILING_PAREN_YEAR = Regex("""\(((?:19|20)\d{2})\)\s*$""")
+    private val TRAILING_PAREN_YEAR = Regex("""\(((?:18|19|20)\d{2})\)\s*$""")
+    // Util.yearOf only recognises 19xx/20xx, but half this catalog predates
+    // 1900: an 18xx film year must still beat the WP publish date fallback.
+    private val TITLE_YEAR = Regex("""(?<![0-9])((?:18|19|20)\d{2})(?![0-9])""")
     private val POST_ID_IN_URL = Regex("""(?:/posts?/|post=|p=)(\d+)""")
 
     override suspend fun home(): List<MediaItem> = fetchPosts(postsUrl(null, HOME_PER_PAGE))
@@ -275,7 +278,7 @@ object PublicDomainReviewSource : Source {
      */
     private fun postYear(title: String, date: String): String? {
         TRAILING_PAREN_YEAR.find(title)?.groupValues?.get(1)?.let { return it }
-        Util.yearOf(title)?.let { return it }
+        TITLE_YEAR.find(title)?.groupValues?.get(1)?.let { return it }
         Util.yearOf(date.trim().take(4))?.let { return it }
         return Util.yearOf(date)
     }

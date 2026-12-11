@@ -87,6 +87,10 @@ object WpSiteParser {
             if (rawHref.isBlank() || isNonPageHref(rawHref)) continue
             val href = resolveUrl(anchor, "href", baseUrl)
             if (href.isBlank()) continue
+            // A card whose first anchor is a magnet/data link resolves to a
+            // non-http href: it is not a detail page Http.get could fetch, so
+            // it must not become a MediaItem (mirrors Hdhub4uSource.parseCards).
+            if (!href.startsWith("http", ignoreCase = true)) continue
 
             val img = element.selectFirst("img") ?: anchor.selectFirst("img")
             val title = resolveTitle(element, anchor, img, config)
@@ -225,6 +229,15 @@ object WpSiteParser {
     fun buildSearchUrl(baseUrl: String, config: WpSiteConfig, query: String): String =
         baseUrl.trim().trimEnd('/') + config.searchPath + URLEncoder.encode(query, "UTF-8")
 
+    // Narrow on purpose (mirrors YtsSource.isChallenge): legitimate pages may
+    // embed challenge scripts, so only a real interstitial <title> counts.
+    internal fun isChallengePage(body: String): Boolean {
+        if (body.isBlank()) return false
+        val lower = body.lowercase()
+        return "<title>just a moment" in lower ||
+            "attention required! | cloudflare" in lower
+    }
+
     private fun resolveTitle(
         element: Element,
         anchor: Element,
@@ -358,7 +371,15 @@ class GenericWordPressSource(
     val baseUrl: String = baseUrl.trim().trimEnd('/')
 
     override suspend fun home(): List<MediaItem> {
-        val page = Http.get(baseUrl, referer = "$baseUrl/")
+        // Degrade like the other sources: a failed/non-2xx/challenged page is
+        // an empty listing, not an exception or cards mined from an error page
+        // (the default card selector includes bare `article`, which WP 404
+        // templates are full of).
+        val page = runCatching { Http.get(baseUrl, referer = "$baseUrl/") }.getOrNull()
+            ?: return emptyList()
+        if (page.code !in 200..299 || page.body.isBlank() || WpSiteParser.isChallengePage(page.body)) {
+            return emptyList()
+        }
         val effectiveBase = page.url.ifBlank { baseUrl }
         val doc = Jsoup.parse(page.body, effectiveBase)
         return WpSiteParser.parseCards(doc, effectiveBase, config, id)
@@ -366,18 +387,33 @@ class GenericWordPressSource(
 
     override suspend fun search(query: String): List<MediaItem> {
         val url = WpSiteParser.buildSearchUrl(baseUrl, config, query)
-        val page = Http.get(url, referer = "$baseUrl/")
+        val page = runCatching { Http.get(url, referer = "$baseUrl/") }.getOrNull()
+            ?: return emptyList()
+        if (page.code !in 200..299 || page.body.isBlank() || WpSiteParser.isChallengePage(page.body)) {
+            return emptyList()
+        }
         val effectiveBase = page.url.ifBlank { url }
         val doc = Jsoup.parse(page.body, effectiveBase)
         return WpSiteParser.parseCards(doc, effectiveBase, config, id)
     }
 
     override suspend fun detail(item: MediaItem): MediaDetail {
-        val page = Http.get(item.id, referer = "$baseUrl/")
+        val page = runCatching { Http.get(item.id, referer = "$baseUrl/") }.getOrNull()
+            ?: return fallbackDetail(item)
+        if (page.code !in 200..299 || page.body.isBlank() || WpSiteParser.isChallengePage(page.body)) {
+            return fallbackDetail(item)
+        }
         val effectiveBase = page.url.ifBlank { item.id }
         val doc = Jsoup.parse(page.body, effectiveBase)
         return WpSiteParser.parseDetail(doc, item, effectiveBase, config)
     }
+
+    private fun fallbackDetail(item: MediaItem): MediaDetail = MediaDetail(
+        item = item,
+        synopsis = item.overview,
+        backdrop = item.backdrop ?: item.poster,
+        files = emptyList(),
+    )
 }
 
 /** Named presets. Deliberately domain-free: sites are supplied by users/libraries. */

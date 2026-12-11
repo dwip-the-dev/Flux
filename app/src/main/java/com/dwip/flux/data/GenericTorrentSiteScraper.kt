@@ -273,13 +273,17 @@ object TorrentSiteParser {
         }
 
         // Class/id heuristic: the element carrying the count usually
-        // names its role in a class such as "seeders" or an id.
-        for (el in row.getAllElements()) {
-            if (el === row) continue
-            val haystack = (el.className() + " " + el.id()).lowercase()
-            if (keyword in haystack) {
-                parseFirstInt(el.text())?.let { return it }
-            }
+        // names its role in a class such as "seeders" or an id. Most
+        // specific (shortest-text) element first, like the keyword
+        // heuristic below: document order visits ancestors before their
+        // children, so a wrapper naming both roles (class "seed-leech"
+        // around separate seed/leech spans) would otherwise hand the
+        // seeders' first integer to the leechers count too.
+        val classCandidates = row.getAllElements()
+            .filter { it !== row && keyword in (it.className() + " " + it.id()).lowercase() }
+            .sortedBy { it.text().length }
+        for (el in classCandidates) {
+            parseFirstInt(el.text())?.let { return it }
         }
 
         // Keyword-adjacent heuristic, most specific element first so a
@@ -434,22 +438,31 @@ class GenericTorrentSiteScraper(
         val url = buildSearchUrl(query)
         val page = runCatching { Http.get(url, referer = "${normalizedBase()}/") }.getOrNull()
             ?: return emptyList()
-        if (page.body.isBlank()) return emptyList()
+        // Only a real search page parses as results: an error/challenge body
+        // (404/403/503) would otherwise be mined for rows that are not hits.
+        if (page.code !in 200..299 || page.body.isBlank()) return emptyList()
 
         val effectiveBase = page.url.ifBlank { url }
         val doc = Jsoup.parse(page.body, effectiveBase)
         val hits = TorrentSiteParser.parseSearchResults(doc, effectiveBase, config)
 
+        // Spend the detail-fetch budget on the best-seeded hits first, not on
+        // document order: the cap is small, and a magnet-less row past the cap
+        // is dropped by toFileLink below.
+        val hitOrdering = compareByDescending<TorrentSearchHit> { it.seeders ?: -1 }
+            .thenByDescending { it.sizeBytes ?: -1L }
         val enriched = mutableListOf<TorrentSearchHit>()
         var detailFetches = 0
-        for (hit in hits) {
+        for (hit in hits.sortedWith(hitOrdering)) {
             val needsDetail = hit.magnetUri.isNullOrBlank() && hit.infoHash.isNullOrBlank()
             val detailUrl = hit.detailUrl?.takeIf { it.isNotBlank() }
             if (needsDetail && detailUrl != null && detailFetches < MAX_DETAIL_FETCHES) {
                 detailFetches++
                 val magnet = runCatching {
                     val detailPage = Http.get(detailUrl, referer = "${normalizedBase()}/")
-                    if (detailPage.body.isBlank()) {
+                    // A non-2xx detail body (404/error page listing other
+                    // torrents) must not donate its first magnet to this hit.
+                    if (detailPage.code !in 200..299 || detailPage.body.isBlank()) {
                         null
                     } else {
                         val detailDoc = Jsoup.parse(
@@ -472,10 +485,7 @@ class GenericTorrentSiteScraper(
             }
         }
 
-        val sorted = enriched.sortedWith(
-            compareByDescending<TorrentSearchHit> { it.seeders ?: -1 }
-                .thenByDescending { it.sizeBytes ?: -1L },
-        )
+        val sorted = enriched.sortedWith(hitOrdering)
         return sorted.mapNotNull { it.toFileLink(sourceLabel) }
     }
 

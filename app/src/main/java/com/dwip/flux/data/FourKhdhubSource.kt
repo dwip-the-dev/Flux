@@ -4,6 +4,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.util.regex.Pattern
 
 object FourKhdhubSource : Source {
     override val id = SourceId.FOURKHDHUB
@@ -41,8 +42,11 @@ object FourKhdhubSource : Source {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
             // Only cache auto-discovered bases whose final (post-redirect) host is still a
             // 4khdhub host: a parked/compromised redirect must not poison the trusted base.
+            // A Cloudflare-challenged mirror (served 200 with an interstitial) must not be
+            // cached either: every later call would keep hitting the challenged mirror
+            // instead of falling through to a healthy fallback.
             val finalHostOk = Util.hostOf(page.url).contains("4khdhub", ignoreCase = true)
-            if (page.code in 200..399 && page.body.isNotBlank() && finalHostOk) {
+            if (page.code in 200..399 && page.body.isNotBlank() && finalHostOk && !isCloudflareChallenge(page.body)) {
                 val base = page.url.trimEnd('/')
                 cachedBase = base
                 return base
@@ -83,28 +87,64 @@ object FourKhdhubSource : Source {
         val matched = results.firstOrNull { item ->
             val kindOk = item.kind == targetKind
             val yearOk = targetYear == null || item.year?.toIntOrNull()?.let { kotlin.math.abs(it - targetYear) <= 1 } ?: true
-            val titleOk = item.title.contains(title, ignoreCase = true) ||
-                cleanQuery.split(" ").filter { it.length > 2 }.all { w -> item.title.contains(w, ignoreCase = true) }
+            val titleOk = titleMatchesQuery(item.title, title, cleanQuery)
             kindOk && yearOk && titleOk
         } ?: return emptyList() // fail closed: never stream a loosely-related wrong title
 
         val detail = runCatching { detail(matched) }.getOrNull() ?: return emptyList()
         if (!isSeries || episode == null) return detail.files
+        val requiredEpisode: Int = episode
 
-        val epPad = episode.toString().padStart(2, '0')
-        val sPad = season?.toString()?.padStart(2, '0')
-        // (?![0-9]) instead of \b after the number: in "S02E05" there is no word boundary
-        // between the season digit and 'E', so \b made the season pattern never match.
-        val epRegex = Regex("(?i)(?:episode-?0?$episode(?![0-9])|ep-?0?$episode(?![0-9])|e0?$episode(?![0-9]))")
-        val sRegex = if (sPad != null) Regex("(?i)(?:s0?$season(?![0-9])|s$sPad(?![0-9])|season\\s*0?$season(?![0-9]))") else null
-
-        val scoped = detail.files.filter { file ->
-            val epMatch = epRegex.containsMatchIn(file.label)
-            val sMatch = sRegex == null || sRegex.containsMatchIn(file.label) || !file.label.contains(Regex("(?i)s\\d{1,2}"))
-            epMatch && sMatch
-        }
         // Fail closed: no matching episode-labelled file means no streams, not every file.
-        return scoped
+        return detail.files.filter { episodeFileMatches(it.label, season, requiredEpisode) }
+    }
+
+    /**
+     * Whether [itemTitle] matches the wanted [title] (searched as [cleanQuery]).
+     * Titles whose words are all short ("Up", "It") have no >2-char query words:
+     * `all {}` on that empty list is vacuously true and would accept the first
+     * search hit whatever it is, so short titles require a whole-phrase match.
+     */
+    internal fun titleMatchesQuery(itemTitle: String, title: String, cleanQuery: String): Boolean {
+        val longWords = cleanQuery.split(" ").filter { it.length > 2 }
+        if (longWords.isNotEmpty()) {
+            return itemTitle.contains(title, ignoreCase = true) ||
+                longWords.all { w -> itemTitle.contains(w, ignoreCase = true) }
+        }
+        val phrase = title.trim()
+        if (phrase.isEmpty()) return false
+        return Regex("(?i)(?<![A-Za-z0-9])${Pattern.quote(phrase)}(?![A-Za-z0-9])")
+            .containsMatchIn(itemTitle)
+    }
+
+    /**
+     * Whether a detail [label] is the requested episode. The episode marker
+     * allows whitespace/dash separators ("Episode 5", "EP 05", "E05") — the old
+     * pattern had none, so spaced markers never matched. An explicit season in
+     * the label ("Season 1 …", "S02E05") must match [season]; a label with no
+     * season marker keeps the episode-only rule. Fail closed on no marker.
+     */
+    internal fun episodeFileMatches(label: String, season: Int?, episode: Int): Boolean {
+        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        if (!epRegex.containsMatchIn(label)) return false
+        if (season == null) return true
+        val explicitSeason = explicitSeasonOf(label) ?: return true
+        return explicitSeason == season
+    }
+
+    /** Season number spelled out in [label] ("Season 2", "S02E05", standalone "S02"), or null when unmarked. */
+    internal fun explicitSeasonOf(label: String): Int? {
+        Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])").find(label)
+            ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        return Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])").find(label)
+            ?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    internal fun isCloudflareChallenge(html: String): Boolean {
+        val lower = html.lowercase()
+        return lower.contains("attention required! | cloudflare") ||
+            lower.contains("just a moment...") ||
+            lower.contains("cf-turnstile")
     }
 
     override suspend fun detail(item: MediaItem): MediaDetail {
@@ -244,7 +284,6 @@ object FourKhdhubSource : Source {
         doc.select("a.movie-card").forEach { card ->
             val href = card.absUrl("href").ifBlank { card.attr("href") }
             if (href.isBlank() || !href.startsWith("http")) return@forEach
-            if (!seen.add(href)) return@forEach
 
             val title = Util.cleanTitle(
                 card.selectFirst(".movie-card-title")?.text()
@@ -252,6 +291,10 @@ object FourKhdhubSource : Source {
                     ?: return@forEach,
             )
             if (title.isBlank()) return@forEach
+            // Dedup only after the title check: a title-less first card for a
+            // href must not poison the seen-set against a later titled card
+            // for the same href (mirrors Hdhub4uSource.parseCards).
+            if (!seen.add(href)) return@forEach
 
             val poster = posterFromImg(card.selectFirst("img"))
             val year = Util.yearOf(card.selectFirst(".movie-card-meta")?.text().orEmpty())

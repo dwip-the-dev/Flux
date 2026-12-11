@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -41,6 +42,10 @@ object DebridResolver {
     suspend fun resolveTorrent(
         file: FileLink,
         config: Config,
+        // Callers that must not clobber a live P2P stream (next-episode prefetch during
+        // playback, download preview) pass false: the built-in engine is a singleton,
+        // so its fallthrough startStream would stop the currently playing torrent.
+        allowP2PFallback: Boolean = true,
         onLog: (String) -> Unit = {},
     ): ResolveResult {
         val hash = file.infoHash?.trim()?.lowercase()
@@ -61,7 +66,7 @@ object DebridResolver {
             val streamUrl = "$base/stream/video.mkv?link=$encMagnet&index=$indexParam&play"
             // Add to TorrServe first and only report success on a 2xx: previously any
             // failure (incl. server unreachable) was swallowed and fake-succeeded.
-            val addRes = runCatching {
+            val addRes = try {
                 val payload = JSONObject().apply {
                     put("action", "add")
                     put("link", magnet)
@@ -73,7 +78,11 @@ object DebridResolver {
                     body = payload,
                     contentType = "application/json",
                 )
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                null
+            }
             if (addRes != null && addRes.code in 200..299) {
                 return ResolveResult.Success(
                     options = listOf(
@@ -111,13 +120,25 @@ object DebridResolver {
         }
 
         // 5. Built-in on-device P2P libtorrent4j streamer (no Debrid / no external app needed!)
-        return TorrentStreamEngine.startStream(
-            magnetUri = magnet,
-            title = file.label,
-            desiredFileIdx = file.fileIdx,
-            hintPrefersMpv = file.likelyHevc10Bit,
-            onLog = ::note,
-        )
+        if (!allowP2PFallback) {
+            return ResolveResult.Failure("No debrid resolver could provide this torrent.", log)
+        }
+        // startStream can throw (native session/server-socket/download failures);
+        // the cloud steps above convert failures to ResolveResult, so this step must
+        // too — otherwise the exception escapes into the caller's coroutine scope.
+        return runCatching {
+            TorrentStreamEngine.startStream(
+                magnetUri = magnet,
+                title = file.label,
+                desiredFileIdx = file.fileIdx,
+                hintPrefersMpv = file.likelyHevc10Bit,
+                onLog = ::note,
+            )
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            note("p2p · failed: ${err.message}")
+            ResolveResult.Failure("P2P streaming failed: ${err.message ?: "unknown error"}", log)
+        }
     }
 
     private suspend fun resolveViaRealDebrid(
@@ -198,16 +219,20 @@ object DebridResolver {
             log = log,
         )
     }.getOrElse { err ->
+        if (err is CancellationException) throw err
         ResolveResult.Failure("Real-Debrid error: ${err.message}", log)
     }
 
-    private fun pickRdFileId(files: JSONArray, desiredIdx: Int?): String {
+    internal fun pickRdFileId(files: JSONArray, desiredIdx: Int?): String {
         val candidates = mutableListOf<Triple<Int, Long, String>>()
         for (i in 0 until files.length()) {
             val f = files.optJSONObject(i) ?: continue
-            val id = f.optInt("id", i + 1)
+            // Tolerant reads: Android org.json optInt/optLong do not coerce numeric
+            // strings (see optTolerantLong below), so string-typed ids/sizes would
+            // silently collapse to the defaults on-device only.
+            val id = f.optTolerantInt("id", i + 1)
             val path = f.optString("path")
-            val bytes = f.optLong("bytes", 0L)
+            val bytes = f.optTolerantLong("bytes", 0L)
             candidates += Triple(id, bytes, path)
         }
         if (desiredIdx != null && desiredIdx in candidates.indices) {
@@ -244,7 +269,7 @@ object DebridResolver {
             return ResolveResult.Failure("TorBox create failed (HTTP ${createRes.code}).", log)
         }
         val dataObj = JSONObject(createRes.body).optJSONObject("data")
-        val torrentId = dataObj?.optInt("torrent_id", -1)?.takeIf { it >= 0 }
+        val torrentId = dataObj?.optTolerantInt("torrent_id", -1)?.takeIf { it >= 0 }
             ?: return ResolveResult.Failure("TorBox did not return torrent_id.", log)
 
         val fileId = file.fileIdx ?: 0
@@ -272,6 +297,7 @@ object DebridResolver {
             log = log,
         )
     }.getOrElse { err ->
+        if (err is CancellationException) throw err
         ResolveResult.Failure("TorBox error: ${err.message}", log)
     }
 
@@ -292,7 +318,7 @@ object DebridResolver {
             .optJSONObject("data")
             ?.optJSONArray("magnets")
             ?.optJSONObject(0)
-            ?.optLong("id", -1L)
+            ?.optTolerantLong("id", -1L)
             ?.takeIf { it > 0L }
             ?: return ResolveResult.Failure("AllDebrid upload failed.", log)
 
@@ -306,7 +332,7 @@ object DebridResolver {
             ?.optJSONArray("links")
             ?: JSONArray()
         val chosenIdx = (file.fileIdx ?: 0).coerceIn(0, (linksArr.length() - 1).coerceAtLeast(0))
-        val lockedLink = linksArr.optJSONObject(chosenIdx)?.optString("link")
+        val lockedLink = linksArr.optJSONObject(chosenIdx)?.optString("link")?.takeIf { it.startsWith("http") }
             ?: (0 until linksArr.length()).mapNotNull { linksArr.optJSONObject(it)?.optString("link") }.firstOrNull()
             ?: return ResolveResult.Failure("AllDebrid magnet not cached yet.", log)
 
@@ -330,6 +356,7 @@ object DebridResolver {
             log = log,
         )
     }.getOrElse { err ->
+        if (err is CancellationException) throw err
         ResolveResult.Failure("AllDebrid error: ${err.message}", log)
     }
 
@@ -360,13 +387,13 @@ object DebridResolver {
             runCatching {
                 val res = Http.request("https://api.real-debrid.com/rest/1.0/torrents?limit=50", headers = auth)
                 if (res.code in 200..299) parseRealDebridTorrents(res.body) else emptyList()
-            }.getOrDefault(emptyList())
+            }.getOrElse { err -> if (err is CancellationException) throw err else emptyList() }
         }
         val downloadsJob = async {
             runCatching {
                 val res = Http.request("https://api.real-debrid.com/rest/1.0/downloads?limit=50", headers = auth)
                 if (res.code in 200..299) parseRealDebridDownloads(res.body) else emptyList()
-            }.getOrDefault(emptyList())
+            }.getOrElse { err -> if (err is CancellationException) throw err else emptyList() }
         }
         downloadsJob.await() + torrentsJob.await()
     }
@@ -375,13 +402,13 @@ object DebridResolver {
         val auth = mapOf("Authorization" to "Bearer $token")
         val res = Http.request("https://api.torbox.app/v1/api/torrents/mylist?bypass_cache=true", headers = auth)
         if (res.code in 200..299) parseTorBoxCloud(res.body) else emptyList()
-    }.getOrDefault(emptyList())
+    }.getOrElse { err -> if (err is CancellationException) throw err else emptyList() }
 
     private suspend fun fetchAllDebridCloud(token: String): List<DebridCloudFile> = runCatching {
         val auth = mapOf("Authorization" to "Bearer $token")
         val res = Http.request("https://api.alldebrid.com/v4/magnet/status?agent=Flux", headers = auth)
         if (res.code in 200..299) parseAllDebridCloud(res.body) else emptyList()
-    }.getOrDefault(emptyList())
+    }.getOrElse { err -> if (err is CancellationException) throw err else emptyList() }
 
     suspend fun unrestrictCloudFile(file: DebridCloudFile, config: Config): Result<StreamOption> = runCatching {
         if (!file.directUrl.isNullOrBlank() && file.directUrl.startsWith("http")) {
@@ -442,7 +469,7 @@ object DebridResolver {
                 )
             }
         }
-    }
+    }.onFailure { err -> if (err is CancellationException) throw err }
 
     suspend fun deleteCloudFile(file: DebridCloudFile, config: Config): Boolean = runCatching {
         when (file.provider) {
@@ -482,7 +509,7 @@ object DebridResolver {
                 res.code in 200..299
             }
         }
-    }.getOrDefault(false)
+    }.getOrElse { err -> if (err is CancellationException) throw err else false }
 
     /**
      * Tolerant numeric read for cloud payloads. Android's org.json `optLong`/`optInt`

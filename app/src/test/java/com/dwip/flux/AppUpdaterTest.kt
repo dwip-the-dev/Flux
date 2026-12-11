@@ -285,6 +285,21 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun `compareVersions compares undotted prerelease numbers numerically`() {
+        // "beta10" must outrank "beta2" (numeric), not lose lexically
+        // ("beta2" > "beta10" as raw strings).
+        assertTrue(AppUpdater.compareVersions("0.1.0-beta10", "0.1.0-beta2") > 0)
+        assertTrue(AppUpdater.compareVersions("0.1.0-beta2", "0.1.0-beta10") < 0)
+        assertTrue(AppUpdater.compareVersions("1.0-rc10", "1.0-rc2") > 0)
+        // Undotted and dotted spellings of the same prerelease are equal.
+        assertEquals(0, AppUpdater.compareVersions("0.1.0-beta2", "0.1.0-beta.2"))
+        assertEquals(0, AppUpdater.compareVersions("0.1.0-beta.10", "0.1.0-beta10"))
+        // And isNewer follows suit for same-core beta bumps without dots.
+        assertTrue(AppUpdater.isNewer(current = "0.1.0-beta9", candidate = "0.1.0-beta10"))
+        assertFalse(AppUpdater.isNewer(current = "0.1.0-beta10", candidate = "0.1.0-beta9"))
+    }
+
+    @Test
     fun `fetchUrl selects the beta list or the stable latest endpoint`() {
         assertEquals("dwip-the-dev/Flux", AppUpdater.REPO)
         assertEquals(

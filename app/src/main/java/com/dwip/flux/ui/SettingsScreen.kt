@@ -1622,7 +1622,7 @@ private fun TraktPanel(
                                     unfocusedTextColor = Color.White,
                                 )
                                 Text(
-                                    text = "Create a Trakt app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI}, then paste its Client ID + Secret:",
+                                    text = "Create a Trakt app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI}, then paste its Client ID (Secret is optional — without it, sign-in uses PKCE):",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textMuted,
                                 )
@@ -1632,12 +1632,12 @@ private fun TraktPanel(
                                     onClick = {
                                         val cid = idText.trim()
                                         val sec = secretText.trim()
-                                        if (cid.isBlank() || sec.isBlank()) {
-                                            traktBrowserError = "Enter your Trakt Client ID and Secret first."
+                                        if (cid.isBlank()) {
+                                            traktBrowserError = "Enter your Trakt Client ID first (the Secret is optional)."
                                         } else {
                                             val url = onPrepareTraktBrowserAuth(cid, sec)
                                             if (url.isNullOrBlank()) {
-                                                traktBrowserError = "Could not start Trakt sign-in. Check your Client ID and Secret."
+                                                traktBrowserError = "Could not start Trakt sign-in. Check your Client ID."
                                             } else {
                                                 traktBrowserError = null
                                                 launchTraktAuthInBrowser(context, url)

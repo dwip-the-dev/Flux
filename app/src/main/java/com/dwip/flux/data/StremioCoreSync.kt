@@ -177,7 +177,7 @@ object StremioCoreSync {
         } else {
             val root = JSONObject(json)
             val holder = root.optJSONObject("user") ?: root
-            val authKey = flexibleString(holder, "authKey") ?: return null
+            val authKey = flexibleString(holder, "authKey") ?: flexibleString(holder, "auth_key") ?: return null
             CoreSession(
                 authKey = authKey,
                 userId = flexibleString(holder, "_id") ?: flexibleString(holder, "id"),
@@ -193,8 +193,19 @@ object StremioCoreSync {
      * usually quoted) captured by the in-app WebView sign-in fallback.
      */
     fun parseStoredAuthKeyRaw(raw: String?): String? {
-        val cleaned = raw?.trim()?.removeSurrounding("\"")?.trim() ?: return null
-        return cleaned.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        var cleaned = raw?.trim() ?: return null
+        while (cleaned.length >= 2 && cleaned.first() == '"' && cleaned.last() == '"') {
+            cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+        }
+        // A raw authKey is a single opaque token: reject blanks, the JSON null
+        // literal, partial quotes, and anything JSON-shaped (storage values
+        // under auth-ish keys hold whole blobs, which must never be mistaken
+        // for the key itself).
+        return cleaned.takeIf {
+            it.isNotBlank() &&
+                !it.equals("null", ignoreCase = true) &&
+                it.none { ch -> ch.isWhitespace() || ch == '"' || ch == '{' || ch == '}' || ch == '[' || ch == ']' }
+        }
     }
 
     private val authKeyInTextRegex = Regex("\"auth_?key\"\\s*:\\s*\"([^\"]+)\"")

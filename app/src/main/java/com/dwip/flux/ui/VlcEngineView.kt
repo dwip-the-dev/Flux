@@ -30,10 +30,13 @@ import org.videolan.libvlc.MediaPlayer
  * a normal playback error (existing failover then takes over).
  *
  * v1 limitations vs the other engines: no subtitle styling, no external
- * subtitle switching after load (external subs are added as slaves at
- * load time), no chapter metadata, and buffering is approximated as
- * "not playing" (the stall watchdog only fires while playing, so this
- * cannot false-trigger it).
+ * subtitle switching after load (the active external sub is passed as a
+ * load-time ":sub-file" media option; the player screen flips to libmpv
+ * when the user picks an external sub while VLC is active), and no
+ * chapter metadata. Buffering is reported from playback *intent*
+ * (play() called and not since paused/ended), mapped to
+ * playing=intended / buffering=intended && !isPlaying like the other
+ * engines, so the stall watchdog and pause curtain behave identically.
  */
 @Composable
 internal fun VlcEngineView(
@@ -42,6 +45,8 @@ internal fun VlcEngineView(
     subtitles: List<SubtitleTrack>,
     resumePositionMs: Long,
     speed: Float,
+    startPaused: Boolean = false,
+    activeExternalSub: SubtitleTrack? = null,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit = {},
@@ -70,6 +75,13 @@ internal fun VlcEngineView(
     val mediaPlayer = remember { MediaPlayer(libVlc) }
     var seekedInitial by remember(url) { mutableStateOf(false) }
     var tracksSent by remember(url) { mutableStateOf(false) }
+    // Playback intent mirror: true from play() until an explicit pause or
+    // end-of-stream. expectingPlay ignores the stale Stopped event of the
+    // previous media while a new load is in flight.
+    var playIntent by remember { mutableStateOf(true) }
+    var ended by remember { mutableStateOf(false) }
+    var expectingPlay by remember { mutableStateOf(false) }
+    var currentMedia by remember { mutableStateOf<Media?>(null) }
 
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
@@ -78,6 +90,18 @@ internal fun VlcEngineView(
     val latestOnBindControls by rememberUpdatedState(onBindControls)
     val latestResumePositionMs by rememberUpdatedState(resumePositionMs)
     val latestSpeed by rememberUpdatedState(speed)
+    val latestStartPaused by rememberUpdatedState(startPaused)
+    val latestActiveExternalSub by rememberUpdatedState(activeExternalSub)
+
+    fun reportVlcState(actualBuffering: Boolean, posOverride: Long? = null) {
+        val intended = playIntent && !ended
+        latestOnStateUpdate(
+            intended,
+            intended && actualBuffering,
+            (posOverride ?: mediaPlayer.time).coerceAtLeast(0L),
+            mediaPlayer.length.coerceAtLeast(0L),
+        )
+    }
 
     fun readTracks(): List<PlayerTrackInfo> = runCatching {
         val list = mutableListOf<PlayerTrackInfo>()
@@ -117,6 +141,7 @@ internal fun VlcEngineView(
             runCatching { mediaPlayer.stop() }
             runCatching { mediaPlayer.release() }
             runCatching { libVlc.release() }
+            runCatching { currentMedia?.release() }
         }
     }
 
@@ -125,6 +150,9 @@ internal fun VlcEngineView(
             override fun onEvent(event: MediaPlayer.Event) {
                 when (event.type) {
                     MediaPlayer.Event.Playing -> {
+                        expectingPlay = false
+                        ended = false
+                        playIntent = true
                         if (!seekedInitial && latestResumePositionMs > 5_000L) {
                             seekedInitial = true
                             runCatching { mediaPlayer.setTime(latestResumePositionMs) }
@@ -132,28 +160,18 @@ internal fun VlcEngineView(
                         if (latestSpeed > 0f) {
                             runCatching { mediaPlayer.setRate(latestSpeed) }
                         }
-                        latestOnStateUpdate(
-                            true,
-                            false,
-                            mediaPlayer.time.coerceAtLeast(0L),
-                            mediaPlayer.length.coerceAtLeast(0L),
-                        )
+                        reportVlcState(false)
                     }
-                    MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped -> {
-                        latestOnStateUpdate(
-                            false,
-                            false,
-                            mediaPlayer.time.coerceAtLeast(0L),
-                            mediaPlayer.length.coerceAtLeast(0L),
-                        )
+                    MediaPlayer.Event.Paused -> {
+                        if (!expectingPlay) playIntent = false
+                        reportVlcState(false)
+                    }
+                    MediaPlayer.Event.Stopped -> {
+                        if (!expectingPlay) ended = true
+                        reportVlcState(false)
                     }
                     MediaPlayer.Event.TimeChanged -> {
-                        latestOnStateUpdate(
-                            mediaPlayer.isPlaying,
-                            false,
-                            mediaPlayer.time.coerceAtLeast(0L),
-                            mediaPlayer.length.coerceAtLeast(0L),
-                        )
+                        reportVlcState(!mediaPlayer.isPlaying)
                     }
                     MediaPlayer.Event.EncounteredError -> {
                         latestOnFatalError("libVLC playback error")
@@ -169,17 +187,29 @@ internal fun VlcEngineView(
     LaunchedEffect(url) {
         seekedInitial = false
         tracksSent = false
+        playIntent = !latestStartPaused
+        ended = false
+        expectingPlay = !latestStartPaused
+        val previousMedia = currentMedia
         val media = runCatching {
             val m = Media(libVlc, Uri.parse(url))
             m.addOption(":network-caching=1500")
             headers["User-Agent"]?.let { m.addOption(":http-user-agent=$it") }
             headers["Referer"]?.let { m.addOption(":http-referrer=$it") }
-            // External subtitle slaves are not added in v1 (libVLC 3.7's
-            // addSlave takes an IMedia.Slave object); embedded tracks work.
+            headers["Cookie"]?.let { m.addOption(":http-cookie=$it") }
+            // External subs cannot be switched after load in v1 (libVLC
+            // 3.7's slave API is unusable here); pass the active/first
+            // external sub as a load-time media option instead.
+            val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
+            subFile?.takeIf { it.isNotBlank() }?.let { m.addOption(":sub-file=$it") }
             mediaPlayer.media = m
             m
         }.getOrNull()
-        if (media == null || !runCatching { mediaPlayer.play() }.isSuccess) {
+        if (media != null) {
+            currentMedia = media
+            runCatching { previousMedia?.release() }
+        }
+        if (media == null || (!latestStartPaused && !runCatching { mediaPlayer.play() }.isSuccess)) {
             latestOnFatalError("libVLC playback error")
         }
     }
@@ -188,10 +218,15 @@ internal fun VlcEngineView(
         while (true) {
             delay(500L)
             runCatching {
-                val playing = mediaPlayer.isPlaying
-                val pos = mediaPlayer.time.coerceAtLeast(0L)
                 val dur = mediaPlayer.length.coerceAtLeast(0L)
-                latestOnStateUpdate(playing, !playing, pos, dur)
+                // Before the initial resume seek lands, time reads 0; report
+                // the resume target instead of regressing the position to 0.
+                val posOverride = if (!seekedInitial && latestResumePositionMs > 5_000L) {
+                    latestResumePositionMs
+                } else {
+                    null
+                }
+                reportVlcState(!mediaPlayer.isPlaying, posOverride)
                 if (!tracksSent && dur > 0L) {
                     tracksSent = true
                     latestOnTracksChanged(readTracks())
@@ -207,7 +242,18 @@ internal fun VlcEngineView(
 
     LaunchedEffect(mediaPlayer) {
         latestOnBindControls(
-            { runCatching { if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.play() } },
+            {
+                if (playIntent && !ended) {
+                    playIntent = false
+                    expectingPlay = false
+                    runCatching { mediaPlayer.pause() }
+                } else {
+                    playIntent = true
+                    ended = false
+                    expectingPlay = true
+                    runCatching { mediaPlayer.play() }
+                }
+            },
             { pos -> runCatching { mediaPlayer.setTime(pos.coerceAtLeast(0L)) } },
             { spd -> if (spd > 0f) runCatching { mediaPlayer.setRate(spd) } },
             { track, isAudio ->
@@ -224,8 +270,8 @@ internal fun VlcEngineView(
                 latestOnTracksChanged(readTracks())
             },
             { _ ->
-                // External subtitles are added as slaves at load time in v1;
-                // switching them here is a no-op.
+                // External subs are a load-time ":sub-file" option in v1;
+                // the player screen flips to libmpv on pick. No-op here.
             },
         )
     }

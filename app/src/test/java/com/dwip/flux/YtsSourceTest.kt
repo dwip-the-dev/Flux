@@ -217,6 +217,43 @@ class YtsSourceTest {
     }
 
     @Test
+    fun `movie without numeric id prefers imdb code over slug for detail lookup`() {
+        val json = """
+            {
+              "status": "ok",
+              "data": {
+                "movies": [
+                  {
+                    "id": 0,
+                    "title": "Gamma Movie",
+                    "slug": "gamma-movie-2024",
+                    "imdb_code": "tt7654321",
+                    "year": 2024
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val items = YtsSource.parseListJson(json)
+
+        // movie_details.json takes movie_id/imdb_id only: sending the slug as
+        // movie_id (the old preference) could never resolve a detail page.
+        assertEquals(1, items.size)
+        assertEquals("tt7654321", items[0].id)
+        assertEquals("tt7654321", items[0].imdbId)
+    }
+
+    @Test
+    fun `mirror redirect guard accepts known yts hosts and rejects parked hosts`() {
+        assertTrue(YtsSource.acceptsMirrorRedirect("https://yts.ag", "https://yts.pw"))
+        assertTrue(YtsSource.acceptsMirrorRedirect("https://yts.mx", "https://yts.mx/"))
+        assertTrue(YtsSource.acceptsMirrorRedirect("https://movies-api.accel.li", "https://movies-api.accel.li"))
+        assertFalse(YtsSource.acceptsMirrorRedirect("https://yts.mx", "https://parked-domain.example/"))
+        assertFalse(YtsSource.acceptsMirrorRedirect("https://yts.pw", ""))
+    }
+
+    @Test
     fun `source is registered and id round-trips`() {
         assertEquals(SourceId.YTS, SourceId.from("yts"))
         assertEquals(SourceId.YTS, Sources.by(SourceId.YTS).id)

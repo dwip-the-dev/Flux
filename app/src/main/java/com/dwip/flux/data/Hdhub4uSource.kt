@@ -7,6 +7,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.Calendar
+import java.util.regex.Pattern
 
 object Hdhub4uSource : Source {
     override val id = SourceId.HDHUB4U
@@ -155,8 +156,7 @@ object Hdhub4uSource : Source {
             val cleanQuery = title.replace(Regex("[^A-Za-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
             val byTitle = runCatching { search(cleanQuery) }.getOrDefault(emptyList())
             candidates += byTitle.filter { item ->
-                val matchTitle = item.title.contains(title, ignoreCase = true) ||
-                    cleanQuery.split(" ").filter { it.length > 2 }.all { w -> item.title.contains(w, ignoreCase = true) }
+                val matchTitle = titleMatchesQuery(item.title, title, cleanQuery)
                 val matchYear = year == null || item.year == null || kotlin.math.abs((item.year.toIntOrNull() ?: 0) - (year.toIntOrNull() ?: 0)) <= 1
                 matchTitle && matchYear
             }
@@ -176,24 +176,60 @@ object Hdhub4uSource : Source {
         val detail = runCatching { detail(post) }.getOrNull() ?: return emptyList()
 
         if (episode == null) return detail.files
-
-        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
-        val seasonEpisodeRegex = Regex("(?i)\\bs(\\d{1,2})e(\\d{1,3})(?![0-9])")
+        val requiredEpisode: Int = episode
 
         // Fail closed: a label carrying SxxExx must match both numbers; a label with an
         // explicit episode marker must match it; unmarked files no longer pass for every
         // episode, and a no-match yields empty instead of the full unfiltered list.
-        val matching = detail.files.filter { file ->
-            val se = seasonEpisodeRegex.find(file.label)
-            if (se != null) {
-                val fileSeason = se.groupValues[1].toIntOrNull()
-                val fileEpisode = se.groupValues[2].toIntOrNull()
-                fileEpisode == episode && (season == null || fileSeason == season)
-            } else {
-                epRegex.containsMatchIn(file.label)
-            }
+        return detail.files.filter { episodeFileMatches(it.label, season, requiredEpisode) }
+    }
+
+    /**
+     * Whether [itemTitle] matches the wanted [title] (searched as [cleanQuery]).
+     * Titles whose words are all short ("Up", "It") have no >2-char query words:
+     * `all {}` on that empty list is vacuously true and would accept the first
+     * search hit whatever it is, so short titles require a whole-phrase match.
+     */
+    internal fun titleMatchesQuery(itemTitle: String, title: String, cleanQuery: String): Boolean {
+        val longWords = cleanQuery.split(" ").filter { it.length > 2 }
+        if (longWords.isNotEmpty()) {
+            return itemTitle.contains(title, ignoreCase = true) ||
+                longWords.all { w -> itemTitle.contains(w, ignoreCase = true) }
         }
-        return matching
+        val phrase = title.trim()
+        if (phrase.isEmpty()) return false
+        return Regex("(?i)(?<![A-Za-z0-9])${Pattern.quote(phrase)}(?![A-Za-z0-9])")
+            .containsMatchIn(itemTitle)
+    }
+
+    /**
+     * Whether a detail [label] is the requested episode. Fail-closed rules:
+     * an SxxExx label must match both numbers; an explicit "Season N"/standalone
+     * season token (e.g. the heading prefix [parseDetail] adds, as in
+     * "Season 1 · Episode 5") must match [season]; otherwise the episode marker
+     * alone decides, and a label with no episode marker never matches.
+     */
+    internal fun episodeFileMatches(label: String, season: Int?, episode: Int): Boolean {
+        val seasonEpisodeRegex = Regex("(?i)\\bs(\\d{1,2})e(\\d{1,3})(?![0-9])")
+        val se = seasonEpisodeRegex.find(label)
+        if (se != null) {
+            val fileSeason = se.groupValues[1].toIntOrNull()
+            val fileEpisode = se.groupValues[2].toIntOrNull()
+            return fileEpisode == episode && (season == null || fileSeason == season)
+        }
+        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        if (!epRegex.containsMatchIn(label)) return false
+        if (season == null) return true
+        val explicitSeason = explicitSeasonOf(label) ?: return true
+        return explicitSeason == season
+    }
+
+    /** Season number spelled out in [label] ("Season 2", standalone "S02"), or null when unmarked. */
+    internal fun explicitSeasonOf(label: String): Int? {
+        Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])").find(label)
+            ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        return Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])").find(label)
+            ?.groupValues?.get(1)?.toIntOrNull()
     }
 
     /**
@@ -263,7 +299,10 @@ object Hdhub4uSource : Source {
         runCatching {
             val hits = JSONObject(rawJson).optJSONArray("hits") ?: return@runCatching
             for (i in 0 until hits.length()) {
-                val doc = hits.getJSONObject(i).optJSONObject("document") ?: continue
+                // optJSONObject, not getJSONObject: one non-object hit must skip
+                // itself, not abort the whole loop (the surrounding runCatching
+                // would silently truncate every later result).
+                val doc = hits.optJSONObject(i)?.optJSONObject("document") ?: continue
                 val rawPermalink = doc.optString("permalink")
                 if (rawPermalink.isBlank()) continue
                 val permalink = Util.rewriteHost(rawPermalink, activeBase)

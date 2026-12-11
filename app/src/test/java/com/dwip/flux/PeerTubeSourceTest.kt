@@ -274,6 +274,8 @@ class PeerTubeSourceTest {
         assertEquals("360p", PeerTubeSource.resolutionLabelToQuality(360))
         assertEquals("2160p", PeerTubeSource.resolutionLabelToQuality("2160p"))
         assertEquals("2160p", PeerTubeSource.resolutionLabelToQuality("4K"))
+        // Frame-rate suffix: must not fall through to the digit scan ("4p").
+        assertEquals("2160p", PeerTubeSource.resolutionLabelToQuality("4K60"))
 
         assertNull(PeerTubeSource.resolutionLabelToQuality(""))
         assertNull(PeerTubeSource.resolutionLabelToQuality("   "))

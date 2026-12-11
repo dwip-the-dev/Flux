@@ -200,15 +200,21 @@ object PlayerStallWatchdog {
     /** Localhost torrent server: P2P stalls are transient, give the swarm longer to recover. */
     const val TORRENT_STALL_AFTER_MS = 45_000L
 
-    fun stallAfterMsFor(url: String): Long =
-        if (url.startsWith("http://127.0.0.1:") ||
-            url == "http://127.0.0.1" ||
-            url.startsWith("http://127.0.0.1/")
+    fun stallAfterMsFor(url: String): Long {
+        val afterScheme = url.substringAfter("://", "")
+        val host = when {
+            afterScheme.startsWith("[") -> afterScheme.substringBefore("]", "").let { "$it]" }
+            else -> afterScheme.takeWhile { it != ':' && it != '/' && it != '?' && it != '#' }
+        }
+        return if (host.equals("127.0.0.1", ignoreCase = true) ||
+            host.equals("localhost", ignoreCase = true) ||
+            host.equals("[::1]", ignoreCase = true)
         ) {
             TORRENT_STALL_AFTER_MS
         } else {
             DEFAULT_STALL_AFTER_MS
         }
+    }
 
     fun isStalled(
         buffering: Boolean,
@@ -327,6 +333,9 @@ fun PlayerScreen(
     }
     var isBuffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
+    // Intended playback across engine/source switches; defaults to autoplay
+    // (isPlaying starts false, so it cannot serve as the initial intent).
+    var playIntent by remember { mutableStateOf(true) }
     var playerError by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var positionMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
@@ -351,6 +360,7 @@ fun PlayerScreen(
     var lastProgressAtMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var firedStallKey by remember { mutableStateOf<String?>(null) }
     var firedStallPosMs by remember { mutableLongStateOf(-1L) }
+    var firedStallAtMs by remember { mutableLongStateOf(0L) }
 
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -385,6 +395,13 @@ fun PlayerScreen(
         }
     }
     val latestHandleEngineFatalError by rememberUpdatedState(handleEngineFatalError)
+
+    fun resetStallWatchdog() {
+        firedStallKey = null
+        firedStallPosMs = -1L
+        firedStallAtMs = 0L
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+    }
     val latestSession by rememberUpdatedState(session)
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
     val latestPositionMsForSave by rememberUpdatedState(positionMs)
@@ -411,6 +428,13 @@ fun PlayerScreen(
             controller?.show(WindowInsetsCompat.Type.systemBars())
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            window?.let { w ->
+                val lp = w.attributes
+                if (lp.screenBrightness >= 0f) {
+                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    w.attributes = lp
+                }
+            }
         }
     }
 
@@ -464,15 +488,27 @@ fun PlayerScreen(
                 continue
             }
             val nowMs = SystemClock.elapsedRealtime()
+            val stallAfterMs = PlayerStallWatchdog.stallAfterMsFor(currentOption.url)
             if (PlayerStallWatchdog.isStalled(
-                    isBuffering, isPlaying, nowMs, lastProgressAtMs,
-                    PlayerStallWatchdog.stallAfterMsFor(currentOption.url),
+                    isBuffering, isPlaying, nowMs, lastProgressAtMs, stallAfterMs,
                 )
             ) {
                 val stallKey = "${currentOption.url}@${positionMs / 2_000L}"
+                // Re-arm if a previous firing was swallowed (e.g. the VM's
+                // failover dedupe guard blocked it): without this, the latch
+                // would suppress every later firing at this frozen position
+                // and playback would spin forever.
+                if (firedStallKey == stallKey && firedStallAtMs > 0L &&
+                    nowMs - firedStallAtMs > stallAfterMs
+                ) {
+                    firedStallKey = null
+                    firedStallPosMs = -1L
+                    firedStallAtMs = 0L
+                }
                 if (firedStallKey != stallKey && playerError == null && !latestSession.switchingSource) {
                     firedStallKey = stallKey
                     firedStallPosMs = positionMs
+                    firedStallAtMs = nowMs
                     latestHandleEngineFatalError("Playback stalled — switching…")
                 }
             }
@@ -571,6 +607,7 @@ fun PlayerScreen(
                     resumePositionMs = if (session.activeIndex == 0 || positionMs > 5_000L) positionMs else 0L,
                     resizeMode = resizeMode,
                     speed = speed,
+                    startPaused = !playIntent,
                     onStateUpdate = { playing, buffering, pos, buf, dur ->
                         if (playing && pos != positionMs) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
@@ -581,12 +618,15 @@ fun PlayerScreen(
                             }
                         }
                         isPlaying = playing
+                        playIntent = playing
                         isBuffering = buffering
-                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
+                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                            positionMs = pos.coerceAtLeast(0L)
+                        }
                         bufferedMs = buf.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
                     onTracksChanged = { tracks = it },
@@ -596,6 +636,7 @@ fun PlayerScreen(
                         if (!audioHint.isNullOrBlank()) preferredAudioHint = audioHint
                         playerError = null
                         isBuffering = true
+                        resetStallWatchdog()
                         activeEngine = ActiveEngine.MPV
                     },
                     onFatalError = handleEngineFatalError,
@@ -620,6 +661,7 @@ fun PlayerScreen(
                     activeExternalSub = activeExternalSub,
                     resizeMode = resizeMode,
                     speed = speed,
+                    startPaused = !playIntent,
                     onStateUpdate = { playing, buffering, pos, dur ->
                         if (playing && pos != positionMs) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
@@ -630,11 +672,14 @@ fun PlayerScreen(
                             }
                         }
                         isPlaying = playing
+                        playIntent = playing
                         isBuffering = buffering
-                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
+                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                            positionMs = pos.coerceAtLeast(0L)
+                        }
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
                     onTracksChanged = { tracks = it },
@@ -655,6 +700,8 @@ fun PlayerScreen(
                     subtitles = allSubtitles,
                     resumePositionMs = positionMs,
                     speed = speed,
+                    startPaused = !playIntent,
+                    activeExternalSub = activeExternalSub,
                     onStateUpdate = { playing, buffering, pos, dur ->
                         if (playing && pos != positionMs) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
@@ -665,11 +712,14 @@ fun PlayerScreen(
                             }
                         }
                         isPlaying = playing
+                        playIntent = playing
                         isBuffering = buffering
-                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
+                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                            positionMs = pos.coerceAtLeast(0L)
+                        }
                         if (dur > 0L) durationMs = dur
                         if (playing && pos > 5_000L) {
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
                     onTracksChanged = { tracks = it },
@@ -1012,6 +1062,7 @@ fun PlayerScreen(
                 if (showNextEpisodePill && session.nextEpisodeLabel != null) {
                     LiquidGlassButton(
                         onClick = {
+                            playIntent = true
                             controlsInteractionTick++
                             onNextEpisodeClick()
                         },
@@ -1123,7 +1174,7 @@ fun PlayerScreen(
                                     val deltaSec = (now - existingSaw) / 1000.0
                                     val updated = (subDelaySec + deltaSec).coerceIn(-60.0, 60.0)
                                     subDelaySec = updated
-                                    if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
+                                    if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
                                         activeEngine = ActiveEngine.MPV
                                     }
                                     heardAtMs = null
@@ -1157,7 +1208,7 @@ fun PlayerScreen(
                                     val deltaSec = (existingHeard - now) / 1000.0
                                     val updated = (subDelaySec + deltaSec).coerceIn(-60.0, 60.0)
                                     subDelaySec = updated
-                                    if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
+                                    if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
                                         activeEngine = ActiveEngine.MPV
                                     }
                                     heardAtMs = null
@@ -1289,8 +1340,10 @@ fun PlayerScreen(
 
                     LiquidGlassOrb(
                         onClick = {
+                            if (playerError != null) playIntent = true
                             playerError = null
                             isBuffering = true
+                            resetStallWatchdog()
                             activeEngine = when (activeEngine) {
                                 ActiveEngine.EXO -> ActiveEngine.MPV
                                 ActiveEngine.MPV -> ActiveEngine.VLC
@@ -1454,8 +1507,10 @@ fun PlayerScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LiquidGlassButton(
                                     onClick = {
+                                        playIntent = true
                                         playerError = null
                                         isBuffering = true
+                                        resetStallWatchdog()
                                         activeEngine = when (activeEngine) {
                                 ActiveEngine.EXO -> ActiveEngine.MPV
                                 ActiveEngine.MPV -> ActiveEngine.VLC
@@ -1794,6 +1849,7 @@ fun PlayerScreen(
                                                 shape = RoundedCornerShape(18.dp),
                                             )
                                             .clickable {
+                                                resetStallWatchdog()
                                                 onSwitchSourceFile(file, positionMs)
                                                 showServerPicker = false
                                             }
@@ -1837,6 +1893,7 @@ fun PlayerScreen(
                                             .background(Color.White.copy(alpha = if (active) 0.16f else 0.07f))
                                             .border(0.8.dp, Color.White.copy(alpha = if (active) 0.45f else 0.16f), RoundedCornerShape(14.dp))
                                             .clickable {
+                                                resetStallWatchdog()
                                                 onSwitchOption(idx)
                                                 showServerPicker = false
                                             }
@@ -2122,11 +2179,12 @@ fun PlayerScreen(
                                                         .clickable {
                                                             val pickedTrack = opt.track
                                                             val pickedExternal = opt.external
-                                                            if (pickedTrack != null && tracks.any { it.id == pickedTrack.id }) {
+                                                            if (pickedTrack != null && tracks.any { it.id == pickedTrack.id && it.isAudio == pickedTrack.isAudio }) {
                                                                 activeExternalSub = null
                                                                 selectTrackFn(pickedTrack, false)
                                                             } else if (pickedExternal != null && allSubtitles.any { it.url == pickedExternal.url }) {
                                                                 activeExternalSub = pickedExternal
+                                                                if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                                 selectExternalSubFn(pickedExternal)
                                                             }
                                                             showTrackPicker = false
@@ -2188,7 +2246,7 @@ fun PlayerScreen(
                                         DelayStepButton("-") {
                                             val updated = (subDelaySec - 0.25).coerceIn(-60.0, 60.0)
                                             subDelaySec = updated
-                                            if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
+                                            if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
                                                 activeEngine = ActiveEngine.MPV
                                             }
                                             controlsInteractionTick++
@@ -2211,7 +2269,7 @@ fun PlayerScreen(
                                         DelayStepButton("+") {
                                             val updated = (subDelaySec + 0.25).coerceIn(-60.0, 60.0)
                                             subDelaySec = updated
-                                            if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
+                                            if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
                                                 activeEngine = ActiveEngine.MPV
                                             }
                                             controlsInteractionTick++
@@ -2297,7 +2355,11 @@ fun PlayerScreen(
                                                                 offsetSec = sync.offsetSec,
                                                                 speedRatio = sync.speedRatio,
                                                             )
-                                                            val tmpFile = File(context.cacheDir, "vad_synced_${System.currentTimeMillis()}.srt")
+                                                            val tmpFile = File(
+                                                                context.cacheDir,
+                                                                "vad_synced_${System.currentTimeMillis()}." +
+                                                                    AutoSubSyncEngine.subtitleFileExtension(subBody),
+                                                            )
                                                             runCatching { withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) } }
                                                             val syncedTrack = chosenSub.copy(
                                                                 url = "file://${tmpFile.absolutePath}",
@@ -2305,6 +2367,7 @@ fun PlayerScreen(
                                                             )
                                                             subDelaySec = 0.0
                                                             activeExternalSub = syncedTrack
+                                                            if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                             selectExternalSubFn(syncedTrack)
                                                         } else {
                                                             subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
@@ -2312,7 +2375,7 @@ fun PlayerScreen(
                                                                 activeExternalSub = chosenSub
                                                                 selectExternalSubFn(chosenSub)
                                                             }
-                                                            if (activeEngine == ActiveEngine.EXO && kotlin.math.abs(sync.offsetSec) > 0.01) {
+                                                            if (activeEngine != ActiveEngine.MPV && kotlin.math.abs(sync.offsetSec) > 0.01) {
                                                                 activeEngine = ActiveEngine.MPV
                                                             }
                                                         }
@@ -2374,7 +2437,7 @@ fun PlayerScreen(
                                             delayMs = (playerAudioConfig.delayMs - 100).coerceIn(-2000, 2000)
                                         )
                                         onPlayerAudioConfigChange(updated)
-                                        if (activeEngine == ActiveEngine.EXO && updated.delayMs != 0) {
+                                        if (activeEngine != ActiveEngine.MPV && updated.delayMs != 0) {
                                             activeEngine = ActiveEngine.MPV
                                         }
                                         controlsInteractionTick++
@@ -2399,7 +2462,7 @@ fun PlayerScreen(
                                             delayMs = (playerAudioConfig.delayMs + 100).coerceIn(-2000, 2000)
                                         )
                                         onPlayerAudioConfigChange(updated)
-                                        if (activeEngine == ActiveEngine.EXO && updated.delayMs != 0) {
+                                        if (activeEngine != ActiveEngine.MPV && updated.delayMs != 0) {
                                             activeEngine = ActiveEngine.MPV
                                         }
                                         controlsInteractionTick++
@@ -2414,7 +2477,7 @@ fun PlayerScreen(
                                         .clickable {
                                             val updated = playerAudioConfig.copy(nightMode = !playerAudioConfig.nightMode)
                                             onPlayerAudioConfigChange(updated)
-                                            if (activeEngine == ActiveEngine.EXO && updated.nightMode) {
+                                            if (activeEngine != ActiveEngine.MPV && updated.nightMode) {
                                                 activeEngine = ActiveEngine.MPV
                                             }
                                             controlsInteractionTick++
@@ -2445,7 +2508,7 @@ fun PlayerScreen(
                                                 label = if (trk.supported) trk.label else "${trk.label} · Auto libmpv",
                                                 selected = trk.selected,
                                                 onClick = {
-                                                    if (tracks.any { it.id == trk.id }) {
+                                                    if (tracks.any { it.id == trk.id && it.isAudio == trk.isAudio }) {
                                                         selectTrackFn(trk, true)
                                                     }
                                                     showTrackPicker = false

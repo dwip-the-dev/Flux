@@ -280,6 +280,45 @@ class GenericWordPressSourceTest {
     }
 
     @Test
+    fun `parseCards skips magnet-only cards and isChallengePage is title-narrow`() {
+        val html = """
+            <html><body>
+              <div class="movie-card">
+                <a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">
+                  <img src="https://example.com/posters/magnet.jpg" alt="Magnet Movie" />
+                  <h3>Magnet Movie</h3>
+                </a>
+              </div>
+              <div class="movie-card">
+                <a href="/real-movie/">
+                  <img src="https://example.com/posters/real.jpg" alt="Real Movie" />
+                  <h3>Real Movie</h3>
+                </a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val items = WpSiteParser.parseCards(
+            Jsoup.parse(html, "$base/"),
+            base,
+            WpSiteConfig(),
+            SourceId.GENERIC_WP,
+        )
+
+        // The magnet href is not a detail page Http.get could fetch; it used
+        // to become a MediaItem whose detail fetch always came back empty.
+        assertEquals(1, items.size)
+        assertEquals("Real Movie", items[0].title)
+
+        assertTrue(WpSiteParser.isChallengePage("<html><head><title>Just a moment...</title></head>"))
+        assertFalse(
+            WpSiteParser.isChallengePage(
+                "<script src=\"/cdn-cgi/challenge-platform/x.js\"></script><title>Real Movie</title>"
+            )
+        )
+    }
+
+    @Test
     fun `source normalizes base url and preset pins the wordpress defaults`() {
         val source = GenericWordPressSource(" $base/ ", WpSiteConfig())
         assertEquals(base, source.baseUrl)
