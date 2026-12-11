@@ -3363,6 +3363,7 @@ class FluxViewModel : ViewModel() {
         traktClientSecret = prefs.traktClientSecret
         val state = TraktClient.createOAuthState()
         pendingTraktOAuthState = state
+        prefs.traktOAuthState = state
         traktSyncBusy = true
         traktStatusMessage = "Opening Trakt in your browser… authorize, then you'll return to Flux."
         return TraktClient.buildAuthorizeUrl(cleanId, state)
@@ -3375,13 +3376,11 @@ class FluxViewModel : ViewModel() {
      * WebView 1-tap flow.
      */
     fun openTraktConnectSmart() {
-        val url = prepareTraktBrowserAuth(prefs.traktClientId, prefs.traktClientSecret)
-        if (url != null) {
-            launchTraktBrowser(url)
-            return
-        }
-        traktStatusMessage = null
-        openTraktWebAuth()
+        // Nuvio-style gate: no saved/baked credentials -> no browser flow
+        // (and no silent WebView fallback). The explicit in-app 1-tap
+        // button in Settings remains the no-key path.
+        val url = prepareTraktBrowserAuth(prefs.traktClientId, prefs.traktClientSecret) ?: return
+        launchTraktBrowser(url)
     }
 
     private fun launchTraktBrowser(url: String) {
@@ -3397,10 +3396,15 @@ class FluxViewModel : ViewModel() {
             true
         }.getOrDefault(false)
         if (!chromeLaunched) {
-            runCatching {
+            val fallbackLaunched = runCatching {
                 ctx.startActivity(
                     Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
+                true
+            }.getOrDefault(false)
+            if (!fallbackLaunched) {
+                traktSyncBusy = false
+                traktStatusMessage = "No browser available to open Trakt sign-in."
             }
         }
     }
@@ -3415,28 +3419,29 @@ class FluxViewModel : ViewModel() {
 
         val error = TraktClient.parseRedirectError(uri)
         if (!error.isNullOrBlank()) {
-            pendingTraktOAuthState = null
+            pendingTraktOAuthState = null; prefs.traktOAuthState = ""
             traktSyncBusy = false
             traktStatusMessage = "Trakt sign-in failed: $error"
             return true
         }
         val code = TraktClient.parseRedirectCode(uri)
         if (code.isNullOrBlank()) {
-            pendingTraktOAuthState = null
+            pendingTraktOAuthState = null; prefs.traktOAuthState = ""
             traktSyncBusy = false
             traktStatusMessage = "Trakt sign-in failed: no authorization code returned."
             return true
         }
         val expectedState = pendingTraktOAuthState
+            ?: prefs.traktOAuthState.takeIf { it.isNotBlank() }
         val callbackState = TraktClient.parseRedirectState(uri)
         if (!expectedState.isNullOrBlank() && callbackState != expectedState) {
-            pendingTraktOAuthState = null
+            pendingTraktOAuthState = null; prefs.traktOAuthState = ""
             traktSyncBusy = false
             traktStatusMessage = "Trakt sign-in failed: invalid authorization state. Please try again."
             return true
         }
 
-        pendingTraktOAuthState = null
+        pendingTraktOAuthState = null; prefs.traktOAuthState = ""
         traktPollJob?.cancel()
         traktSyncBusy = true
         traktStatusMessage = "Completing Trakt sign-in…"
@@ -3582,7 +3587,7 @@ class FluxViewModel : ViewModel() {
         traktConnected = false
         traktUsername = ""
         traktDeviceCode = null
-        pendingTraktOAuthState = null
+        pendingTraktOAuthState = null; prefs.traktOAuthState = ""
         traktSyncBusy = false
         traktStatusMessage = "Disconnected from Trakt (local device tracking active)"
     }

@@ -105,6 +105,7 @@ private val GENRE_PALETTE = listOf(
 fun FirstLaunchOnboardingScreen(
     backdrop: Backdrop,
     onConnectTraktOneTap: () -> Unit,
+    traktStatusMessage: String? = null,
     traktConnected: Boolean,
     traktUsername: String,
     onComplete: (name: String, avatarId: String, customUrl: String) -> Unit,
@@ -243,6 +244,15 @@ fun FirstLaunchOnboardingScreen(
                     text = if (traktConnected) "Trakt Connected (@${traktUsername.ifBlank { "user" }})" else "Sign in with Trakt (1-Tap, No API Needed)",
                     color = if (traktConnected) Color(0xFF6EE7B7) else Color.White,
                     fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            traktStatusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFF8FA3),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
