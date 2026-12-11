@@ -195,12 +195,27 @@ private enum class ActiveEngine { EXO, MPV, VLC }
  * position has made no progress for longer than [stallAfterMs].
  */
 object PlayerStallWatchdog {
+    const val DEFAULT_STALL_AFTER_MS = 20_000L
+
+    /** Localhost torrent server: P2P stalls are transient, give the swarm longer to recover. */
+    const val TORRENT_STALL_AFTER_MS = 45_000L
+
+    fun stallAfterMsFor(url: String): Long =
+        if (url.startsWith("http://127.0.0.1:") ||
+            url == "http://127.0.0.1" ||
+            url.startsWith("http://127.0.0.1/")
+        ) {
+            TORRENT_STALL_AFTER_MS
+        } else {
+            DEFAULT_STALL_AFTER_MS
+        }
+
     fun isStalled(
         buffering: Boolean,
         playing: Boolean,
         nowMs: Long,
         lastProgressMs: Long,
-        stallAfterMs: Long = 20_000L,
+        stallAfterMs: Long = DEFAULT_STALL_AFTER_MS,
     ): Boolean = buffering && playing && (nowMs - lastProgressMs) > stallAfterMs
 }
 
@@ -449,7 +464,11 @@ fun PlayerScreen(
                 continue
             }
             val nowMs = SystemClock.elapsedRealtime()
-            if (PlayerStallWatchdog.isStalled(isBuffering, isPlaying, nowMs, lastProgressAtMs)) {
+            if (PlayerStallWatchdog.isStalled(
+                    isBuffering, isPlaying, nowMs, lastProgressAtMs,
+                    PlayerStallWatchdog.stallAfterMsFor(currentOption.url),
+                )
+            ) {
                 val stallKey = "${currentOption.url}@${positionMs / 2_000L}"
                 if (firedStallKey != stallKey && playerError == null && !latestSession.switchingSource) {
                     firedStallKey = stallKey

@@ -1,5 +1,6 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.TorrentSessionTuning
 import com.dwip.flux.data.TorrentStallPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -133,6 +134,72 @@ class TorrentStabilityTest {
                 progress = 0.5f,
                 lastProgressChangeMs = nowMs,
                 nowMs = nowMs,
+            )
+        )
+    }
+
+    @Test
+    fun `session tuning stays within sane bounds of libtorrent defaults`() {
+        // libtorrent defaults: peer_timeout=120s, inactivity_timeout=600s,
+        // request_timeout=60s (a ceiling), connection_speed=30/s,
+        // torrent_connect_boost=30, connections_limit=200,
+        // max_out_request_queue=500, unchoke_slots_limit=8.
+        // Much smaller timeouts make the client snub/disconnect most of the
+        // swarm after the initial burst: peers and speed decay to failure.
+        assertTrue(TorrentSessionTuning.PEER_TIMEOUT_SEC >= 30)
+        assertTrue(TorrentSessionTuning.INACTIVITY_TIMEOUT_SEC >= 120)
+        assertTrue(TorrentSessionTuning.REQUEST_TIMEOUT_SEC >= 10)
+        assertTrue(TorrentSessionTuning.CONNECTION_SPEED_PER_SEC in 1..80)
+        assertTrue(TorrentSessionTuning.TORRENT_CONNECT_BOOST in 1..80)
+        assertTrue(TorrentSessionTuning.CONNECTIONS_LIMIT in 1..400)
+        assertTrue(TorrentSessionTuning.MAX_OUT_REQUEST_QUEUE in 1..1000)
+        assertTrue(TorrentSessionTuning.UNCHOKE_SLOTS in 1..16)
+    }
+
+    @Test
+    fun `piece wait gives up only after 45s without any download progress`() {
+        val waitStart = 100_000L
+        // Progress 10s ago, waiting 100s for this piece: other pieces are
+        // still arriving, so keep waiting.
+        assertFalse(
+            TorrentStallPolicy.pieceWaitShouldGiveUp(
+                nowMs = waitStart + 100_000L,
+                pieceWaitStartMs = waitStart,
+                lastProgressChangeMs = waitStart + 90_000L,
+            )
+        )
+        // No progress for over 45s (exactly 45_000 is still waiting).
+        assertFalse(
+            TorrentStallPolicy.pieceWaitShouldGiveUp(
+                nowMs = waitStart + 45_000L,
+                pieceWaitStartMs = waitStart,
+                lastProgressChangeMs = waitStart,
+            )
+        )
+        assertTrue(
+            TorrentStallPolicy.pieceWaitShouldGiveUp(
+                nowMs = waitStart + 45_001L,
+                pieceWaitStartMs = waitStart,
+                lastProgressChangeMs = waitStart,
+            )
+        )
+    }
+
+    @Test
+    fun `piece wait has a 180s absolute cap even while progress continues`() {
+        val waitStart = 100_000L
+        assertFalse(
+            TorrentStallPolicy.pieceWaitShouldGiveUp(
+                nowMs = waitStart + 180_000L,
+                pieceWaitStartMs = waitStart,
+                lastProgressChangeMs = waitStart + 180_000L,
+            )
+        )
+        assertTrue(
+            TorrentStallPolicy.pieceWaitShouldGiveUp(
+                nowMs = waitStart + 180_001L,
+                pieceWaitStartMs = waitStart,
+                lastProgressChangeMs = waitStart + 180_001L,
             )
         )
     }
