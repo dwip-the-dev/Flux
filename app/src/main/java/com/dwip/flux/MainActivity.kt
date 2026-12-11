@@ -730,6 +730,7 @@ private fun FluxRoot(
                     onConnectTraktOneTap = vm::openTraktConnectSmart,
                     traktConnected = vm.traktConnected,
                     traktUsername = vm.traktUsername,
+                    traktStatusMessage = vm.traktStatusMessage,
                     onComplete = vm::completeFirstLaunchOnboarding,
                 )
             }
