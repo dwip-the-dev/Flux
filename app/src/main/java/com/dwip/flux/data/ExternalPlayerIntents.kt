@@ -27,6 +27,7 @@ object ExternalPlayerIntents {
     const val VLC_PACKAGE = "org.videolan.vlc"
     const val MX_PACKAGE = "com.mxtech.videoplayer.ad"
     const val MX_PRO_PACKAGE = "com.mxtech.videoplayer.pro"
+    const val MPV_PACKAGE = "is.xyz.mpv"
 
     /** Intent.EXTRA_TITLE convention key, used for the chooser title. */
     private const val EXTRA_TITLE_KEY = "android.intent.extra.title"
@@ -48,6 +49,10 @@ object ExternalPlayerIntents {
     fun mxSpec(title: String?, startMs: Long): Spec =
         Spec(packageName = MX_PACKAGE, extras = playbackExtras(title, startMs))
 
+    /** mpv-android explicit spec: targets [MPV_PACKAGE]. */
+    fun mpvSpec(title: String?, startMs: Long): Spec =
+        Spec(packageName = MPV_PACKAGE, extras = playbackExtras(title, startMs))
+
     /**
      * System-chooser fallback spec: no target package (null). Carries the
      * trimmed title under both `"title"` and
@@ -67,7 +72,7 @@ object ExternalPlayerIntents {
     }
 
     /** Known external player packages, VLC first, then MX free, then MX Pro. */
-    val knownPlayerPackages: List<String> = listOf(VLC_PACKAGE, MX_PACKAGE, MX_PRO_PACKAGE)
+    val knownPlayerPackages: List<String> = listOf(VLC_PACKAGE, MX_PACKAGE, MX_PRO_PACKAGE, MPV_PACKAGE)
 
     /** True only for an exact match against [knownPlayerPackages] (null-safe). */
     fun isKnownPlayer(packageName: String?): Boolean =

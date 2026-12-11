@@ -187,7 +187,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class ActiveEngine { EXO, MPV }
+private enum class ActiveEngine { EXO, MPV, VLC }
 
 /**
  * Pure stall policy for the parent watchdog in [PlayerScreen]: playback is stalled
@@ -284,6 +284,7 @@ fun PlayerScreen(
     val initialEngine = remember(session.engineMode, currentOption.url) {
         when (session.engineMode) {
             PlaybackEngineMode.LIBMPV -> ActiveEngine.MPV
+            PlaybackEngineMode.VLC -> ActiveEngine.VLC
             PlaybackEngineMode.EXOPLAYER -> ActiveEngine.EXO
             PlaybackEngineMode.AUTO -> if (currentOption.prefersMpv) ActiveEngine.MPV else ActiveEngine.EXO
         }
@@ -587,7 +588,7 @@ fun PlayerScreen(
                         selectExternalSubFn = selectExt
                     },
                 )
-            } else {
+            } else if (activeEngine == ActiveEngine.MPV) {
                 MpvEngineView(
                     url = currentOption.url,
                     headers = currentOption.headers,
@@ -620,6 +621,41 @@ fun PlayerScreen(
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
                     onError = handleEngineFatalError,
+                    onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
+                        togglePlayPause = toggle
+                        seekToFn = seek
+                        setSpeedFn = spd
+                        selectTrackFn = selectTrk
+                        selectExternalSubFn = selectExt
+                    },
+                )
+            } else {
+                VlcEngineView(
+                    url = currentOption.url,
+                    headers = currentOption.headers,
+                    subtitles = allSubtitles,
+                    resumePositionMs = positionMs,
+                    speed = speed,
+                    onStateUpdate = { playing, buffering, pos, dur ->
+                        if (playing && pos != positionMs) {
+                            lastProgressAtMs = SystemClock.elapsedRealtime()
+                            val firedPos = firedStallPosMs
+                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
+                                firedStallKey = null
+                                firedStallPosMs = -1L
+                            }
+                        }
+                        isPlaying = playing
+                        isBuffering = buffering
+                        if (!isScrubbing) positionMs = pos.coerceAtLeast(0L)
+                        if (dur > 0L) durationMs = dur
+                        if (playing && pos > 5_000L) {
+                            onSaveProgress(session.item, pos.coerceAtLeast(0L), dur.coerceAtLeast(0L), session.episodeLabel)
+                        }
+                    },
+                    onTracksChanged = { tracks = it },
+                    onChaptersChanged = { chapters = it },
+                    onFatalError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
                         togglePlayPause = toggle
                         seekToFn = seek
@@ -1236,17 +1272,25 @@ fun PlayerScreen(
                         onClick = {
                             playerError = null
                             isBuffering = true
-                            activeEngine = if (activeEngine == ActiveEngine.EXO) ActiveEngine.MPV else ActiveEngine.EXO
+                            activeEngine = when (activeEngine) {
+                                ActiveEngine.EXO -> ActiveEngine.MPV
+                                ActiveEngine.MPV -> ActiveEngine.VLC
+                                ActiveEngine.VLC -> ActiveEngine.EXO
+                            }
                             showControls = true
                             controlsInteractionTick++
                         },
                         backdrop = glassBackdrop,
                         size = 40.dp,
-                        active = activeEngine == ActiveEngine.MPV,
+                        active = activeEngine != ActiveEngine.EXO,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Memory,
-                            contentDescription = if (activeEngine == ActiveEngine.MPV) "libmpv active" else "ExoPlayer active",
+                            contentDescription = when (activeEngine) {
+                                ActiveEngine.MPV -> "libmpv active"
+                                ActiveEngine.VLC -> "VLC active"
+                                ActiveEngine.EXO -> "ExoPlayer active"
+                            },
                             tint = Color.White,
                             modifier = Modifier.size(18.dp),
                         )
@@ -1319,17 +1363,35 @@ fun PlayerScreen(
                     LiquidGlassOrb(
                         onClick = {
                             controlsInteractionTick++
-                            val vlcIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse(currentOption.url), "video/*")
-                                setPackage(ExternalPlayerIntents.VLC_PACKAGE)
-                                ExternalPlayerIntents.vlcSpec(title = session.item.title, startMs = positionMs)
-                                    .extras.forEach { (k, v) ->
+                            val playerSpecs = listOf(
+                                ExternalPlayerIntents.vlcSpec(title = session.item.title, startMs = positionMs),
+                                ExternalPlayerIntents.mxSpec(title = session.item.title, startMs = positionMs),
+                                ExternalPlayerIntents.Spec(
+                                    packageName = ExternalPlayerIntents.MX_PRO_PACKAGE,
+                                    extras = ExternalPlayerIntents.mxSpec(
+                                        title = session.item.title,
+                                        startMs = positionMs,
+                                    ).extras,
+                                ),
+                                ExternalPlayerIntents.mpvSpec(title = session.item.title, startMs = positionMs),
+                            )
+                            var launched = false
+                            for (spec in playerSpecs) {
+                                val pkg = spec.packageName ?: continue
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(currentOption.url), "video/*")
+                                    setPackage(pkg)
+                                    spec.extras.forEach { (k, v) ->
                                         // VLC/MX expect "position" as a numeric extra; String extras are ignored.
                                         if (k == "position") putExtra(k, v.toLongOrNull() ?: 0L) else putExtra(k, v)
                                     }
+                                }
+                                if (runCatching { context.startActivity(intent) }.isSuccess) {
+                                    launched = true
+                                    break
+                                }
                             }
-                            val vlcResult = runCatching { context.startActivity(vlcIntent) }
-                            if (vlcResult.isFailure) {
+                            if (!launched) {
                                 val intent = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(Uri.parse(currentOption.url), "video/*")
                                 }
@@ -1375,7 +1437,11 @@ fun PlayerScreen(
                                     onClick = {
                                         playerError = null
                                         isBuffering = true
-                                        activeEngine = if (activeEngine == ActiveEngine.EXO) ActiveEngine.MPV else ActiveEngine.EXO
+                                        activeEngine = when (activeEngine) {
+                                ActiveEngine.EXO -> ActiveEngine.MPV
+                                ActiveEngine.MPV -> ActiveEngine.VLC
+                                ActiveEngine.VLC -> ActiveEngine.EXO
+                            }
                                         showControls = true
                                         controlsInteractionTick++
                                     },
@@ -1383,7 +1449,11 @@ fun PlayerScreen(
                                     primaryWhite = true,
                                 ) {
                                     Text(
-                                        text = if (activeEngine == ActiveEngine.EXO) "Switch to libmpv" else "Retry ExoPlayer",
+                                        text = when (activeEngine) {
+                                            ActiveEngine.EXO -> "Switch to libmpv"
+                                            ActiveEngine.MPV -> "Switch to VLC"
+                                            ActiveEngine.VLC -> "Retry ExoPlayer"
+                                        },
                                         color = Color.Black,
                                         fontWeight = FontWeight.Bold,
                                     )

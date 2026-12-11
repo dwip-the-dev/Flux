@@ -49,7 +49,7 @@ debrid, torrent streaming, and subtitle superpowers built in.
 
 ## 🚀 Features
 
-- **Playback** — Media3 ExoPlayer with libmpv fallback, HLS, PiP, in-app mini player, resume tracking, stall watchdog (20s without progress while buffering → auto-failover), still-watching prompt after long sessions, audio delay + night-mode audio in the Audio tab
+- **Playback** — Media3 ExoPlayer, libmpv, or libVLC engines (switchable in-player, plus external VLC/MX/mpv-android handoff), HLS, PiP, in-app mini player, resume tracking, stall watchdog (20s without progress while buffering → auto-failover), still-watching prompt after long sessions, audio delay + night-mode audio in the Audio tab
 - **Smart skipping** — IntroDB intro/recap/outro/post-credits segments, chapter list & seek (MPV containers), next-episode pill that opens manual stream selection
 - **Subtitles** — OpenSubtitles search, embedded switching, full styling (size, color, background, edge, bottom position, **font picker**), sync-by-ear, and automatic alignment: multi-window DSP voice-activity detection **plus Silero VAD (ONNX) speech probabilities** with windowed-consensus offset estimation, FPS-ratio aware
 - **Downloads** — foreground download service with resumable transfers and quality selection

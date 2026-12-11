@@ -27,7 +27,8 @@ enum class MediaKind { MOVIE, SERIES, UNKNOWN }
 enum class PlaybackEngineMode(val key: String, val label: String) {
     AUTO("auto", "Auto (Smart Fallback)"),
     EXOPLAYER("exo", "ExoPlayer"),
-    LIBMPV("mpv", "libmpv (FFmpeg SW/HW)");
+    LIBMPV("mpv", "libmpv (FFmpeg SW/HW)"),
+    VLC("vlc", "VLC (libVLC)");
 
     companion object {
         fun from(key: String?): PlaybackEngineMode =

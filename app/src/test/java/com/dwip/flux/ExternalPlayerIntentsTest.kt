@@ -99,12 +99,24 @@ class ExternalPlayerIntentsTest {
     }
 
     @Test
-    fun `knownPlayerPackages lists VLC then MX free then MX Pro`() {
+    fun `mpvSpec targets mpv-android package with same title and position rules`() {
+        val spec = ExternalPlayerIntents.mpvSpec(title = "  Inception ", startMs = 42_000L)
+
+        assertEquals(ExternalPlayerIntents.MPV_PACKAGE, spec.packageName)
+        assertEquals("is.xyz.mpv", spec.packageName)
+        assertEquals("Inception", spec.extras["title"])
+        assertEquals("42000", spec.extras["position"])
+        assertTrue(ExternalPlayerIntents.mpvSpec(title = null, startMs = 0L).extras.isEmpty())
+    }
+
+    @Test
+    fun `knownPlayerPackages lists VLC then MX free then MX Pro then mpv`() {
         assertEquals(
             listOf(
                 ExternalPlayerIntents.VLC_PACKAGE,
                 ExternalPlayerIntents.MX_PACKAGE,
                 ExternalPlayerIntents.MX_PRO_PACKAGE,
+                ExternalPlayerIntents.MPV_PACKAGE,
             ),
             ExternalPlayerIntents.knownPlayerPackages,
         )
@@ -113,9 +125,12 @@ class ExternalPlayerIntentsTest {
                 "org.videolan.vlc",
                 "com.mxtech.videoplayer.ad",
                 "com.mxtech.videoplayer.pro",
+                "is.xyz.mpv",
             ),
             ExternalPlayerIntents.knownPlayerPackages,
         )
+        assertTrue(ExternalPlayerIntents.isKnownPlayer(ExternalPlayerIntents.MPV_PACKAGE))
+        assertTrue(ExternalPlayerIntents.isKnownPlayer("is.xyz.mpv"))
     }
 
     @Test
