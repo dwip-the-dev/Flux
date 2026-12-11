@@ -84,6 +84,21 @@ class TraktBrowserAuthTest {
     }
 
     @Test
+    fun `parseTokenError surfaces trakt error payloads`() {
+        assertEquals(
+            "Invalid code_verifier",
+            TraktClient.parseTokenError("""{"error": "invalid_grant", "error_description": "Invalid code_verifier"}"""),
+        )
+        assertEquals(
+            "invalid_client",
+            TraktClient.parseTokenError("""{"error": "invalid_client"}"""),
+        )
+        assertNull(TraktClient.parseTokenError("""{"access_token": "x"}"""))
+        assertNull(TraktClient.parseTokenError("not json"))
+        assertNull(TraktClient.parseTokenError(""))
+    }
+
+    @Test
     fun `resolveBrowserCredentials prefers user values and trims`() {
         assertEquals(
             "id1" to "secret1",
