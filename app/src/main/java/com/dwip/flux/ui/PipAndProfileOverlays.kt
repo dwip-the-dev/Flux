@@ -240,14 +240,14 @@ fun InAppPipMiniPlayer(
                     }
                 }
             } else {
-                val player = exo
+                val player = exo!!
 
                 AndroidView(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
                             useController = false
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            player = player
+                            this.player = player
                         }
                     },
                     update = { pv -> if (pv.player !== player) pv.player = player },
