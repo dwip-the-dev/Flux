@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -104,6 +105,26 @@ internal object TorrentHttpRange {
         }
     }
 
+    /** Extension for the local stream URL, taken from the file name only (a dotted
+     *  directory + extensionless file must not leak '/' into the token-validated path). */
+    fun streamExtFor(selectedPath: String): String {
+        val fileName = selectedPath.replace('\\', '/').substringAfterLast('/')
+        return fileName.substringAfterLast('.', "mkv").lowercase(Locale.US)
+            .filter { it.isLetterOrDigit() }.take(10).ifBlank { "mkv" }
+    }
+
+    fun mimeFor(selectedPath: String): String {
+        val low = selectedPath.lowercase(Locale.US)
+        return when {
+            low.endsWith(".mp4") || low.endsWith(".m4v") -> "video/mp4"
+            low.endsWith(".webm") -> "video/webm"
+            low.endsWith(".avi") -> "video/x-msvideo"
+            low.endsWith(".mov") -> "video/quicktime"
+            low.endsWith(".ts") -> "video/mp2t"
+            else -> "video/x-matroska"
+        }
+    }
+
     private fun isVideoName(name: String): Boolean {
         val low = name.lowercase(Locale.US)
         return low.endsWith(".mkv") ||
@@ -191,23 +212,34 @@ object TorrentStreamEngine {
     private val sessionSeq = AtomicInteger(0)
     private val pieceLock = Object()
 
-    private var cacheRoot: File? = null
-    private var ltSession: SessionManager? = null
+    @Volatile private var cacheRoot: File? = null
+    @Volatile private var ltSession: SessionManager? = null
     private var serverSocket: ServerSocket? = null
     private var serverPort: Int = 0
-    private var statsJob: Job? = null
+    @Volatile private var statsJob: Job? = null
 
-    @Volatile private var activeHandle: TorrentHandle? = null
+    /**
+     * Immutable snapshot of everything HTTP serving needs for one stream, replaced
+     * atomically on session switch. Reading the old separate @Volatile fields one by
+     * one let a connection snapshot one session's handle/file with the next session's
+     * piece geometry/MIME and serve bytes from the wrong piece boundaries.
+     * [token] is the random per-session URL token: the handler validates it, so
+     * stale/forged local URLs get 404.
+     */
+    private data class ActiveStream(
+        val handle: TorrentHandle,
+        val file: File,
+        val fileSize: Long,
+        val fileOffset: Long,
+        val pieceLen: Int,
+        val firstPiece: Int,
+        val lastPiece: Int,
+        val mime: String,
+        val token: String,
+    )
+
+    @Volatile private var activeStream: ActiveStream? = null
     @Volatile private var activeDir: File? = null
-    @Volatile private var activeFile: File? = null
-    @Volatile private var activeFileSize: Long = 0L
-    @Volatile private var activeFileOffset: Long = 0L
-    @Volatile private var activePieceLen: Int = 1
-    @Volatile private var activeFirstPiece: Int = 0
-    @Volatile private var activeLastPiece: Int = 0
-    @Volatile private var activeMime: String = "video/x-matroska"
-    // Random per-session URL token: the handler validates it, so stale/forged local URLs get 404.
-    @Volatile private var activeStreamToken: String? = null
 
     private val _statsFlow = MutableStateFlow<TorrentStats?>(null)
     val statsFlow: StateFlow<TorrentStats?> = _statsFlow.asStateFlow()
@@ -220,6 +252,9 @@ object TorrentStreamEngine {
     private fun ensureSessionAndServer(): Pair<SessionManager, Int> {
         val session = ltSession ?: SessionManager().also { sm ->
             sm.start()
+            // Publish before applying settings: if a setter ever threw, the next call
+            // must reuse this started session instead of leaking a second native one.
+            ltSession = sm
             val settings = SettingsPack().apply {
                 downloadRateLimit(0)
                 uploadRateLimit(0)
@@ -290,6 +325,7 @@ object TorrentStreamEngine {
             }.getOrNull()
             if (metaBytes != null && metaBytes.isNotEmpty()) break
             if (token != sessionSeq.get()) {
+                cleanupOwned(token, null, torrentDir, null)
                 return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
             }
             if (attempt < 2) {
@@ -299,10 +335,11 @@ object TorrentStreamEngine {
         }
 
         if (token != sessionSeq.get()) {
+            cleanupOwned(token, null, torrentDir, null)
             return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
         }
         if (metaBytes == null || metaBytes.isEmpty()) {
-            _statsFlow.value = null
+            cleanupOwned(token, null, torrentDir, null)
             return@withContext ResolveResult.Failure(
                 "Timed out fetching torrent metadata (0 responsive peers for this release). Pick a higher-seeder release.",
                 listOf("p2p · metadata timeout"),
@@ -310,7 +347,10 @@ object TorrentStreamEngine {
         }
 
         val info = runCatching { TorrentInfo.bdecode(metaBytes!!) }.getOrNull()
-            ?: return@withContext ResolveResult.Failure("Corrupt torrent metadata.", listOf("p2p · bdecode failed"))
+        if (info == null) {
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure("Corrupt torrent metadata.", listOf("p2p · bdecode failed"))
+        }
 
         val storage = info.files()
         val filesList = (0 until storage.numFiles()).map { idx ->
@@ -328,9 +368,22 @@ object TorrentStreamEngine {
             if (idx == selectedIdx) Priority.DEFAULT else Priority.IGNORE
         }
 
-        session.download(info, torrentDir, null, priorities, null, TorrentFlags.SEQUENTIAL_DOWNLOAD)
-        val handle = session.find(info.infoHash())
-            ?: return@withContext ResolveResult.Failure("Failed to attach torrent handle.", listOf("p2p · handle missing"))
+        val handle = runCatching {
+            session.download(info, torrentDir, null, priorities, null, TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            session.find(info.infoHash())
+        }.getOrNull()
+        if (handle == null) {
+            // download() may have added the torrent before throwing/failing to attach:
+            // remove it by hash so it cannot keep downloading into torrentDir unseen
+            // (no handle was ever stored for stopActiveOnly to find later).
+            if (token == sessionSeq.get()) {
+                runCatching { session.find(info.infoHash()) }.getOrNull()?.let { orphan ->
+                    runCatching { session.remove(orphan) }
+                }
+            }
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure("Failed to attach torrent handle.", listOf("p2p · handle missing"))
+        }
 
         handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
         handle.resume()
@@ -348,20 +401,27 @@ object TorrentStreamEngine {
         }
 
         val videoFile = File(torrentDir, selectedPath)
-        activeHandle = handle
-        activeFile = videoFile
-        activeFileSize = fileSize
-        activeFileOffset = fileOffset
-        activePieceLen = pieceLen
-        activeFirstPiece = firstPiece
-        activeLastPiece = lastPiece
-        activeMime = when {
-            selectedPath.endsWith(".mp4", true) || selectedPath.endsWith(".m4v", true) -> "video/mp4"
-            selectedPath.endsWith(".webm", true) -> "video/webm"
-            else -> "video/x-matroska"
+        // Re-check ownership before publishing shared state: stop()/a newer stream may
+        // have claimed the engine while metadata was in flight. cleanupOwned only
+        // touches this invocation's own handle/dir, never the newer session's.
+        if (token != sessionSeq.get()) {
+            cleanupOwned(token, handle, torrentDir, null)
+            return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
         }
+        val streamToken = java.util.UUID.randomUUID().toString()
+        activeStream = ActiveStream(
+            handle = handle,
+            file = videoFile,
+            fileSize = fileSize,
+            fileOffset = fileOffset,
+            pieceLen = pieceLen,
+            firstPiece = firstPiece,
+            lastPiece = lastPiece,
+            mime = TorrentHttpRange.mimeFor(selectedPath),
+            token = streamToken,
+        )
 
-        startStatsLoop(token, title, handle)
+        val attachedStatsJob = startStatsLoop(token, title, handle)
 
         onLog("p2p · fast-start ${selectedPath.substringAfterLast('/')} (${Util.formatBytes(fileSize).orEmpty()})")
 
@@ -373,6 +433,7 @@ object TorrentStreamEngine {
         var lastProgressChangeMs = waitStartMs
         var extendedLogged = false
         var lastLogSec = -1
+        try {
         while (token == sessionSeq.get() && System.currentTimeMillis() < hardDeadlineMs) {
             val nowMs = System.currentTimeMillis()
             val hasFirst = handle.havePiece(firstPiece)
@@ -419,21 +480,34 @@ object TorrentStreamEngine {
             }
             delay(100L)
         }
+        } catch (e: CancellationException) {
+            // Caller cancelled (e.g. preview dismissed): delay() bypasses the token
+            // checks below, so without this the attached torrent kept downloading
+            // into torrentDir forever with no owner to stop it.
+            cleanupOwned(token, handle, torrentDir, attachedStatsJob)
+            throw e
+        }
 
         if (token != sessionSeq.get()) {
+            cleanupOwned(token, handle, torrentDir, attachedStatsJob)
             return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
         }
         if (!handle.havePiece(firstPiece)) {
-            stopActiveOnly()
+            // Owner-local cleanup only: the global stopActiveOnly() here could race a
+            // newer stream that claimed the engine between the token check above and
+            // this call, and delete the newer session's in-flight directory.
+            cleanupOwned(token, handle, torrentDir, attachedStatsJob)
             return@withContext ResolveResult.Failure(
                 "No seeders responded quickly enough for this release. Pick one with more seeders.",
                 listOf("p2p · initial piece timeout"),
             )
         }
+        if (activeStream?.handle !== handle) {
+            cleanupOwned(token, handle, torrentDir, attachedStatsJob)
+            return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
+        }
 
-        val ext = selectedPath.substringAfterLast('.', "mkv").lowercase(Locale.US)
-        val streamToken = java.util.UUID.randomUUID().toString()
-        activeStreamToken = streamToken
+        val ext = TorrentHttpRange.streamExtFor(selectedPath)
         val localUrl = "http://127.0.0.1:$port/stream/$streamToken.$ext"
         onLog("p2p · streaming -> $localUrl")
 
@@ -450,9 +524,12 @@ object TorrentStreamEngine {
         )
     }
 
-    private fun startStatsLoop(token: Int, title: String, handle: TorrentHandle) {
+    private fun startStatsLoop(token: Int, title: String, handle: TorrentHandle): Job? {
+        // A stale invocation must not cancel the current session's stats loop and
+        // replace it with a stillborn one (its loop exits on the token check).
+        if (token != sessionSeq.get()) return null
         statsJob?.cancel()
-        statsJob = scope.launch {
+        val job = scope.launch {
             var lastProgress = 0f
             var lastProgressChangeAt = System.currentTimeMillis()
             while (isActive && token == sessionSeq.get() && handle.isValid) {
@@ -482,6 +559,8 @@ object TorrentStreamEngine {
                 delay(1_000L)
             }
         }
+        statsJob = job
+        return job
     }
 
     fun stop() {
@@ -490,35 +569,85 @@ object TorrentStreamEngine {
         stopActiveOnly()
     }
 
+    /**
+     * Tear down exactly what one startStream invocation created (its handle, its
+     * token-named dir, its stats job). Shared fields are cleared only while they
+     * still point at this invocation, so a stale invocation finishing late can
+     * never clear — or schedule deletion of — a newer session's state.
+     */
+    private fun cleanupOwned(token: Int, handle: TorrentHandle?, dir: File, ownedStatsJob: Job?) {
+        ownedStatsJob?.cancel()
+        if (ownedStatsJob != null && statsJob === ownedStatsJob) statsJob = null
+        if (handle != null) {
+            val ownsHolder = activeStream?.handle === handle
+            if (ownsHolder) activeStream = null
+            // If a newer session now owns the holder with a different handle, removing
+            // ours from the session could still pull the torrent out from under it
+            // (same-hash re-stream): leak ours rather than kill live playback.
+            if (activeStream == null || ownsHolder) {
+                runCatching {
+                    if (handle.isValid) ltSession?.remove(handle)
+                }
+            }
+        }
+        if (activeDir == dir) activeDir = null
+        if (token == sessionSeq.get()) {
+            // Still the current session: clear the shared UI state it owns.
+            _statsFlow.value = null
+        }
+        synchronized(pieceLock) { pieceLock.notifyAll() }
+        scope.launch { runCatching { dir.deleteRecursively() } }
+    }
+
     private fun stopActiveOnly() {
         statsJob?.cancel()
         statsJob = null
         _statsFlow.value = null
-        val h = activeHandle
-        activeHandle = null
-        activeFile = null
-        activeStreamToken = null
+        val snap = activeStream
+        activeStream = null
         synchronized(pieceLock) { pieceLock.notifyAll() }
-        if (h != null) {
+        if (snap != null) {
             runCatching {
-                if (h.isValid) ltSession?.remove(h)
+                if (snap.handle.isValid) ltSession?.remove(snap.handle)
             }
         }
-        activeDir?.let { old ->
-            activeDir = null
-            scope.launch { runCatching { old.deleteRecursively() } }
+        val oldDir = activeDir
+        activeDir = null
+        if (oldDir != null) {
+            scope.launch { runCatching { oldDir.deleteRecursively() } }
         }
-        cacheRoot?.listFiles()?.forEach { f ->
-            if (f.isDirectory && f.name.startsWith("stream_")) {
-                scope.launch { runCatching { f.deleteRecursively() } }
+        // Orphan sweep runs async and re-checks at execution time: never delete the
+        // directory a now-current session is using (or is about to claim by token),
+        // which the old synchronous snapshot could capture mid-start.
+        val root = cacheRoot
+        if (root != null) {
+            scope.launch {
+                runCatching {
+                    root.listFiles()?.forEach { f ->
+                        if (f.isDirectory && f.name.startsWith("stream_") &&
+                            f != activeDir && f.name != "stream_${sessionSeq.get()}"
+                        ) {
+                            runCatching { f.deleteRecursively() }
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun acceptLoop(srv: ServerSocket) {
         while (!srv.isClosed) {
-            val sock = runCatching { srv.accept() }.getOrNull() ?: break
-            clientPool.execute { handleHttpClient(sock) }
+            // A transient accept() failure (e.g. EMFILE under a seek storm) must not
+            // kill the only accept loop: the socket stays open, ensureSession never
+            // recreates it, and every later stream would hang on a dead listener.
+            val sock = runCatching { srv.accept() }.getOrNull()
+            if (sock == null) {
+                if (srv.isClosed) break
+                runCatching { Thread.sleep(100L) }
+                continue
+            }
+            runCatching { clientPool.execute { handleHttpClient(sock) } }
+                .onFailure { runCatching { sock.close() } }
         }
     }
 
@@ -527,6 +656,10 @@ object TorrentStreamEngine {
             runCatching {
                 s.tcpNoDelay = true
                 s.sendBufferSize = 256 * 1024
+                // Bound the header phase only: a peer that connects and never sends
+                // (or trickles) would otherwise pin a pool thread + socket forever.
+                // Cleared before streaming, which never reads from the socket.
+                s.soTimeout = 15_000
                 val reader = BufferedInputStream(s.getInputStream()).bufferedReader(Charsets.US_ASCII)
                 val reqLine = reader.readLine() ?: return
                 val parts = reqLine.split(' ')
@@ -538,20 +671,23 @@ object TorrentStreamEngine {
                     .matchEntire(requestPath)?.groupValues?.get(1)
 
                 var rangeHeader: String? = null
+                var headerLines = 0
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isBlank()) break
+                    if (++headerLines > 100) return
                     val colon = line.indexOf(':')
                     if (colon > 0 && line.substring(0, colon).trim().equals("Range", true)) {
                         rangeHeader = line.substring(colon + 1).trim()
                     }
                 }
 
-                val handle = activeHandle
-                val file = activeFile
-                val totalLen = activeFileSize
-                if (handle == null || file == null || totalLen <= 0L ||
-                    pathToken == null || pathToken != activeStreamToken) {
+                // Single atomic snapshot: every field below (incl. MIME and piece
+                // geometry in streamRange) comes from this one session generation.
+                val snap = activeStream
+                val totalLen = snap?.fileSize ?: 0L
+                if (snap == null || totalLen <= 0L ||
+                    pathToken == null || pathToken != snap.token) {
                     val out = BufferedOutputStream(s.getOutputStream(), 256 * 1024)
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                     out.flush()
@@ -574,7 +710,7 @@ object TorrentStreamEngine {
                     } else {
                         append("HTTP/1.1 200 OK\r\n")
                     }
-                    append("Content-Type: $activeMime\r\n")
+                    append("Content-Type: ${snap.mime}\r\n")
                     append("Accept-Ranges: bytes\r\n")
                     append("Content-Length: $contentLen\r\n")
                     append("Connection: close\r\n\r\n")
@@ -583,35 +719,38 @@ object TorrentStreamEngine {
                 out.flush()
                 if (method == "HEAD") return
 
-                streamRange(handle, file, byteRange.start, byteRange.end, out)
+                s.soTimeout = 0
+                streamRange(snap, byteRange.start, byteRange.end, out)
             }
         }
     }
 
     private fun streamRange(
-        handle: TorrentHandle,
-        file: File,
+        stream: ActiveStream,
         start: Long,
         end: Long,
         out: BufferedOutputStream,
     ) {
-        val pieceLen = activePieceLen.toLong().coerceAtLeast(1L)
-        val fileOffset = activeFileOffset
-        val firstPiece = activeFirstPiece
-        val lastPiece = activeLastPiece
+        val handle = stream.handle
+        val file = stream.file
+        val pieceLen = stream.pieceLen.toLong().coerceAtLeast(1L)
+        val fileOffset = stream.fileOffset
+        val firstPiece = stream.firstPiece
+        val lastPiece = stream.lastPiece
         val buf = ByteArray(128 * 1024)
         var cursor = start
         var lastPrioritized = -1
+        var emptyReads = 0
 
         var waitCreate = 0
-        while (!file.exists() && activeHandle == handle && waitCreate < 200) {
+        while (!file.exists() && activeStream === stream && waitCreate < 200) {
             Thread.sleep(25L)
             waitCreate++
         }
         if (!file.exists()) return
 
         RandomAccessFile(file, "r").use { raf ->
-            while (cursor <= end && activeHandle == handle && handle.isValid) {
+            while (cursor <= end && activeStream === stream && handle.isValid) {
                 val absPos = fileOffset + cursor
                 val pieceIdx = (absPos / pieceLen).toInt().coerceIn(firstPiece, lastPiece)
 
@@ -632,7 +771,7 @@ object TorrentStreamEngine {
                 var lastProgress = runCatching { handle.status().progress() }.getOrDefault(0f)
                 var lastProgressChangeMs = waitStartMs
                 var pieceWaitTimedOut = false
-                while (!handle.havePiece(pieceIdx) && activeHandle == handle && handle.isValid) {
+                while (!handle.havePiece(pieceIdx) && activeStream === stream && handle.isValid) {
                     synchronized(pieceLock) {
                         pieceLock.wait(120L)
                     }
@@ -662,18 +801,26 @@ object TorrentStreamEngine {
                     }
                 }
                 if (pieceWaitTimedOut) break
-                if (activeHandle != handle || !handle.isValid) break
+                if (activeStream !== stream || !handle.isValid) break
 
                 val pieceEndInFile = ((pieceIdx + 1).toLong() * pieceLen) - fileOffset
                 val maxReadable = (pieceEndInFile - cursor).coerceAtMost(end - cursor + 1L)
-                val chunkLen = maxReadable.coerceIn(1L, buf.size.toLong()).toInt()
+                // Never invent a 1-byte read past this piece's end: that byte would
+                // come from a piece whose havePiece() was never verified.
+                if (maxReadable <= 0L) break
+                val chunkLen = maxReadable.coerceAtMost(buf.size.toLong()).toInt()
 
                 raf.seek(cursor)
                 val read = raf.read(buf, 0, chunkLen)
                 if (read <= 0) {
+                    // Piece verified but file reads EOF (truncated/replaced under us):
+                    // give up after ~10s so the player reconnects instead of hanging
+                    // on this thread forever.
+                    if (++emptyReads > 250) break
                     synchronized(pieceLock) { pieceLock.wait(40L) }
                     continue
                 }
+                emptyReads = 0
                 val writeResult = runCatching { out.write(buf, 0, read) }
                 if (writeResult.isFailure) break
                 cursor += read

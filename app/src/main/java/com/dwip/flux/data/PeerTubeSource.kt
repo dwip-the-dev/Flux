@@ -159,7 +159,9 @@ object PeerTubeSource : Source {
     internal fun resolutionLabelToQuality(labelOrId: String?): String? {
         val raw = labelOrId?.trim()?.lowercase() ?: return null
         if (raw.isBlank() || raw == "null") return null
-        if (raw == "4k") return "2160p"
+        // Prefix, not equality: a frame-rate suffix ("4K60") would otherwise
+        // fall through to the digit scan below and misread as "4p".
+        if (raw.startsWith("4k")) return "2160p"
         val digits = Regex("""\d+""").find(raw)?.value ?: return null
         val n = digits.toIntOrNull() ?: return null
         return if (n > 0) "${n}p" else null

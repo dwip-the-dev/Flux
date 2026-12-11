@@ -68,6 +68,7 @@ fun TraktWebAuthDialog(
     var statusLabel by remember { mutableStateOf("Sign in with your Trakt account") }
     var busyProvisioning by remember { mutableStateOf(false) }
     var capturedDone by remember { mutableStateOf(false) }
+    var authCaptureStarted by remember { mutableStateOf(false) }
     var provisioningAttempted by remember { mutableStateOf(false) }
 
     var savedAppClientId by remember { mutableStateOf("") }
@@ -141,11 +142,19 @@ fun TraktWebAuthDialog(
                                 if (!isTraktHost(traktWebView?.url)) return
                                 if (apiKey.isNotBlank() && bearer.isNotBlank() && !capturedDone) {
                                     post {
-                                        busyProvisioning = true
-                                        statusLabel = "Captured Trakt session! Syncing library…"
-                                        scope.launch {
-                                            val uname = TraktClient.fetchUsername(apiKey, bearer)
-                                            finishWithToken(apiKey, "", bearer, "", uname)
+                                        // The XHR/fetch hooks and request interception fire
+                                        // onAuthHeaders for every SPA API call; claim the
+                                        // capture once so we don't fan out duplicate
+                                        // fetchUsername launches while the first is in flight
+                                        // (capturedDone is only set when it finishes).
+                                        if (!capturedDone && !authCaptureStarted) {
+                                            authCaptureStarted = true
+                                            busyProvisioning = true
+                                            statusLabel = "Captured Trakt session! Syncing library…"
+                                            scope.launch {
+                                                val uname = TraktClient.fetchUsername(apiKey, bearer)
+                                                finishWithToken(apiKey, "", bearer, "", uname)
+                                            }
                                         }
                                     }
                                 }
@@ -239,6 +248,9 @@ fun TraktWebAuthDialog(
                                     view?.removeJavascriptInterface("FluxTraktBridge")
                                     return
                                 }
+                                // Re-register in case a previous non-Trakt page (above)
+                                // removed it: removal is permanent for this WebView.
+                                view?.addJavascriptInterface(bridge, "FluxTraktBridge")
                                 // Inject XHR/fetch & localStorage hook on all Trakt pages
                                 view?.evaluateJavascript(
                                     """
@@ -321,7 +333,10 @@ fun TraktWebAuthDialog(
                                             statusLabel = "Configuring secure Flux Trakt connection…"
                                             view?.loadUrl("https://trakt.tv/oauth/applications")
                                             view?.postDelayed({
-                                                if (!capturedDone) {
+                                                // Only fail if still stuck on the applications
+                                                // pages; a successful jump to the authorize
+                                                // page must not be overwritten 20s later.
+                                                if (!capturedDone && traktWebView?.url?.contains("/oauth/applications") == true) {
                                                     busyProvisioning = false
                                                     statusLabel = "Couldn't auto-configure Trakt. Close this and use Advanced (manual) device pairing in Settings."
                                                 }

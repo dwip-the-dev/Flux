@@ -69,6 +69,16 @@ class PlayerStallTest {
     }
 
     @Test
+    fun `localhost hostname and ipv6 loopback also get the longer stall window`() {
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://localhost:8090/play/movie.mkv"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://localhost/movie.mkv"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://[::1]:54321/stream/abc.mkv"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("https://127.0.0.1:8443/stream/abc.mkv"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("HTTP://LOCALHOST:8090/play/movie.mkv"))
+        assertEquals(45_000L, PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1?token=1"))
+    }
+
+    @Test
     fun `remote URLs keep the default stall window`() {
         assertEquals(
             20_000L,
@@ -79,6 +89,12 @@ class PlayerStallTest {
             20_000L,
             PlayerStallWatchdog.stallAfterMsFor("http://127.0.0.1.evil.example/movie.mkv"),
         )
+        assertEquals(
+            20_000L,
+            PlayerStallWatchdog.stallAfterMsFor("http://localhost.evil.example/movie.mkv"),
+        )
+        assertEquals(20_000L, PlayerStallWatchdog.stallAfterMsFor("movie.mkv"))
+        assertEquals(20_000L, PlayerStallWatchdog.stallAfterMsFor(""))
     }
 
     @Test

@@ -390,6 +390,33 @@ class StremioCoreSyncTest {
     }
 
     @Test
+    fun `parseStoredAuthKeyRaw rejects JSON blobs partial quotes and whitespace`() {
+        // Double-stringified values unwrap fully.
+        assertEquals("key123abc", StremioCoreSync.parseStoredAuthKeyRaw("\"\"key123abc\"\""))
+        // A whole stored JSON blob must never be mistaken for the raw key.
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("""{"authKey":"abc123","email":"a@b.c"}"""))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("""{"theme":"dark"}"""))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("[1,2,3]"))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("\"key123abc"))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("key 123 abc"))
+    }
+
+    @Test
+    fun `parseStoredLocalStorageDump does not turn a non-session blob under an auth key into a key`() {
+        val dump = JSONObject().put("auth", """{"theme":"dark"}""").toString()
+        assertNull(StremioCoreSync.parseStoredLocalStorageDump(dump))
+    }
+
+    @Test
+    fun `parseStoredUserJson accepts auth_key spelling`() {
+        val session = StremioCoreSync.parseStoredUserJson(
+            """{"auth_key": "k9snake", "email": "snake@example.com"}""",
+        )
+        assertEquals("k9snake", session?.authKey)
+        assertEquals("snake@example.com", session?.email)
+    }
+
+    @Test
     fun `extractSessionFromStoredText finds authKey nested in a core profile blob`() {
         val session = StremioCoreSync.extractSessionFromStoredText(
             """{"profile":{"auth":{"user":{"_id":"u7","email":"core@example.com","authKey":"COREKEY1"}},"settings":{}}}"""

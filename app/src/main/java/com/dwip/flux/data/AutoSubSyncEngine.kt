@@ -267,19 +267,101 @@ object AutoSubSyncEngine {
         )
     }
 
+    /** File extension matching the subtitle format actually present in [body]. */
+    fun subtitleFileExtension(body: String): String = when {
+        isAssSubtitle(body) -> "ass"
+        isVttSubtitle(body) -> "vtt"
+        else -> "srt"
+    }
+
+    fun isAssSubtitle(body: String): Boolean =
+        body.contains("[Script Info]", ignoreCase = true) ||
+            body.lineSequence().any { it.trimStart().startsWith("Dialogue:") }
+
+    fun isVttSubtitle(body: String): Boolean = body.trimStart().startsWith("WEBVTT")
+
     /**
-     * Rewrites SRT timestamps when an FPS drift speed ratio (!= 1.0) or fixed offset is needed
-     * universally across both ExoPlayer and libmpv.
+     * Rewrites cue timestamps when an FPS drift speed ratio (!= 1.0) or fixed
+     * offset is needed universally across both ExoPlayer and libmpv. Format
+     * aware: SRT/VTT timing lines keep their own syntax, and ASS Dialogue
+     * start/end fields are rewritten in place (the SRT regex previously
+     * corrupted ASS lines into `start --> end` text and broke VTT separators).
      */
-    fun rewriteSrtWithTransform(rawSrt: String, offsetSec: Double, speedRatio: Double): String {
+    fun rewriteSrtWithTransform(rawSrt: String, offsetSec: Double, speedRatio: Double): String = when {
+        isAssSubtitle(rawSrt) -> rewriteAssTimestamps(rawSrt, offsetSec, speedRatio)
+        isVttSubtitle(rawSrt) -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = true)
+        else -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = false)
+    }
+
+    private fun rewriteTimingLines(raw: String, offsetSec: Double, speedRatio: Double, vtt: Boolean): String {
         val rx = Regex("""(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""")
-        return rx.replace(rawSrt) { m ->
+        return rx.replace(raw) { m ->
             val s0 = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
             val e0 = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
             val s1 = ((s0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(0L)
             val e1 = ((e0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(s1 + 200L)
-            "${formatSrtMs(s1)} --> ${formatSrtMs(e1)}"
+            if (vtt) "${formatVttMs(s1)} --> ${formatVttMs(e1)}" else "${formatSrtMs(s1)} --> ${formatSrtMs(e1)}"
         }
+    }
+
+    private val assTimeRegex = Regex("""^(\d+):(\d{2}):(\d{2})\.(\d{2})$""")
+
+    private fun rewriteAssTimestamps(body: String, offsetSec: Double, speedRatio: Double): String =
+        body.lineSequence().joinToString("\n") { line ->
+            val trimmed = line.trimStart()
+            if (!trimmed.startsWith("Dialogue:")) {
+                line
+            } else {
+                val prefix = line.substring(0, line.indexOf("Dialogue:") + "Dialogue:".length)
+                val parts = trimmed.substring("Dialogue:".length).split(",", limit = 4)
+                val startMs = parts.getOrNull(1)?.trim()?.let { parseAssMs(it) }
+                val endMs = parts.getOrNull(2)?.trim()?.let { parseAssMs(it) }
+                if (parts.size < 3 || startMs == null || endMs == null) {
+                    line
+                } else {
+                    val s1 = ((startMs * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(0L)
+                    val e1 = ((endMs * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(s1 + 20L)
+                    buildString {
+                        append(prefix)
+                        append(parts[0])
+                        append(',')
+                        append(formatAssMs(s1))
+                        append(',')
+                        append(formatAssMs(e1))
+                        if (parts.size > 3) {
+                            append(',')
+                            append(parts[3])
+                        }
+                    }
+                }
+            }
+        }
+
+    private fun parseAssMs(text: String): Long? {
+        val m = assTimeRegex.matchEntire(text) ?: return null
+        val h = m.groupValues[1].toLongOrNull() ?: return null
+        val min = m.groupValues[2].toLongOrNull() ?: return null
+        val s = m.groupValues[3].toLongOrNull() ?: return null
+        val cs = m.groupValues[4].toLongOrNull() ?: return null
+        return h * 3_600_000L + min * 60_000L + s * 1_000L + cs * 10L
+    }
+
+    private fun formatAssMs(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val h = clamped / 3_600_000L
+        val m = (clamped / 60_000L) % 60L
+        val s = (clamped / 1_000L) % 60L
+        val cs = (clamped % 1_000L) / 10L
+        return String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
+    }
+
+    private fun formatVttMs(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val h = clamped / 3_600_000L
+        val m = (clamped / 60_000L) % 60L
+        val s = (clamped / 1_000L) % 60L
+        val milli = clamped % 1_000L
+        return String.format(Locale.US, "%02d:%02d:%02d.%03d", h, m, s, milli)
     }
 
     private fun formatSrtMs(ms: Long): String {

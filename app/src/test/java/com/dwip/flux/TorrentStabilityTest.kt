@@ -1,11 +1,15 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.DebridResolver
 import com.dwip.flux.data.FileLink
+import com.dwip.flux.data.TorrentHttpRange
 import com.dwip.flux.data.TorrentSessionTuning
 import com.dwip.flux.data.TorrentStallPolicy
 import com.dwip.flux.data.Util
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -202,6 +206,83 @@ class TorrentStabilityTest {
                 lastProgressChangeMs = waitStart,
             )
         )
+    }
+
+    @Test
+    fun `streamExtFor uses only the file name extension`() {
+        assertEquals("mkv", TorrentHttpRange.streamExtFor("Movie.2024.1080p.mkv"))
+        assertEquals("mp4", TorrentHttpRange.streamExtFor("Season.01/Episode.Name.MP4"))
+        assertEquals("webm", TorrentHttpRange.streamExtFor("clip.webm"))
+        // Extensionless file in a dotted directory: the old substringAfterLast('.')
+        // on the whole path leaked "01/Episode" into the URL, which then failed
+        // the handler's token regex and 404'd every connection.
+        assertEquals("mkv", TorrentHttpRange.streamExtFor("Season.01/EpisodeName"))
+        assertEquals("mkv", TorrentHttpRange.streamExtFor("EpisodeName"))
+        assertEquals("mkv", TorrentHttpRange.streamExtFor("dir.with.dots\\Movie"))
+    }
+
+    @Test
+    fun `mimeFor maps containers correctly instead of defaulting everything to matroska`() {
+        assertEquals("video/mp4", TorrentHttpRange.mimeFor("Movie.MP4"))
+        assertEquals("video/mp4", TorrentHttpRange.mimeFor("Show.m4v"))
+        assertEquals("video/webm", TorrentHttpRange.mimeFor("clip.webm"))
+        assertEquals("video/x-msvideo", TorrentHttpRange.mimeFor("old.avi"))
+        assertEquals("video/quicktime", TorrentHttpRange.mimeFor("old.mov"))
+        assertEquals("video/mp2t", TorrentHttpRange.mimeFor("capture.ts"))
+        assertEquals("video/x-matroska", TorrentHttpRange.mimeFor("Movie.mkv"))
+        assertEquals("video/x-matroska", TorrentHttpRange.mimeFor("Movie"))
+    }
+
+    @Test
+    fun `parseRangeHeader handles boundary and multi-range edges`() {
+        // Single-byte range at both ends of the file.
+        val first = TorrentHttpRange.parseRangeHeader("bytes=0-0", 1000L)
+        assertEquals(0L, first?.start)
+        assertEquals(0L, first?.end)
+        assertTrue(first!!.partial)
+        val last = TorrentHttpRange.parseRangeHeader("bytes=999-999", 1000L)
+        assertEquals(999L, last?.start)
+        assertEquals(999L, last?.end)
+        // Start exactly at EOF is unsatisfiable (416), like start past it.
+        assertNull(TorrentHttpRange.parseRangeHeader("bytes=1000-", 1000L))
+        // Suffix longer than the file serves the whole file as one 206 range.
+        val suffix = TorrentHttpRange.parseRangeHeader("bytes=-2000", 1000L)
+        assertEquals(0L, suffix?.start)
+        assertEquals(999L, suffix?.end)
+        assertTrue(suffix!!.partial)
+        // Multiple ranges: the first range-set member is served.
+        val multi = TorrentHttpRange.parseRangeHeader("bytes=100-199,400-499", 1000L)
+        assertEquals(100L, multi?.start)
+        assertEquals(199L, multi?.end)
+        // Whitespace around the dash is tolerated.
+        val spaced = TorrentHttpRange.parseRangeHeader("bytes= 100 - 199", 1000L)
+        assertEquals(100L, spaced?.start)
+        assertEquals(199L, spaced?.end)
+    }
+
+    @Test
+    fun `pickRdFileId honours desired index and tolerates string numerics`() {
+        val files = JSONArray(
+            """[{"id":"5","path":"sample.mkv","bytes":"100"},{"id":7,"path":"Movie.mkv","bytes":999999}]"""
+        )
+        assertEquals("7", DebridResolver.pickRdFileId(files, 1))
+        assertEquals("5", DebridResolver.pickRdFileId(files, 0))
+        // Out-of-range / missing desired index falls back to the largest video file
+        // (string sizes must parse, or every size collapses to 0 on Android org.json).
+        assertEquals("7", DebridResolver.pickRdFileId(files, 9))
+        assertEquals("7", DebridResolver.pickRdFileId(files, null))
+        // No files at all: the API-level "all" selector, as before.
+        assertEquals("all", DebridResolver.pickRdFileId(JSONArray("[]"), 0))
+        assertEquals("all", DebridResolver.pickRdFileId(JSONArray("[]"), null))
+    }
+
+    @Test
+    fun `pickRdFileId falls back to largest file when no video candidate exists`() {
+        val files = JSONArray(
+            """[{"id":3,"path":"readme.nfo","bytes":10},{"id":4,"path":"subs.rar","bytes":5000}]"""
+        )
+        assertEquals("4", DebridResolver.pickRdFileId(files, null))
+        assertEquals("4", DebridResolver.pickRdFileId(files, 99))
     }
 
     @Test

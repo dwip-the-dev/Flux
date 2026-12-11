@@ -243,6 +243,24 @@ class PublicDomainReviewSourceTest {
     }
 
     @Test
+    fun `pre-1900 film years beat the publish date fallback`() {
+        // Trailing parenthesised year: the (?:19|20) regex + Util.yearOf both
+        // miss 18xx, so the 2015 publish date used to win over the 1888 film.
+        val paren = PublicDomainReviewSource.parsePostsJson(
+            """[{"id":606,"date":"2015-05-01T00:00:00","title":{"rendered":"Roundhay Garden Scene (1888)"}}]"""
+        )
+        assertEquals(1, paren.size)
+        assertEquals("1888", paren[0].year)
+
+        // Bare year in the title gets the same treatment.
+        val bare = PublicDomainReviewSource.parsePostsJson(
+            """[{"id":707,"date":"2020-01-01T00:00:00","title":{"rendered":"A 1899 Film"}}]"""
+        )
+        assertEquals(1, bare.size)
+        assertEquals("1899", bare[0].year)
+    }
+
+    @Test
     fun `stripHtml decodes entities and collapses whitespace`() {
         assertEquals(
             "Tom & Jerry Spike Lee",

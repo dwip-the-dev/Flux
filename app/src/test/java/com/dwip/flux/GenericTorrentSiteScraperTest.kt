@@ -132,6 +132,35 @@ class GenericTorrentSiteScraperTest {
     }
 
     @Test
+    fun `class heuristic does not let a seed-leech wrapper hijack leecher count`() {
+        val html = """
+            <html><body>
+            <table><tbody>
+              <tr>
+                <td><a href="/torrent/333/zeta-2024-1080p/">Zeta Movie 2024 1080p</a>
+                    <a href="magnet:?xt=urn:btih:$hashA">Magnet</a></td>
+                <td class="seed-leech"><span class="seed">5</span><span class="leech">2</span></td>
+                <td>900 MB</td>
+              </tr>
+            </tbody></table>
+            </body></html>
+        """.trimIndent()
+
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+
+        assertEquals(1, hits.size)
+        assertEquals(5, hits[0].seeders)
+        // The wrapper td names both roles and precedes its children in
+        // document order: the old first-match took its first integer (5)
+        // for leechers too. Shortest-text (leaf) candidates must win.
+        assertEquals(2, hits[0].leechers)
+    }
+
+    @Test
     fun `magnet-only row takes its title from the heading not the magnet anchor text`() {
         val html = """
             <html><body>

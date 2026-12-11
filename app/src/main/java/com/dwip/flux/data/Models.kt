@@ -358,6 +358,8 @@ data class DownloadTask(
     val sizeLabel: String? = null,
     val url: String,
     val isTorrent: Boolean = false,
+    /** Torrent file index chosen in the download sheet (episode-exact resolve). */
+    val fileIdx: Int? = null,
     val headers: Map<String, String> = emptyMap(),
     val localUri: String? = null,
     val bytesDownloaded: Long = 0L,
@@ -379,6 +381,7 @@ data class DownloadTask(
         put("sizeLabel", sizeLabel ?: JSONObject.NULL)
         put("url", url)
         put("isTorrent", isTorrent)
+        if (fileIdx != null) put("fileIdx", fileIdx)
         put("headers", JSONObject().apply { headers.forEach { (k, v) -> put(k, v) } })
         put("localUri", localUri ?: JSONObject.NULL)
         put("bytesDownloaded", bytesDownloaded)
@@ -408,6 +411,7 @@ data class DownloadTask(
                 sizeLabel = o.optString("sizeLabel").takeIf { it.isNotBlank() && it != "null" },
                 url = o.optString("url"),
                 isTorrent = o.optBoolean("isTorrent", false),
+                fileIdx = if (o.has("fileIdx") && !o.isNull("fileIdx")) o.optInt("fileIdx", -1).takeIf { it >= 0 } else null,
                 headers = hdrs,
                 localUri = o.optString("localUri").takeIf { it.isNotBlank() && it != "null" },
                 bytesDownloaded = o.optLong("bytesDownloaded", 0L),

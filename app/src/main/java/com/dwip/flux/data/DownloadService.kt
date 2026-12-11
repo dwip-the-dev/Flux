@@ -17,18 +17,25 @@ import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.dwip.flux.FluxApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -88,31 +95,45 @@ class DownloadService : Service() {
         }
         if (activeJobs.containsKey(next.id)) return
 
-        val job = serviceScope.launch {
-            runDownload(next)
-            activeJobs.remove(next.id)
-            processQueue()
+        // LAZY + manual start: registering the job before it can run closes the race
+        // where a fast-returning download removed itself (and advanced the queue)
+        // before `activeJobs[next.id] = job` overwrote that with a stale entry.
+        // try/finally: a cancelled job (pause) must still advance the queue, which
+        // the old post-runDownload continuation skipped once CE propagated.
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runDownload(next)
+            } finally {
+                activeJobs.remove(next.id)
+                processQueue()
+            }
         }
         activeJobs[next.id] = job
+        job.start()
     }
 
     private fun pauseTask(id: String) {
-        activeJobs.remove(id)?.cancel()
+        // PAUSED first: the cancelled job's queue-advance (finally above) reads the
+        // flow and must already see PAUSED, or it would immediately relaunch this task.
         updateTask(id) { it.copy(status = DownloadStatus.PAUSED, speedBps = 0L) }
+        val job = activeJobs.remove(id)
+        job?.cancel()
+        if (job != null) processQueue()
     }
 
     private fun cancelTask(id: String) {
         activeJobs.remove(id)?.cancel()
-        val list = _downloadsFlow.value.toMutableList()
-        val removed = list.firstOrNull { it.id == id }
-        list.removeAll { it.id == id }
-        saveList(list)
-        if (removed?.localUri != null) {
-            deleteLocalOutput(this, removed.localUri)
+        var removed: DownloadTask? = null
+        mutateDownloads { list ->
+            removed = list.firstOrNull { it.id == id }
+            list.filterNot { it.id == id }
         }
-        if (list.none { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }) {
+        removed?.localUri?.let { deleteLocalOutput(this, it) }
+        if (_downloadsFlow.value.none { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        } else {
+            processQueue()
         }
     }
 
@@ -130,6 +151,10 @@ class DownloadService : Service() {
         val notifMgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         var downloadUrl = initial.url
+        // Only stop the shared P2P engine in `finally` when this task actually
+        // resolved through it; stopping it for a debrid/CDN download would kill an
+        // unrelated torrent stream the user may be playing in the UI.
+        var usedLocalP2P = initial.url.startsWith("http://127.0.0.1:")
         if (initial.isTorrent && !downloadUrl.startsWith("http")) {
             val link = FileLink(
                 label = initial.fileLabel,
@@ -138,9 +163,16 @@ class DownloadService : Service() {
                 size = initial.sizeLabel,
                 sourceLabel = initial.sourceLabel,
                 infoHash = Util.extractInfoHash(initial.url),
+                fileIdx = initial.fileIdx,
+                // Keep the magnet's custom trackers (defaults are merged by
+                // buildMagnetUri downstream).
+                trackers = extractMagnetTrackers(initial.url),
             )
             when (val res = DebridResolver.resolveTorrent(link, prefs.debridConfig()) {}) {
-                is ResolveResult.Success -> downloadUrl = res.options.firstOrNull()?.url ?: downloadUrl
+                is ResolveResult.Success -> {
+                    downloadUrl = res.options.firstOrNull()?.url ?: downloadUrl
+                    usedLocalP2P = downloadUrl.startsWith("http://127.0.0.1:")
+                }
                 is ResolveResult.Failure -> {
                     updateTask(initial.id) { it.copy(status = DownloadStatus.FAILED, errorMessage = res.message, speedBps = 0L) }
                     return
@@ -148,6 +180,7 @@ class DownloadService : Service() {
             }
         }
 
+        var cancelCallOnCompletion: DisposableHandle? = null
         try {
             val existingBytes = existingSizeBytes(this, initial.localUri)
             val safeName = buildSafeFilename(initial.item.title, initial.quality, downloadUrl)
@@ -159,12 +192,28 @@ class DownloadService : Service() {
             // Decide append vs restart from the actual response BEFORE opening the target:
             // a Range-ignoring server replies 200 with the whole file, and appending that
             // to the partial file (old behavior) corrupted the download.
-            Http.playerClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val httpCall = Http.playerClient.newCall(reqBuilder.build())
+            // Coroutine cancellation alone cannot interrupt OkHttp's blocking execute/read:
+            // cancelling the call is what unblocks a stalled pause/cancel promptly.
+            cancelCallOnCompletion = currentCoroutineContext()[Job]
+                ?.invokeOnCompletion { runCatching { httpCall.cancel() } }
+            httpCall.execute().use { resp ->
+                currentCoroutineContext().ensureActive()
                 if (!resp.isSuccessful && resp.code != 206) {
                     throw IllegalStateException("HTTP ${resp.code}")
                 }
                 val body = resp.body ?: throw IllegalStateException("Empty stream body")
-                val resumeAccepted = resp.code == 206 && existingBytes > 0L
+                // A 206 whose Content-Range starts neither at 0 nor at our resume offset
+                // is a slice we can neither append nor treat as the whole file.
+                val rangeStart = resp.header("Content-Range")
+                    ?.substringAfter("bytes ", "")?.substringBefore('-')?.trim()?.toLongOrNull()
+                if (rangeStart != null && rangeStart != 0L && rangeStart != existingBytes) {
+                    throw IllegalStateException(
+                        "Server returned unexpected range start $rangeStart (wanted $existingBytes)"
+                    )
+                }
+                val resumeAccepted = resp.code == 206 && existingBytes > 0L &&
+                    (rangeStart == null || rangeStart == existingBytes)
                 val effectiveExisting = if (resumeAccepted) existingBytes else 0L
                 val targetPair = openTargetOutput(this, cfg.downloadTreeUri, initial.localUri, safeName, append = resumeAccepted)
                     ?: throw IllegalStateException("Could not open download folder. Re-select directory in Settings.")
@@ -182,6 +231,7 @@ class DownloadService : Service() {
                     body.byteStream().use { input ->
                         val buf = ByteArray(128 * 1024)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
                             if (n == -1) break
                             out.write(buf, 0, n)
@@ -208,6 +258,14 @@ class DownloadService : Service() {
                     }
                 }
 
+                // A clean EOF short of the advertised length (dropped connection, or
+                // the local P2P server giving up on a stalled piece) is a truncated
+                // file, not a completion: fail it so resume can Range-retry the rest
+                // instead of marking a playable-looking partial file COMPLETED.
+                if (total > 0L && written < total) {
+                    throw IllegalStateException("Download truncated ($written/$total bytes). Resume to continue.")
+                }
+
                 updateTask(initial.id) {
                     it.copy(
                         localUri = targetUri,
@@ -228,6 +286,8 @@ class DownloadService : Service() {
                         .build(),
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             val curStatus = _downloadsFlow.value.firstOrNull { it.id == initial.id }?.status
             if (curStatus != DownloadStatus.PAUSED) {
@@ -236,7 +296,8 @@ class DownloadService : Service() {
                 }
             }
         } finally {
-            if (initial.isTorrent) {
+            cancelCallOnCompletion?.dispose()
+            if (usedLocalP2P) {
                 runCatching { TorrentStreamEngine.stop() }
             }
         }
@@ -280,10 +341,9 @@ class DownloadService : Service() {
         }
 
         fun enqueue(context: Context, task: DownloadTask) {
-            val list = _downloadsFlow.value.toMutableList()
-            list.removeAll { it.id == task.id }
-            list.add(0, task.copy(status = DownloadStatus.QUEUED))
-            saveList(list)
+            mutateDownloads { list ->
+                listOf(task.copy(status = DownloadStatus.QUEUED)) + list.filterNot { it.id == task.id }
+            }
             val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -311,23 +371,41 @@ class DownloadService : Service() {
             if (active) {
                 context.startService(Intent(context, DownloadService::class.java).setAction(ACTION_CANCEL).putExtra(EXTRA_TASK_ID, id))
             } else {
-                val list = _downloadsFlow.value.toMutableList()
-                val removed = list.firstOrNull { it.id == id }
-                list.removeAll { it.id == id }
-                saveList(list)
+                var removed: DownloadTask? = null
+                mutateDownloads { list ->
+                    removed = list.firstOrNull { it.id == id }
+                    list.filterNot { it.id == id }
+                }
                 removed?.localUri?.let { deleteLocalOutput(context, it) }
             }
         }
 
-        private fun saveList(list: List<DownloadTask>) {
-            _downloadsFlow.value = list.toList()
-            FluxApp.instance.prefs.saveDownloads(list)
+        /**
+         * Atomic read-modify-write of the task list. The old
+         * `value -> mutate copy -> value = copy` sequence raced the IO download
+         * thread's 700ms progress ticks against main-thread enqueue/remove: the
+         * loser silently overwrote the winner (a just-enqueued task could vanish
+         * before processQueue ever saw it). StateFlow.update CAS-loops instead;
+         * the lambda may run more than once under contention, so transforms must
+         * stay pure (side-effect captures like `removed` just re-derive).
+         */
+        private fun mutateDownloads(transform: (List<DownloadTask>) -> List<DownloadTask>) {
+            _downloadsFlow.update { current -> transform(current).toList() }
+            // Persist after the CAS commits (not inside the lambda, which may run
+            // for a losing attempt): save the value that actually won.
+            FluxApp.instance.prefs.saveDownloads(_downloadsFlow.value)
         }
 
         private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {
-            val updated = _downloadsFlow.value.map { if (it.id == id) transform(it) else it }
-            saveList(updated)
+            mutateDownloads { list -> list.map { if (it.id == id) transform(it) else it } }
         }
+
+        private fun extractMagnetTrackers(magnet: String): List<String> =
+            magnet.split('&').mapNotNull { part ->
+                if (!part.startsWith("tr=")) return@mapNotNull null
+                runCatching { URLDecoder.decode(part.substring(3), "UTF-8") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            }
 
         private fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

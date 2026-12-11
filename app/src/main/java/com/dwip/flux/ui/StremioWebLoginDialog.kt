@@ -84,6 +84,7 @@ fun StremioWebLoginDialog(
     var statusLabel by remember { mutableStateOf("Sign in with your Stremio account") }
     var capturedDone by remember { mutableStateOf(false) }
     var stremioWebView by remember { mutableStateOf<WebView?>(null) }
+    var stremioPollRunnable by remember { mutableStateOf<Runnable?>(null) }
 
     fun finish(authKey: String, email: String?) {
         if (capturedDone || authKey.isBlank()) return
@@ -175,6 +176,7 @@ fun StremioWebLoginDialog(
                                 hostWebView.postDelayed(this, 1_500L)
                             }
                         }
+                        stremioPollRunnable = pollRunnable
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -194,6 +196,9 @@ fun StremioWebLoginDialog(
                                     view?.removeJavascriptInterface("FluxStremioBridge")
                                     return
                                 }
+                                // Re-register in case a previous non-Stremio page
+                                // (above) removed it: removal is permanent here.
+                                view?.addJavascriptInterface(bridge, "FluxStremioBridge")
                                 if (!capturedDone) {
                                     statusLabel = "Log in above — you're signed in automatically once done."
                                 }
@@ -217,6 +222,7 @@ fun StremioWebLoginDialog(
             stremioWebView?.let { wv ->
                 runCatching {
                     wv.stopLoading()
+                    stremioPollRunnable?.let { wv.removeCallbacks(it) }
                     wv.removeJavascriptInterface("FluxStremioBridge")
                     wv.loadUrl("about:blank")
                     wv.destroy()

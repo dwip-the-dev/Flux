@@ -110,6 +110,28 @@ class FailoverGuardTest {
     }
 
     @Test
+    fun `clock jumping backwards does not block failover`() {
+        // Wall clock moved backwards (NTP correction / manual change):
+        // the negative elapsed interval must not dedupe-block forever.
+        assertTrue(
+            FailoverGuard.shouldFailover(
+                lastAtMs = 10_000L,
+                lastKey = "key-a",
+                nowMs = 9_000L,
+                key = "key-a",
+            ),
+        )
+        assertTrue(
+            FailoverGuard.shouldFailover(
+                lastAtMs = 10_000L,
+                lastKey = "key-a",
+                nowMs = 0L,
+                key = "key-a",
+            ),
+        )
+    }
+
+    @Test
     fun `custom interval is respected`() {
         // Longer interval: still blocked just before it, allowed exactly at it.
         assertFalse(

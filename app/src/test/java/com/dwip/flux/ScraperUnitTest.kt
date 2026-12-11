@@ -711,6 +711,35 @@ class ScraperUnitTest {
     }
 
     @Test
+    fun `rewriteSrtWithTransform preserves ASS structure and VTT separators`() {
+        val ass = """
+            [Script Info]
+            Title: test
+
+            [Events]
+            Format: Layer, Start, End, Style, Text
+            Dialogue: 0,0:00:10.00,0:00:14.50,Default,,Hello, world
+        """.trimIndent()
+        val rewrittenAss = AutoSubSyncEngine.rewriteSrtWithTransform(ass, offsetSec = 2.0, speedRatio = 1.0)
+        assertTrue(rewrittenAss.contains("[Script Info]"))
+        assertTrue(rewrittenAss.contains("Dialogue: 0,0:00:12.00,0:00:16.50,Default,,Hello, world"))
+        assertFalse(rewrittenAss.contains("-->"))
+        assertEquals("ass", AutoSubSyncEngine.subtitleFileExtension(ass))
+
+        val vtt = """
+            WEBVTT
+
+            00:00:10.000 --> 00:00:14.500
+            Hello
+        """.trimIndent()
+        val rewrittenVtt = AutoSubSyncEngine.rewriteSrtWithTransform(vtt, offsetSec = 1.0, speedRatio = 1.0)
+        assertTrue(rewrittenVtt.contains("00:00:11.000 --> 00:00:15.500"))
+        assertEquals("vtt", AutoSubSyncEngine.subtitleFileExtension(vtt))
+
+        assertEquals("srt", AutoSubSyncEngine.subtitleFileExtension("1\n00:00:01,000 --> 00:00:02,000\nHi"))
+    }
+
+    @Test
     fun `household profiles isolate data and enforce parental and addon filters`() {
         val kids = HouseholdProfile(
             id = "kids",

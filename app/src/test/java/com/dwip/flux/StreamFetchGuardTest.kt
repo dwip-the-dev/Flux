@@ -1,7 +1,9 @@
 package com.dwip.flux
 
 import com.dwip.flux.ui.StreamFetchGuard
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,5 +120,79 @@ class StreamFetchGuardTest {
                 currentItemId = "",
             ),
         )
+    }
+
+    // ---- episode identity (same series, different episode) ----
+
+    @Test
+    fun `parseEpisodeKey parses padded, spaced and titled labels`() {
+        assertEquals(2 to 3, StreamFetchGuard.parseEpisodeKey("S02E03 · The Episode"))
+        assertEquals(2 to 3, StreamFetchGuard.parseEpisodeKey("S2 E3"))
+        assertEquals(10 to 12, StreamFetchGuard.parseEpisodeKey("s10e12"))
+        assertNull(StreamFetchGuard.parseEpisodeKey(null))
+        assertNull(StreamFetchGuard.parseEpisodeKey(""))
+        assertNull(StreamFetchGuard.parseEpisodeKey("   "))
+        assertNull(StreamFetchGuard.parseEpisodeKey("The Episode"))
+        assertNull(StreamFetchGuard.parseEpisodeKey("S2"))
+    }
+
+    @Test
+    fun `episodeMatches blocks a fetch for the previous episode`() {
+        // Same series, next episode now current: the old fetch is stale
+        // even though item id and seq-based checks alone would pass.
+        assertFalse(
+            StreamFetchGuard.episodeMatches(
+                capturedSeason = 1,
+                capturedEpisode = 2,
+                currentLabel = "S1 E3",
+            ),
+        )
+        // Same episode number in a different season is still a mismatch.
+        assertFalse(
+            StreamFetchGuard.episodeMatches(
+                capturedSeason = 1,
+                capturedEpisode = 2,
+                currentLabel = "S02E02 · Finale",
+            ),
+        )
+        assertTrue(
+            StreamFetchGuard.episodeMatches(
+                capturedSeason = 2,
+                capturedEpisode = 3,
+                currentLabel = "S02E03 · The Episode",
+            ),
+        )
+        assertTrue(
+            StreamFetchGuard.episodeMatches(
+                capturedSeason = 2,
+                capturedEpisode = 3,
+                currentLabel = "S2 E3",
+            ),
+        )
+    }
+
+    @Test
+    fun `episodeMatches ignores unspecified captures and blank current labels`() {
+        // Movies / unspecified targets: nothing to mismatch against.
+        assertTrue(StreamFetchGuard.episodeMatches(null, null, "S1 E9"))
+        assertTrue(StreamFetchGuard.episodeMatches(1, null, "S1 E9"))
+        assertTrue(StreamFetchGuard.episodeMatches(null, 2, "S1 E9"))
+        // No episode switch recorded yet (blank current label).
+        assertTrue(StreamFetchGuard.episodeMatches(1, 2, null))
+        assertTrue(StreamFetchGuard.episodeMatches(1, 2, ""))
+        assertTrue(StreamFetchGuard.episodeMatches(1, 2, "   "))
+    }
+
+    @Test
+    fun `episodeLabelsMatch compares parsed pairs across formats`() {
+        assertTrue(StreamFetchGuard.episodeLabelsMatch("S01E02 · Pilot", "S1 E2"))
+        assertTrue(StreamFetchGuard.episodeLabelsMatch(null, null))
+        assertFalse(StreamFetchGuard.episodeLabelsMatch("S01E02 · Pilot", "S1 E3"))
+        assertFalse(StreamFetchGuard.episodeLabelsMatch("S1E2", "S2E2"))
+        assertFalse(StreamFetchGuard.episodeLabelsMatch("S1E2", null))
+        assertFalse(StreamFetchGuard.episodeLabelsMatch(null, "S1E2"))
+        // Unparseable labels fall back to exact equality.
+        assertTrue(StreamFetchGuard.episodeLabelsMatch("Special", "Special"))
+        assertFalse(StreamFetchGuard.episodeLabelsMatch("Special", "Other"))
     }
 }

@@ -198,6 +198,7 @@ internal fun ExoEngineView(
     resumePositionMs: Long,
     resizeMode: Int,
     speed: Float,
+    startPaused: Boolean,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
@@ -246,6 +247,7 @@ internal fun ExoEngineView(
     val latestUrl by rememberUpdatedState(url)
     val latestIsHls by rememberUpdatedState(isHls)
     val latestSpeed by rememberUpdatedState(speed)
+    val latestStartPaused by rememberUpdatedState(startPaused)
 
     LaunchedEffect(player) {
         latestOnBindControls(
@@ -348,7 +350,7 @@ internal fun ExoEngineView(
         player.setMediaItem(builder.build())
         if (resumePositionMs > 5_000L) player.seekTo(resumePositionMs)
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = !latestStartPaused
     }
 
     DisposableEffect(player) {
@@ -513,6 +515,7 @@ internal fun MpvEngineView(
     activeExternalSub: SubtitleTrack?,
     resizeMode: Int,
     speed: Float,
+    startPaused: Boolean,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
@@ -540,6 +543,7 @@ internal fun MpvEngineView(
     val latestActiveExternalSub by rememberUpdatedState(activeExternalSub)
     val latestPendingResumeSec by rememberUpdatedState(pendingResumeSec)
     val latestSpeed by rememberUpdatedState(speed)
+    val latestStartPaused by rememberUpdatedState(startPaused)
     var seekedInitial by remember { mutableStateOf(false) }
 
     LaunchedEffect(url) { seekedInitial = false }
@@ -616,7 +620,7 @@ internal fun MpvEngineView(
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         buffering = false
-                        requestAudioFocus()
+                        if (!paused) requestAudioFocus()
                         if (latestPendingResumeSec > 5.0 && !seekedInitial) {
                             seekedInitial = true
                             hostView.seekSec(latestPendingResumeSec)
@@ -707,7 +711,7 @@ internal fun MpvEngineView(
     }
 
     LaunchedEffect(hostView, url) {
-        hostView.loadUrl(url, headers, subtitles)
+        hostView.loadUrl(url, headers, subtitles, latestStartPaused)
         // Fallback poll so durationMs & positionMs stay populated on streams where initial property events race setup
         while (true) {
             delay(500L)
@@ -785,14 +789,21 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                    val surf = runCatching { Surface(st) }.getOrNull() ?: return
+                    val surf = runCatching { Surface(st) }.getOrNull()
+                    if (surf == null) {
+                        surfaceReady.complete(Unit)
+                        return
+                    }
                     attachedSurface = surf
                     exec {
-                        mpv.attachSurface(surf)
-                        mpv.setOptionString("force-window", "yes")
-                        mpv.setPropertyString("vo", "gpu")
-                        mpv.setPropertyString("android-surface-size", "${width}x$height")
-                        surfaceReady.complete(Unit)
+                        try {
+                            mpv.attachSurface(surf)
+                            mpv.setOptionString("force-window", "yes")
+                            mpv.setPropertyString("vo", "gpu")
+                            mpv.setPropertyString("android-surface-size", "${width}x$height")
+                        } finally {
+                            surfaceReady.complete(Unit)
+                        }
                     }
                 }
 
@@ -837,7 +848,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     fun readTimingSnapshot(): MpvTimingSnapshot? {
         if (released.get()) return null
         return runCatching {
-            val posSec = mpv.getPropertyDouble("time-pos") ?: 0.0
+            val posSec = mpv.getPropertyDouble("time-pos") ?: return null
             val durSec = mpv.getPropertyDouble("duration") ?: 0.0
             val pos = (if (posSec.isFinite()) posSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
             val dur = (if (durSec.isFinite()) durSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
@@ -847,7 +858,12 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         }.getOrNull()
     }
 
-    suspend fun loadUrl(url: String, headers: Map<String, String>, subtitles: List<SubtitleTrack> = emptyList()) {
+    suspend fun loadUrl(
+        url: String,
+        headers: Map<String, String>,
+        subtitles: List<SubtitleTrack> = emptyList(),
+        startPaused: Boolean = false,
+    ) {
         surfaceReady.await()
         exec {
             val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: Http.UA
@@ -856,8 +872,8 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
                 .map { (k, v) -> "$k: ${v.replace(",", "\\,")}" }
                 .joinToString(",")
             mpv.setPropertyString("http-header-fields", others)
-            mpv.setPropertyBoolean("pause", false)
-            pausedState = false
+            mpv.setPropertyBoolean("pause", startPaused)
+            pausedState = startPaused
             mpv.command("loadfile", url, "replace")
             subtitles.forEachIndexed { idx, sub ->
                 val flag = if (idx == 0) "select" else "auto"
@@ -943,6 +959,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun readChapters(durationMs: Long): List<PlayerChapter> {
+        if (released.get()) return emptyList()
         val raw = mutableListOf<PlayerChapter>()
         runCatching {
             val count = (mpv.getPropertyInt("chapter-list/count") ?: 0)
@@ -994,8 +1011,11 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun togglePause() {
-        pausedState = !pausedState
-        exec { mpv.setPropertyBoolean("pause", pausedState) }
+        exec {
+            val next = !(runCatching { mpv.getPropertyBoolean("pause") }.getOrNull() ?: pausedState)
+            pausedState = next
+            mpv.setPropertyBoolean("pause", next)
+        }
     }
 
     fun seekSec(sec: Double) {
