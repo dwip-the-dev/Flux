@@ -19,22 +19,37 @@ android {
 
     signingConfigs {
         create("release") {
-            // Release signing from an untracked keystore.properties in the repo root
-            // (storeFile/storePassword/keyAlias/keyPassword). Absent file = unsigned release.
-            val keystorePropsFile = rootProject.file("keystore.properties")
-            if (keystorePropsFile.exists()) {
-                val props = Properties().apply { load(keystorePropsFile.inputStream()) }
-                storeFile = file(props.getProperty("storeFile") ?: "")
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
+            // Release signing, in priority order:
+            // 1) Env vars (CI GitHub Actions secrets): RELEASE_KEYSTORE_FILE +
+            //    RELEASE_KEYSTORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD.
+            // 2) Untracked keystore.properties in the repo root
+            //    (storeFile/storePassword/keyAlias/keyPassword) for local builds.
+            // Neither present = unsigned release.
+            val envKeystore = System.getenv("RELEASE_KEYSTORE_FILE")
+            if (!envKeystore.isNullOrBlank() && file(envKeystore).exists()) {
+                storeFile = file(envKeystore)
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
+            } else {
+                val keystorePropsFile = rootProject.file("keystore.properties")
+                if (keystorePropsFile.exists()) {
+                    val props = Properties().apply { load(keystorePropsFile.inputStream()) }
+                    storeFile = file(props.getProperty("storeFile") ?: "")
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                }
             }
         }
     }
 
     buildTypes {
         release {
-            if (rootProject.file("keystore.properties").exists()) {
+            val envKeystoreFile = System.getenv("RELEASE_KEYSTORE_FILE")
+            if (rootProject.file("keystore.properties").exists() ||
+                (!envKeystoreFile.isNullOrBlank() && file(envKeystoreFile).exists())
+            ) {
                 signingConfig = signingConfigs.getByName("release")
             }
             // Minify intentionally still off until the minified build is device-tested
