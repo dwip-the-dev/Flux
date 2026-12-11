@@ -502,6 +502,10 @@ class Prefs(context: Context) {
         get() = prefs.getString(KEY_TRAKT_OAUTH_STATE, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TRAKT_OAUTH_STATE, value.trim()).apply()
 
+    var traktCodeVerifier: String
+        get() = prefs.getString(KEY_TRAKT_CODE_VERIFIER, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_TRAKT_CODE_VERIFIER, value.trim()).apply()
+
     var traktLastActivitiesSig: String
         get() = prefs.getString(pKey(KEY_TRAKT_LAST_SIG), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_LAST_SIG), value.trim()).apply()
@@ -708,6 +712,7 @@ class Prefs(context: Context) {
         private const val KEY_TRAKT_REFRESH_TOKEN = "trakt_refresh_token"
         private const val KEY_TRAKT_USERNAME = "trakt_username"
         private const val KEY_TRAKT_OAUTH_STATE = "trakt_oauth_state"
+        private const val KEY_TRAKT_CODE_VERIFIER = "trakt_code_verifier"
         private const val KEY_TRAKT_LAST_SIG = "trakt_last_activities_sig"
         private const val KEY_DL_TREE_URI = "dl_tree_uri"
         private const val KEY_DL_DIR_LABEL = "dl_dir_label"

@@ -64,6 +64,26 @@ class TraktBrowserAuthTest {
     }
 
     @Test
+    fun `pkce challenge matches RFC7636 appendix B vector`() {
+        assertEquals(
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            TraktClient.codeChallengeFor("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        )
+    }
+
+    @Test
+    fun `createCodeVerifier returns 96-char hex and authorize url carries challenge`() {
+        val verifier = TraktClient.createCodeVerifier()
+        assertEquals(96, verifier.length)
+        assertTrue(verifier.all { it in "0123456789abcdef" })
+        val url = TraktClient.buildAuthorizeUrl("abc123", "xyz789", TraktClient.codeChallengeFor(verifier))
+        assertTrue(url.contains("&code_challenge="))
+        assertTrue(url.contains("&code_challenge_method=S256"))
+        // Without a challenge (classic flow) no PKCE params are emitted.
+        assertTrue(!TraktClient.buildAuthorizeUrl("abc123", "xyz789").contains("code_challenge"))
+    }
+
+    @Test
     fun `resolveBrowserCredentials prefers user values and trims`() {
         assertEquals(
             "id1" to "secret1",
@@ -82,7 +102,8 @@ class TraktBrowserAuthTest {
         assertEquals("", TraktClient.DEFAULT_CLIENT_ID)
         assertEquals("", TraktClient.DEFAULT_CLIENT_SECRET)
         assertNull(TraktClient.resolveBrowserCredentials("", ""))
-        assertNull(TraktClient.resolveBrowserCredentials("only-id", ""))
+        // ID-only resolves (PKCE public-client flow, secret stays blank).
+        assertEquals("only-id" to "", TraktClient.resolveBrowserCredentials("only-id", ""))
         assertNull(TraktClient.resolveBrowserCredentials("", "only-secret"))
         assertNull(TraktClient.resolveBrowserCredentials("  ", "  "))
     }
