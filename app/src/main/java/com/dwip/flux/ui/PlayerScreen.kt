@@ -25,6 +25,7 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -211,6 +212,39 @@ import kotlin.math.roundToInt
 private enum class ActiveEngine { EXO, MPV, VLC }
 
 /**
+ * Single shared player scrim (D2): top black .68 fading to transparent by
+ * .22, transparent through the middle, back to .80 at the bottom edge. The
+ * transport overlay uses it as-is; the pause curtain layers the same brush
+ * under a uniform black .18 wash, so both dim the video edges identically
+ * instead of stacking two different gradients.
+ */
+private val playerScrim: Brush = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0.0f to Color.Black.copy(alpha = 0.68f),
+        0.22f to Color.Transparent,
+        0.5f to Color.Transparent,
+        1.0f to Color.Black.copy(alpha = 0.80f),
+    ),
+)
+
+/**
+ * Shared overlay entrance (Q2, DetailScreen sheet pattern): fade + subtle
+ * scale-in on a sheet spring, fade + scale-out on exit. Applied to the
+ * buffering card and every modal picker/sheet below; the transport overlay
+ * and pause curtain keep their plain fades (unified at tween(280)).
+ */
+private val playerOverlayEnter =
+    fadeIn(tween(220)) + scaleIn(
+        initialScale = 0.96f,
+        animationSpec = spring(dampingRatio = 0.88f, stiffness = 360f),
+    )
+private val playerOverlayExit =
+    fadeOut(tween(180)) + scaleOut(
+        targetScale = 0.96f,
+        animationSpec = tween(180),
+    )
+
+/**
  * Pure stall policy for the parent watchdog in [PlayerScreen]: playback is stalled
  * only while the engine reports buffering, the user intends playback, and the
  * position has made no progress for longer than [stallAfterMs].
@@ -274,7 +308,7 @@ fun PlayerScreen(
     // seeded hint is overwritten by picking); otherwise the saved default
     // wins over the engine/stream automatic hint at load.
     playerDefaults: PlayerDefaults? = null,
-    onSetPlayerDefaults: (audioLangHint: String?, subLangHint: String?, subDelaySec: Double, audioDelayMs: Int) -> Unit = {},
+    onSetPlayerDefaults: (audioLangHint: String?, subLangHint: String?, subDelaySec: Double, audioDelayMs: Int) -> Unit = { _, _, _, _ -> },
     onSwitchOption: (Int) -> Unit,
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
     onTryAutoFailover: (String, Long) -> Unit = { _, _ -> },
@@ -973,19 +1007,78 @@ fun PlayerScreen(
         }
     }
 
+    // Hoisted above the root Box (previously derived inline at their overlay
+    // sites below) so the backdrop-capture gate can read them: the gate must
+    // stay on while any of these glass surfaces is actually visible.
+    val topStatusToast = when {
+        session.switchingSource -> session.failoverBanner ?: "Switching to backup source…"
+        songIdBusy || songIdStatus != null -> songIdStatus
+        vadSyncMessage != null -> vadSyncMessage
+        session.failoverBanner != null -> session.failoverBanner
+        else -> null
+    }
+
+    // Built-in Intro / Recap / Credits Skip + Binge Next Episode (see the
+    // pills' AnimatedVisibility below for the full gating).
+    val activeSkipSegment: IntroSkipSegment? = remember(positionMs, session.introSkipData) {
+        session.introSkipData.all.firstOrNull { seg: IntroSkipSegment ->
+            positionMs in seg.startMs..seg.endMs
+        }
+    }
+    // Next pill: shown while the skip-outro button is up; when no
+    // outro segment exists for this episode, fall back to the
+    // final minute. Clicking opens manual stream selection for
+    // the next episode (no autoplay).
+    val showNextEpisodePill = remember(positionMs, durationMs, session.nextEpisodeLabel, session.introSkipData, activeSkipSegment) {
+        if (session.nextEpisodeLabel == null) return@remember false
+        val outroAvailable = session.introSkipData.outro != null
+        val inOutroWindow = activeSkipSegment?.kind == IntroSkipKind.OUTRO
+        val lastMinute = durationMs > 60_000L && positionMs >= durationMs - 60_000L
+        inOutroWindow || (!outroAvailable && lastMinute)
+    }
+
+    // Backdrop-capture gate (iteration 5): while attached, the full-screen
+    // layerBackdrop below re-records the live video surface every frame and
+    // each visible glass surface (~37 orbs/buttons/cards) shades that texture
+    // — the dominant player frame cost. When NO glass surface is on screen
+    // (controls hidden and no picker/sheet/chip/pill open) recording is pure
+    // waste, so the layer is detached entirely. Every glass-bearing overlay
+    // state must be listed here or its glass loses live refraction while
+    // visible — note the skip/next pills, buffering card, gesture/hold HUDs,
+    // seek pulse, toasts, sleep-ended chip and the lock chip all show with
+    // controls hidden. (The pause curtain and advisories banner contain no
+    // glass and are deliberately excluded.) The remembered LayerBackdrop
+    // keeps its last captured texture, so glass still fading out via
+    // AnimatedVisibility when its state flips off samples that last frame
+    // (falling back to its surface/highlight/shadow draw if none exists)
+    // instead of a live capture — perceptually identical over a ~fade-out.
+    val glassCaptureActive = showControls || playerError != null || controlsLocked ||
+        showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
+        showSleepTimerPicker || showStillWatching || syncByEarOpen ||
+        gestureHudVisible || holdSpeedActiveState.value || seekPulseLabel != null ||
+        (isBuffering && isPlaying && playerError == null) ||
+        identifiedSong != null || showSleepEndedChip || topStatusToast != null ||
+        activeSkipSegment != null || showNextEpisodePill
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // Live playing TextureView video + ambient fallback inside layerBackdrop so ALL glass overlays & menus refract live video
+        // Live playing TextureView video + ambient fallback inside layerBackdrop so ALL glass overlays & menus refract live video.
+        // Gated by glassCaptureActive above: no visible glass -> no per-frame capture of the video surface.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .layerBackdrop(glassBackdrop),
+                .then(if (glassCaptureActive) Modifier.layerBackdrop(glassBackdrop) else Modifier),
         ) {
+            // An engine view (Exo/MPV/VLC, all fillMaxSize) is always composed
+            // in this Box below, so backdrop/poster artwork under it is never
+            // visible — don't decode/draw it (artworkUrl = null). The
+            // wallpaper's black gradient still shows through any transparent
+            // letterbox, exactly as before.
             AmbientAuroraWallpaper(
-                artworkUrl = session.item.backdrop ?: session.item.poster,
+                artworkUrl = null,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -1322,14 +1415,18 @@ fun PlayerScreen(
         val bufOffset by animateDpAsState(if (showControls && playerError == null) 142.dp else 0.dp, label = "bufOffset")
         // isPlaying is intended playback (engines fold playWhenReady/!paused into it),
         // so a user pause during buffering hides the spinner instead of leaving it stuck.
-        if (isBuffering && isPlaying && playerError == null) {
+        AnimatedVisibility(
+            visible = isBuffering && isPlaying && playerError == null,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(bottom = bufOffset),
+        ) {
             LiquidGlassCard(
                 backdrop = glassBackdrop,
                 cornerRadius = 22.dp,
                 frosted = true,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(bottom = bufOffset),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
@@ -1451,13 +1548,7 @@ fun PlayerScreen(
             }
         }
 
-        val topStatusToast = when {
-            session.switchingSource -> session.failoverBanner ?: "Switching to backup source…"
-            songIdBusy || songIdStatus != null -> songIdStatus
-            vadSyncMessage != null -> vadSyncMessage
-            session.failoverBanner != null -> session.failoverBanner
-            else -> null
-        }
+        // topStatusToast is derived above the root Box (backdrop-capture gate).
         AnimatedVisibility(
             visible = topStatusToast != null && !syncByEarOpen,
             enter = fadeIn() + slideInVertically { -it },
@@ -1488,23 +1579,8 @@ fun PlayerScreen(
         }
 
         // Built-in Intro / Recap / Credits Skip + Binge Next Episode Floating Liquid Glass Pills
-        val activeSkipSegment: IntroSkipSegment? = remember(positionMs, session.introSkipData) {
-            session.introSkipData.all.firstOrNull { seg: IntroSkipSegment ->
-                positionMs in seg.startMs..seg.endMs
-            }
-        }
-        // Next pill: shown while the skip-outro button is up; when no
-        // outro segment exists for this episode, fall back to the
-        // final minute. Clicking opens manual stream selection for
-        // the next episode (no autoplay).
-        val showNextEpisodePill = remember(positionMs, durationMs, session.nextEpisodeLabel, session.introSkipData, activeSkipSegment) {
-            if (session.nextEpisodeLabel == null) return@remember false
-            val outroAvailable = session.introSkipData.outro != null
-            val inOutroWindow = activeSkipSegment?.kind == IntroSkipKind.OUTRO
-            val lastMinute = durationMs > 60_000L && positionMs >= durationMs - 60_000L
-            inOutroWindow || (!outroAvailable && lastMinute)
-        }
-
+        // (activeSkipSegment / showNextEpisodePill are derived above the root
+        // Box so the backdrop-capture gate can read them.)
         AnimatedVisibility(
             visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStreamInfo && !showStillWatching && !controlsLocked,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
@@ -1718,22 +1794,15 @@ fun PlayerScreen(
         // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere restores & resumes playback — Screenshot 5)
         AnimatedVisibility(
             visible = showPauseCurtain && !controlsLocked,
-            enter = fadeIn(tween(450)),
-            exit = fadeOut(tween(220)),
+            enter = fadeIn(tween(280)),
+            exit = fadeOut(tween(280)),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to Color.Black.copy(alpha = 0.28f),
-                                0.55f to Color.Black.copy(alpha = 0.48f),
-                                1.0f to Color.Black.copy(alpha = 0.86f),
-                            ),
-                        ),
-                    )
+                    .background(playerScrim)
+                    .background(Color.Black.copy(alpha = 0.18f))
                     .clickable(interactionSource = null, indication = null) {
                         if (!controlsLocked) {
                             showPauseCurtain = false
@@ -1792,23 +1861,14 @@ fun PlayerScreen(
         // player error still reappears as soon as the user unlocks.
         AnimatedVisibility(
             visible = (showControls || playerError != null) && !controlsLocked,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(280)),
+            exit = fadeOut(tween(280)),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to Color.Black.copy(alpha = 0.68f),
-                                0.30f to Color.Black.copy(alpha = 0.22f),
-                                0.70f to Color.Black.copy(alpha = 0.22f),
-                                1.0f to Color.Black.copy(alpha = 0.76f),
-                            ),
-                        ),
-                    ),
+                    .background(playerScrim),
             ) {
                 // Floating Glass Top Bar
                 Row(
@@ -1848,7 +1908,7 @@ fun PlayerScreen(
                             // (this whole top bar only composes then).
                             Text(
                                 text = SeekbarTimePolicy.formatClockTime(wallClockMs),
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                 color = Color.White.copy(alpha = 0.72f),
                                 maxLines = 1,
                             )
@@ -2230,7 +2290,7 @@ fun PlayerScreen(
                                 speed = HoldSpeedPolicy.effectiveSpeed(holdSpeedActiveState.value, speed),
                                 nowEpochMs = wallClockMs,
                             ),
-                            style = MaterialTheme.typography.labelMedium,
+                            style = FluxTextStyles.labelTimer,
                             color = Color.White.copy(alpha = 0.90f),
                             maxLines = 1,
                             modifier = Modifier
@@ -2268,7 +2328,7 @@ fun PlayerScreen(
                                                 sleepTimerAccumMs,
                                             ),
                                         ),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                         color = Color.White,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -2379,7 +2439,12 @@ fun PlayerScreen(
         }
 
         // Right-Drawer Liquid Glass Sources Switcher Menu (Screenshot 4)
-        if (showServerPicker) {
+        AnimatedVisibility(
+            visible = showServerPicker,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier.fillMaxSize(),
+        ) {
             var selectedProviderFilter by remember(session.sourceFiles) { mutableStateOf("All") }
             val availableProviders = remember(session.sourceFiles) {
                 listOf("All") + session.sourceFiles.map { it.sourceLabel.ifBlank { it.host } }
@@ -2395,7 +2460,7 @@ fun PlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f)),
+                    .background(Color.Black.copy(alpha = 0.45f)),
             ) {
                 // Left video/details showcase area (tap to close)
                 Box(
@@ -2428,7 +2493,6 @@ fun PlayerScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.34f))
                             .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -2600,7 +2664,12 @@ fun PlayerScreen(
             )
         }
 
-        if (showStreamInfo && !controlsLocked) {
+        AnimatedVisibility(
+            visible = showStreamInfo && !controlsLocked,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier.fillMaxSize(),
+        ) {
             // Minimal stream info: engine, source host and duration always;
             // the Exo-selected video format and torrent stats only when the
             // data actually exists (loopback URL + live torrent stats flow).
@@ -2632,7 +2701,12 @@ fun PlayerScreen(
             )
         }
 
-        if (showChapters) {
+        AnimatedVisibility(
+            visible = showChapters,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier.fillMaxSize(),
+        ) {
             ChaptersPanel(
                 chapters = chapters,
                 positionMs = positionMs,
@@ -2646,7 +2720,12 @@ fun PlayerScreen(
             )
         }
 
-        if (showSleepTimerPicker) {
+        AnimatedVisibility(
+            visible = showSleepTimerPicker,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier.fillMaxSize(),
+        ) {
             SleepTimerSheet(
                 backdrop = glassBackdrop,
                 selectedMinutes = sleepTimerMinutes,
@@ -2665,7 +2744,12 @@ fun PlayerScreen(
             )
         }
 
-        if (showTrackPicker) {
+        AnimatedVisibility(
+            visible = showTrackPicker,
+            enter = playerOverlayEnter,
+            exit = playerOverlayExit,
+            modifier = Modifier.fillMaxSize(),
+        ) {
             var pickerTab by remember { mutableStateOf(0) } // 0 = Subtitles, 1 = Audio
             var defaultsSaved by remember { mutableStateOf(false) }
             val audioTracks = tracks.filter { it.isAudio }
@@ -2720,7 +2804,7 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.36f))
+                    .background(Color.Black.copy(alpha = 0.45f))
                     .clickable { showTrackPicker = false },
                 contentAlignment = Alignment.Center,
             ) {
@@ -2736,7 +2820,6 @@ fun PlayerScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.34f))
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
@@ -3001,7 +3084,7 @@ fun PlayerScreen(
                                         ) {
                                             Text(
                                                 text = String.format(Locale.US, "%+.3fs", subDelaySec),
-                                                style = MaterialTheme.typography.labelLarge,
+                                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                                                 color = Color.White,
                                             )
                                         }
@@ -3194,7 +3277,7 @@ fun PlayerScreen(
                                     ) {
                                         Text(
                                             text = String.format(Locale.US, "%+dms", playerAudioConfig.clampedDelayMs()),
-                                            style = MaterialTheme.typography.labelLarge,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                                             color = Color.White,
                                         )
                                     }

@@ -48,6 +48,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -116,7 +117,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
-import coil.compose.SubcomposeAsyncImage
 import com.dwip.flux.R
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.DeviceCapabilities
@@ -153,7 +153,7 @@ private enum class StreamSortOrder(val label: String) {
     SIZE("Largest size"),
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DetailScreen(
     state: DetailUiState,
@@ -216,12 +216,19 @@ fun DetailScreen(
     // VM selectedSeason (episodes shrank after a refresh) is coerced to an existing
     // season here; sync it back so VM paths keyed on selectedSeason stay correct.
     val allEpisodes = detail?.episodes.orEmpty()
-    val seasonList = allEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+    val seasonList = remember(allEpisodes) {
+        allEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+    }
     val effectiveSeason = if (seasonList.isEmpty() || state.selectedSeason in seasonList) {
         state.selectedSeason
     } else {
         seasonList.first()
     }
+    val visibleEpisodes = remember(allEpisodes, effectiveSeason) {
+        allEpisodes.filter { it.season == effectiveSeason || (seasonList.isEmpty() && it.season >= 0) }
+    }
+    val heroArtworkUrl = detail?.backdrop ?: item.backdrop ?: item.poster
+    val heroModel = remember(context, heroArtworkUrl) { backdropRequest(context, heroArtworkUrl) }
     LaunchedEffect(effectiveSeason) {
         if (effectiveSeason != state.selectedSeason) onSelectSeason(effectiveSeason)
     }
@@ -244,12 +251,13 @@ fun DetailScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         AmbientAuroraWallpaper(
-            artworkUrl = detail?.backdrop ?: item.backdrop ?: item.poster,
+            artworkUrl = heroArtworkUrl,
             modifier = Modifier.layerBackdrop(cardAmbientBackdrop),
         )
 
         LazyColumn(
             state = listState,
+            cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.0f, behindFraction = 0.2f),
             contentPadding = PaddingValues(bottom = 52.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -262,7 +270,7 @@ fun DetailScreen(
                         .clipToBounds(),
                 ) {
                     AsyncImage(
-                        model = detail?.backdrop ?: item.backdrop ?: item.poster,
+                        model = heroModel,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -304,14 +312,14 @@ fun DetailScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         if (!item.logo.isNullOrBlank() && !logoFailed) {
-                            SubcomposeAsyncImage(
+                            AsyncImage(
                                 model = item.logo,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxWidth(0.76f)
                                     .height(86.dp),
-                                error = { LaunchedEffect(Unit) { logoFailed = true } },
+                                onError = { logoFailed = true },
                             )
                         } else {
                             Text(
@@ -634,8 +642,6 @@ fun DetailScreen(
 
             // 4. Seasons & Episodes (Tap = Auto-Play · Hold = Open Streams Picker)
             if (allEpisodes.isNotEmpty()) {
-                val visibleEpisodes = allEpisodes.filter { it.season == effectiveSeason || (seasonList.isEmpty() && it.season >= 0) }
-
                 item(key = "detail_episodes_header") {
                     SectionHeader(title = "Episodes", subtitle = "${visibleEpisodes.size} in S$effectiveSeason")
                     if (seasonList.size > 1) {
@@ -1364,6 +1370,8 @@ private fun CastPortraitItem(
     onClick: () -> Unit = {},
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    val photoModel = remember(context, member.photo) { posterRequest(context, member.photo) }
     val initials = remember(member.name) {
         val parts = member.name.trim().split(" ").filter { it.isNotBlank() }
         when {
@@ -1392,7 +1400,7 @@ private fun CastPortraitItem(
         ) {
             if (!member.photo.isNullOrBlank()) {
                 AsyncImage(
-                    model = member.photo,
+                    model = photoModel,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -1436,6 +1444,8 @@ private fun TrailerGlassCard(
     onClick: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    val thumbModel = remember(context, trailer.thumbnailUrl) { backdropRequest(context, trailer.thumbnailUrl) }
     Column(
         modifier = Modifier
             .width(226.dp)
@@ -1451,7 +1461,7 @@ private fun TrailerGlassCard(
             contentAlignment = Alignment.Center,
         ) {
             AsyncImage(
-                model = trailer.thumbnailUrl,
+                model = thumbModel,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -1523,7 +1533,9 @@ private fun EpisodeGlassRow(
     onLongPressStreams: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val thumbModel = remember(context, episode.thumbnail) { backdropRequest(context, episode.thumbnail) }
     val (isUnaired, countdownLabel) = remember(episode.released) { episodeAirCountdown(episode.released) }
     val rowShape = RoundedCornerShape(18.dp)
     Box(
@@ -1561,7 +1573,7 @@ private fun EpisodeGlassRow(
             ) {
                 if (!episode.thumbnail.isNullOrBlank()) {
                     AsyncImage(
-                        model = episode.thumbnail,
+                        model = thumbModel,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -1655,10 +1667,10 @@ private fun EpisodeGlassRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                LiquidGlassOrb(onClick = onPlay, backdrop = orbBackdrop, size = 34.dp) {
+                LiquidGlassOrb(onClick = onPlay, backdrop = orbBackdrop, size = 34.dp, lightweight = true) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = "Play episode", tint = Color.White, modifier = Modifier.size(17.dp))
                 }
-                LiquidGlassOrb(onClick = onDownload, backdrop = orbBackdrop, size = 34.dp) {
+                LiquidGlassOrb(onClick = onDownload, backdrop = orbBackdrop, size = 34.dp, lightweight = true) {
                     Icon(Icons.Rounded.Download, contentDescription = "Download episode", tint = Color.White, modifier = Modifier.size(16.dp))
                 }
                 LiquidGlassOrb(
@@ -1666,6 +1678,7 @@ private fun EpisodeGlassRow(
                     backdrop = orbBackdrop,
                     size = 34.dp,
                     active = isWatched,
+                    lightweight = true,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Visibility,

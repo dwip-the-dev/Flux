@@ -33,8 +33,11 @@ data class PartyRoom(
  *
  * [baseUrl] is configurable per call (see [DEFAULT_BASE_URL]); a
  * trailing slash on it is normalised away. Room codes are inserted
- * into paths as-is (codes are digits/letters, e.g. from
- * [WatchPartySync.generatePartyCode]).
+ * as a single percent-encoded path segment (see `encodedCode`):
+ * generated codes (digits/letters, e.g. from
+ * [WatchPartySync.generatePartyCode]) pass through unchanged, while a
+ * code containing `/`, `?`, whitespace, or a bare `.`/`..` cannot
+ * reshape the request path.
  */
 object WatchPartySession {
 
@@ -47,6 +50,33 @@ object WatchPartySession {
 
     /** Normalises a base URL by trimming whitespace and trailing slashes. */
     private fun normalizedBase(baseUrl: String): String = baseUrl.trim().trimEnd('/')
+
+    /**
+     * Percent-encodes [code] for use as one path segment. Unreserved
+     * characters (A-Z a-z 0-9 `-` `.` `_` `~`) pass through, except that a
+     * bare `.`/`..` segment is fully encoded so it cannot act as a
+     * dot-segment; every other UTF-8 byte becomes `%XX`.
+     */
+    private fun encodedCode(code: String): String {
+        val segment = code.trim()
+        val encodeDots = segment == "." || segment == ".."
+        val hex = "0123456789ABCDEF"
+        val out = StringBuilder(segment.length)
+        for (byte in segment.toByteArray(Charsets.UTF_8)) {
+            val value = byte.toInt() and 0xFF
+            val ch = value.toChar()
+            val unreserved = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
+                ch == '-' || ch == '_' || ch == '~' || (ch == '.' && !encodeDots)
+            if (unreserved) {
+                out.append(ch)
+            } else {
+                out.append('%')
+                out.append(hex[value ushr 4])
+                out.append(hex[value and 0x0F])
+            }
+        }
+        return out.toString()
+    }
 
     /** URL for creating a room (`POST`). */
     fun createRoomUrl(baseUrl: String = DEFAULT_BASE_URL): String =
@@ -78,7 +108,7 @@ object WatchPartySession {
 
     /** URL for joining a room as a guest (`POST`). */
     fun joinRoomUrl(baseUrl: String = DEFAULT_BASE_URL, code: String): String =
-        "${normalizedBase(baseUrl)}/rooms/$code/join"
+        "${normalizedBase(baseUrl)}/rooms/${encodedCode(code)}/join"
 
     /** Body for joining a room: `{"name": <trimmed guest name>}`. */
     fun joinRoomBody(guestName: String): String = JSONObject().apply {
@@ -87,7 +117,7 @@ object WatchPartySession {
 
     /** URL for a sync heartbeat (`POST`). */
     fun heartbeatUrl(baseUrl: String = DEFAULT_BASE_URL, code: String): String =
-        "${normalizedBase(baseUrl)}/rooms/$code/heartbeat"
+        "${normalizedBase(baseUrl)}/rooms/${encodedCode(code)}/heartbeat"
 
     /**
      * Body for a heartbeat: the [PartySyncPayload] serialised with
@@ -98,11 +128,11 @@ object WatchPartySession {
 
     /** URL for polling room state (`GET`). */
     fun roomPollUrl(baseUrl: String = DEFAULT_BASE_URL, code: String): String =
-        "${normalizedBase(baseUrl)}/rooms/$code"
+        "${normalizedBase(baseUrl)}/rooms/${encodedCode(code)}"
 
     /** URL for leaving a room (`POST`). */
     fun leaveRoomUrl(baseUrl: String = DEFAULT_BASE_URL, code: String): String =
-        "${normalizedBase(baseUrl)}/rooms/$code/leave"
+        "${normalizedBase(baseUrl)}/rooms/${encodedCode(code)}/leave"
 
     /**
      * JSON headers to send per request with the bodies above. Returns a

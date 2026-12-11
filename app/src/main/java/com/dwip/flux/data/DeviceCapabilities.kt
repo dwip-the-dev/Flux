@@ -1,9 +1,12 @@
 package com.dwip.flux.data
 
+import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaCodecList
 import android.os.Build
+import android.view.Display
 
 data class DeviceVideoCapabilities(
     val hasHardwareHevc: Boolean,
@@ -33,7 +36,31 @@ object DeviceCapabilities {
     private const val MIME_DTS = "audio/vnd.dts"
     private const val MIME_DTS_HD = "audio/vnd.dts.hd"
 
+    /** Upper bound for the refresh-rate governor (see [maxSupportedRefreshRate]). */
+    private const val MAX_GOVERNED_REFRESH_RATE = 120f
+
     val current: DeviceVideoCapabilities by lazy { detect() }
+
+    /**
+     * Highest refresh rate advertised by the default display's modes,
+     * clamped to [MAX_GOVERNED_REFRESH_RATE] (120 Hz — higher gaming modes
+     * such as 144/165 Hz are deliberately not requested). Returns 0f when
+     * unknown (pre-API 30, no default display, or no modes), which callers
+     * treat as "leave the window's preferred refresh rate unset".
+     *
+     * Display modes / preferred-refresh-rate governance need API 30
+     * (Android 11, [Build.VERSION_CODES.R]); the SDK guard keeps this
+     * callable on minSdk 24 builds. Stateless — the built-in display's
+     * modes do not change at runtime, and callers are expected to
+     * remember() the result.
+     */
+    fun maxSupportedRefreshRate(context: Context): Float {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0f
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 0f
+        val maxModeRate = display.supportedModes.maxOfOrNull { it.refreshRate } ?: return 0f
+        return if (maxModeRate > 0f) maxModeRate.coerceAtMost(MAX_GOVERNED_REFRESH_RATE) else 0f
+    }
 
     // Hoisted: checkStreamCompatibility runs per stream card and per sort
     // comparison; compiling these patterns on every call caused visible

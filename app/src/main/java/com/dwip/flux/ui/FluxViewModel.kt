@@ -109,19 +109,21 @@ data class CatalogRow(
     val category: HomeFilter = HomeFilter.ALL,
 )
 
+/** Rows visible under [filter]; computed once when rows/filter change, not per read. */
+private fun homeVisibleRows(rows: List<CatalogRow>, filter: HomeFilter): List<CatalogRow> =
+    when (filter) {
+        HomeFilter.ALL -> rows
+        else -> rows.filter { it.category == filter || (filter == HomeFilter.MOVIES && it.id.contains("movie", true)) }
+    }
+
 data class HomeUiState(
     val heroItems: List<MediaItem> = emptyList(),
     val rows: List<CatalogRow> = emptyList(),
     val filter: HomeFilter = HomeFilter.ALL,
     val loading: Boolean = false,
     val error: String? = null,
-) {
-    val visibleRows: List<CatalogRow>
-        get() = when (filter) {
-            HomeFilter.ALL -> rows
-            else -> rows.filter { it.category == filter || (filter == HomeFilter.MOVIES && it.id.contains("movie", true)) }
-        }
-}
+    val visibleRows: List<CatalogRow> = homeVisibleRows(rows, filter),
+)
 
 enum class SearchMode(val label: String) {
     CATALOG("All Addons"),
@@ -884,6 +886,20 @@ class FluxViewModel : ViewModel() {
     var hasCompletedOnboarding by mutableStateOf(true)
         private set
 
+    /**
+     * Whether the intro overlay already played in a previous launch
+     * (persisted as [com.dwip.flux.data.Prefs.seenIntro]). Loaded
+     * synchronously at init so MainActivity can seed its showIntro state
+     * from this on the very first frame; [markIntroSeen] persists it.
+     */
+    var introAlreadySeen by mutableStateOf(false)
+        private set
+
+    fun markIntroSeen() {
+        introAlreadySeen = true
+        prefs.seenIntro = true
+    }
+
     var traktWebAuthOpen by mutableStateOf(false)
 
     private var pendingTraktOAuthState: String? = null
@@ -930,7 +946,10 @@ class FluxViewModel : ViewModel() {
     var requestedLibraryTab by mutableStateOf<Int?>(null)
         private set
 
-    var homeState by mutableStateOf(HomeUiState())
+    // loading=true from the start: the cached home rows now publish
+    // asynchronously from Dispatchers.IO (see init), so the first frame
+    // shows the loading state instead of the empty-catalogs placeholder.
+    var homeState by mutableStateOf(HomeUiState(loading = true))
         private set
 
     /** Top-10 trending movies/shows (TMDB trending, see [Top10Policy]); empty until the first home load. */
@@ -1081,13 +1100,29 @@ class FluxViewModel : ViewModel() {
     var requestSwitchToSettings by mutableStateOf(false)
         private set
 
+    /** Bulk JSON-backed prefs reads performed off the main thread at startup. */
+    private data class StartupSnapshot(
+        val watchlist: List<MediaItem>,
+        val history: List<HistoryEntry>,
+        val favorites: List<FavoritePin>,
+        val addons: List<StremioAddonConfig>,
+        val nuvioPlugins: List<NuvioPluginConfig>,
+        val watchedEpisodes: Map<String, Set<String>>,
+        val watchedRecords: List<WatchedMediaRecord>,
+        val userRatings: Map<String, Int>,
+        val cloudStreamPlugins: List<CloudStreamPluginConfig>,
+        val customLists: List<CustomListConfig>,
+        val localTorrents: List<LocalTorrentEntry>,
+        val profiles: List<HouseholdProfile>,
+        val cachedHome: com.dwip.flux.data.Prefs.CachedHome?,
+    )
+
     init {
-        watchlist = prefs.getWatchlist()
-        history = prefs.getHistory()
-        favorites = prefs.getFavoritePins()
+        // Cheap scalar/set reads stay synchronous so login, onboarding and
+        // intro state are correct on the first frame. The bulk JSON-backed
+        // reads below are parsed on Dispatchers.IO and published in one
+        // batch (homeState starts loading=true so no empty-state flash).
         dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys
-        addons = prefs.getAddons()
-        nuvioPlugins = prefs.getNuvioPlugins()
         nuvioPluginsEnabled = prefs.nuvioPluginsEnabled
         nuvioGroupByRepo = prefs.nuvioGroupByRepo
         torrServeUrl = prefs.torrServeUrl
@@ -1114,11 +1149,6 @@ class FluxViewModel : ViewModel() {
         subtitleStyle = prefs.subtitleStyle
         playerAudioConfig = prefs.playerAudioConfig
         watchedIds = prefs.getWatchedIds()
-        watchedEpisodes = prefs.getWatchedEpisodes()
-        watchedRecords = prefs.getWatchedRecords()
-        migrateLocalHistoryToWatchedRecords()
-        userRatings = prefs.getUserRatings()
-        cloudStreamPlugins = prefs.getCloudStreamPlugins()
         cloudStreamEnabled = prefs.cloudStreamEnabled
         traktClientId = prefs.traktClientId
         traktClientSecret = prefs.traktClientSecret
@@ -1126,58 +1156,100 @@ class FluxViewModel : ViewModel() {
         traktConnected = prefs.isTraktConnected
         simklClientId = prefs.simklClientId
         simklConnected = prefs.isSimklConnected
-        customLists = prefs.getCustomLists()
-        localTorrents = loadLocalTorrents()
-        // Legacy plaintext PINs (HouseholdProfile.pinCode) are migrated to
-        // salted-hash storage and cleared from the profiles JSON; Kids /
-        // parental fields are preserved (the old init stripped them on
-        // every launch, silently disabling kids filtering).
-        profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles())
-        activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
         requirePinOnLaunch = prefs.requirePinOnLaunch
         lockSettingsWithPin = prefs.lockSettingsWithPin
-        refreshPinProtectedIds()
-        val activeHasPin = activeProfile.id in pinProtectedProfileIds
-        settingsPinLocked = lockSettingsWithPin && activeHasPin
-        if (requirePinOnLaunch && activeHasPin) {
-            lockedProfileKey = activeProfile.id
-            pinVerifiedForSession = false
-        } else {
-            pinVerifiedForSession = true
-        }
-        watchedRecords = prefs.getWatchedRecords()
-        refreshSubscribedSeries()
         hasCompletedOnboarding = prefs.hasCompletedOnboarding
+        introAlreadySeen = prefs.seenIntro
         tmdbApiKey = prefs.tmdbApiKey
         auddApiToken = prefs.auddApiToken
         downloadConfig = prefs.downloadConfig
-        if (prefs.isTraktConnected) {
-            syncTraktFull(silent = true)
-        } else if (prefs.isSimklConnected) {
-            syncSimklFull(silent = true)
-        }
-        if (customLists.isNotEmpty()) {
-            refreshCustomLists()
-        }
 
-        val cached = prefs.getHomeCache()
-        if (cached != null) {
-            homeState = HomeUiState(
-                heroItems = cached.hero,
-                rows = cached.rows.map { r ->
-                    CatalogRow(
-                        id = r.id,
-                        title = r.title,
-                        subtitle = r.subtitle,
-                        items = r.items,
-                        category = runCatching { HomeFilter.valueOf(r.category) }.getOrDefault(HomeFilter.ALL),
-                    )
-                },
-                loading = false,
-            )
-            loadHome(silent = true)
-        } else {
-            loadHome(silent = false)
+        viewModelScope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                StartupSnapshot(
+                    watchlist = prefs.getWatchlist(),
+                    history = prefs.getHistory(),
+                    favorites = prefs.getFavoritePins(),
+                    addons = prefs.getAddons(),
+                    nuvioPlugins = prefs.getNuvioPlugins(),
+                    watchedEpisodes = prefs.getWatchedEpisodes(),
+                    watchedRecords = prefs.getWatchedRecords(),
+                    userRatings = prefs.getUserRatings(),
+                    cloudStreamPlugins = prefs.getCloudStreamPlugins(),
+                    customLists = prefs.getCustomLists(),
+                    localTorrents = loadLocalTorrents(),
+                    // Legacy plaintext PINs (HouseholdProfile.pinCode) are migrated to
+                    // salted-hash storage and cleared from the profiles JSON; Kids /
+                    // parental fields are preserved (the old init stripped them on
+                    // every launch, silently disabling kids filtering). Running this
+                    // on IO also moves its saveProfiles write off the main thread.
+                    profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles()),
+                    cachedHome = prefs.getHomeCache(),
+                )
+            }
+            // Publish on the main dispatcher (viewModelScope default).
+            watchlist = snapshot.watchlist
+            history = snapshot.history
+            favorites = snapshot.favorites
+            addons = snapshot.addons
+            nuvioPlugins = snapshot.nuvioPlugins
+            watchedEpisodes = snapshot.watchedEpisodes
+            // Single read: migrateLocalHistoryToWatchedRecords() below keeps
+            // this state in sync when it persists migrated records.
+            watchedRecords = snapshot.watchedRecords
+            migrateLocalHistoryToWatchedRecords()
+            userRatings = snapshot.userRatings
+            cloudStreamPlugins = snapshot.cloudStreamPlugins
+            customLists = snapshot.customLists
+            localTorrents = snapshot.localTorrents
+            profiles = snapshot.profiles
+            activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
+            refreshPinProtectedIds()
+            val activeHasPin = activeProfile.id in pinProtectedProfileIds
+            settingsPinLocked = lockSettingsWithPin && activeHasPin
+            if (requirePinOnLaunch && activeHasPin) {
+                lockedProfileKey = activeProfile.id
+                pinVerifiedForSession = false
+            } else {
+                pinVerifiedForSession = true
+            }
+            refreshSubscribedSeries()
+
+            val cached = snapshot.cachedHome
+            if (cached != null) {
+                homeState = HomeUiState(
+                    heroItems = cached.hero,
+                    rows = cached.rows.map { r ->
+                        CatalogRow(
+                            id = r.id,
+                            title = r.title,
+                            subtitle = r.subtitle,
+                            items = r.items,
+                            category = runCatching { HomeFilter.valueOf(r.category) }.getOrDefault(HomeFilter.ALL),
+                        )
+                    },
+                    loading = false,
+                )
+                loadHome(silent = true)
+            } else {
+                loadHome(silent = false)
+            }
+
+            // Post-first-frame syncs: none is on a login-critical path (each
+            // reads its tokens straight from prefs, and the explicit connect
+            // flows call them directly), so deferring ~600ms keeps their
+            // network/parsing off the startup frame.
+            viewModelScope.launch {
+                delay(600L)
+                if (prefs.isTraktConnected) {
+                    syncTraktFull(silent = true)
+                } else if (prefs.isSimklConnected) {
+                    syncSimklFull(silent = true)
+                }
+                if (customLists.isNotEmpty()) {
+                    refreshCustomLists()
+                }
+            }
         }
     }
 
@@ -1187,7 +1259,10 @@ class FluxViewModel : ViewModel() {
     }
 
     fun setHomeFilter(filter: HomeFilter) {
-        homeState = homeState.copy(filter = filter)
+        homeState = homeState.copy(
+            filter = filter,
+            visibleRows = homeVisibleRows(homeState.rows, filter),
+        )
     }
 
     fun loadHome(silent: Boolean = false) {
@@ -1341,6 +1416,7 @@ class FluxViewModel : ViewModel() {
                     homeState = homeState.copy(
                         heroItems = heroCandidates,
                         rows = allRows,
+                        visibleRows = homeVisibleRows(allRows, homeState.filter),
                         loading = false,
                         error = null,
                     )

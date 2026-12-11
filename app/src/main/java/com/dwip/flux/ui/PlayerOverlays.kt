@@ -52,7 +52,7 @@ fun StillWatchingDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color.Black.copy(alpha = 0.45f))
             .clickable(enabled = false) {},
         contentAlignment = Alignment.Center,
     ) {
@@ -115,7 +115,7 @@ fun StreamInfoPanel(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.36f))
+            .background(Color.Black.copy(alpha = 0.45f))
             .clickable { onDismiss() },
         contentAlignment = Alignment.Center,
     ) {
@@ -126,7 +126,7 @@ fun StreamInfoPanel(
             modifier = Modifier.fillMaxWidth(0.72f).clickable(enabled = false) {},
         ) {
             Column(
-                modifier = Modifier.background(Color.Black.copy(alpha = 0.34f)).padding(20.dp),
+                modifier = Modifier.padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
@@ -186,7 +186,7 @@ fun ChaptersPanel(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.36f))
+            .background(Color.Black.copy(alpha = 0.45f))
             .clickable { onDismiss() },
         contentAlignment = Alignment.Center,
     ) {
@@ -197,7 +197,7 @@ fun ChaptersPanel(
             modifier = Modifier.fillMaxWidth(0.72f).fillMaxHeight(0.72f).clickable(enabled = false) {},
         ) {
             Column(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.34f)).padding(20.dp),
+                modifier = Modifier.fillMaxSize().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Row(
@@ -245,7 +245,7 @@ fun ChaptersPanel(
                                 )
                                 Text(
                                     text = formatTime(ch.startMs),
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = FluxTextStyles.labelTimer,
                                     color = if (isCurrent) Color.Black.copy(alpha = 0.7f) else palette.textMuted,
                                 )
                             }
@@ -285,7 +285,7 @@ fun SleepTimerSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.36f))
+            .background(Color.Black.copy(alpha = 0.45f))
             .clickable { onDismiss() },
         contentAlignment = Alignment.Center,
     ) {
@@ -296,7 +296,7 @@ fun SleepTimerSheet(
             modifier = Modifier.fillMaxWidth(0.62f).clickable(enabled = false) {},
         ) {
             Column(
-                modifier = Modifier.background(Color.Black.copy(alpha = 0.34f)).padding(20.dp),
+                modifier = Modifier.padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Row(
@@ -349,7 +349,7 @@ fun SleepTimerSheet(
                         ) {
                             Text(
                                 text = if (minutes == 0) "Off" else "${minutes}m",
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                                 color = if (selected) Color.Black else Color.White,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -381,7 +381,7 @@ fun SleepTimerSheet(
                     ) {
                         Text(
                             text = "${customMinutes}m",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold,
                         )

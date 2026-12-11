@@ -1,5 +1,6 @@
 package com.dwip.flux.ui
 
+import android.content.Context
 import android.os.Build
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
@@ -34,7 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,8 +50,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -61,8 +64,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,7 +75,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.MediaKind
@@ -82,6 +87,38 @@ import kotlinx.coroutines.delay
 import com.kashif_e.backdrop.Backdrop
 import java.util.Locale
 
+// Explicit Coil decode buckets. Posters are shown at ~110-130dp wide, so
+// 512x768 covers up to ~4x density without decoding the source at full
+// resolution; backdrops/hero art use one shared 1080x1620 bucket (hero is
+// ~366x540dp at 3x). The explicit memoryCacheKey makes every backdrop
+// consumer for a URL (ambient wallpaper, home/detail heroes, row thumbs)
+// share a single decode instead of decoding the same URL per size.
+private const val POSTER_REQUEST_WIDTH = 512
+private const val POSTER_REQUEST_HEIGHT = 768
+private const val BACKDROP_REQUEST_WIDTH = 1080
+private const val BACKDROP_REQUEST_HEIGHT = 1620
+
+/** Poster-bucket request for [url] (no crossfade; rows must not animate on fling). */
+fun posterRequest(context: Context, url: String?): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(url)
+        .size(POSTER_REQUEST_WIDTH, POSTER_REQUEST_HEIGHT)
+        .memoryCacheKey(url?.let { "poster:$it" })
+        .build()
+
+/**
+ * Backdrop-bucket request for [url], shared across wallpaper/hero/thumb
+ * consumers via one memoryCacheKey+size. Carries the per-request crossfade
+ * that used to be global on the ImageLoader (heroes only now).
+ */
+fun backdropRequest(context: Context, url: String?): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(url)
+        .size(BACKDROP_REQUEST_WIDTH, BACKDROP_REQUEST_HEIGHT)
+        .memoryCacheKey(url?.let { "backdrop:$it" })
+        .crossfade(160)
+        .build()
+
 /**
  * Lightweight pure OLED obsidian canvas with ultra-soft artwork tint (zero full-screen blur pass -> 60fps).
  */
@@ -90,6 +127,7 @@ fun AmbientAuroraWallpaper(
     artworkUrl: String?,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -102,8 +140,9 @@ fun AmbientAuroraWallpaper(
             modifier = Modifier.fillMaxSize(),
         ) { url ->
             if (!url.isNullOrBlank()) {
+                val backdropModel = remember(context, url) { backdropRequest(context, url) }
                 AsyncImage(
-                    model = url,
+                    model = backdropModel,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -155,7 +194,10 @@ fun NuvioPosterCard(
     isWatched: Boolean = false,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val posterModel = remember(context, item.poster) { posterRequest(context, item.poster) }
+    var posterFailed by remember(item.poster) { mutableStateOf(item.poster.isNullOrBlank()) }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -203,28 +245,29 @@ fun NuvioPosterCard(
                     shape = shape,
                 ),
         ) {
-            SubcomposeAsyncImage(
-                model = item.poster,
+            AsyncImage(
+                model = posterModel,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                loading = {
-                    Box(modifier = Modifier.fillMaxSize().background(palette.surfaceElevated))
-                },
-                error = {
-                    Box(
-                        modifier = Modifier.fillMaxSize().background(palette.surfaceElevated),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Movie,
-                            contentDescription = null,
-                            tint = palette.textMuted,
-                            modifier = Modifier.size(30.dp),
-                        )
-                    }
-                },
+                placeholder = ColorPainter(palette.surfaceElevated),
+                error = ColorPainter(palette.surfaceElevated),
+                onError = { posterFailed = true },
+                onSuccess = { posterFailed = false },
             )
+            if (posterFailed) {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(palette.surfaceElevated),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+            }
 
             Box(
                 modifier = Modifier
@@ -357,6 +400,21 @@ fun SectionHeader(
     }
 }
 
+/**
+ * Identity keys with an occurrence suffix only for true duplicates (the
+ * StreamsBrowserOverlay pattern): stable across reorders/insertions, unlike
+ * index-suffixed keys, without risking duplicate-key crashes.
+ */
+private fun <T> occurrenceKeyed(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
+    val counts = mutableMapOf<String, Int>()
+    return items.map { item ->
+        val base = baseKey(item)
+        val n = counts.getOrDefault(base, 0)
+        counts[base] = n + 1
+        (if (n == 0) base else "$base#$n") to item
+    }
+}
+
 @Composable
 fun PosterCarouselRow(
     title: String,
@@ -365,22 +423,31 @@ fun PosterCarouselRow(
     onItemClick: (MediaItem) -> Unit,
     onItemLongClick: ((MediaItem) -> Unit)? = null,
     watchedIds: Set<String> = emptySet(),
+    modifier: Modifier = Modifier,
 ) {
-    Column {
+    val keyedItems = remember(items) {
+        occurrenceKeyed(items) { "${it.source.key}:${it.id}" }
+    }
+    Column(modifier = modifier) {
         SectionHeader(title = title, subtitle = subtitle)
         Spacer(modifier = Modifier.height(10.dp))
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            itemsIndexed(items, key = { index, it -> "${title}_${it.source.key}_${it.id}_$index" }) { _, item ->
+            items(keyedItems, key = { it.first }, contentType = { "poster_card" }) { (_, item) ->
                 val watched = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                 NuvioPosterCard(
                     item = item,
                     onClick = { onItemClick(item) },
                     onLongClick = if (onItemLongClick != null) { { onItemLongClick(item) } } else null,
                     isWatched = watched,
-                    modifier = Modifier.width(126.dp),
+                    modifier = Modifier
+                        .animateItem(
+                            placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                            fadeInSpec = tween(220),
+                        )
+                        .width(126.dp),
                 )
             }
         }
@@ -396,6 +463,11 @@ fun ContinueWatchingRow(
 ) {
     if (entries.isEmpty()) return
 
+    val keyedEntries = remember(entries) {
+        occurrenceKeyed(entries) {
+            "${it.item.source.key}:${it.item.id}:${it.isNextUp}:${it.season ?: 0}:${it.episode ?: 0}"
+        }
+    }
     Column {
         SectionHeader(title = "Continue Watching", subtitle = "${entries.size} active")
         Spacer(modifier = Modifier.height(10.dp))
@@ -403,11 +475,15 @@ fun ContinueWatchingRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            itemsIndexed(entries, key = { index, it -> "${it.item.id}_${it.isNextUp}_${it.season ?: 0}_${it.episode ?: 0}_$index" }) { _, entry ->
+            items(keyedEntries, key = { it.first }, contentType = { "continue_card" }) { (_, entry) ->
                 ContinueCard(
                     entry = entry,
                     onClick = { onEntryClick(entry) },
                     onLongClick = if (onEntryLongClick != null) { { onEntryLongClick(entry) } } else null,
+                    modifier = Modifier.animateItem(
+                        placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                        fadeInSpec = tween(220),
+                    ),
                 )
             }
         }
@@ -420,11 +496,15 @@ private fun ContinueCard(
     entry: HistoryEntry,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val thumbUrl = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster
+    val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .width(236.dp)
             .aspectRatio(16f / 9f)
             .clip(RoundedCornerShape(16.dp))
@@ -445,8 +525,8 @@ private fun ContinueCard(
                 } else null,
             ),
     ) {
-        SubcomposeAsyncImage(
-            model = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster,
+        AsyncImage(
+            model = thumbModel,
             contentDescription = entry.item.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
@@ -827,22 +907,22 @@ fun NetflixFluxIntroOverlay(
     val latestOnFinished by rememberUpdatedState(onFinished)
 
     LaunchedEffect(Unit) {
-        // Crisp ~2.4s Netflix-style intro: FLUX reveal -> LUX fades -> F zooms to fill screen -> fades out
-        revealAlpha.animateTo(1f, tween(240, easing = FastOutSlowInEasing))
-        ribbonHeight.animateTo(1f, tween(280, easing = FastOutSlowInEasing))
-        letterSpacing.animateTo(3.5f, tween(300, easing = FastOutSlowInEasing))
-        fScale.animateTo(1.03f, tween(220, easing = FastOutSlowInEasing))
-        delay(120L)
+        // Crisp ~0.9s Netflix-style intro: FLUX reveal -> LUX fades -> F zooms to fill screen -> fades out
+        revealAlpha.animateTo(1f, tween(90, easing = FastOutSlowInEasing))
+        ribbonHeight.animateTo(1f, tween(100, easing = FastOutSlowInEasing))
+        letterSpacing.animateTo(3.5f, tween(110, easing = FastOutSlowInEasing))
+        fScale.animateTo(1.03f, tween(80, easing = FastOutSlowInEasing))
+        delay(40L)
 
         // Slide "F" to exact screen center while "LUX" dissolves
-        tailOffset.animateTo(24f, tween(180, easing = FastOutSlowInEasing))
-        tailAlpha.animateTo(0f, tween(160, easing = FastOutSlowInEasing))
-        fCenterShift.animateTo(0f, tween(200, easing = FastOutSlowInEasing))
-        glowAlpha.animateTo(0.85f, tween(120))
+        tailOffset.animateTo(24f, tween(70, easing = FastOutSlowInEasing))
+        tailAlpha.animateTo(0f, tween(60, easing = FastOutSlowInEasing))
+        fCenterShift.animateTo(0f, tween(80, easing = FastOutSlowInEasing))
+        glowAlpha.animateTo(0.85f, tween(50))
 
         // Enlarge "F" dramatically to fill the entire viewport, then fade into Flux
-        fScale.animateTo(34f, tween(420, easing = androidx.compose.animation.core.EaseInExpo))
-        overlayAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+        fScale.animateTo(34f, tween(160, easing = androidx.compose.animation.core.EaseInExpo))
+        overlayAlpha.animateTo(0f, tween(90, easing = FastOutSlowInEasing))
         latestOnFinished()
     }
 

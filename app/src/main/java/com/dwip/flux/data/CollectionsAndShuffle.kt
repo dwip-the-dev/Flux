@@ -209,6 +209,40 @@ object CollectionsAndShuffle {
         return candidates[random.nextInt(candidates.size)]
     }
 
+    // ---- Persistent per-series shuffle flag (pure state core) ----
+    //
+    // Kodi/Nuvio parity: a series can be marked "shuffle play" once and
+    // the choice sticks, so shuffle picks always come from that series.
+    // Only the pure set algebra lives here; persistence is the caller's
+    // job (integrator wiring: VM/Prefs serialises the returned set, e.g.
+    // as a JSON string array via SearchHistoryLogic-style helpers, loads
+    // it back as a Set<String>, and passes a stable per-series key --
+    // typically franchiseKey(title) or the series id -- as [seriesKey]).
+    // Keys are trimmed; a blank key never enables shuffle and toggling
+    // it is a no-op. All functions return new sets and never mutate
+    // [enabledSeriesKeys].
+
+    /** Whether shuffle play is enabled for [seriesKey] in [enabledSeriesKeys]. */
+    fun isShuffleEnabled(enabledSeriesKeys: Set<String>, seriesKey: String): Boolean {
+        val key = seriesKey.trim()
+        return key.isNotEmpty() && key in enabledSeriesKeys
+    }
+
+    /** Returns a copy of [enabledSeriesKeys] with [seriesKey] enabled/disabled. */
+    fun withShuffleEnabled(
+        enabledSeriesKeys: Set<String>,
+        seriesKey: String,
+        enabled: Boolean,
+    ): Set<String> {
+        val key = seriesKey.trim()
+        if (key.isEmpty()) return enabledSeriesKeys
+        return if (enabled) enabledSeriesKeys + key else enabledSeriesKeys - key
+    }
+
+    /** Returns a copy of [enabledSeriesKeys] with [seriesKey]'s flag flipped. */
+    fun toggleShuffle(enabledSeriesKeys: Set<String>, seriesKey: String): Set<String> =
+        withShuffleEnabled(enabledSeriesKeys, seriesKey, !isShuffleEnabled(enabledSeriesKeys, seriesKey))
+
     private fun parseCollectionPart(obj: JSONObject): CollectionPart? {
         val tmdbId = obj.optInt("id", -1).takeIf { it > 0 } ?: return null
         val title = optStringOrNull(obj, "title") ?: optStringOrNull(obj, "name") ?: return null

@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -40,13 +39,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -57,7 +54,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
@@ -85,6 +81,7 @@ import com.kashif_e.backdrop.effects.vibrancy
 import com.kashif_e.backdrop.highlight.Highlight
 import com.kashif_e.backdrop.shadow.InnerShadow
 import com.kashif_e.backdrop.shadow.Shadow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -93,6 +90,31 @@ import kotlin.math.cos
 import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.tanh
+
+// Rim-light recipe (eye-candy P0-4/D3): a 1dp gradient border whose white
+// alpha runs top -> sides -> bottom, tint-only over the existing glass
+// surface (no extra backdrop pass). The lightweight card's top sheen trades
+// its flat fill for the same kind of cheap gradient rect.
+private const val RIM_TOP_ALPHA = 0.40f
+private const val RIM_ACTIVE_TOP_ALPHA = 0.58f
+private const val RIM_SIDE_ALPHA = 0.12f
+private const val RIM_BOTTOM_ALPHA = 0.04f
+private val RIM_BORDER_WIDTH = 1.dp
+private const val LIGHTWEIGHT_SHEEN_TOP_ALPHA = 0.10f
+private const val LIGHTWEIGHT_SHEEN_FRACTION = 0.45f
+
+/** Shared rim-light gradient: bright top edge, faint bottom edge. */
+private fun rimLightBrush(
+    topAlpha: Float = RIM_TOP_ALPHA,
+    sideAlpha: Float = RIM_SIDE_ALPHA,
+    bottomAlpha: Float = RIM_BOTTOM_ALPHA,
+): Brush = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0f to Color.White.copy(alpha = topAlpha),
+        0.5f to Color.White.copy(alpha = sideAlpha),
+        1f to Color.White.copy(alpha = bottomAlpha),
+    ),
+)
 
 /**
  * Crystal-clear, optically bending Apple Liquid Glass pill button (no cloudy frost wash).
@@ -183,6 +205,11 @@ fun LiquidGlassButton(
                         .then(interactiveHighlight.gestureModifier)
                 } else Modifier,
             )
+            .border(
+                width = RIM_BORDER_WIDTH,
+                brush = rimLightBrush(),
+                shape = RoundedCornerShape(100.dp),
+            )
             .height(height)
             .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -251,13 +278,8 @@ fun LiquidGlassOrb(
             .size(size)
             .clip(CircleShape)
             .border(
-                width = 0.85.dp,
-                brush = Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = if (active) 0.58f else 0.38f),
-                        Color.White.copy(alpha = 0.10f),
-                    ),
-                ),
+                width = RIM_BORDER_WIDTH,
+                brush = rimLightBrush(topAlpha = if (active) RIM_ACTIVE_TOP_ALPHA else RIM_TOP_ALPHA),
                 shape = CircleShape,
             )
             .clickable(
@@ -292,16 +314,20 @@ fun LiquidGlassCard(
             modifier = modifier
                 .clip(RoundedCornerShape(cornerRadius))
                 .drawBehind {
-                    drawRect(Color.White.copy(alpha = 0.055f))
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = LIGHTWEIGHT_SHEEN_TOP_ALPHA),
+                                Color.Transparent,
+                            ),
+                            startY = 0f,
+                            endY = size.height * LIGHTWEIGHT_SHEEN_FRACTION,
+                        ),
+                    )
                 }
                 .border(
-                    width = 0.85.dp,
-                    brush = Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.24f),
-                            Color.White.copy(alpha = 0.05f),
-                        ),
-                    ),
+                    width = RIM_BORDER_WIDTH,
+                    brush = rimLightBrush(),
                     shape = RoundedCornerShape(cornerRadius),
                 ),
             content = content,
@@ -330,13 +356,8 @@ fun LiquidGlassCard(
                 },
             )
             .border(
-                width = 0.75.dp,
-                brush = Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = if (frosted) 0.34f else 0.28f),
-                        Color.White.copy(alpha = 0.07f),
-                    ),
-                ),
+                width = RIM_BORDER_WIDTH,
+                brush = rimLightBrush(),
                 shape = RoundedCornerShape(cornerRadius),
             ),
         content = content,
@@ -370,7 +391,7 @@ fun LiquidGlassChip(
                         backdrop = backdrop,
                         shape = { shape },
                         effects = { lens(10f.dp.toPx(), 20f.dp.toPx()) },
-                        highlight = { Highlight.Ambient },
+                        highlight = { Highlight.Default },
                         onDrawSurface = { drawRect(Color.White.copy(alpha = 0.90f)) },
                     )
                 } else {
@@ -582,6 +603,11 @@ fun LiquidGlassSearchField(
                     drawRect(Color.White.copy(alpha = 0.05f))
                 },
             )
+            .border(
+                width = RIM_BORDER_WIDTH,
+                brush = rimLightBrush(),
+                shape = RoundedCornerShape(100.dp),
+            )
             .height(50.dp)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -629,6 +655,11 @@ fun LiquidGlassSearchField(
     }
 }
 
+// Scale hook read by LiquidBottomTab. Nothing provides a non-1f value any
+// more: the only provider wrapped the dock's former invisible duplicate tab
+// row (removed in the iteration-5 dedupe below), whose press-scale existed
+// solely to magnify icons inside the droplet's refraction. The visible row
+// always composed at this 1f default, so visible tab scale is unchanged.
 internal val LocalLiquidBottomTabScale = staticCompositionLocalOf { { 1f } }
 
 /**
@@ -644,8 +675,6 @@ fun LiquidBottomTabs(
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val tabsBackdrop = rememberLayerBackdrop()
-
     BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
         val density = LocalDensity.current
         val tabWidth = with(density) {
@@ -681,6 +710,11 @@ fun LiquidBottomTabs(
         // Keyed on tabsCount: its valueRange must be rebuilt when the tab set
         // changes size, or animateToValue coerces into the old range.
         val drag = remember(animationScope, tabsCount) {
+            // Single in-flight panel-offset snap, coalesced across drag
+            // events (cancel-and-replace): without it every pointer event
+            // queued its own snap coroutine. Captured by the drag callbacks
+            // below; rebuilt together with `drag` when tabsCount changes.
+            var offsetSnapJob: Job? = null
             DampedDragAnimation(
                 animationScope = animationScope,
                 initialValue = selectedTabIndex.toFloat(),
@@ -696,12 +730,14 @@ fun LiquidBottomTabs(
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
+                    Unit
                 },
                 onDrag = { _, dragAmount ->
                     val nextVal = (targetValue + dragAmount.x / currentTabWidth.coerceAtLeast(1f) * if (currentIsLtr) 1f else -1f)
                         .fastCoerceIn(0f, (tabsCount - 1).toFloat())
                     updateValue(nextVal)
-                    animationScope.launch {
+                    offsetSnapJob?.cancel()
+                    offsetSnapJob = animationScope.launch {
                         offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
                     }
                 },
@@ -712,6 +748,9 @@ fun LiquidBottomTabs(
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
+                    // Explicit Unit: the launch above returns a Job, which is
+                    // not a valid trailing value for this Unit callback.
+                    Unit
                 },
             )
         }
@@ -770,27 +809,20 @@ fun LiquidBottomTabs(
             content = content,
         )
 
-        // Layer 2: invisible crisp white tab row sampled into tabsBackdrop
-        CompositionLocalProvider(
-            LocalLiquidBottomTabScale provides { lerp(1f, 1.18f, drag.pressProgress) },
-        ) {
-            Row(
-                Modifier
-                    .clearAndSetSemantics {}
-                    .alpha(0f)
-                    .layerBackdrop(tabsBackdrop)
-                    .graphicsLayer { translationX = panelOffset }
-                    .then(interactiveHighlight.modifier)
-                    .height(56.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp)
-                    .graphicsLayer(colorFilter = ColorFilter.tint(Color.White)),
-                verticalAlignment = Alignment.CenterVertically,
-                content = content,
-            )
-        }
-
-        // Layer 3: pure bending optical droplet spotlight over active tab
+        // Layer 2: pure bending optical droplet spotlight over active tab.
+        // Iteration-5 dedupe: this previously sampled
+        // rememberCombinedBackdrop(backdrop, tabsBackdrop), where tabsBackdrop
+        // was fed by a second, invisible (alpha-0, white-tinted) composition
+        // of the same tab row — every tab composed and laid out twice and the
+        // dock paid for two backdrop layers. The droplet now samples only the
+        // passed-in dock `backdrop`, exactly like the dock capsule in layer 1.
+        // Visual delta (accepted): the droplet lens no longer refracts/magnifies
+        // the active icon's white-tinted copy; it refracts the dock backdrop
+        // behind it, and the active icon reads through the droplet's existing
+        // white surface alpha (onDrawSurface below) + highlight. Droplet
+        // position, press/drag physics, dock glass, and tab semantics (now a
+        // single composition instead of a visible + semantics-cleared copy)
+        // are unchanged.
         Box(
             Modifier
                 .padding(horizontal = 4.dp)
@@ -801,7 +833,7 @@ fun LiquidBottomTabs(
                 .then(interactiveHighlight.gestureModifier)
                 .then(drag.modifier)
                 .drawBackdrop(
-                    backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
+                    backdrop = backdrop,
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress
