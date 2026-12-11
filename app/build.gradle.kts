@@ -15,6 +15,12 @@ android {
         targetSdk = 35
         versionCode = 3
         versionName = "0.1.0-beta.1"
+        val traktClientIdValue = providers.gradleProperty("TRAKT_CLIENT_ID").getOrElse("")
+            .ifBlank { System.getenv("TRAKT_CLIENT_ID") ?: "" }
+        val traktClientSecretValue = providers.gradleProperty("TRAKT_CLIENT_SECRET").getOrElse("")
+            .ifBlank { System.getenv("TRAKT_CLIENT_SECRET") ?: "" }
+        buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientIdValue\"")
+        buildConfigField("String", "TRAKT_CLIENT_SECRET", "\"$traktClientSecretValue\"")
     }
 
     signingConfigs {
@@ -71,6 +77,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

@@ -166,6 +166,37 @@ object StremioCoreSync {
         null
     }
 
+    /**
+     * Parses the `user` object the Stremio web app stores in localStorage
+     * after its own login (`{authKey, email, _id, ...}`), for the in-app
+     * WebView sign-in fallback. Tolerates a wrapped `{"user": {...}}`.
+     */
+    fun parseStoredUserJson(json: String?): CoreSession? = try {
+        if (json.isNullOrBlank()) {
+            null
+        } else {
+            val root = JSONObject(json)
+            val holder = root.optJSONObject("user") ?: root
+            val authKey = flexibleString(holder, "authKey") ?: return null
+            CoreSession(
+                authKey = authKey,
+                userId = flexibleString(holder, "_id") ?: flexibleString(holder, "id"),
+                email = flexibleString(holder, "email"),
+            )
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Parses the raw `authKey` localStorage value (JSON-stringified, so
+     * usually quoted) captured by the in-app WebView sign-in fallback.
+     */
+    fun parseStoredAuthKeyRaw(raw: String?): String? {
+        val cleaned = raw?.trim()?.removeSurrounding("\"")?.trim() ?: return null
+        return cleaned.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+    }
+
     // ------------------------------------------------------------------
     // Datastore payloads
     // ------------------------------------------------------------------

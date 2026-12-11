@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import com.dwip.flux.BuildConfig
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -48,6 +49,25 @@ object TraktClient {
 
     private const val LEGACY_OOB_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob"
     private const val LEGACY_WEB_REDIRECT_URI = "https://trakt.tv"
+
+    /**
+     * Optional baked-in Trakt app credentials (BuildConfig, injected at
+     * build time from the TRAKT_CLIENT_ID/TRAKT_CLIENT_SECRET gradle
+     * properties or env vars — CI release secrets). Empty when unset;
+     * user-entered credentials in Settings always win over these.
+     */
+    val DEFAULT_CLIENT_ID: String = BuildConfig.TRAKT_CLIENT_ID
+    val DEFAULT_CLIENT_SECRET: String = BuildConfig.TRAKT_CLIENT_SECRET
+
+    /**
+     * Resolves browser-OAuth credentials: trimmed user-entered values
+     * first, baked-in defaults as fallback. Null when either is missing.
+     */
+    fun resolveBrowserCredentials(clientId: String, clientSecret: String): Pair<String, String>? {
+        val cid = clientId.trim().ifBlank { DEFAULT_CLIENT_ID.trim() }
+        val sec = clientSecret.trim().ifBlank { DEFAULT_CLIENT_SECRET.trim() }
+        return if (cid.isBlank() || sec.isBlank()) null else cid to sec
+    }
     private const val PAGE_LIMIT = 250
     private const val MAX_WATCHED_PAGES = 5
 

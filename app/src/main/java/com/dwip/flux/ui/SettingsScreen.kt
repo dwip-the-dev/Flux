@@ -237,6 +237,7 @@ fun SettingsScreen(
     onConnectTraktToken: (String, String, String) -> Unit,
     onConnectTraktOneTap: () -> Unit = {},
     onPrepareTraktBrowserAuth: (String, String) -> String? = { _, _ -> null },
+    onConnectTraktSmart: () -> Unit = {},
     onSyncTraktNow: () -> Unit,
     onDisconnectTrakt: () -> Unit,
     onStartSimklAuth: (String) -> Unit = {},
@@ -252,6 +253,7 @@ fun SettingsScreen(
     onDeleteProfile: (String) -> Unit = {},
     onSaveTmdbAndAuddKeys: (String, String) -> Unit = { _, _ -> },
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
+    onLoginStremioWeb: () -> Unit = {},
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
     stremioCoreMessage: String? = null,
@@ -350,6 +352,7 @@ fun SettingsScreen(
                 onOpenWhosWatching = onOpenWhosWatching,
                 onEditProfile = onUpdateProfile,
                 onConnectTraktOneTap = onConnectTraktOneTap,
+                onConnectTraktSmart = onConnectTraktSmart,
                 onStartTraktDeviceAuth = onStartTraktAuth,
                 onConnectTraktToken = onConnectTraktToken,
                 onSyncTraktNow = onSyncTraktNow,
@@ -429,6 +432,7 @@ fun SettingsScreen(
                 onRefreshCustomLists = onRefreshCustomLists,
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
                 onLoginStremioCore = onLoginStremioCore,
+                onLoginStremioWeb = onLoginStremioWeb,
                 onLoginAniListToken = onLoginAniListToken,
                 stremioCoreMessage = stremioCoreMessage,
                 anilistMessage = anilistMessage,
@@ -1469,6 +1473,7 @@ private fun TraktPanel(
     onRefreshCustomLists: () -> Unit,
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
+    onLoginStremioWeb: () -> Unit = {},
     onLoginAniListToken: (String) -> Unit = {},
     stremioCoreMessage: String? = null,
     anilistMessage: String? = null,
@@ -1784,6 +1789,9 @@ private fun TraktPanel(
                     )
                     LiquidGlassButton(onClick = { onLoginStremioCore(stremioEmailText, stremioPasswordText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                         Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                    LiquidGlassButton(onClick = onLoginStremioWeb, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
+                        Text("Sign in via browser window", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                     stremioCoreMessage?.let { msg ->
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))

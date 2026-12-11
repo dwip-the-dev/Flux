@@ -81,6 +81,7 @@ import com.dwip.flux.ui.ProfileScreen
 import com.dwip.flux.ui.SearchScreen
 import com.dwip.flux.ui.SettingsDestination
 import com.dwip.flux.ui.SettingsScreen
+import com.dwip.flux.ui.StremioWebLoginDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
 import com.dwip.flux.ui.WhosWatchingFullScreen
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -543,6 +544,7 @@ private fun FluxRoot(
                                             onConnectTraktToken = vm::connectTraktWithToken,
                                             onConnectTraktOneTap = vm::openTraktWebAuth,
                                             onPrepareTraktBrowserAuth = vm::prepareTraktBrowserAuth,
+                                            onConnectTraktSmart = vm::openTraktConnectSmart,
                                             onSyncTraktNow = { vm.syncTraktFull(silent = false) },
                                             onDisconnectTrakt = vm::disconnectTrakt,
                                             onStartSimklAuth = vm::startSimklDeviceAuth,
@@ -558,6 +560,7 @@ private fun FluxRoot(
                                             onDeleteProfile = vm::deleteProfile,
                                             onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
                                             onLoginStremioCore = vm::loginStremioCore,
+                                            onLoginStremioWeb = vm::openStremioWebLogin,
                                             onVerifyServiceKey = vm::verifyServiceKey,
                                             onLoginAniListToken = vm::loginAniListWithToken,
                                             onSaveDebridConfig = vm::saveDebridConfig,
@@ -724,7 +727,7 @@ private fun FluxRoot(
                 BackHandler {}
                 FirstLaunchOnboardingScreen(
                     backdrop = ambientBackdrop,
-                    onConnectTraktOneTap = vm::openTraktWebAuth,
+                    onConnectTraktOneTap = vm::openTraktConnectSmart,
                     traktConnected = vm.traktConnected,
                     traktUsername = vm.traktUsername,
                     onComplete = vm::completeFirstLaunchOnboarding,
@@ -735,6 +738,13 @@ private fun FluxRoot(
                 TraktWebAuthDialog(
                     onSuccess = vm::connectTraktFromWeb,
                     onDismiss = vm::closeTraktWebAuth,
+                )
+            }
+            if (vm.stremioWebLoginOpen) {
+                BackHandler { vm.closeStremioWebLogin() }
+                StremioWebLoginDialog(
+                    onSuccess = vm::connectStremioFromWeb,
+                    onDismiss = vm::closeStremioWebLogin,
                 )
             }
             if (showIntro) {
