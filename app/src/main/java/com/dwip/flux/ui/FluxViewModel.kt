@@ -1366,7 +1366,7 @@ class FluxViewModel : ViewModel() {
             resolveLogs = if (openSheet) listOf("Searching Stremio addons, Nuvio plugins & scrapers…") else emptyList(),
         )
         val moviedbId = detailState.detail?.moviedbId
-        val comparator = Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10)
+        val decodes4kMain10 = DeviceCapabilities.current.decodes4kHevcMain10
         // Bound each source so one slow addon/indexer on mobile data cannot
         // stall the whole sheet until the 60s HTTP call timeout. Partial
         // batches already published stay published when a job times out.
@@ -1380,7 +1380,14 @@ class FluxViewModel : ViewModel() {
         var lastPublishAtMs = 0L
 
         suspend fun publishBatch(chunk: List<FileLink>) {
-            val playableChunk = chunk.filter { Util.isPlayableVideoSource(it) }
+            // Filtering, dedupe and sorting are the expensive parts, and the
+            // addon/plugin callbacks resume on Main (viewModelScope) — doing
+            // that work there froze the manual stream-selection sheet while
+            // sources streamed in. Heavy work runs on Default; only the
+            // state publish (and autoplay kickoff) touches Main.
+            val playableChunk = withContext(Dispatchers.Default) {
+                chunk.filter { Util.isPlayableVideoSource(it) }
+            }
             if (playableChunk.isEmpty()) return
             var shouldPublish = false
             var snapshot: List<FileLink> = emptyList()
@@ -1390,7 +1397,7 @@ class FluxViewModel : ViewModel() {
                 val now = System.currentTimeMillis()
                 if (wasEmpty || now - lastPublishAtMs >= 240L) {
                     val sorted = withContext(Dispatchers.Default) {
-                        Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                        Util.sortStreams(Util.deduplicateStreams(accumulated), decodes4kMain10)
                     }
                     accumulated.clear()
                     accumulated.addAll(sorted)
@@ -1400,20 +1407,22 @@ class FluxViewModel : ViewModel() {
                 }
             }
             if (!shouldPublish) return
-            if (!isMine()) return
-            detailState = detailState.copy(matchedFiles = snapshot)
-            playerSession?.let { cur ->
-                if (cur.item.id == item.id) {
-                    playerSession = cur.copy(sourceFiles = snapshot)
+            withContext(Dispatchers.Main) {
+                if (!isMine()) return@withContext
+                detailState = detailState.copy(matchedFiles = snapshot)
+                playerSession?.let { cur ->
+                    if (cur.item.id == item.id) {
+                        playerSession = cur.copy(sourceFiles = snapshot)
+                    }
                 }
-            }
-            if (autoPlay && !didAutoPlay && snapshot.isNotEmpty()) {
-                // Play the first instant (direct CDN) result as soon as one
-                // arrives instead of waiting for every slow source to finish.
-                val instant = snapshot.firstOrNull { it.directUrl != null }
-                if (instant != null) {
-                    didAutoPlay = true
-                    resolveAndPlay(instant, forceChooser = false, episodeLabel = episodeLabel)
+                if (autoPlay && !didAutoPlay && snapshot.isNotEmpty()) {
+                    // Play the first instant (direct CDN) result as soon as one
+                    // arrives instead of waiting for every slow source to finish.
+                    val instant = snapshot.firstOrNull { it.directUrl != null }
+                    if (instant != null) {
+                        didAutoPlay = true
+                        resolveAndPlay(instant, forceChooser = false, episodeLabel = episodeLabel)
+                    }
                 }
             }
         }
@@ -1507,7 +1516,7 @@ class FluxViewModel : ViewModel() {
 
             val finalFiles = mergeMutex.withLock {
                 val sorted = withContext(Dispatchers.Default) {
-                        Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                        Util.sortStreams(Util.deduplicateStreams(accumulated), decodes4kMain10)
                     }
                 accumulated.clear()
                 accumulated.addAll(sorted)

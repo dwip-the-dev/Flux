@@ -11,7 +11,9 @@ import kotlinx.coroutines.delay
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.LocalContext
 import com.dwip.flux.data.TorrentSearchAggregator
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -38,6 +40,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
@@ -55,7 +58,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -248,35 +253,72 @@ private fun FluxRoot(
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
         var showIntro by rememberSaveable { mutableStateOf(true) }
 
-        if (activeLayer == RootLayer.PLAYER) {
-            BackHandler { vm.closePlayer() }
-        } else if (activeLayer == RootLayer.PERSON) {
-            BackHandler { vm.closePersonDetail() }
-        } else if (activeLayer == RootLayer.DETAIL) {
-            BackHandler {
-                when {
-                    detailState.previewOption != null || detailState.previewBusy -> vm.dismissDownloadPreview()
-                    detailState.downloadSheetOpen -> vm.dismissDownloadSheet()
-                    detailState.streamSheetOpen -> vm.dismissStreamSheet()
-                    else -> vm.closeDetail()
+        // Predictive back: as the back gesture starts, the whole app
+        // surface follows/zooms slightly (see the root Box graphicsLayer),
+        // then the same layer logic as before runs when the gesture
+        // commits. Nested screen BackHandlers (sheets, player overlays)
+        // register later and still outrank this callback while enabled.
+        var predictiveProgress by remember { mutableFloatStateOf(0f) }
+        var predictiveEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+        val latestActiveLayer by rememberUpdatedState(activeLayer)
+        val predictiveBackCallback = remember {
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                    predictiveEdge = backEvent.edgeType
+                    predictiveProgress = backEvent.progress.coerceIn(0f, 1f)
+                }
+
+                override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                    predictiveEdge = backEvent.edgeType
+                    predictiveProgress = backEvent.progress.coerceIn(0f, 1f)
+                }
+
+                override fun handleOnBackCancelled() {
+                    predictiveProgress = 0f
+                }
+
+                override fun handleOnBackPressed() {
+                    predictiveProgress = 0f
+                    when (latestActiveLayer) {
+                        RootLayer.PLAYER -> vm.closePlayer()
+                        RootLayer.PERSON -> vm.closePersonDetail()
+                        RootLayer.DETAIL -> {
+                            val ds = vm.detailState
+                            when {
+                                ds.previewOption != null || ds.previewBusy -> vm.dismissDownloadPreview()
+                                ds.downloadSheetOpen -> vm.dismissDownloadSheet()
+                                ds.streamSheetOpen -> vm.dismissStreamSheet()
+                                else -> vm.closeDetail()
+                            }
+                        }
+                        RootLayer.TABS -> activeTab = 0
+                    }
                 }
             }
-        } else {
-            // In Tabs root: non-Home tabs return to Home; on Home, double-press Back is required so single Back never closes Flux accidentally
-            BackHandler(enabled = activeTab != 0) {
-                activeTab = 0
-            }
-            BackHandler(enabled = activeTab == 0) {
-                if (vm.homeState.filter != com.dwip.flux.ui.HomeFilter.ALL) {
-                    vm.setHomeFilter(com.dwip.flux.ui.HomeFilter.ALL)
+        }
+        DisposableEffect(context) {
+            val activity = context as? ComponentActivity
+            activity?.onBackPressedDispatcher?.addCallback(activity, predictiveBackCallback)
+            onDispose { predictiveBackCallback.remove() }
+        }
+        SideEffect {
+            // Disabled only on the Home tab, where the double-press
+            // BackHandler below owns back instead.
+            predictiveBackCallback.isEnabled =
+                activeLayer != RootLayer.TABS || activeTab != 0
+        }
+
+        // On Home, double-press Back is required so single Back never closes Flux accidentally.
+        BackHandler(enabled = activeLayer == RootLayer.TABS && activeTab == 0) {
+            if (vm.homeState.filter != com.dwip.flux.ui.HomeFilter.ALL) {
+                vm.setHomeFilter(com.dwip.flux.ui.HomeFilter.ALL)
+            } else {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressAt < 2000L) {
+                    (context as? Activity)?.moveTaskToBack(true)
                 } else {
-                    val now = System.currentTimeMillis()
-                    if (now - lastBackPressAt < 2000L) {
-                        (context as? Activity)?.moveTaskToBack(true)
-                    } else {
-                        lastBackPressAt = now
-                        Toast.makeText(context, "Press back again to exit Flux", Toast.LENGTH_SHORT).show()
-                    }
+                    lastBackPressAt = now
+                    Toast.makeText(context, "Press back again to exit Flux", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -284,6 +326,19 @@ private fun FluxRoot(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    val p = predictiveProgress
+                    if (p > 0f) {
+                        translationX = when (predictiveEdge) {
+                            BackEventCompat.EDGE_RIGHT -> -p * size.width * 0.10f
+                            else -> p * size.width * 0.10f
+                        }
+                        val s = 1f - 0.05f * p
+                        scaleX = s
+                        scaleY = s
+                        alpha = 1f - 0.25f * p
+                    }
+                }
                 .background(Color.Black),
         ) {
             AmbientAuroraWallpaper(

@@ -1,8 +1,10 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
@@ -206,7 +208,9 @@ object NuvioPluginClient {
                         )
                     }.getOrNull()
                 } ?: return@async
-                val parsed = parsePluginStreamsJson(rawStreamsJson, plugin.name)
+                val parsed = withContext(Dispatchers.Default) {
+                    parsePluginStreamsJson(rawStreamsJson, plugin.name)
+                }
                 if (parsed.isNotEmpty()) onBatch(parsed)
             }
         }.awaitAll()

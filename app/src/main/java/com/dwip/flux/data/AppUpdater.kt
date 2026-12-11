@@ -94,22 +94,61 @@ object AppUpdater {
     }
 
     /**
-     * Compares two version strings numerically: a leading "v"/"V" is
-     * stripped, the numeric core is split on non-digit separators, and
-     * missing trailing components count as 0 (so "1.1" == "1.1.0").
-     * A non-numeric suffix ends the core and is ignored together with
-     * everything after it, so "1.2-beta1" == "1.2"; "+" build metadata
-     * is likewise ignored. Returns a negative/zero/positive value.
+     * Compares two version strings: numeric cores compared component-wise
+     * (missing trailing components count as 0, so "1.1" == "1.1.0"), then
+     * prerelease suffixes compared semver-style. The prerelease part starts
+     * at the first letter (after an optional '-' separator) and "+" build
+     * metadata is ignored. A release outranks any prerelease of the same
+     * core ("1.2" > "1.2-beta1"), and prerelease tokens compare numerically
+     * where numeric ("0.1.0-beta.10" > "0.1.0-beta.2" > "0.1.0-beta.1") —
+     * ignoring the suffix entirely (the old behavior) made every
+     * "x.y.z-beta.N" of the same core compare equal, so beta updates were
+     * never offered.
      */
     fun compareVersions(a: String, b: String): Int {
-        val left = numericCore(a)
-        val right = numericCore(b)
+        val (coreA, preA) = splitVersion(a)
+        val (coreB, preB) = splitVersion(b)
+        val left = numericCore(coreA)
+        val right = numericCore(coreB)
         val size = maxOf(left.size, right.size)
         for (i in 0 until size) {
             val diff = (left.getOrElse(i) { 0L }).compareTo(right.getOrElse(i) { 0L })
             if (diff != 0) return diff
         }
+        if (preA == null && preB == null) return 0
+        if (preA == null) return 1
+        if (preB == null) return -1
+        val tokensA = preA.split('.', '-', '_').filter { it.isNotEmpty() }
+        val tokensB = preB.split('.', '-', '_').filter { it.isNotEmpty() }
+        val tokenCount = maxOf(tokensA.size, tokensB.size)
+        for (i in 0 until tokenCount) {
+            val x = tokensA.getOrNull(i) ?: return -1
+            val y = tokensB.getOrNull(i) ?: return 1
+            if (x == y) continue
+            val xNum = x.toLongOrNull()
+            val yNum = y.toLongOrNull()
+            val diff = when {
+                xNum != null && yNum != null -> xNum.compareTo(yNum)
+                xNum != null -> -1 // numeric identifiers rank below alphanumeric
+                yNum != null -> 1
+                else -> x.compareTo(y)
+            }
+            if (diff != 0) return diff
+        }
         return 0
+    }
+
+    // Splits "0.1.0-beta.5" into ("0.1.0-", "beta.5"); the core keeps its
+    // trailing separator, which numericCore skips. No letter => no prerelease,
+    // so dash-as-separator cores like "1-2" still parse as [1, 2].
+    private fun splitVersion(version: String): Pair<String, String?> {
+        val text = stripLeadingV(version).substringBefore('+').trim()
+        val letterIdx = text.indexOfFirst { it.isLetter() }
+        return if (letterIdx < 0) {
+            text to null
+        } else {
+            text.substring(0, letterIdx) to text.substring(letterIdx)
+        }
     }
 
     /** True when [candidate] is strictly newer than [current]. */

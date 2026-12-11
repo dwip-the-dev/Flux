@@ -50,6 +50,13 @@ object Util {
     private val seriesRegex = Regex("(?i)(season\\s*\\d+|\\bs\\d{1,2}\\b|all episodes|complete series|web series|full series)")
     // Word-bounded: bare "dv" matched "Adventure"/"DVDRip", and bare hevc/x265 is not necessarily 10-bit.
     private val hevc10BitRegex = Regex("(?i)(\\b10-?bit\\b|\\bdv\\b|dolby[-\\s]*vision|hdr10\\+?|dovi)")
+    // Hoisted: these ran per stream item during parsing/sorting (compiling a
+    // fresh Regex per call is a major part of stream-selection jank).
+    private val whitespaceRegex = Regex("\\s+")
+    private val privateUseRegex = Regex("[\\uE000-\\uF8FF]")
+    private val hexInfoHashRegex = Regex("^[a-fA-F0-9]{40}$")
+    private val base32InfoHashRegex = Regex("^[a-zA-Z2-7]{32}$")
+    private val kidsBlockedRegex = Regex("\\b(xxx|hentai|18\\+|nsfw|porn)\\b")
 
     fun qualityOf(text: String): String? {
         // Return the highest quality mentioned (multi-quality packs list low first), not the first match.
@@ -105,6 +112,61 @@ object Util {
             .thenBy { if (it.label.contains("⚡")) 0 else 1 }
             .thenByDescending { sizeToBytes(it.size) ?: -1L }
 
+    /**
+     * Sort key with the exact [fileComparator] ordering, but computed once
+     * per link. The comparator re-runs compatibility checks (and historically
+     * recompiled regexes) on every comparison — O(n log n) times per batch —
+     * which made large stream sheets stutter while sorting.
+     */
+    private data class StreamSortKey(
+        val incompatible: Int,
+        val rawTorrent: Int,
+        val quality: Int,
+        val hevcDeprioritized: Int,
+        val seedersDesc: Int,
+        val noBolt: Int,
+        val sizeDesc: Long,
+    ) : Comparable<StreamSortKey> {
+        override fun compareTo(other: StreamSortKey): Int = when (val c = incompatible.compareTo(other.incompatible)) {
+            0 -> when (val c2 = rawTorrent.compareTo(other.rawTorrent)) {
+                0 -> when (val c3 = quality.compareTo(other.quality)) {
+                    0 -> when (val c4 = hevcDeprioritized.compareTo(other.hevcDeprioritized)) {
+                        0 -> when (val c5 = seedersDesc.compareTo(other.seedersDesc)) {
+                            0 -> when (val c6 = noBolt.compareTo(other.noBolt)) {
+                                0 -> sizeDesc.compareTo(other.sizeDesc)
+                                else -> c6
+                            }
+                            else -> c5
+                        }
+                        else -> c4
+                    }
+                    else -> c3
+                }
+                else -> c2
+            }
+            else -> c
+        }
+    }
+
+    private fun streamSortKey(link: FileLink, decodes4kMain10: Boolean): StreamSortKey {
+        val compat = DeviceCapabilities.checkStreamCompatibility(link.label, link.quality)
+        return StreamSortKey(
+            incompatible = if (compat.compatible) 0 else 1,
+            rawTorrent = if (link.isTorrent && link.directUrl == null && !link.label.contains("⚡") && !link.label.contains("[RD+]") && !link.label.contains("[TB+]") && !link.label.contains("[AD+]")) 1 else 0,
+            quality = qualityRank(link.quality, decodes4kMain10),
+            hevcDeprioritized = if (!decodes4kMain10 && link.likelyHevc10Bit) 1 else 0,
+            seedersDesc = -(link.seeders ?: 0),
+            noBolt = if (link.label.contains("⚡")) 0 else 1,
+            sizeDesc = -(sizeToBytes(link.size) ?: -1L),
+        )
+    }
+
+    /** [fileComparator] ordering with keys precomputed once per link. */
+    fun sortStreams(links: List<FileLink>, decodes4kMain10: Boolean): List<FileLink> =
+        links.map { it to streamSortKey(it, decodes4kMain10) }
+            .sortedBy { it.second }
+            .map { it.first }
+
     private fun certRank(cert: String?): Int {
         val c = cert?.trim()?.uppercase().orEmpty()
         return when {
@@ -150,7 +212,7 @@ object Util {
             val gText = item.genres.joinToString(" ").lowercase()
             if (gText.contains("horror") || gText.contains("erotic") || gText.contains("adult")) return false
             val text = "${item.title} ${item.overview.orEmpty()}".lowercase()
-            if (Regex("\\b(xxx|hentai|18\\+|nsfw|porn)\\b").containsMatchIn(text)) return false
+            if (kidsBlockedRegex.containsMatchIn(text)) return false
         }
         return true
     }
@@ -160,7 +222,7 @@ object Util {
     fun extractInfoHash(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val trimmed = raw.trim()
-        if (trimmed.matches(Regex("^[a-fA-F0-9]{40}$")) || trimmed.matches(Regex("^[a-zA-Z2-7]{32}$"))) {
+        if (trimmed.matches(hexInfoHashRegex) || trimmed.matches(base32InfoHashRegex)) {
             return trimmed.lowercase()
         }
         return btihRegex.find(trimmed)?.groupValues?.get(1)?.lowercase()
@@ -340,7 +402,7 @@ object Util {
 
     fun yearOf(text: String): String? = yearRegex.find(text)?.groupValues?.get(1)
 
-    fun sizeOf(text: String): String? = sizeRegex.find(text)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")
+    fun sizeOf(text: String): String? = sizeRegex.find(text)?.groupValues?.get(1)?.replace(whitespaceRegex, " ")
 
     private val sizeBytesRegex = Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*([tgmk])b")
 
@@ -361,12 +423,12 @@ object Util {
     fun looksLikeSeries(text: String): Boolean = seriesRegex.containsMatchIn(text)
 
     fun cleanTitle(raw: String): String = raw
-        .replace(Regex("[\\uE000-\\uF8FF]"), "")
-        .replace(Regex("\\s+"), " ")
+        .replace(privateUseRegex, "")
+        .replace(whitespaceRegex, " ")
         .trim()
 
     fun cleanLabel(raw: String): String = raw
-        .replace(Regex("\\s+"), " ")
+        .replace(whitespaceRegex, " ")
         .trim()
         .trim('|', '-', '·')
 

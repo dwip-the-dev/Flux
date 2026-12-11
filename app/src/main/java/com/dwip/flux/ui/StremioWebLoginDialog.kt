@@ -48,10 +48,21 @@ private fun isStremioHost(url: String?): Boolean {
     return host == "strem.io" || host.endsWith(".strem.io")
 }
 
+// Builds a {key: value} dump of localStorage and hands it to the bridge,
+// but only once some stored value mentions an authKey — guest profiles
+// never match, so nothing is captured for them. Current stremio-core web
+// builds keep the session inside a nested profile blob under a
+// core-managed key (not flat `user`/`authKey` keys), so the whole storage
+// has to be scanned; Kotlin extracts the session from the dump.
 private const val STREMIO_SESSION_JS =
-    "(function(){try{var u=localStorage.getItem('user')||'';" +
-        "var k=localStorage.getItem('authKey')||'';" +
-        "if((u||k)&&window.FluxStremioBridge){window.FluxStremioBridge.onStoredSession(u,k);}}catch(e){}})()"
+    "(function(){try{var found=false;" +
+        "for(var i=0;i<localStorage.length;i++){var v='';try{v=localStorage.getItem(localStorage.key(i))||'';}catch(e){}" +
+        "if(v.indexOf('authKey')>=0||v.indexOf('auth_key')>=0){found=true;break;}}" +
+        "if(!found)return;" +
+        "var dump={};" +
+        "for(var j=0;j<localStorage.length;j++){var kk=localStorage.key(j);try{dump[kk]=localStorage.getItem(kk);}catch(e){}}" +
+        "if(window.FluxStremioBridge){window.FluxStremioBridge.onStoredSession(JSON.stringify(dump),'');}" +
+        "}catch(e){}})()"
 
 /**
  * In-app browser-window Stremio sign-in fallback.
@@ -141,12 +152,15 @@ fun StremioWebLoginDialog(
                                 if (!isStremioHost(hostWebView.url)) return
                                 if (capturedDone) return
                                 post {
-                                    val fromUser = StremioCoreSync.parseStoredUserJson(userJson)
-                                    val authKey = fromUser?.authKey
+                                    // userJson is a whole-localStorage dump on modern
+                                    // builds; the legacy parsers stay as fallbacks.
+                                    val session = StremioCoreSync.parseStoredLocalStorageDump(userJson)
+                                        ?: StremioCoreSync.parseStoredUserJson(userJson)
+                                    val authKey = session?.authKey
                                         ?: StremioCoreSync.parseStoredAuthKeyRaw(authKeyRaw)
                                     if (!authKey.isNullOrBlank()) {
                                         statusLabel = "Signed in! Finishing…"
-                                        finish(authKey, fromUser?.email)
+                                        finish(authKey, session?.email)
                                     }
                                 }
                             }
