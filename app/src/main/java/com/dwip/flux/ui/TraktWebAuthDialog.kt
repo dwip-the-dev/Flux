@@ -68,6 +68,7 @@ fun TraktWebAuthDialog(
     var statusLabel by remember { mutableStateOf("Sign in with your Trakt account") }
     var busyProvisioning by remember { mutableStateOf(false) }
     var capturedDone by remember { mutableStateOf(false) }
+    var provisioningAttempted by remember { mutableStateOf(false) }
 
     var savedAppClientId by remember { mutableStateOf("") }
     var savedAppSecret by remember { mutableStateOf("") }
@@ -193,6 +194,16 @@ fun TraktWebAuthDialog(
                                     }
                                 }
                             }
+                            @JavascriptInterface
+                            fun onProvisioningFailed() {
+                                if (!isTraktHost(traktWebView?.url)) return
+                                post {
+                                    if (!capturedDone) {
+                                        busyProvisioning = false
+                                        statusLabel = "Couldn't auto-configure Trakt. Close this and use Advanced (manual) device pairing in Settings."
+                                    }
+                                }
+                            }
                         }
                         addJavascriptInterface(bridge, "FluxTraktBridge")
 
@@ -245,9 +256,17 @@ fun TraktWebAuthDialog(
                                           var origFetch = window.fetch;
                                           window.fetch = function(input, init) {
                                             try {
-                                              var h = (init && init.headers) || {};
-                                              var auth = h['Authorization'] || h['authorization'] || '';
-                                              var key = h['trakt-api-key'] || h['Trakt-Api-Key'] || '';
+                                              var hdrs = null;
+                                              try {
+                                                if (init && init.headers) {
+                                                  if (init.headers.forEach) { hdrs = {}; init.headers.forEach(function(v, k) { hdrs[k] = v; }); }
+                                                  else hdrs = init.headers;
+                                                } else if (input && input.headers && input.headers.forEach) {
+                                                  hdrs = {}; input.headers.forEach(function(v, k) { hdrs[k] = v; });
+                                                }
+                                              } catch(e2) {}
+                                              var auth = (hdrs && (hdrs['Authorization'] || hdrs['authorization'])) || '';
+                                              var key = (hdrs && (hdrs['trakt-api-key'] || hdrs['Trakt-Api-Key'])) || '';
                                               if (auth.indexOf('Bearer ') === 0 && key && window.FluxTraktBridge) {
                                                 window.FluxTraktBridge.onAuthHeaders(key, auth.slice(7).trim());
                                               }
@@ -255,18 +274,17 @@ fun TraktWebAuthDialog(
                                             return origFetch.apply(this, arguments);
                                           };
                                         }
-                                        // Inspect storage for Trakt SPA token
+                                        // Inspect storage for Trakt SPA token (any key shape)
                                         for (var i = 0; i < localStorage.length; i++) {
                                           var k = localStorage.key(i);
                                           var val = localStorage.getItem(k) || '';
-                                          if (val.indexOf('access_token') >= 0 && val.indexOf('trakt') >= 0) {
-                                            try {
-                                              var parsed = JSON.parse(val);
-                                              var tok = parsed.access_token || (parsed.auth && parsed.auth.access_token) || '';
-                                              var cid = parsed.client_id || '';
-                                              if (tok && cid && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(cid, tok);
-                                            } catch(e){}
-                                          }
+                                          if (val.indexOf('access') < 0) continue;
+                                          try {
+                                            var parsed = JSON.parse(val);
+                                            var tok = parsed.access_token || parsed.accessToken || (parsed.auth && (parsed.auth.access_token || parsed.auth.accessToken)) || '';
+                                            var cid = parsed.client_id || parsed.clientId || parsed.api_key || parsed.apiKey || '';
+                                            if (tok && cid && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(cid, tok);
+                                          } catch(e){}
                                         }
                                       } catch(e) {}
                                     })();
@@ -274,20 +292,45 @@ fun TraktWebAuthDialog(
                                     null,
                                 )
 
-                                // Fallback step 1: signed in cleanly -> auto-locate/provision OAuth app if SPA headers weren't exposed
-                                val signedInLanding = (
+                                // Fallback step 1: only provision an OAuth app once the
+                                // page itself proves we're logged in (avatar/logout
+                                // markers) — URL substrings false-positive on the
+                                // logged-out marketing/app shells and loop forever.
+                                val landingCandidate = (
                                     (cur.startsWith("https://app.trakt.tv") && !cur.contains("login") && !cur.contains("sign_in") && !cur.contains("auth")) ||
                                         cur.contains("trakt.tv/dashboard") ||
                                         cur.contains("trakt.tv/users/")
                                     ) && !cur.contains("/oauth")
-                                if (signedInLanding) {
-                                    postDelayed({
-                                        if (!capturedDone && savedAppClientId.isBlank()) {
+                                if (landingCandidate && !capturedDone && !provisioningAttempted) {
+                                    view?.evaluateJavascript(
+                                        """
+                                        (function(){
+                                          try {
+                                            var t = document.body ? document.body.innerText : '';
+                                            var hasAvatar = !!document.querySelector('img.avatar,[class*=avatar],[data-avatar]');
+                                            var hasLogout = /log ?out|sign ?out/i.test(t);
+                                            return (hasLogout || hasAvatar) ? 'in' : 'out';
+                                          } catch(e) { return 'out'; }
+                                        })();
+                                        """.trimIndent(),
+                                    ) { result ->
+                                        val loggedIn = result?.trim()?.trim('"') == "in"
+                                        if (loggedIn && !capturedDone && !provisioningAttempted) {
+                                            provisioningAttempted = true
                                             busyProvisioning = true
                                             statusLabel = "Configuring secure Flux Trakt connection…"
-                                            loadUrl("https://trakt.tv/oauth/applications")
+                                            view?.loadUrl("https://trakt.tv/oauth/applications")
+                                            view?.postDelayed({
+                                                if (!capturedDone) {
+                                                    busyProvisioning = false
+                                                    statusLabel = "Couldn't auto-configure Trakt. Close this and use Advanced (manual) device pairing in Settings."
+                                                }
+                                            }, 20_000L)
+                                        } else if (!loggedIn && !capturedDone) {
+                                            busyProvisioning = false
+                                            statusLabel = "Log in to Trakt above — you'll be connected automatically once done."
                                         }
-                                    }, 1800L)
+                                    }
                                 } else if (cur.endsWith("/oauth/applications") || cur.contains("/oauth/applications/")) {
                                     view?.evaluateJavascript(
                                         """
@@ -313,6 +356,8 @@ fun TraktWebAuthDialog(
                                             form.submit();
                                           } else if (document.querySelector('a[href="/oauth/applications/new"]')) {
                                             window.location.href = 'https://trakt.tv/oauth/applications/new';
+                                          } else if (window.FluxTraktBridge) {
+                                            window.FluxTraktBridge.onProvisioningFailed();
                                           }
                                         })();
                                         """.trimIndent(),
