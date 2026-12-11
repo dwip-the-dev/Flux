@@ -1,10 +1,10 @@
-package com.dwip.flux.ui
-
 // DEPRECATION suppressions in this file: legacy Slider(value,...) overload and
 // PasswordVisualTransformation. Their replacements (SliderState-based Slider,
 // BasicSecureTextField) change drag/masking behavior and need a dedicated
 // migration + device pass; the deprecated APIs remain functional in this BOM.
 @file:Suppress("DEPRECATION")
+
+package com.dwip.flux.ui
 
 import android.Manifest
 import android.content.Intent

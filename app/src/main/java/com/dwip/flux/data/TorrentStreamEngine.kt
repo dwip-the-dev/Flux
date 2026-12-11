@@ -210,7 +210,26 @@ object TorrentStreamEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clientPool = Executors.newCachedThreadPool()
     private val sessionSeq = AtomicInteger(0)
-    private val pieceLock = Any()
+    private val pieceLock = java.util.concurrent.locks.ReentrantLock()
+    private val pieceCondition = pieceLock.newCondition()
+
+    private fun signalPiecesChanged() {
+        pieceLock.lock()
+        try {
+            pieceCondition.signalAll()
+        } finally {
+            pieceLock.unlock()
+        }
+    }
+
+    private fun awaitPieceChange(timeoutMs: Long) {
+        pieceLock.lock()
+        try {
+            pieceCondition.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } finally {
+            pieceLock.unlock()
+        }
+    }
 
     @Volatile private var cacheRoot: File? = null
     @Volatile private var ltSession: SessionManager? = null
@@ -282,7 +301,7 @@ object TorrentStreamEngine {
             sm.addListener(object : AlertListener {
                 override fun types(): IntArray = intArrayOf(AlertType.PIECE_FINISHED.swig())
                 override fun alert(alert: Alert<*>?) {
-                    synchronized(pieceLock) { pieceLock.notifyAll() }
+                    signalPiecesChanged()
                 }
             })
             ltSession = sm
@@ -592,7 +611,7 @@ object TorrentStreamEngine {
 
     fun stop() {
         sessionSeq.incrementAndGet()
-        synchronized(pieceLock) { pieceLock.notifyAll() }
+        signalPiecesChanged()
         stopActiveOnly()
     }
 
@@ -622,7 +641,7 @@ object TorrentStreamEngine {
             // Still the current session: clear the shared UI state it owns.
             _statsFlow.value = null
         }
-        synchronized(pieceLock) { pieceLock.notifyAll() }
+        signalPiecesChanged()
         scope.launch { runCatching { dir.deleteRecursively() } }
     }
 
@@ -632,7 +651,7 @@ object TorrentStreamEngine {
         _statsFlow.value = null
         val snap = activeStream
         activeStream = null
-        synchronized(pieceLock) { pieceLock.notifyAll() }
+        signalPiecesChanged()
         if (snap != null) {
             runCatching {
                 if (snap.handle.isValid) ltSession?.remove(snap.handle)
@@ -799,9 +818,7 @@ object TorrentStreamEngine {
                 var lastProgressChangeMs = waitStartMs
                 var pieceWaitTimedOut = false
                 while (!handle.havePiece(pieceIdx) && activeStream === stream && handle.isValid) {
-                    synchronized(pieceLock) {
-                        pieceLock.wait(120L)
-                    }
+                    awaitPieceChange(120L)
                     val waitNowMs = System.currentTimeMillis()
                     if (waitNowMs - lastRefreshMs >= 5_000L) {
                         lastRefreshMs = waitNowMs
@@ -844,7 +861,7 @@ object TorrentStreamEngine {
                     // give up after ~10s so the player reconnects instead of hanging
                     // on this thread forever.
                     if (++emptyReads > 250) break
-                    synchronized(pieceLock) { pieceLock.wait(40L) }
+                    awaitPieceChange(40L)
                     continue
                 }
                 emptyReads = 0

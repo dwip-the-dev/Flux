@@ -1,9 +1,9 @@
-package com.dwip.flux.ui
-
 // PasswordVisualTransformation is deprecated in favor of BasicSecureTextField;
 // migrating the PIN fields changes masking/UX and needs a device pass — the
 // deprecated transformation remains functional in this BOM.
 @file:Suppress("DEPRECATION")
+
+package com.dwip.flux.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
