@@ -960,14 +960,15 @@ class FluxViewModel : ViewModel() {
                         // runCatching, so a cancelled search can reach here;
                         // never publish its results over the newer search.
                         ensureActive()
-                        if (searchState.query.trim() != q) return@launch
-                        searchState = searchState.copy(
-                            items = dedupedResults,
-                            loading = false,
-                            loadingMore = false,
-                            canLoadMore = accumulated.isNotEmpty(),
-                            error = null,
-                        )
+                        if (searchState.query.trim() == q) {
+                            searchState = searchState.copy(
+                                items = dedupedResults,
+                                loading = false,
+                                loadingMore = false,
+                                canLoadMore = accumulated.isNotEmpty(),
+                                error = null,
+                            )
+                        }
                     }
                     SearchMode.HDHUB4U -> {
                         val res = Hdhub4uSource.search(q).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
