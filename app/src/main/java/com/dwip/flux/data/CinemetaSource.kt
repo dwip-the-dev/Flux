@@ -55,9 +55,10 @@ object CinemetaSource {
             val metas = JSONObject(rawJson).optJSONArray("metas") ?: return@runCatching
             for (i in 0 until metas.length()) {
                 val m = metas.optJSONObject(i) ?: continue
-                val imdb = m.optString("imdb_id").ifBlank { m.optString("id") }.takeIf { it.isNotBlank() } ?: continue
-                val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
-                val typeStr = m.optString("type")
+                val imdb = m.optString("imdb_id").takeIf { it.isNotBlank() && it != "null" }
+                    ?: m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                val typeStr = m.optString("type").takeIf { it != "null" } ?: ""
                 val kind = when {
                     typeStr.equals("series", true) -> MediaKind.SERIES
                     typeStr.equals("movie", true) -> MediaKind.MOVIE
@@ -113,12 +114,12 @@ object CinemetaSource {
             files = emptyList(),
         )
 
-        val rawId = m.optString("id").ifBlank { fallback.id }
+        val rawId = m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: fallback.id
         val imdb = m.optString("imdb_id").takeIf { it.startsWith("tt") }
             ?: rawId.takeIf { it.startsWith("tt") }
             ?: fallback.imdbId
-        val name = m.optString("name").ifBlank { fallback.title }
-        val rawType = m.optString("type").ifBlank { fallback.rawType ?: "movie" }
+        val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: fallback.title
+        val rawType = m.optString("type").takeIf { it.isNotBlank() && it != "null" } ?: fallback.rawType ?: "movie"
         val kind = if (rawType.equals("series", true) || rawType.equals("anime", true)) MediaKind.SERIES else MediaKind.MOVIE
         val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
         val year = Util.yearOf(releaseInfo.orEmpty()) ?: fallback.year
@@ -138,7 +139,7 @@ object CinemetaSource {
         val extraCast = m.optJSONObject("app_extras")?.optJSONArray("cast")?.let { arr ->
             (0 until arr.length()).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
-                val cName = obj.optString("name").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val cName = obj.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
                 val role = obj.optString("character").takeIf { it.isNotBlank() && it != "null" }
                 val photo = obj.optString("photo").takeIf { it.startsWith("http") }
                 CastMember(name = cName, role = role, photo = photo)
@@ -161,7 +162,7 @@ object CinemetaSource {
                 for (i in 0 until tStreams.length()) {
                     val obj = tStreams.optJSONObject(i) ?: continue
                     val yt = obj.optString("ytId").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                    val tTitle = obj.optString("title").ifBlank { "Trailer" }
+                    val tTitle = obj.optString("title").takeIf { it.isNotBlank() && it != "null" } ?: "Trailer"
                     add(TrailerItem(ytId = yt, title = tTitle))
                 }
             }
@@ -171,7 +172,7 @@ object CinemetaSource {
                     val obj = rawTrailers.optJSONObject(i) ?: continue
                     val yt = obj.optString("source").takeIf { it.isNotBlank() && it != "null" } ?: continue
                     if (none { it.ytId == yt }) {
-                        val tTitle = obj.optString("type").ifBlank { "Official Trailer" }
+                        val tTitle = obj.optString("type").takeIf { it.isNotBlank() && it != "null" } ?: "Official Trailer"
                         add(TrailerItem(ytId = yt, title = tTitle))
                     }
                 }
@@ -187,8 +188,11 @@ object CinemetaSource {
                 val season = v.optInt("season", 1)
                 val episode = v.optInt("episode", v.optInt("number", -1))
                 if (season < 0 || episode <= 0) continue
-                val epId = v.optString("id").ifBlank { "${imdb ?: rawId}:$season:$episode" }
-                val epTitle = v.optString("title").ifBlank { v.optString("name") }.ifBlank { "Episode $episode" }
+                val epId = v.optString("id").takeIf { it.isNotBlank() && it != "null" }
+                    ?: "${imdb ?: rawId}:$season:$episode"
+                val epTitle = v.optString("title").takeIf { it.isNotBlank() && it != "null" }
+                    ?: v.optString("name").takeIf { it.isNotBlank() && it != "null" }
+                    ?: "Episode $episode"
                 val epOverview = v.optString("overview").takeIf { it.isNotBlank() && it != "null" }
                 val epThumb = v.optString("thumbnail").takeIf { it.startsWith("http") }
                 val released = v.optString("released").takeIf { it.isNotBlank() && it != "null" }?.take(10)

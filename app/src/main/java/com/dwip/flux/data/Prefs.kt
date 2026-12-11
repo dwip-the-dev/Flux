@@ -39,6 +39,32 @@ class Prefs(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
 
+    /**
+     * Source labels (e.g. "HDHub4u", an addon/plugin name) whose streams are
+     * boosted ahead of the sorted order. Empty (the default) means no boost.
+     * Labels are stored trimmed with blanks dropped; matching elsewhere is
+     * case-insensitive and per "·"-separated segment of a merged label.
+     */
+    var preferredSourceLabels: Set<String>
+        get() = prefs.getStringSet(KEY_PREFERRED_SOURCE_LABELS, emptySet())
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet() ?: emptySet()
+        set(value) = prefs.edit()
+            .putStringSet(
+                KEY_PREFERRED_SOURCE_LABELS,
+                value.map { it.trim() }.filter { it.isNotBlank() }.toSet(),
+            )
+            .apply()
+
+    /** Preferred subtitle language code (default "en"); blank resets to "en". */
+    var preferredSubtitleLanguage: String
+        get() = prefs.getString(KEY_PREFERRED_SUBTITLE_LANG, "en").orEmpty()
+            .trim().lowercase().ifBlank { "en" }
+        set(value) = prefs.edit()
+            .putString(KEY_PREFERRED_SUBTITLE_LANG, value.trim().lowercase().ifBlank { "en" })
+            .apply()
+
     var appUpdateEnabled: Boolean
         get() = prefs.getBoolean(KEY_APP_UPDATE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_APP_UPDATE_ENABLED, value).apply()
@@ -569,9 +595,11 @@ class Prefs(context: Context) {
             .putBoolean(KEY_DL_WIFI_ONLY, value.wifiOnly)
             .apply()
 
+    // Persisted order is authoritative: DownloadService prepends new tasks
+    // and saves the flow in queue order, so re-sorting by addedAt here would
+    // silently discard an explicit reorder (moveDownloadTask) on restart.
     fun getDownloads(): List<DownloadTask> =
         DownloadTask.listFromJson(prefs.getString(KEY_DOWNLOADS, null))
-            .sortedByDescending { it.addedAt }
 
     fun saveDownloads(list: List<DownloadTask>) {
         prefs.edit().putString(KEY_DOWNLOADS, DownloadTask.listToJson(list)).apply()
@@ -680,6 +708,8 @@ class Prefs(context: Context) {
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
         private const val KEY_AUTO_PLAY = "auto_play_best"
+        private const val KEY_PREFERRED_SOURCE_LABELS = "preferred_source_labels_v1"
+        private const val KEY_PREFERRED_SUBTITLE_LANG = "preferred_subtitle_lang_v1"
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"

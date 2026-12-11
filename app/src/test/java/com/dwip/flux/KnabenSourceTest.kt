@@ -88,6 +88,51 @@ class KnabenSourceTest {
     }
 
     @Test
+    fun `string-encoded numeric fields parse like numbers via torrent files`() {
+        // Android org.json optLong does not coerce numeric strings (desktop
+        // test json does), so intField/longField must go through the tolerant
+        // reader: "bytes"/"liveSeeders" as strings must not fall back to null.
+        val json = """
+            {
+              "hits": [
+                {
+                  "id": "1afc3cd683c9fbea76504e7540ed334bcb34fcc2",
+                  "title": "Inception (2010) 1080p BrRip x264 - 1.85GB - YIFY",
+                  "magnetUrl": "magnet:?xt=urn:btih:$hashA&dn=Inception",
+                  "hash": "$hashA",
+                  "bytes": "1986422374",
+                  "liveSeeders": "772",
+                  "livePeers": "59"
+                },
+                {
+                  "id": "2afc3cd683c9fbea76504e7540ed334bcb34fcc2",
+                  "title": "Beta Show S01E02 720p WEB-DL",
+                  "magnetUrl": null,
+                  "hash": "$hashB",
+                  "bytes": "734003200",
+                  "liveSeeders": null,
+                  "seeders": "42",
+                  "livePeers": null,
+                  "peers": "7"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val files = KnabenSource.parseTorrentFilesJson(json)
+
+        assertEquals(2, files.size)
+        // sizeBytes string -> formatted size label (FileLink carries no raw bytes).
+        assertEquals("1.85 GB", files[0].size)
+        assertEquals(772, files[0].seeders)
+        assertEquals(59, files[0].leechers)
+        // Null live counts still fall back to the (string) cached totals.
+        assertEquals("700 MB", files[1].size)
+        assertEquals(42, files[1].seeders)
+        assertEquals(7, files[1].leechers)
+    }
+
+    @Test
     fun `magnetForItem accepts magnet ids and bare hashes, rejects other ids`() {
         val magnet = "magnet:?xt=urn:btih:${hashA.lowercase()}&dn=Alpha"
         assertEquals(magnet, KnabenSource.magnetForItem(item(magnet)))

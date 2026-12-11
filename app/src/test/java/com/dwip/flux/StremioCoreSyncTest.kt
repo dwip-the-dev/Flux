@@ -2,6 +2,7 @@ package com.dwip.flux
 
 import com.dwip.flux.data.CoreLibraryItem
 import com.dwip.flux.data.StremioCoreSync
+import com.dwip.flux.ui.isStremioHost
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -467,6 +468,27 @@ class StremioCoreSyncTest {
         assertNull(StremioCoreSync.parseStoredLocalStorageDump(guest))
         assertNull(StremioCoreSync.parseStoredLocalStorageDump(""))
         assertNull(StremioCoreSync.parseStoredLocalStorageDump(null))
+    }
+
+    @Test
+    fun `isStremioHost accepts only https stremio hosts`() {
+        assertTrue(isStremioHost("https://app.strem.io/"))
+        assertTrue(isStremioHost("https://strem.io/"))
+        assertTrue(isStremioHost("https://api.strem.io/api/login"))
+        assertTrue(isStremioHost("HTTPS://APP.STREM.IO/login"))
+        assertTrue(isStremioHost("https://app.strem.io:8443/"))
+
+        // http downgrade is rejected even on the real app host: an http page
+        // must never be able to feed a session to the bridge.
+        assertFalse(isStremioHost("http://app.strem.io/"))
+        assertFalse(isStremioHost("http://strem.io/"))
+        assertFalse(isStremioHost("https://app.strem.io.evil.example/"))
+        assertFalse(isStremioHost("https://strem.io.evil.example/"))
+        assertFalse(isStremioHost("https://evilappstrem.io/"))
+        assertFalse(isStremioHost("https://app.strem.io@evil.example/"))
+        assertFalse(isStremioHost("app.strem.io/"))
+        assertFalse(isStremioHost(""))
+        assertFalse(isStremioHost(null))
     }
 
     private fun JSONArray.toStringList(): List<String> =

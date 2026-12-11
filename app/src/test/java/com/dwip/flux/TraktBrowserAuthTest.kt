@@ -1,7 +1,10 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.Http
 import com.dwip.flux.data.TraktClient
+import com.dwip.flux.ui.isTraktHost
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -166,5 +169,101 @@ class TraktBrowserAuthTest {
             TraktClient.parseRedirectCode("flux://trakt-auth?code=#code=FRAGMENT"),
         )
         assertNull(TraktClient.parseRedirectCode("flux://trakt-auth#state=only"))
+    }
+
+    @Test
+    fun `device poll 400 fails fast only on a positively non-pending error`() {
+        // Error description wins (parseTokenError text carried into Failed).
+        assertEquals(
+            "Client not found",
+            TraktClient.devicePoll400FailureReason("""{"error":"invalid_client","error_description":"Client not found"}"""),
+        )
+        // Raw code only.
+        assertEquals(
+            "invalid_client",
+            TraktClient.devicePoll400FailureReason("""{"error":"invalid_client"}"""),
+        )
+        assertEquals(
+            "expired_token",
+            TraktClient.devicePoll400FailureReason("""{"error":"expired_token"}"""),
+        )
+        assertEquals(
+            "INVALID_CLIENT",
+            TraktClient.devicePoll400FailureReason("""{"error":"INVALID_CLIENT"}"""),
+        )
+        // No raw code: a non-pending description/message alone still fails.
+        assertEquals(
+            "Invalid client credentials",
+            TraktClient.devicePoll400FailureReason("""{"error_description":"Invalid client credentials"}"""),
+        )
+        assertEquals(
+            "Device code expired",
+            TraktClient.devicePoll400FailureReason("""{"message":"Device code expired"}"""),
+        )
+    }
+
+    @Test
+    fun `device poll 400 stays pending for pending codes opaque and malformed bodies`() {
+        assertNull(TraktClient.devicePoll400FailureReason("""{"error":"authorization_pending"}"""))
+        // A prose description accompanying a pending code must never fail the poll.
+        assertNull(
+            TraktClient.devicePoll400FailureReason(
+                """{"error":"authorization_pending","error_description":"The user has not yet authorized this device"}""",
+            ),
+        )
+        assertNull(
+            TraktClient.devicePoll400FailureReason(
+                """{"error":"slow_down","error_description":"Too many requests, slow down"}""",
+            ),
+        )
+        assertNull(TraktClient.devicePoll400FailureReason("""{"error":"Authorization_Pending"}"""))
+        assertNull(TraktClient.devicePoll400FailureReason("""{"error_description":"authorization_pending"}"""))
+        // Opaque/malformed 400 bodies keep the old poll-to-deadline behavior.
+        assertNull(TraktClient.devicePoll400FailureReason(""))
+        assertNull(TraktClient.devicePoll400FailureReason("not json"))
+        assertNull(TraktClient.devicePoll400FailureReason("""{"access_token":"x"}"""))
+        assertNull(TraktClient.devicePoll400FailureReason("""{"error":null,"error_description":null}"""))
+    }
+
+    @Test
+    fun `parseTokenError falls through JSON null fields instead of surfacing null literal`() {
+        assertEquals(
+            "invalid_client",
+            TraktClient.parseTokenError("""{"error_description":null,"error":"invalid_client"}"""),
+        )
+        assertNull(TraktClient.parseTokenError("""{"error":null}"""))
+        assertEquals("invalid_client", TraktClient.parseTokenErrorCode("""{"error":"Invalid_Client"}"""))
+        assertNull(TraktClient.parseTokenErrorCode("""{"error":null}"""))
+        assertNull(TraktClient.parseTokenErrorCode("""{"error_description":"invalid_client"}"""))
+    }
+
+    @Test
+    fun `isTraktHost accepts only https trakt hosts`() {
+        assertTrue(isTraktHost("https://trakt.tv/login"))
+        assertTrue(isTraktHost("https://www.trakt.tv/oauth/authorize?response_type=code"))
+        assertTrue(isTraktHost("https://app.trakt.tv/"))
+        assertTrue(isTraktHost("https://api.trakt.tv/users/settings"))
+        assertTrue(isTraktHost("HTTPS://APP.TRAKT.TV/dashboard"))
+        assertTrue(isTraktHost("https://app.trakt.tv:443/dashboard"))
+
+        // http downgrade is rejected even on a real Trakt hostname.
+        assertFalse(isTraktHost("http://trakt.tv/login"))
+        assertFalse(isTraktHost("http://app.trakt.tv/"))
+        assertFalse(isTraktHost("https://trakt.tv.evil.example/"))
+        assertFalse(isTraktHost("https://eviltrakt.tv/"))
+        assertFalse(isTraktHost("https://trakt.tv@evil.example/"))
+        assertFalse(isTraktHost("https://api.trakt.tv.evil.example/"))
+        assertFalse(isTraktHost("trakt.tv/login"))
+        assertFalse(isTraktHost(""))
+        assertFalse(isTraktHost(null))
+    }
+
+    @Test
+    fun `request client is call-timeout bounded while player client stays unbounded`() {
+        // Http.request (Trakt poll included) must not hang forever on a
+        // trickling server; playerClient serves streaming/downloads and
+        // intentionally has no total call timeout.
+        assertEquals(120_000, Http.requestClient.callTimeoutMillis())
+        assertEquals(0, Http.playerClient.callTimeoutMillis())
     }
 }

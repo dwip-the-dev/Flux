@@ -26,18 +26,40 @@ object FourKhdhubSource : Source {
     @Volatile
     private var cachedBase: String? = null
 
+    // When the cached base is the all-probes-failed PRIMARY fallback (not a
+    // probed success), it is only trusted for FAILURE_RETRY_MS before
+    // re-probing, so a transient outage cannot pin the dead mirror forever.
+    @Volatile
+    private var cachedBaseFailedAtMs: Long = 0L
+
+    private const val FAILURE_RETRY_MS = 10 * 60 * 1000L
+
     fun setOverrideBase(url: String) {
         overrideBase = url.trim().trimEnd('/')
         cachedBase = null
+        cachedBaseFailedAtMs = 0L
     }
 
     fun clearCache() {
         cachedBase = null
+        cachedBaseFailedAtMs = 0L
     }
+
+    /**
+     * Whether a failure-cached base must be re-probed: only failure caches
+     * expire (success caches have `failedAtMs == 0` and never do), after
+     * [FAILURE_RETRY_MS]; a backwards-moving clock never expires it.
+     */
+    internal fun failureCacheExpired(failedAtMs: Long, nowMs: Long): Boolean =
+        failedAtMs > 0L && nowMs - failedAtMs >= FAILURE_RETRY_MS
 
     suspend fun base(): String {
         if (overrideBase.isNotBlank()) return overrideBase
-        cachedBase?.let { return it }
+        cachedBase?.let { cached ->
+            if (!failureCacheExpired(cachedBaseFailedAtMs, System.currentTimeMillis())) return cached
+            cachedBase = null
+            cachedBaseFailedAtMs = 0L
+        }
         for (candidate in listOf(PRIMARY) + fallbacks) {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
             // Only cache auto-discovered bases whose final (post-redirect) host is still a
@@ -49,10 +71,12 @@ object FourKhdhubSource : Source {
             if (page.code in 200..399 && page.body.isNotBlank() && finalHostOk && !isCloudflareChallenge(page.body)) {
                 val base = page.url.trimEnd('/')
                 cachedBase = base
+                cachedBaseFailedAtMs = 0L
                 return base
             }
         }
         cachedBase = PRIMARY.trimEnd('/')
+        cachedBaseFailedAtMs = System.currentTimeMillis()
         return cachedBase!!
     }
 

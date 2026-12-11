@@ -81,6 +81,22 @@ object Http {
         .retryOnConnectionFailure(true)
         .build()
 
+    /**
+     * Bounded client for [request] (short API/scrape calls): derived from
+     * [playerClient] so the cookie jar, redirect policy and per-read
+     * timeouts match, but with a total call timeout. [playerClient] itself
+     * must stay unbounded for media streaming/downloads (ExoPlayer,
+     * DownloadService, AppUpdater). Without a call timeout a trickling
+     * server could keep a [request] call alive indefinitely — OkHttp's
+     * read timeout resets per chunk and the 8MB body cap only bounds size,
+     * not arrival rate. 120s is generous for the text-API callers of
+     * [request]; large/binary transfers must use [playerClient] directly
+     * (they are not representable as [request]'s capped String body anyway).
+     */
+    internal val requestClient: OkHttpClient = playerClient.newBuilder()
+        .callTimeout(120, TimeUnit.SECONDS)
+        .build()
+
     data class Page(
         val url: String,
         val body: String,
@@ -272,7 +288,9 @@ object Http {
 
     /**
      * Flexible HTTP request helper (GET/POST/PUT/DELETE with custom headers & body)
-     * used by Debrid APIs and Nuvio JS plugin fetch().
+     * used by Debrid APIs and Nuvio JS plugin fetch(). Runs on the bounded
+     * [requestClient] (120s total call timeout, body capped at 8MB): short
+     * text API calls only — media/downloads go through [playerClient].
      */
     suspend fun request(
         url: String,
@@ -297,7 +315,7 @@ object Http {
         }
         reqBuilder.method(reqMethod, reqBody)
 
-        playerClient.newCall(reqBuilder.build()).execute().use { res ->
+        requestClient.newCall(reqBuilder.build()).execute().use { res ->
             val hMap = mutableMapOf<String, String>()
             for (name in res.headers.names()) {
                 hMap[name.lowercase()] = res.headers[name].orEmpty()

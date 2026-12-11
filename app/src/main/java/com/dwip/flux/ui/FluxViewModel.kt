@@ -272,6 +272,130 @@ object StreamFetchGuard {
     }
 }
 
+/**
+ * Pure preferred-source boost: stable-partitions [FileLink]s from preferred
+ * sources ahead of the rest, preserving the existing sorted order within
+ * each partition. Deduplication merges source labels with " · " separators
+ * (see Util.deduplicateStreams), so each segment is matched independently —
+ * exact and case-insensitive, never substring ("HDHub4u" must not match
+ * "4KHDHub"). An empty preferred set returns the input unchanged.
+ */
+object PreferredSources {
+    fun normalize(labels: Collection<String>): Set<String> =
+        labels.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+
+    fun isPreferred(file: FileLink, preferredNormalized: Set<String>): Boolean {
+        if (preferredNormalized.isEmpty()) return false
+        val candidates = file.sourceLabel.split("·").map { it.trim().lowercase() } +
+            file.host.trim().lowercase()
+        return candidates.any { it.isNotBlank() && it in preferredNormalized }
+    }
+
+    fun boost(files: List<FileLink>, preferred: Collection<String>): List<FileLink> {
+        val normalized = normalize(preferred)
+        if (normalized.isEmpty() || files.size <= 1) return files
+        val (preferredFiles, rest) = files.partition { isPreferred(it, normalized) }
+        if (preferredFiles.isEmpty() || rest.isEmpty()) return files
+        return preferredFiles + rest
+    }
+}
+
+/**
+ * Pure subtitle-language preference: stable-partitions subtitle tracks whose
+ * language matches the preferred language ahead of the rest. Addons report
+ * languages as ISO 639-1 ("en"), 639-2 ("eng"), regional ("en-US"/"pt-BR")
+ * or full names ("English"), so comparison canonicalizes all of those.
+ */
+object SubtitleLanguagePreference {
+    // Alias (639-1, 639-2 bibliographic/terminologic, full name) -> canonical code.
+    private val aliases: Map<String, String> = mapOf(
+        "en" to "en", "eng" to "en", "english" to "en",
+        "es" to "es", "spa" to "es", "spanish" to "es",
+        "fr" to "fr", "fra" to "fr", "fre" to "fr", "french" to "fr",
+        "de" to "de", "deu" to "de", "ger" to "de", "german" to "de",
+        "hi" to "hi", "hin" to "hi", "hindi" to "hi",
+        "ar" to "ar", "ara" to "ar", "arabic" to "ar",
+        "pt" to "pt", "por" to "pt", "portuguese" to "pt",
+        "ja" to "ja", "jpn" to "ja", "japanese" to "ja",
+        "ko" to "ko", "kor" to "ko", "korean" to "ko",
+        "ru" to "ru", "rus" to "ru", "russian" to "ru",
+        "it" to "it", "ita" to "it", "italian" to "it",
+        "bn" to "bn", "ben" to "bn", "bengali" to "bn",
+        "bg" to "bg", "bul" to "bg", "bulgarian" to "bg",
+        "zh" to "zh", "zho" to "zh", "chi" to "zh", "chinese" to "zh",
+        "tr" to "tr", "tur" to "tr", "turkish" to "tr",
+        "nl" to "nl", "nld" to "nl", "dut" to "nl", "dutch" to "nl",
+        "pl" to "pl", "pol" to "pl", "polish" to "pl",
+        "sv" to "sv", "swe" to "sv", "swedish" to "sv",
+        "da" to "da", "dan" to "da", "danish" to "da",
+        "fi" to "fi", "fin" to "fi", "finnish" to "fi",
+        "no" to "no", "nor" to "no", "nob" to "no", "nno" to "no", "norwegian" to "no",
+        "cs" to "cs", "ces" to "cs", "cze" to "cs", "czech" to "cs",
+        "hu" to "hu", "hun" to "hu", "hungarian" to "hu",
+        "el" to "el", "ell" to "el", "gre" to "el", "greek" to "el",
+        "he" to "he", "heb" to "he", "hebrew" to "he",
+        "id" to "id", "ind" to "id", "indonesian" to "id",
+        "ms" to "ms", "msa" to "ms", "may" to "ms", "malay" to "ms",
+        "ml" to "ml", "mal" to "ml", "malayalam" to "ml",
+        "th" to "th", "tha" to "th", "thai" to "th",
+        "vi" to "vi", "vie" to "vi", "vietnamese" to "vi",
+        "uk" to "uk", "ukr" to "uk", "ukrainian" to "uk",
+        "fa" to "fa", "fas" to "fa", "per" to "fa", "persian" to "fa",
+        "ur" to "ur", "urd" to "ur", "urdu" to "ur",
+        "ta" to "ta", "tam" to "ta", "tamil" to "ta",
+        "te" to "te", "tel" to "te", "telugu" to "te",
+        "mr" to "mr", "mar" to "mr", "marathi" to "mr",
+        "pa" to "pa", "pan" to "pa", "punjabi" to "pa",
+    )
+
+    fun canonical(raw: String?): String {
+        val primary = raw.orEmpty().trim().lowercase()
+            .substringBefore(' ')
+            .substringBefore('-')
+            .substringBefore('_')
+        return aliases[primary] ?: primary
+    }
+
+    fun matches(lang: String?, preferred: String?): Boolean {
+        val target = canonical(preferred)
+        // A blank preferred language matches nothing (order stays untouched),
+        // and a blank/undetermined track language never matches either.
+        return target.isNotBlank() && canonical(lang) == target
+    }
+
+    fun orderByPreferred(
+        subtitles: List<SubtitleTrack>,
+        preferred: String?,
+    ): List<SubtitleTrack> {
+        if (subtitles.size <= 1 || canonical(preferred).isBlank()) return subtitles
+        val (matching, rest) = subtitles.partition { matches(it.lang, preferred) }
+        if (matching.isEmpty() || rest.isEmpty()) return subtitles
+        return matching + rest
+    }
+}
+
+/**
+ * Pure download-queue reorder: moves the task with [id] to [toIndex]
+ * (clamped into range). Unknown ids and same-index moves return the input
+ * unchanged, so callers can skip the persistence write.
+ */
+object DownloadQueueReorder {
+    fun reorder(
+        tasks: List<DownloadTask>,
+        id: String,
+        toIndex: Int,
+    ): List<DownloadTask> {
+        val fromIndex = tasks.indexOfFirst { it.id == id }
+        if (fromIndex < 0) return tasks
+        val targetIndex = toIndex.coerceIn(0, tasks.lastIndex)
+        if (targetIndex == fromIndex) return tasks
+        val reordered = tasks.toMutableList()
+        val moved = reordered.removeAt(fromIndex)
+        reordered.add(targetIndex, moved)
+        return reordered
+    }
+}
+
 class FluxViewModel : ViewModel() {
     private val prefs = FluxApp.instance.prefs
     private val resolver = FluxApp.instance.resolver
@@ -285,6 +409,11 @@ class FluxViewModel : ViewModel() {
     private var stremioLoginJob: Job? = null
     private var debridVerifyJob: Job? = null
     private var previewJob: Job? = null
+    // Sequence tokens for untracked preview/debrid-cloud fetches: a cancelled
+    // resolve can still return (blocking HTTP ignores cancellation), so
+    // completions compare against the token captured at launch.
+    private var previewSeq = 0
+    private var debridCloudSeq = 0
     private var bingePrefetchJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var searchExecJob: Job? = null
@@ -300,6 +429,9 @@ class FluxViewModel : ViewModel() {
     private var resolveJob: Job? = null
     private val syncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var prefetchedNextEpisode: PrefetchedEpisodeStream? = null
+    // Explicit episode target from openHistoryOrNextUp: the async detail
+    // completion must not overwrite it with the history-plan episode.
+    private var detailTargetOverride: TargetEpisodePlan? = null
     private var lastPrefetchRequestedKey: String? = null
     private var lastFailoverAtMs = 0L
     private var lastFailoverKey: String? = null
@@ -563,6 +695,13 @@ class FluxViewModel : ViewModel() {
     var autoPlayBest by mutableStateOf(true)
         private set
 
+    /** Preferred source labels, sorted for stable display; empty = no boost. */
+    var preferredSourceLabels by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    var preferredSubtitleLanguage by mutableStateOf("en")
+        private set
+
     var engineMode by mutableStateOf(PlaybackEngineMode.AUTO)
         private set
 
@@ -602,6 +741,8 @@ class FluxViewModel : ViewModel() {
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
         autoPlayBest = prefs.autoPlayBest
+        preferredSourceLabels = prefs.preferredSourceLabels.sorted()
+        preferredSubtitleLanguage = prefs.preferredSubtitleLanguage
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
         subtitleStyle = prefs.subtitleStyle
@@ -1119,6 +1260,7 @@ class FluxViewModel : ViewModel() {
         // Invalidate any in-flight detail/manual/stream fetch for the
         // previously shown item so it cannot publish over this one
         // (the id-only checks below missed same-item reopens).
+        detailTargetOverride = null
         detailFetchSeq++
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
@@ -1175,7 +1317,10 @@ class FluxViewModel : ViewModel() {
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
                     val seasons = detail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
-                    val plan = resolveTargetEpisodePlan(detail.item, detail)
+                    // An explicit history-entry target (openHistoryOrNextUp)
+                    // wins over the plan recomputed here, which would point
+                    // at the latest history episode instead of the tapped one.
+                    val plan = detailTargetOverride ?: resolveTargetEpisodePlan(detail.item, detail)
                     detailState = detailState.copy(
                         item = detail.item,
                         detail = detail,
@@ -1223,6 +1368,7 @@ class FluxViewModel : ViewModel() {
         // Same invalidation as openDetail: a plain detail fetch still in
         // flight for this (or the previous) item must not publish over
         // the manual sheet state set up below.
+        detailTargetOverride = null
         detailFetchSeq++
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
@@ -1374,10 +1520,15 @@ class FluxViewModel : ViewModel() {
         manualStreamJob?.cancel()
         detailFetchJob?.cancel()
         detailFetchSeq++
+        detailTargetOverride = null
         streamFetchJob?.cancel()
         streamFetchSeq++
         resolveJob?.cancel()
         resolveSeq++
+        // A background preview resolve can still return after cancellation
+        // (blocking HTTP); the seq bump + cancel drop its stale publish.
+        previewJob?.cancel()
+        previewSeq++
         detailState = DetailUiState()
     }
 
@@ -1474,6 +1625,9 @@ class FluxViewModel : ViewModel() {
         )
         val moviedbId = detailState.detail?.moviedbId
         val decodes4kMain10 = DeviceCapabilities.current.decodes4kHevcMain10
+        // Captured at fetch start (like addons above): toggling a preferred
+        // source mid-fetch applies from the next fetch, never mid-publish.
+        val preferredSources = prefs.preferredSourceLabels
         // Bound each source so one slow addon/indexer on mobile data cannot
         // stall the whole sheet until the 60s HTTP call timeout. Partial
         // batches already published stay published when a job times out.
@@ -1503,9 +1657,12 @@ class FluxViewModel : ViewModel() {
                 accumulated.addAll(playableChunk)
                 val now = System.currentTimeMillis()
                 if (wasEmpty || now - lastPublishAtMs >= 240L) {
-                    val sorted = withContext(Dispatchers.Default) {
+                    val sortedUnboosted = withContext(Dispatchers.Default) {
                         Util.sortStreams(Util.deduplicateStreams(accumulated), decodes4kMain10)
                     }
+                    // Preferred sources first (stable partition over the sorted
+                    // order, so quality/hevc/seed ranking holds within groups).
+                    val sorted = PreferredSources.boost(sortedUnboosted, preferredSources)
                     accumulated.clear()
                     accumulated.addAll(sorted)
                     snapshot = sorted
@@ -1626,9 +1783,10 @@ class FluxViewModel : ViewModel() {
             }
 
             val finalFiles = mergeMutex.withLock {
-                val sorted = withContext(Dispatchers.Default) {
+                val sortedUnboosted = withContext(Dispatchers.Default) {
                         Util.sortStreams(Util.deduplicateStreams(accumulated), decodes4kMain10)
                     }
+                val sorted = PreferredSources.boost(sortedUnboosted, preferredSources)
                 accumulated.clear()
                 accumulated.addAll(sorted)
                 sorted
@@ -1867,7 +2025,13 @@ class FluxViewModel : ViewModel() {
         failedFailoverKeys.clear()
         lastFailoverAtMs = 0L
         lastFailoverKey = null
-        val resumeMs = history.firstOrNull { it.item.id == item.id && (episodeLabel == null || it.episodeLabel == episodeLabel) && !it.isNextUp }?.positionMs ?: 0L
+        // Episode labels are written in differing formats ("S2 E3" from
+        // next-episode paths, "S02E03 · Title" from detail), so exact string
+        // equality missed valid resumes; compare parsed (season, episode).
+        val resumeMs = history.firstOrNull { entry ->
+            entry.item.id == item.id && !entry.isNextUp &&
+                StreamFetchGuard.episodeLabelsMatch(entry.episodeLabel, episodeLabel)
+        }?.positionMs ?: 0L
         val detail = detailState.detail
         val isSeries = item.kind == MediaKind.SERIES
         val epSeason = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -1912,9 +2076,14 @@ class FluxViewModel : ViewModel() {
 
         subtitleFetchJob?.cancel()
         subtitleFetchJob = viewModelScope.launch {
-            val externalSubs = runCatching {
-                StremioAddonClient.fetchAddonSubtitles(addons, item, epSeason, epNum)
-            }.getOrDefault(emptyList())
+            // Preferred language first (stable), so the player's track list
+            // leads with it regardless of addon return order.
+            val externalSubs = SubtitleLanguagePreference.orderByPreferred(
+                runCatching {
+                    StremioAddonClient.fetchAddonSubtitles(addons, item, epSeason, epNum)
+                }.getOrDefault(emptyList()),
+                preferredSubtitleLanguage,
+            )
             if (externalSubs.isNotEmpty()) {
                 playerSession?.let { cur ->
                     // Same episode guard as the intro fetch above: without
@@ -2098,9 +2267,12 @@ class FluxViewModel : ViewModel() {
             detailState = detailState.copy(activeEpisodeLabel = epLabel, selectedSeason = nextEp.season, matchedFiles = cached.sourceFiles)
             subtitleFetchJob?.cancel()
             subtitleFetchJob = viewModelScope.launch {
-                val externalSubs = runCatching {
-                    StremioAddonClient.fetchAddonSubtitles(addons, session.item, nextEp.season, nextEp.episode)
-                }.getOrDefault(emptyList())
+                val externalSubs = SubtitleLanguagePreference.orderByPreferred(
+                    runCatching {
+                        StremioAddonClient.fetchAddonSubtitles(addons, session.item, nextEp.season, nextEp.episode)
+                    }.getOrDefault(emptyList()),
+                    preferredSubtitleLanguage,
+                )
                 if (externalSubs.isNotEmpty()) {
                     playerSession?.let { cur ->
                         if (cur.item.id == session.item.id &&
@@ -2164,8 +2336,13 @@ class FluxViewModel : ViewModel() {
                     }
                 }
 
-                val merged = Util.deduplicateStreams(aRes + nRes + csRes)
-                    .sortedWith(Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10))
+                val merged = PreferredSources.boost(
+                    Util.sortStreams(
+                        Util.deduplicateStreams(aRes + nRes + csRes),
+                        DeviceCapabilities.current.decodes4kHevcMain10,
+                    ),
+                    prefs.preferredSourceLabels,
+                )
                 if (merged.isEmpty()) {
                     // Failed prefetch must not block retries for this episode
                     // for the rest of the VM's life (replay reaches 85% again).
@@ -2333,11 +2510,13 @@ class FluxViewModel : ViewModel() {
 
         // Periodic-save throttle (30s per title+episode): completion-zone handling below
         // is idempotent and stays unthrottled; duration<=0 saves (close paths) always persist.
+        // A wall clock that jumped backwards (nowMs < last persist) must not
+        // throttle forever, mirroring the update-check/FailoverGuard pattern.
         val progressKey = "$itemKey|$episodeLabel"
         val nowMs = System.currentTimeMillis()
         val completionZone = durationMs > 60_000L && ratio >= 0.80f
         val throttled = !completionZone && durationMs > 0L && progressKey == lastProgressKey &&
-            nowMs - lastProgressPersistMs < 30_000L
+            nowMs >= lastProgressPersistMs && nowMs - lastProgressPersistMs < 30_000L
         if (!throttled) {
             lastProgressKey = progressKey
             lastProgressPersistMs = nowMs
@@ -2532,6 +2711,15 @@ class FluxViewModel : ViewModel() {
     fun openHistoryOrNextUp(entry: HistoryEntry) {
         openDetail(entry.item)
         if (entry.season != null && entry.episode != null) {
+            // Recorded before the copy below so the async detail completion
+            // (uncached path) preserves this exact episode instead of
+            // recomputing the target from the latest history entry.
+            detailTargetOverride = TargetEpisodePlan(
+                season = entry.season,
+                episode = entry.episode,
+                isResumeMid = !entry.isNextUp && entry.positionMs > 5_000L && entry.progress < 0.88f,
+                progressPct = if (entry.isNextUp) 0f else entry.progress,
+            )
             detailState = detailState.copy(
                 selectedSeason = entry.season,
                 recommendedSeason = entry.season,
@@ -3248,6 +3436,39 @@ class FluxViewModel : ViewModel() {
         autoPlayBest = enabled
     }
 
+    /**
+     * Marks [label] (a FileLink.sourceLabel such as "HDHub4u" or an addon
+     * name) preferred/unpreferred. Preferred sources are boosted ahead of
+     * the sorted stream order from the next fetch; matching is
+     * case-insensitive and blank labels are ignored.
+     */
+    fun setSourcePreferred(label: String, preferred: Boolean) {
+        val clean = label.trim()
+        if (clean.isBlank()) return
+        val current = prefs.preferredSourceLabels
+        val updated = if (preferred) {
+            if (current.any { it.equals(clean, ignoreCase = true) }) current else current + clean
+        } else {
+            current.filterNot { it.equals(clean, ignoreCase = true) }.toSet()
+        }
+        if (updated == current) return
+        prefs.preferredSourceLabels = updated
+        preferredSourceLabels = updated.sorted()
+    }
+
+    fun isSourcePreferred(label: String): Boolean {
+        val clean = label.trim()
+        return clean.isNotBlank() && preferredSourceLabels.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    /** Sets the preferred subtitle language code (blank resets to "en"). */
+    fun setPreferredSubtitleLanguage(language: String) {
+        val clean = language.trim().lowercase().ifBlank { "en" }
+        if (clean == preferredSubtitleLanguage) return
+        prefs.preferredSubtitleLanguage = clean
+        preferredSubtitleLanguage = clean
+    }
+
     fun setEngine(mode: PlaybackEngineMode) {
         prefs.engineMode = mode
         engineMode = mode
@@ -3364,6 +3585,11 @@ class FluxViewModel : ViewModel() {
     fun previewFileForDownload(file: FileLink) {
         val item = detailState.detail?.item ?: detailState.item ?: return
         previewJob?.cancel()
+        // Captured before the direct branch too: a previous async preview
+        // whose blocking resolve returns despite cancellation must not
+        // overwrite this preview (its job is cancelled above, but its
+        // completion still publishes without a token check).
+        val myPreviewSeq = ++previewSeq
         if (file.directUrl != null) {
             detailState = detailState.copy(
                 previewOption = StreamOption(
@@ -3390,6 +3616,7 @@ class FluxViewModel : ViewModel() {
             } else {
                 resolver.resolve(file.url, item.id.takeIf { it.startsWith("http") }, file.likelyHevc10Bit) {}
             }
+            if (myPreviewSeq != previewSeq || detailState.item?.id != item.id) return@launch
             when (res) {
                 is ResolveResult.Success -> {
                     detailState = detailState.copy(previewOption = res.options.firstOrNull(), previewBusy = false)
@@ -3403,6 +3630,7 @@ class FluxViewModel : ViewModel() {
 
     fun dismissDownloadPreview() {
         previewJob?.cancel()
+        previewSeq++
         detailState = detailState.copy(previewOption = null, previewBusy = false, previewError = null)
         // A preview that resolved through the local P2P engine keeps it
         // streaming after the job finished; stop it unless playback owns it.
@@ -3471,6 +3699,26 @@ class FluxViewModel : ViewModel() {
     fun pauseDownload(id: String) = DownloadService.pause(FluxApp.instance, id)
     fun resumeDownload(id: String) = DownloadService.resume(FluxApp.instance, id)
     fun removeDownload(id: String) = DownloadService.removeOrCancel(FluxApp.instance, id)
+
+    /**
+     * Moves a download task to [toIndex] in the persisted queue order,
+     * mirroring DownloadService's own persistence (Prefs.saveDownloads in
+     * list order). DownloadService has no public reorder API — its private
+     * mutateDownloads owns the in-memory flow — so the running queue does
+     * not adopt this order until the service gains one; a service progress
+     * tick re-persists the flow order over this write while a download is
+     * active. With no download active the persisted order sticks and is
+     * loaded as-is on the next start.
+     */
+    fun moveDownloadTask(id: String, toIndex: Int) {
+        val current = downloadsFlow.value
+        val reordered = DownloadQueueReorder.reorder(current, id, toIndex)
+        if (reordered == current) return
+        prefs.saveDownloads(reordered)
+        // Apply to the running service queue too, so the new order sticks
+        // even while a download is ticking (its next persist uses flow order).
+        DownloadService.reorder(FluxApp.instance, reordered.map { it.id })
+    }
 
     fun startTraktDeviceAuth(clientId: String, clientSecret: String) {
         traktPollJob?.cancel()
@@ -3610,10 +3858,18 @@ class FluxViewModel : ViewModel() {
         username: String?,
     ) {
         traktPollJob?.cancel()
+        val previousClientId = prefs.traktClientId
         prefs.traktClientId = clientId
         prefs.traktClientSecret = clientSecret
         prefs.traktAccessToken = accessToken
-        if (refreshToken.isNotBlank()) prefs.traktRefreshToken = refreshToken
+        if (refreshToken.isNotBlank()) {
+            prefs.traktRefreshToken = refreshToken
+        } else if (clientId.isNotBlank() && clientId != previousClientId) {
+            // Reconnecting under a different Client ID: the stored refresh
+            // token belongs to the old app and must not be paired with this
+            // session (it would fail refresh opaquely later).
+            prefs.traktRefreshToken = ""
+        }
         username?.takeIf { it.isNotBlank() }?.let { prefs.traktUsername = it }
         traktClientId = prefs.traktClientId
         traktClientSecret = prefs.traktClientSecret
@@ -4366,6 +4622,9 @@ class FluxViewModel : ViewModel() {
                     )
                 }
             }.map { it.await() }
+            // A list deleted/disabled (or a profile switched) while this
+            // untracked fetch was in flight must not resurrect its rows.
+            if (customLists.filter { it.enabled } != active) return@launch
             customListRows = loaded
         }
     }
@@ -4382,17 +4641,23 @@ class FluxViewModel : ViewModel() {
             return
         }
         viewModelScope.launch {
+            val myCloudSeq = ++debridCloudSeq
             debridCloudLoading = true
             debridCloudError = null
             runCatching {
                 DebridResolver.fetchAllCloudFiles(cfg)
             }.onSuccess { files ->
+                // A second refresh superseded this one while it fetched: its
+                // slow completion must not overwrite the newer result (or
+                // clear the newer load's spinner state).
+                if (myCloudSeq != debridCloudSeq) return@onSuccess
                 debridCloudFiles = files
                 debridCloudLoading = false
                 if (files.isEmpty()) {
                     debridCloudError = "No torrents or downloads found in your Debrid cloud."
                 }
             }.onFailure { err ->
+                if (myCloudSeq != debridCloudSeq) return@onFailure
                 debridCloudLoading = false
                 debridCloudError = err.message ?: "Failed to load Debrid cloud."
             }

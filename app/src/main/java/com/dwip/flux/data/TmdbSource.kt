@@ -22,11 +22,13 @@ import java.util.Locale
  * blank key, [home]/[search] return empty lists and [detail] falls back.
  *
  * HTTP adaptation: `Http.get` has no headers parameter (only
- * referer/origin/cookie/acceptJson), so all TMDB calls go through
- * `Http.request(url, headers = ...)` which does support custom headers — this
- * is what lets a Bearer token actually reach the API. `Http.request` caps the
- * body size and follows redirects (playerClient); both are harmless for
- * api.themoviedb.org JSON responses.
+ * referer/origin/cookie/acceptJson), so JWT (v4) calls — whose Bearer
+ * token must travel as a header — go through
+ * `Http.request(url, headers = ...)` (custom-header transport),
+ * which is what lets the token actually reach the API. v3-key calls
+ * need no custom header (the key rides the query string), so those go
+ * through `Http.get` on the bounded client (60s callTimeout) instead;
+ * see [canUseBoundedGet]. Both paths cap the body size.
  *
  * Details use `append_to_response=credits,videos,external_ids`: videos and
  * external_ids are parsed (trailer + IMDb id); credits are requested for
@@ -153,11 +155,26 @@ object TmdbSource : Source {
     }
 
     /**
-     * GET via [Http.request] because [Http.get] accepts no custom headers and
-     * a JWT-shaped key must travel as `Authorization: Bearer ...`. Returns the
-     * body on 2xx, null on any failure — callers degrade to empty/fallback.
+     * True when no custom header is needed (v3 key or blank), so the call
+     * can use bounded [Http.get] (callTimeout client) instead of
+     * [Http.request]. JWT-shaped keys are the only ones that must use
+     * [Http.request] for their Bearer header.
+     */
+    internal fun canUseBoundedGet(key: String): Boolean = authHeaders(key).isEmpty()
+
+    /**
+     * GET the TMDB API. v3-key calls (no custom header needed) use
+     * [Http.get] on the bounded client; JWT-shaped keys must travel as
+     * `Authorization: Bearer ...`, which [Http.get] cannot send, so those
+     * use [Http.request]. Returns the body on 2xx, null on any failure —
+     * callers degrade to empty/fallback.
      */
     private suspend fun fetchPage(url: String, key: String): String? {
+        if (canUseBoundedGet(key)) {
+            val page = runCatching { Http.get(url, acceptJson = true) }.getOrNull() ?: return null
+            if (page.code !in 200..299 || page.body.isBlank()) return null
+            return page.body
+        }
         val headers = authHeaders(key) + mapOf("Accept" to "application/json")
         val res = runCatching { Http.request(url, headers = headers) }.getOrNull() ?: return null
         if (res.code !in 200..299 || res.body.isBlank()) return null

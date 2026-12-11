@@ -1011,6 +1011,66 @@ class ScraperUnitTest {
     }
 
     @Test
+    fun `cinemeta explicit json nulls never become literal null strings`() {
+        // org.json optString returns the literal "null" for JSON nulls on
+        // Android and desktop alike; ifBlank-only reads must not let that
+        // leak through as an id, title, type, episode or trailer title.
+        val catalog = CinemetaSource.parseCatalogJson(
+            """
+            {"metas":[
+              {"id":null,"imdb_id":null,"name":"Ghost No Id"},
+              {"id":"tt1234567","imdb_id":null,"name":null},
+              {"id":"tt1234567","imdb_id":null,"type":null,"name":"Real Movie"}
+            ]}
+            """.trimIndent(),
+            MediaKind.MOVIE,
+        )
+        assertEquals(1, catalog.size)
+        assertEquals("tt1234567", catalog[0].id)
+        assertEquals("Real Movie", catalog[0].title)
+        assertEquals(MediaKind.MOVIE, catalog[0].kind)
+
+        val fallback = MediaItem(
+            id = "tt7654321",
+            title = "Fallback Title",
+            poster = null,
+            source = SourceId.CINEMETA,
+            overview = "Fallback overview",
+        )
+        val detail = CinemetaSource.parseMetaJson(
+            """
+            {"meta":{
+              "id":null,"imdb_id":null,"type":null,"name":null,
+              "description":null,"runtime":null,"releaseInfo":null,
+              "app_extras":{"cast":[
+                {"name":null,"character":"Ghost Role"},
+                {"name":"Real Person","character":null,"photo":null}
+              ]},
+              "trailerStreams":[{"ytId":"abc123","title":null}],
+              "trailers":[{"source":"def456","type":null}],
+              "videos":[
+                {"id":null,"season":1,"episode":2,"title":null,"name":null,"overview":null,"released":null}
+              ]
+            }}
+            """.trimIndent(),
+            fallback,
+        )
+        assertEquals("tt7654321", detail.item.id)
+        assertEquals("Fallback Title", detail.item.title)
+        assertEquals("movie", detail.item.rawType)
+        assertEquals("Fallback overview", detail.synopsis)
+        assertEquals(1, detail.castMembers.size)
+        assertEquals("Real Person", detail.castMembers[0].name)
+        assertEquals(null, detail.castMembers[0].role)
+        assertEquals(listOf("Trailer", "Official Trailer"), detail.trailers.map { it.title })
+        assertEquals(1, detail.episodes.size)
+        assertEquals("tt7654321:1:2", detail.episodes[0].id)
+        assertEquals("Episode 2", detail.episodes[0].title)
+        assertEquals(null, detail.episodes[0].overview)
+        assertEquals(null, detail.episodes[0].released)
+    }
+
+    @Test
     fun `parseStreamsJson rejects invalid infoHash and negative fileIdx`() {
         val raw = """
             {"streams":[

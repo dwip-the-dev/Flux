@@ -252,6 +252,30 @@ class ArchiveOrgSourceTest {
     }
 
     @Test
+    fun `titleSearchQuery escapes lucene specials and keeps plain titles identical`() {
+        // Plain titles (incl. ordinary punctuation) are unchanged.
+        assertEquals(
+            "title:(Night of the Living Dead) AND mediatype:(movies OR shorts OR television)",
+            ArchiveOrgSource.titleSearchQuery("Night of the Living Dead"),
+        )
+        assertEquals(
+            "title:(Fast & Furious - Director's Cut) AND mediatype:(movies OR shorts OR television)",
+            ArchiveOrgSource.titleSearchQuery("Fast & Furious - Director's Cut"),
+        )
+
+        // Structural specials are backslash-escaped inside the title group,
+        // so a title cannot close the group, start a field clause, or open
+        // a phrase/range/wildcard.
+        assertEquals(
+            "title:(Mission\\: Impossible \\(Fallout\\)) AND mediatype:(movies OR shorts OR television)",
+            ArchiveOrgSource.titleSearchQuery("Mission: Impossible (Fallout)"),
+        )
+        assertEquals("a\\:b\\(c\\)", ArchiveOrgSource.escapeLucene("a:b(c)"))
+        assertEquals("Back\\\\Slash", ArchiveOrgSource.escapeLucene("Back\\Slash"))
+        assertEquals("\\\"Quoted\\\" \\[Rec\\] \\{x\\} \\^ \\~ \\* \\? \\!", ArchiveOrgSource.escapeLucene("\"Quoted\" [Rec] {x} ^ ~ * ? !"))
+    }
+
+    @Test
     fun `url builders encode path segments`() {
         assertEquals(
             "https://archive.org/metadata/night_of_the_living_dead",

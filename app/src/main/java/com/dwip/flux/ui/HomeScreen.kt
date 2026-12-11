@@ -85,7 +85,6 @@ import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.MediaItem
-import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
@@ -166,6 +165,11 @@ fun HomeScreen(
 
             else -> {
                 val visibleRows = state.visibleRows
+                // Rows render only when they hold items (and Continue/custom
+                // rows are ALL-filter only), so a filter with no loaded
+                // titles would otherwise leave chips over a blank page.
+                val hasRowContent = visibleRows.any { it.items.isNotEmpty() } ||
+                    (state.filter == HomeFilter.ALL && (history.isNotEmpty() || customListRows.any { it.items.isNotEmpty() }))
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(bottom = 114.dp),
@@ -241,6 +245,30 @@ fun HomeScreen(
                                     onItemClick = onItemClick,
                                     onItemLongClick = onItemLongClick,
                                 )
+                            }
+                        }
+                    }
+
+                    if (!hasRowContent) {
+                        item(key = "home_empty") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    text = if (state.filter == HomeFilter.ALL) {
+                                        "No catalogs loaded yet. Install addons in Settings, then refresh."
+                                    } else {
+                                        "No ${state.filter.label} titles loaded. Try another filter or refresh."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    textAlign = TextAlign.Center,
+                                )
+                                LiquidGlassChip(label = "Refresh", selected = false, onClick = onRefresh)
                             }
                         }
                     }

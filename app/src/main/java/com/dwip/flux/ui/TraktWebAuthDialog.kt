@@ -51,11 +51,30 @@ import kotlinx.coroutines.launch
  * registering developer API keys. Automatically captures either the SPA Bearer + API key from
  * `api.trakt.tv` requests / storage OR seamlessly automates Trakt OAuth app authorization.
  */
-/** Only these hosts may load in the Trakt auth WebView or call the JS bridge. */
-private fun isTraktHost(url: String?): Boolean {
-    if (url.isNullOrBlank()) return false
-    val host = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+/**
+ * Only https Trakt hosts may load in the Trakt auth WebView or call the JS
+ * bridge. Plain http is rejected even for a Trakt hostname: a downgrade
+ * page must never be able to feed tokens/credentials to the bridge. Every
+ * page this dialog loads itself (trakt.tv/login, oauth pages, SPA API
+ * calls) is https, so the SPA capture and OAuth provisioning flows are
+ * unaffected. Pure string parsing (no Android Uri) so it is unit-testable.
+ */
+internal fun isTraktHost(url: String?): Boolean {
+    val host = traktHttpsHost(url) ?: return false
     return host == "trakt.tv" || host == "www.trakt.tv" || host == "app.trakt.tv" || host == "api.trakt.tv"
+}
+
+private fun traktHttpsHost(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return null
+    if (!trimmed.substring(0, schemeEnd).equals("https", ignoreCase = true)) return null
+    val authority = trimmed.substring(schemeEnd + 3)
+        .takeWhile { it != '/' && it != '?' && it != '#' }
+    // Strip userinfo (https://trakt.tv@evil.example/) before the host check.
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.startsWith("[")) return null // IP-literal hosts never match anyway.
+    return hostPort.substringBefore(':').trim().lowercase().takeIf { it.isNotBlank() }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -136,28 +155,47 @@ fun TraktWebAuthDialog(
                         settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
                         val bridge = object {
+                            // Shared capture path for the header hooks and the
+                            // localStorage scan. [refreshToken] is only ever non-blank
+                            // when the SPA stored-token blob that yielded the access
+                            // token also carried a refresh_token (see the scan below);
+                            // header captures (XHR/fetch/interception) have no refresh
+                            // token anywhere — API requests carry only the Bearer and
+                            // api-key headers — so they pass "". No endpoint is called
+                            // to mint one. Note: a blank refresh is passed through to
+                            // the VM as-is; it cannot signal "clear any previously
+                            // stored refresh token" (FluxViewModel keeps the old one).
+                            private fun captureSession(apiKey: String, bearer: String, refreshToken: String) {
+                                if (apiKey.isBlank() || bearer.isBlank() || capturedDone) return
+                                post {
+                                    // The XHR/fetch hooks and request interception fire
+                                    // onAuthHeaders for every SPA API call; claim the
+                                    // capture once so we don't fan out duplicate
+                                    // fetchUsername launches while the first is in flight
+                                    // (capturedDone is only set when it finishes).
+                                    if (!capturedDone && !authCaptureStarted) {
+                                        authCaptureStarted = true
+                                        busyProvisioning = true
+                                        statusLabel = "Captured Trakt session! Syncing library…"
+                                        scope.launch {
+                                            val uname = TraktClient.fetchUsername(apiKey, bearer)
+                                            finishWithToken(apiKey, "", bearer, refreshToken.trim(), uname)
+                                        }
+                                    }
+                                }
+                            }
+
                             @JavascriptInterface
                             fun onAuthHeaders(apiKey: String, bearer: String) {
                                 // Bridge is callable by JS in any frame: only trust Trakt pages.
                                 if (!isTraktHost(traktWebView?.url)) return
-                                if (apiKey.isNotBlank() && bearer.isNotBlank() && !capturedDone) {
-                                    post {
-                                        // The XHR/fetch hooks and request interception fire
-                                        // onAuthHeaders for every SPA API call; claim the
-                                        // capture once so we don't fan out duplicate
-                                        // fetchUsername launches while the first is in flight
-                                        // (capturedDone is only set when it finishes).
-                                        if (!capturedDone && !authCaptureStarted) {
-                                            authCaptureStarted = true
-                                            busyProvisioning = true
-                                            statusLabel = "Captured Trakt session! Syncing library…"
-                                            scope.launch {
-                                                val uname = TraktClient.fetchUsername(apiKey, bearer)
-                                                finishWithToken(apiKey, "", bearer, "", uname)
-                                            }
-                                        }
-                                    }
-                                }
+                                captureSession(apiKey, bearer, "")
+                            }
+
+                            @JavascriptInterface
+                            fun onAuthHeadersWithRefresh(apiKey: String, bearer: String, refreshToken: String) {
+                                if (!isTraktHost(traktWebView?.url)) return
+                                captureSession(apiKey, bearer, refreshToken)
                             }
 
                             @JavascriptInterface
@@ -286,7 +324,13 @@ fun TraktWebAuthDialog(
                                             return origFetch.apply(this, arguments);
                                           };
                                         }
-                                        // Inspect storage for Trakt SPA token (any key shape)
+                                        // Inspect storage for Trakt SPA token (any key shape).
+                                        // A refresh token is only taken from the same stored
+                                        // blob that yielded the access token + client id
+                                        // (refresh_token fields of a stored OAuth token
+                                        // response); nothing else is probed — no other
+                                        // storage, cookies, or endpoints — and the header
+                                        // hooks above never see one.
                                         for (var i = 0; i < localStorage.length; i++) {
                                           var k = localStorage.key(i);
                                           var val = localStorage.getItem(k) || '';
@@ -294,8 +338,10 @@ fun TraktWebAuthDialog(
                                           try {
                                             var parsed = JSON.parse(val);
                                             var tok = parsed.access_token || parsed.accessToken || (parsed.auth && (parsed.auth.access_token || parsed.auth.accessToken)) || '';
+                                            var ref = parsed.refresh_token || parsed.refreshToken || (parsed.auth && (parsed.auth.refresh_token || parsed.auth.refreshToken)) || '';
                                             var cid = parsed.client_id || parsed.clientId || parsed.api_key || parsed.apiKey || '';
-                                            if (tok && cid && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(cid, tok);
+                                            if (tok && cid && ref && window.FluxTraktBridge && window.FluxTraktBridge.onAuthHeadersWithRefresh) window.FluxTraktBridge.onAuthHeadersWithRefresh(cid, tok, ref);
+                                            else if (tok && cid && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(cid, tok);
                                           } catch(e){}
                                         }
                                       } catch(e) {}

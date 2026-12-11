@@ -1,9 +1,14 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.SubtitlePreferenceAction
+import com.dwip.flux.data.SubtitlePreferencePolicy
+import com.dwip.flux.data.SubtitleTrackCandidate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -277,6 +282,161 @@ class PlayerExtrasTest {
         assertEquals(2000, PlayerAudioConfig(delayMs = 2000).clampedDelayMs())
         assertEquals(250, PlayerAudioConfig(delayMs = 250).clampedDelayMs())
         assertEquals(-250, PlayerAudioConfig(delayMs = -250).clampedDelayMs())
+    }
+
+    // ---------- PlaybackIntentPolicy ----------
+
+    @Test
+    fun `shouldApplyPaused only fires when intent differs from the target state`() {
+        // Intended playing -> pause target applies; resume target does not.
+        assertTrue(PlaybackIntentPolicy.shouldApplyPaused(intendedPlaying = true, paused = true))
+        assertFalse(PlaybackIntentPolicy.shouldApplyPaused(intendedPlaying = true, paused = false))
+        // Intended paused -> resume target applies; pause target does not.
+        assertTrue(PlaybackIntentPolicy.shouldApplyPaused(intendedPlaying = false, paused = false))
+        assertFalse(PlaybackIntentPolicy.shouldApplyPaused(intendedPlaying = false, paused = true))
+    }
+
+    @Test
+    fun `still watching pause guard respects a manual pause inside the poll lag`() {
+        // User paused <500ms ago: optimistic intent is already paused even
+        // though the engine poll still reports playing. The prompt must not
+        // toggle (that would resume behind the dialog).
+        assertFalse(PlaybackIntentPolicy.shouldPauseForStillWatching(intendedPlaying = false, promptShowing = false))
+        assertTrue(PlaybackIntentPolicy.shouldPauseForStillWatching(intendedPlaying = true, promptShowing = false))
+        // Never pause twice while the prompt is showing.
+        assertFalse(PlaybackIntentPolicy.shouldPauseForStillWatching(intendedPlaying = true, promptShowing = true))
+    }
+
+    @Test
+    fun `still watching continue only resumes when intended paused`() {
+        // Prompt-paused: Continue resumes.
+        assertTrue(PlaybackIntentPolicy.shouldResumeAfterStillWatching(intendedPlaying = false))
+        // Already playing (pause lost the race / user resumed): Continue
+        // must not toggle back to paused.
+        assertFalse(PlaybackIntentPolicy.shouldResumeAfterStillWatching(intendedPlaying = true))
+    }
+
+    @Test
+    fun `shouldPause and shouldResume mirror the intended state`() {
+        assertTrue(PlaybackIntentPolicy.shouldPause(intendedPlaying = true))
+        assertFalse(PlaybackIntentPolicy.shouldPause(intendedPlaying = false))
+        assertTrue(PlaybackIntentPolicy.shouldResume(intendedPlaying = false))
+        assertFalse(PlaybackIntentPolicy.shouldResume(intendedPlaying = true))
+    }
+
+    // ---------- SubtitlePreferencePolicy ----------
+
+    private fun candidate(id: String, label: String, lang: String? = null) =
+        SubtitleTrackCandidate(id = id, label = label, langHint = lang)
+
+    @Test
+    fun `subs off wins over a hint and over candidates`() {
+        val hint = PreferredSubtitleHint(trackId = "1", label = "English · EN", langHint = "en")
+        assertEquals(
+            SubtitlePreferenceAction.TurnOff,
+            SubtitlePreferencePolicy.resolve(true, hint, listOf(candidate("1", "English · EN", "en"))),
+        )
+        assertEquals(
+            SubtitlePreferenceAction.TurnOff,
+            SubtitlePreferencePolicy.resolve(true, null, emptyList()),
+        )
+    }
+
+    @Test
+    fun `no hint keeps the engine default`() {
+        assertEquals(
+            SubtitlePreferenceAction.Keep,
+            SubtitlePreferencePolicy.resolve(false, null, listOf(candidate("1", "English · EN", "en"))),
+        )
+        assertEquals(
+            SubtitlePreferenceAction.Keep,
+            SubtitlePreferencePolicy.resolve(false, PreferredSubtitleHint(), listOf(candidate("1", "English · EN", "en"))),
+        )
+    }
+
+    @Test
+    fun `exact label and language pick the matching flavour among same-language tracks`() {
+        // SDH and full tracks share the language; only the label separates them.
+        val hint = PreferredSubtitleHint(trackId = "9", label = "English · EN", langHint = "en")
+        val candidates = listOf(
+            candidate("3", "English · SDH", "en"),
+            candidate("4", "English · EN", "en"),
+            candidate("5", "Spanish · ES", "es"),
+        )
+        assertEquals(
+            "4",
+            (SubtitlePreferencePolicy.resolve(false, hint, candidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+    }
+
+    @Test
+    fun `language name hint matches language code candidates across engines`() {
+        // VLC exposes only the track name ("English"); Exo/mpV candidates
+        // carry the code "en" in langHint and "English · EN" as the label.
+        val hint = PreferredSubtitleHint(label = "English", langHint = "English")
+        val candidates = listOf(
+            candidate("0:0", "Spanish · ES", "es"),
+            candidate("0:1", "English · EN", "en"),
+        )
+        assertEquals(
+            "0:1",
+            (SubtitlePreferencePolicy.resolve(false, hint, candidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+        // And the reverse direction: code hint against name-only candidates
+        // (VLC sets langHint = track name, so the name arrives as the language).
+        val codeHint = PreferredSubtitleHint(label = "English · EN", langHint = "en")
+        val nameCandidates = listOf(
+            candidate("7", "Spanish", "Spanish"),
+            candidate("8", "English", "English"),
+        )
+        assertEquals(
+            "8",
+            (SubtitlePreferencePolicy.resolve(false, codeHint, nameCandidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+    }
+
+    @Test
+    fun `exact track id breaks ties between equally matching candidates`() {
+        val hint = PreferredSubtitleHint(trackId = "7", label = "English", langHint = "en")
+        val candidates = listOf(
+            candidate("3", "English", "en"),
+            candidate("7", "English", "en"),
+        )
+        assertEquals(
+            "7",
+            (SubtitlePreferencePolicy.resolve(false, hint, candidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+    }
+
+    @Test
+    fun `track id alone never matches across engine id namespaces`() {
+        // Same numeric id on the new engine is a different (Spanish) track:
+        // with no label/language evidence the policy must keep the default.
+        val hint = PreferredSubtitleHint(trackId = "3")
+        val candidates = listOf(candidate("3", "Spanish · ES", "es"))
+        assertEquals(
+            SubtitlePreferenceAction.Keep,
+            SubtitlePreferencePolicy.resolve(false, hint, candidates),
+        )
+    }
+
+    @Test
+    fun `unmatched hint language keeps the engine default`() {
+        val hint = PreferredSubtitleHint(label = "Portuguese · PT", langHint = "pt")
+        val candidates = listOf(
+            candidate("1", "English · EN", "en"),
+            candidate("2", "Spanish · ES", "es"),
+        )
+        assertEquals(
+            SubtitlePreferenceAction.Keep,
+            SubtitlePreferencePolicy.resolve(false, hint, candidates),
+        )
+        // Empty candidate list (tracks not reported yet / no subs) also keeps.
+        assertEquals(
+            SubtitlePreferenceAction.Keep,
+            SubtitlePreferencePolicy.resolve(false, hint, emptyList()),
+        )
+        assertNull(SubtitlePreferencePolicy.findMatch(null, candidates))
     }
 
     @Test

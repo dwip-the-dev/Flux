@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.SearchHistoryStore
@@ -273,6 +274,8 @@ fun SearchScreen(
                         },
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 24.dp),
                     )
                 }
             }

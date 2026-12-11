@@ -396,6 +396,16 @@ class DownloadService : Service() {
             FluxApp.instance.prefs.saveDownloads(_downloadsFlow.value)
         }
 
+        /** Reorders the live queue (unknown ids ignored, unlisted tasks keep their relative order at the end). */
+        fun reorder(context: Context, orderedIds: List<String>) {
+            if (orderedIds.isEmpty()) return
+            mutateDownloads { current ->
+                val byId = current.associateBy { it.id }
+                val listed = orderedIds.toSet()
+                orderedIds.mapNotNull { byId[it] } + current.filter { it.id !in listed }
+            }
+        }
+
         private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {
             mutateDownloads { list -> list.map { if (it.id == id) transform(it) else it } }
         }

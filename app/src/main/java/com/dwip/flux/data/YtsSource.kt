@@ -42,18 +42,39 @@ object YtsSource : Source {
     @Volatile
     private var cachedBase: String? = null
 
+    // When the cached base is the all-probes-failed fallback (not a probed
+    // success), it is only trusted for FAILURE_RETRY_MS before re-probing.
+    @Volatile
+    private var cachedBaseFailedAtMs: Long = 0L
+
+    private const val FAILURE_RETRY_MS = 10 * 60 * 1000L
+
     fun setOverrideBase(url: String) {
         overrideBase = url.trim().trimEnd('/')
         cachedBase = null
+        cachedBaseFailedAtMs = 0L
     }
 
     fun clearCache() {
         cachedBase = null
+        cachedBaseFailedAtMs = 0L
     }
+
+    /**
+     * Whether a failure-cached base must be re-probed: only failure caches
+     * expire (success caches have `failedAtMs == 0` and never do), after
+     * [FAILURE_RETRY_MS]; a backwards-moving clock never expires it.
+     */
+    internal fun failureCacheExpired(failedAtMs: Long, nowMs: Long): Boolean =
+        failedAtMs > 0L && nowMs - failedAtMs >= FAILURE_RETRY_MS
 
     suspend fun base(): String {
         if (overrideBase.isNotBlank()) return overrideBase
-        cachedBase?.let { return it }
+        cachedBase?.let { cached ->
+            if (!failureCacheExpired(cachedBaseFailedAtMs, System.currentTimeMillis())) return cached
+            cachedBase = null
+            cachedBaseFailedAtMs = 0L
+        }
 
         for (candidate in MIRRORS) {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
@@ -61,11 +82,13 @@ object YtsSource : Source {
                 acceptsMirrorRedirect(candidate, page.url)) {
                 val resolved = page.url.trimEnd('/').ifBlank { candidate }
                 cachedBase = resolved
+                cachedBaseFailedAtMs = 0L
                 return resolved
             }
         }
 
         cachedBase = MIRRORS.first()
+        cachedBaseFailedAtMs = System.currentTimeMillis()
         return cachedBase!!
     }
 
@@ -240,14 +263,14 @@ object YtsSource : Source {
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
-                val sizeBytes = torrent.optLong("size_bytes", 0L).takeIf { it > 0L }
+                val sizeBytes = torrent.optTolerantLong("size_bytes", 0L).takeIf { it > 0L }
                 val hit = TorrentSearchHit(
                     title = label,
                     detailUrl = null,
                     magnetUri = null,
                     infoHash = hash,
-                    seeders = torrent.optInt("seeds", -1).takeIf { it >= 0 },
-                    leechers = torrent.optInt("peers", -1).takeIf { it >= 0 },
+                    seeders = torrent.optTolerantInt("seeds", -1).takeIf { it >= 0 },
+                    leechers = torrent.optTolerantInt("peers", -1).takeIf { it >= 0 },
                     sizeBytes = sizeBytes,
                     sizeLabel = scalarField(torrent, "size")
                         ?: sizeBytes?.let { Util.formatBytes(it) },
@@ -265,7 +288,7 @@ object YtsSource : Source {
     )
 
     private fun movieRefOf(movie: JSONObject): String? {
-        val numericId = movie.optInt("id", 0)
+        val numericId = movie.optTolerantInt("id", 0)
         if (numericId > 0) return numericId.toString()
         // movie_details.json only accepts movie_id/imdb_id (see buildDetailsUrl):
         // an imdb_code still resolves there, but a slug sent as movie_id does

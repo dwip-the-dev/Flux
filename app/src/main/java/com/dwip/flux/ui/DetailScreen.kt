@@ -2,6 +2,7 @@ package com.dwip.flux.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
@@ -10,7 +11,11 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -89,6 +94,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -391,19 +399,17 @@ fun DetailScreen(
                         }
 
                         if (isWatched) {
-                            Box(
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                                    .clickable { onToggleWatched(item) },
-                                contentAlignment = Alignment.Center,
+                            LiquidGlassOrb(
+                                onClick = { onToggleWatched(item) },
+                                backdrop = cardAmbientBackdrop,
+                                size = 50.dp,
+                                active = true,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Visibility,
                                     contentDescription = "Watched",
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(22.dp),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(21.dp),
                                 )
                             }
                         } else {
@@ -985,6 +991,25 @@ private fun StreamsBrowserOverlay(
 
     val headerBackdrop = rememberLayerBackdrop()
 
+    // Skeleton loading replaces the spinner row while the first results are
+    // still in flight and no files have arrived yet. One shared alpha pulse
+    // keeps it cheap; a 0 animator duration scale (reduced motion) freezes
+    // it to a static alpha instead of pulsing.
+    val skeletonLoading = state.loadingStreams && state.matchedFiles.isEmpty() && state.resolvingFile == null
+    val skeletonPulse = rememberInfiniteTransition(label = "streamSkeletonPulse")
+    val skeletonAlpha by skeletonPulse.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
+        label = "streamSkeletonAlpha",
+    )
+    val animationsDisabled = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE) == 0f
+        }.getOrDefault(false)
+    }
+    val effectiveSkeletonAlpha = if (animationsDisabled) 0.6f else skeletonAlpha
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1109,7 +1134,7 @@ private fun StreamsBrowserOverlay(
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (state.loadingStreams || (state.resolvingFile != null && state.resolvedOptions.isEmpty() && state.resolveError == null)) {
+                            if (!skeletonLoading && (state.loadingStreams || (state.resolvingFile != null && state.resolvedOptions.isEmpty() && state.resolveError == null))) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
                                     Spacer(modifier = Modifier.width(10.dp))
@@ -1208,6 +1233,24 @@ private fun StreamsBrowserOverlay(
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textMuted,
                         modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
+                    )
+                }
+            } else if (filteredFiles.isEmpty() && skeletonLoading) {
+                itemsIndexed(
+                    items = listOf(0, 1, 2),
+                    key = { idx, _ -> "stream_skeleton_$idx" },
+                    contentType = { _, _ -> "stream_skeleton" },
+                ) { idx, _ ->
+                    StreamSkeletonCard(
+                        modifier = Modifier
+                            .graphicsLayer { alpha = effectiveSkeletonAlpha }
+                            .then(
+                                if (idx == 0) {
+                                    Modifier.semantics { contentDescription = "Loading streams" }
+                                } else {
+                                    Modifier.clearAndSetSemantics {}
+                                },
+                            ),
                     )
                 }
             } else {
@@ -1530,6 +1573,77 @@ private fun EpisodeGlassRow(
                         modifier = Modifier.size(15.dp),
                     )
                 }
+            }
+        }
+    }
+}
+
+// Placeholder mirroring FileReleaseGlassCard's shell (bg/border/radius/
+// padding/play circle) while stream results are still loading.
+@Composable
+private fun StreamSkeletonCard(modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xFF14151B))
+            .border(0.75.dp, Color.White.copy(alpha = 0.13f), shape),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f)),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.45f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color.White.copy(alpha = 0.16f)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.8f)
+                            .height(11.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.White.copy(alpha = 0.10f)),
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(52.dp)
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color.White.copy(alpha = 0.12f)),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color.White.copy(alpha = 0.12f)),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(64.dp)
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color.White.copy(alpha = 0.12f)),
+                )
             }
         }
     }
@@ -1890,6 +2004,7 @@ private fun DownloadSourcesOverlay(
                         state.previewOption != null -> {
                             MiniPreviewVideoBox(
                                 option = state.previewOption,
+                                backdrop = overlayBackdrop,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(16f / 9f)
@@ -1920,6 +2035,7 @@ private fun DownloadSourcesOverlay(
 @Composable
 private fun MiniPreviewVideoBox(
     option: StreamOption,
+    backdrop: Backdrop,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1972,17 +2088,15 @@ private fun MiniPreviewVideoBox(
             onRelease = { view -> view.player = null },
             modifier = Modifier.fillMaxSize(),
         )
-        Box(
+        LiquidGlassOrb(
+            onClick = {
+                if (player.isPlaying) player.pause() else player.play()
+            },
+            backdrop = backdrop,
+            size = 34.dp,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(8.dp)
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.65f))
-                .clickable {
-                    if (player.isPlaying) player.pause() else player.play()
-                },
-            contentAlignment = Alignment.Center,
+                .padding(8.dp),
         ) {
             Icon(
                 imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,

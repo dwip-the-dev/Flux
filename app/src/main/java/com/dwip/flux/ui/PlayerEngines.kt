@@ -210,6 +210,7 @@ internal fun ExoEngineView(
         setSpeed: (Float) -> Unit,
         selectTrack: (PlayerTrackInfo?, Boolean) -> Unit,
         selectExternalSub: (SubtitleTrack) -> Unit,
+        setPaused: (Boolean) -> Unit,
     ) -> Unit,
 ) {
     val context = LocalContext.current
@@ -316,6 +317,11 @@ internal fun ExoEngineView(
                     .setPreferredTextLanguage(extSub.lang)
                     .build()
                 player.prepare()
+            },
+            { paused ->
+                // Idempotent intent setter (playWhenReady), unlike toggle:
+                // safe to call when the desired state is already current.
+                runCatching { if (paused) player.pause() else player.play() }
             },
         )
     }
@@ -526,6 +532,7 @@ internal fun MpvEngineView(
         setSpeed: (Float) -> Unit,
         selectTrack: (PlayerTrackInfo?, Boolean) -> Unit,
         selectExternalSub: (SubtitleTrack) -> Unit,
+        setPaused: (Boolean) -> Unit,
     ) -> Unit,
 ) {
     val context = LocalContext.current
@@ -589,6 +596,9 @@ internal fun MpvEngineView(
         var buffering = true
         var posMs = resumePositionMs
         var durMs = 0L
+        // A seek issued before FILE_LOADED (scrub during buffering) must not
+        // be overwritten by the initial resume seek when the file loads.
+        var userSeekedBeforeLoad = false
 
         val observer = object : MPV.EventObserver {
             override fun eventProperty(property: String) {}
@@ -621,9 +631,13 @@ internal fun MpvEngineView(
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         buffering = false
                         if (!paused) requestAudioFocus()
+                        val skipResumeSeek = userSeekedBeforeLoad
+                        userSeekedBeforeLoad = false
                         if (latestPendingResumeSec > 5.0 && !seekedInitial) {
                             seekedInitial = true
-                            hostView.seekSec(latestPendingResumeSec)
+                            if (!skipResumeSeek) {
+                                hostView.seekSec(latestPendingResumeSec)
+                            }
                         }
                         if (latestSpeed > 0f) {
                             hostView.setSpeed(latestSpeed.toDouble())
@@ -681,7 +695,10 @@ internal fun MpvEngineView(
         runCatching { hostView.mpv.addObserver(observer) }
         latestOnBindControls(
             { hostView.togglePause() },
-            { targetMs -> hostView.seekSec(targetMs / 1000.0) },
+            { targetMs ->
+                if (!seekedInitial) userSeekedBeforeLoad = true
+                hostView.seekSec(targetMs / 1000.0)
+            },
             { spd -> hostView.setSpeed(spd.toDouble()) },
             { track, isAudio ->
                 if (isAudio) {
@@ -701,6 +718,7 @@ internal fun MpvEngineView(
                     scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
                 }
             },
+            { paused -> hostView.setPaused(paused) },
         )
 
         onDispose {
@@ -1015,6 +1033,14 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             val next = !(runCatching { mpv.getPropertyBoolean("pause") }.getOrNull() ?: pausedState)
             pausedState = next
             mpv.setPropertyBoolean("pause", next)
+        }
+    }
+
+    /** Idempotent intent setter, unlike [togglePause]: safe when already in the target state. */
+    fun setPaused(paused: Boolean) {
+        exec {
+            pausedState = paused
+            mpv.setPropertyBoolean("pause", paused)
         }
     }
 

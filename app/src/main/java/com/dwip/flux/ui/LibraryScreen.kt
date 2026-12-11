@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
@@ -192,8 +193,8 @@ fun LibraryScreen(
         when (tab) {
             0 -> {
                 if (watchlist.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Bookmark movies or series to build your glass shelf.", color = palette.textMuted)
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("Bookmark movies or series to build your glass shelf.", color = palette.textMuted, textAlign = TextAlign.Center)
                     }
                 } else {
                     val keyedWatchlist = remember(watchlist) {
@@ -221,8 +222,8 @@ fun LibraryScreen(
 
             1 -> {
                 if (ongoingRecords.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Series you are currently watching appear here.", color = palette.textMuted)
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("Series you are currently watching appear here.", color = palette.textMuted, textAlign = TextAlign.Center)
                     }
                 } else {
                     val keyedOngoing = remember(ongoingRecords) {
@@ -261,8 +262,8 @@ fun LibraryScreen(
 
             2 -> {
                 if (completedRecords.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Completed movies & series appear here.", color = palette.textMuted)
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("Completed movies & series appear here.", color = palette.textMuted, textAlign = TextAlign.Center)
                     }
                 } else {
                     val keyedCompleted = remember(completedRecords) {
@@ -301,8 +302,8 @@ fun LibraryScreen(
 
             3 -> {
                 if (history.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Recently watched items appear here with resume progress.", color = palette.textMuted)
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("Recently watched items appear here with resume progress.", color = palette.textMuted, textAlign = TextAlign.Center)
                     }
                 } else {
                     val keyedHistory = remember(history) {
@@ -628,11 +629,16 @@ fun LibraryScreen(
                     }
                     debridCloudFiles.isEmpty() -> {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 Text(
                                     debridCloudError ?: "Your Debrid cloud is empty.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.textMuted,
+                                    textAlign = TextAlign.Center,
                                 )
                                 LiquidGlassChip(
                                     label = "Reload Cloud",
