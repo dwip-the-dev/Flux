@@ -263,7 +263,7 @@ class TraktBrowserAuthTest {
         // Http.request (Trakt poll included) must not hang forever on a
         // trickling server; playerClient serves streaming/downloads and
         // intentionally has no total call timeout.
-        assertEquals(120_000, Http.requestClient.callTimeoutMillis())
-        assertEquals(0, Http.playerClient.callTimeoutMillis())
+        assertEquals(120_000, Http.requestClient.callTimeoutMillis)
+        assertEquals(0, Http.playerClient.callTimeoutMillis)
     }
 }
