@@ -121,6 +121,18 @@ class Prefs(context: Context) {
         get() = prefs.getString(KEY_TMDB_API_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TMDB_API_KEY, value.trim()).apply()
 
+    var archiveSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ARCHIVE_SOURCE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_ARCHIVE_SOURCE_ENABLED, value).apply()
+
+    var tmdbSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TMDB_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_TMDB_SOURCE_ENABLED, value).apply()
+
+    var genericSitesJson: String
+        get() = prefs.getString(KEY_GENERIC_SITES_JSON, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_GENERIC_SITES_JSON, value).apply()
+
     var auddApiToken: String
         get() = prefs.getString(KEY_AUDD_API_TOKEN, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_AUDD_API_TOKEN, value.trim()).apply()
@@ -569,6 +581,9 @@ class Prefs(context: Context) {
         private const val KEY_ONBOARDED = "has_completed_onboarding_v1"
         private const val KEY_WATCHED_RECORDS = "watched_records_v1"
         private const val KEY_TMDB_API_KEY = "tmdb_api_key_v1"
+        private const val KEY_ARCHIVE_SOURCE_ENABLED = "archive_source_enabled"
+        private const val KEY_TMDB_SOURCE_ENABLED = "tmdb_source_enabled"
+        private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"
     }
 }

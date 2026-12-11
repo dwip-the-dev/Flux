@@ -27,6 +27,14 @@ Done: bug bounty (pushed 924b1a5 incl. Nuvio parity + icon; CI red only on build
 - A6 VM wiring: Stremio Core login, debrid verify, AniList token save (+ Prefs keys, MainActivity wiring)
 - A7 AniList OAuth authorize/redirect-token parsers
 
+## Wiring wave (now)
+- V1 VM+Prefs: source toggles, Archive/TMDB home+search integration, generic-site storage
+- V2 Settings UI: Sources section (toggles, generic sites form/list)
+- V3 MainActivity wiring for V2 callbacks
+- V4 StreamResolver SQLite cache (FluxLocalDb) + FluxLocalDb touches
+- V6 WatchParty session REST builders/parsers
+- V7 README update
+
 ## Backlog (next waves)
 - Stremio Core sync client + addon config UI wiring; CloudStream plugin settings model
 - TorrServe multi-profile + health probes; scraper mirror auto-discovery TTL

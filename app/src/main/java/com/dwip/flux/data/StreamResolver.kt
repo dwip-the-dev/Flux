@@ -1,11 +1,13 @@
 package com.dwip.flux.data
 
+import com.dwip.flux.FluxApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okio.ByteString.Companion.decodeBase64
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -14,6 +16,14 @@ import java.net.URLDecoder
 class StreamResolver {
 
     private data class Hop(val url: String, val referer: String?, val depth: Int)
+
+    // SQLite-backed resolution cache. Resolvers have no Context field, so this is
+    // reached lazily via FluxApp.instance (set in FluxApp.onCreate before any
+    // resolver use in production); runCatching keeps cache access a no-op rather
+    // than a crash when that is unavailable (e.g. plain unit tests).
+    private val localDb: FluxLocalDb? by lazy {
+        runCatching { FluxLocalDb(FluxApp.instance) }.getOrNull()
+    }
 
     companion object {
         private val DEAD_HUBCLOUD_HOSTS = setOf(
@@ -51,6 +61,20 @@ class StreamResolver {
         fun note(line: String) {
             log += line
             onLog(line)
+        }
+
+        // Cache hit: skip the whole hop chain. This applies regardless of
+        // hintPrefersMpv because cached options already carry the prefersMpv
+        // flag stored per-option at serialization time. Any cache/deserialize
+        // failure (or a miss) falls through to the live resolution below.
+        val cachedOptions = runCatching {
+            deserializeOptions(localDb?.getStreamCache(fileUrl))
+        }.getOrNull().orEmpty()
+        if (cachedOptions.isNotEmpty() && cachedOptions.all { it.url.isNotBlank() }) {
+            return@withContext ResolveResult.Success(
+                cachedOptions,
+                listOf("cache · ${cachedOptions.size} stream(s)"),
+            )
         }
 
         val options = LinkedHashMap<String, StreamOption>()
@@ -315,8 +339,60 @@ class StreamResolver {
         if (finalList.isEmpty()) {
             ResolveResult.Failure("No playable stream found. The chain may have changed.", log)
         } else {
+            // Best-effort 30-minute cache write; a failure here must never
+            // affect the result returned below.
+            runCatching {
+                localDb?.putStreamCache(fileUrl, serializeOptions(finalList), ttlMs = 30 * 60_000L)
+            }
             ResolveResult.Success(finalList, log)
         }
+    }
+
+    /**
+     * Serializes [options] as a JSON array of `{label, url, isHls, prefersMpv}`
+     * objects for [FluxLocalDb]'s stream cache. `headers` and `subtitles` are
+     * intentionally dropped: headers are hop-specific (e.g. a PixelDrain
+     * Referer) and would be stale on a cache hit, and resolved options carry
+     * no subtitles. Options with a blank url are skipped.
+     */
+    private fun serializeOptions(options: List<StreamOption>): String {
+        val array = JSONArray()
+        for (option in options) {
+            if (option.url.isBlank()) continue
+            array.put(JSONObject().apply {
+                put("label", option.label)
+                put("url", option.url)
+                put("isHls", option.isHls)
+                put("prefersMpv", option.prefersMpv)
+            })
+        }
+        return array.toString()
+    }
+
+    /**
+     * Inverse of [serializeOptions]; tolerant of a null/blank/malformed payload
+     * (returns an empty list) and skips entries with a missing/blank url.
+     * Deserialized options always have empty `headers`/`subtitles` (see
+     * [serializeOptions]).
+     */
+    private fun deserializeOptions(json: String?): List<StreamOption> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val array = JSONArray(json)
+            val result = mutableListOf<StreamOption>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (url.isBlank()) continue
+                result += StreamOption(
+                    label = obj.optString("label").ifBlank { labelForDirect(url) },
+                    url = url,
+                    isHls = obj.optBoolean("isHls", url.contains(".m3u8", ignoreCase = true)),
+                    prefersMpv = obj.optBoolean("prefersMpv", false),
+                )
+            }
+            result.toList()
+        }.getOrDefault(emptyList())
     }
 
     private fun shouldPreferMpv(text: String): Boolean {

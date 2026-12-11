@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dwip.flux.FluxApp
+import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
 import com.dwip.flux.data.CloudStreamClient
@@ -24,6 +25,7 @@ import com.dwip.flux.data.EpisodeItem
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.FluxThemePreset
 import com.dwip.flux.data.FourKhdhubSource
+import com.dwip.flux.data.GenericWordPressSource
 import com.dwip.flux.data.Hdhub4uSource
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
@@ -49,6 +51,7 @@ import com.dwip.flux.data.StremioCoreSync
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TmdbPersonClient
+import com.dwip.flux.data.TmdbSource
 import com.dwip.flux.data.TorrentStreamEngine
 import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
@@ -360,6 +363,14 @@ class FluxViewModel : ViewModel() {
     var tmdbApiKey by mutableStateOf("")
         private set
 
+    var sourceToggles by mutableStateOf(
+        mapOf("archive" to prefs.archiveSourceEnabled, "tmdb" to prefs.tmdbSourceEnabled)
+    )
+        private set
+
+    var genericSites by mutableStateOf<List<Pair<String, String>>>(parseGenericSitesJson(prefs.genericSitesJson))
+        private set
+
     var auddApiToken by mutableStateOf("")
         private set
 
@@ -583,10 +594,20 @@ class FluxViewModel : ViewModel() {
                     if (curProfile.isKids && "idx_4khd" in blockedSet) emptyList()
                     else runCatching { FourKhdhubSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                 }
+                val archiveDeferred = async {
+                    if (!prefs.archiveSourceEnabled) emptyList()
+                    else runCatching { ArchiveOrgSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+                val tmdbDeferred = async {
+                    if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
+                    else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
 
                 val addonRows = addonTasks.awaitAll().filterNotNull()
                 val hdhub = hdhubDeferred.await()
                 val fourk = fourkDeferred.await()
+                val archive = archiveDeferred.await()
+                val tmdb = tmdbDeferred.await()
 
                 val allRows = buildList {
                     addAll(addonRows)
@@ -595,6 +616,12 @@ class FluxViewModel : ViewModel() {
                     }
                     if (fourk.isNotEmpty()) {
                         add(CatalogRow("idx_4khd", "4KHDHub Latest", "Direct Scraper", fourk.take(25), HomeFilter.MOVIES))
+                    }
+                    if (archive.isNotEmpty()) {
+                        add(CatalogRow("idx_archive", "Internet Archive", "Internet Archive", archive.take(25), HomeFilter.MOVIES))
+                    }
+                    if (tmdb.isNotEmpty()) {
+                        add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdb.take(25), HomeFilter.ALL))
                     }
                 }
 
@@ -729,7 +756,18 @@ class FluxViewModel : ViewModel() {
                                 .let(::addAll)
                         }
                         tasks.awaitAll()
+                        val extraResults = buildList {
+                            if (prefs.archiveSourceEnabled) {
+                                addAll(runCatching { ArchiveOrgSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            if (prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank()) {
+                                addAll(runCatching { TmdbSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                        }.filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                        val dedupedResults = (accumulated.values.toList() + extraResults)
+                            .distinctBy { "${it.source.key}:${it.id}" }
                         searchState = searchState.copy(
+                            items = dedupedResults,
                             loading = false,
                             loadingMore = false,
                             canLoadMore = accumulated.isNotEmpty(),
@@ -2215,6 +2253,64 @@ class FluxViewModel : ViewModel() {
         prefs.auddApiToken = auddToken
         tmdbApiKey = prefs.tmdbApiKey
         auddApiToken = prefs.auddApiToken
+    }
+
+    fun toggleSourceEnabled(sourceKey: String, enabled: Boolean) {
+        when (sourceKey) {
+            "archive" -> prefs.archiveSourceEnabled = enabled
+            "tmdb" -> prefs.tmdbSourceEnabled = enabled
+            else -> return
+        }
+        sourceToggles = sourceToggles + (sourceKey to enabled)
+    }
+
+    fun addGenericSite(name: String, baseUrl: String) {
+        val base = baseUrl.trim().trimEnd('/')
+        if (!(base.startsWith("http://", ignoreCase = true) || base.startsWith("https://", ignoreCase = true))) return
+        if (genericSites.any { it.second == base }) return
+        val cleanName = name.trim().ifBlank { base }
+        genericSites = genericSites + (cleanName to base)
+        persistGenericSites()
+    }
+
+    fun removeGenericSite(baseUrl: String) {
+        val base = baseUrl.trim().trimEnd('/')
+        genericSites = genericSites.filterNot { it.second == base }
+        persistGenericSites()
+    }
+
+    fun genericSiteSources(): List<GenericWordPressSource> =
+        genericSites.map { (name, base) -> GenericWordPressSource(baseUrl = base) }
+
+    private fun parseGenericSitesJson(raw: String): List<Pair<String, String>> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val base = obj.optString("base").trim().trimEnd('/')
+                    if (base.isBlank()) continue
+                    if (!(base.startsWith("http://", ignoreCase = true) || base.startsWith("https://", ignoreCase = true))) continue
+                    if (any { it.second == base }) continue
+                    val name = obj.optString("name").trim().ifBlank { base }
+                    add(name to base)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistGenericSites() {
+        val arr = org.json.JSONArray()
+        genericSites.forEach { (name, base) ->
+            arr.put(
+                org.json.JSONObject().apply {
+                    put("name", name)
+                    put("base", base)
+                },
+            )
+        }
+        prefs.genericSitesJson = arr.toString()
     }
 
     fun toggleWatchlist(item: MediaItem) {
