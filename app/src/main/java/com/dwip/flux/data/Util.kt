@@ -1,6 +1,31 @@
 package com.dwip.flux.data
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+
+/**
+ * Tolerant numeric reads for server JSON: Android org.json's optInt/optLong/optDouble do NOT
+ * coerce numeric strings (desktop test json does, masking on-device bugs), so a field sent
+ * as `"148"` silently fell back to the default on-device. These accept Number and
+ * numeric-string values alike; missing/NULL/garbage yield [default].
+ */
+fun JSONObject.optTolerantLong(key: String, default: Long = 0L): Long = when (val value = opt(key)) {
+    null, JSONObject.NULL -> default
+    is Number -> value.toLong()
+    is String -> value.trim().toLongOrNull() ?: value.trim().toDoubleOrNull()?.toLong() ?: default
+    else -> default
+}
+
+fun JSONObject.optTolerantInt(key: String, default: Int = 0): Int =
+    optTolerantLong(key, default.toLong())
+        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+
+fun JSONObject.optTolerantDouble(key: String, default: Double = 0.0): Double = when (val value = opt(key)) {
+    null, JSONObject.NULL -> default
+    is Number -> value.toDouble()
+    is String -> value.trim().toDoubleOrNull() ?: default
+    else -> default
+}
 
 object Util {
     private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:(?:60|50|30|120)fps?)?(?![a-z0-9])")

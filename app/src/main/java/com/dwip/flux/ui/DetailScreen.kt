@@ -338,7 +338,7 @@ fun DetailScreen(
                         }
                         recommendedInSeason
                             ?: inSeason.minByOrNull { it.episode }
-                            ?: allEpisodes.minByOrNull { compareBy<EpisodeItem>({ it.season }, { it.episode }) }
+                            ?: allEpisodes.minWithOrNull(compareBy<EpisodeItem>({ it.season }, { it.episode }))
                     } else {
                         null
                     }

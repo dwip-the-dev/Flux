@@ -501,6 +501,75 @@ class Prefs(context: Context) {
         prefs.edit().putString(KEY_DOWNLOADS, DownloadTask.listToJson(list)).apply()
     }
 
+    /**
+     * Returns a snapshot copy of every entry in `flux_prefs` for backup export.
+     *
+     * Values come straight from [SharedPreferences.getAll], so they are one of
+     * `String`, `Boolean`, `Int`, `Long`, `Float`, or `Set<String>` (or `null`
+     * in principle). The returned [HashMap] is a copy: mutating it does not
+     * affect stored preferences, and later preference writes do not affect it.
+     * Never returns `null`; an empty preferences file yields an empty map.
+     *
+     * Profile-scoped keys produced by [pKey] (e.g. `p_<profileId>_watchlist_json`)
+     * are plain preference keys like any other, so they are included as-is
+     * under their stored names and import as-is (see [importAllEntries]); no
+     * profile expansion or remapping is performed here.
+     */
+    fun exportAllEntries(): Map<String, Any?> = HashMap(prefs.all)
+
+    /**
+     * Replaces **all** entries in `flux_prefs` with [entries] (backup restore).
+     *
+     * The editor is cleared first, so keys absent from [entries] — and keys
+     * whose values are skipped below — are removed. Profile-scoped keys
+     * produced by [pKey] are plain preference keys and are restored as-is
+     * under their stored names.
+     *
+     * Each remaining entry is written with its typed `put*` call: `String`
+     * via `putString`, `Boolean` via `putBoolean`, `Int` via `putInt`,
+     * `Long` via `putLong`, `Float` via `putFloat`, and `Set<*>` via
+     * `putStringSet` with non-`String` elements filtered out. `null` values
+     * and any other types are skipped (not written).
+     *
+     * Writes are persisted synchronously with [SharedPreferences.Editor.commit],
+     * so a restore survives an immediate process restart. No exception
+     * handling is done here; failures propagate to the caller.
+     *
+     * @return number of entries actually put on the editor (attempted
+     * writes). The `commit()` result is deliberately not surfaced: if
+     * `commit()` returns `false`, this count is still returned, so callers
+     * needing persistence confirmation should verify storage afterwards
+     * (e.g. via [exportAllEntries]) rather than trusting this count alone.
+     */
+    fun importAllEntries(entries: Map<String, Any?>): Int {
+        val editor = prefs.edit()
+        editor.clear()
+        var written = 0
+        for ((key, value) in entries) {
+            when (value) {
+                is String -> editor.putString(key, value)
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> editor.putInt(key, value)
+                is Long -> editor.putLong(key, value)
+                is Float -> editor.putFloat(key, value)
+                is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+                else -> continue
+            }
+            written++
+        }
+        editor.commit()
+        return written
+    }
+
+    /**
+     * Removes every entry from `flux_prefs`.
+     *
+     * Persisted synchronously via [SharedPreferences.Editor.commit].
+     *
+     * @return the `commit()` result (`true` if the removal was persisted).
+     */
+    fun clearAllEntries(): Boolean = prefs.edit().clear().commit()
+
     fun getCloudStreamPlugins(): List<CloudStreamPluginConfig> =
         CloudStreamPluginConfig.listFromJson(prefs.getString(KEY_CLOUDSTREAM_PLUGINS, null))
 

@@ -8,7 +8,15 @@ interface Source {
 }
 
 object Sources {
-    val all: List<Source> = listOf(Hdhub4uSource, FourKhdhubSource, ArchiveOrgSource, TmdbSource)
+    val all: List<Source> = listOf(
+        Hdhub4uSource,
+        FourKhdhubSource,
+        ArchiveOrgSource,
+        TmdbSource,
+        PeerTubeSource,
+        WikimediaCommonsSource,
+        PublicDomainReviewSource,
+    )
 
     fun by(id: SourceId): Source = all.firstOrNull { it.id == id } ?: Hdhub4uSource
 }

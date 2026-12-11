@@ -151,8 +151,9 @@ object UsenetNzb {
             runCatching {
                 setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
             }
-            runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "") }
-            runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "") }
+            // Literal JAXP property names (XMLConstants.ACCESS_EXTERNAL_* are absent on Android stubs).
+            runCatching { setAttribute("http://www.oracle.com/xml/jaxp/properties/accessExternalDTD", "") }
+            runCatching { setAttribute("http://www.oracle.com/xml/jaxp/properties/accessExternalSchema", "") }
             isXIncludeAware = false
             isExpandEntityReferences = false
         }

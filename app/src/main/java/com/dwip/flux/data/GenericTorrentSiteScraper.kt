@@ -371,7 +371,7 @@ object TorrentSiteParser {
 
     /** First element matching [selector] under (or including) [root]; null for invalid selectors. */
     private fun selectFirstInclusive(root: Element, selector: String): Element? {
-        val selfMatches = runCatching { root.matches(selector) }.getOrDefault(false)
+        val selfMatches = runCatching { root.`is`(selector) }.getOrDefault(false)
         if (selfMatches) return root
         return runCatching { root.selectFirst(selector) }.getOrNull()
     }

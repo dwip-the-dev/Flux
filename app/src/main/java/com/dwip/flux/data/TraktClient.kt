@@ -232,8 +232,8 @@ object TraktClient {
             deviceCode = obj.getString("device_code"),
             userCode = obj.getString("user_code"),
             verificationUrl = obj.optString("verification_url", "https://trakt.tv/activate"),
-            expiresInSec = obj.optInt("expires_in", 600),
-            intervalSec = obj.optInt("interval", 5).coerceAtLeast(3),
+            expiresInSec = obj.optTolerantInt("expires_in", 600),
+            intervalSec = obj.optTolerantInt("interval", 5).coerceAtLeast(3),
         )
     }
 
@@ -621,9 +621,9 @@ object TraktClient {
         if (ids == null) return null
         val imdb = ids.optString("imdb").takeIf { it.isNotBlank() && it != "null" }
         if (imdb != null) return imdb
-        val tmdb = ids.optInt("tmdb", 0).takeIf { it > 0 }
+        val tmdb = ids.optTolerantInt("tmdb", 0).takeIf { it > 0 }
         if (tmdb != null) return "tmdb:$tmdb"
-        val trakt = ids.optInt("trakt", 0).takeIf { it > 0 }
+        val trakt = ids.optTolerantInt("trakt", 0).takeIf { it > 0 }
         if (trakt != null) return "trakt:$trakt"
         return null
     }
@@ -677,11 +677,11 @@ object TraktClient {
                 val eps = map.getOrPut(showKey) { mutableSetOf() }
                 for (sIdx in 0 until seasonsArr.length()) {
                     val sObj = seasonsArr.optJSONObject(sIdx) ?: continue
-                    val sNum = sObj.optInt("number", -1)
+                    val sNum = sObj.optTolerantInt("number", -1)
                     if (sNum <= 0) continue
                     val eArr = sObj.optJSONArray("episodes") ?: continue
                     for (eIdx in 0 until eArr.length()) {
-                        val eNum = eArr.optJSONObject(eIdx)?.optInt("number", -1) ?: -1
+                        val eNum = eArr.optJSONObject(eIdx)?.optTolerantInt("number", -1) ?: -1
                         if (eNum > 0) {
                             eps += formatEpisodeKey(sNum, eNum)
                         }
@@ -700,8 +700,8 @@ object TraktClient {
                 val obj = arr.optJSONObject(i) ?: continue
                 val mObj = obj.optJSONObject("movie") ?: continue
                 val item = traktMediaToItem(mObj, MediaKind.MOVIE) ?: continue
-                val runtime = mObj.optInt("runtime", 105).coerceAtLeast(1)
-                val plays = obj.optInt("plays", 1).coerceAtLeast(1)
+                val runtime = mObj.optTolerantInt("runtime", 105).coerceAtLeast(1)
+                val plays = obj.optTolerantInt("plays", 1).coerceAtLeast(1)
                 val ts = parseIsoMs(obj.optString("last_watched_at"))
                 out += WatchedMediaRecord(
                     item = item,
@@ -724,8 +724,8 @@ object TraktClient {
                 val obj = arr.optJSONObject(i) ?: continue
                 val sObj = obj.optJSONObject("show") ?: continue
                 val item = traktMediaToItem(sObj, MediaKind.SERIES) ?: continue
-                val epRuntime = sObj.optInt("runtime", 42).coerceAtLeast(1)
-                val aired = sObj.optInt("aired_episodes", 0)
+                val epRuntime = sObj.optTolerantInt("runtime", 42).coerceAtLeast(1)
+                val aired = sObj.optTolerantInt("aired_episodes", 0)
                 val seasonsArr = obj.optJSONArray("seasons")
                 var watchedEps = 0
                 if (seasonsArr != null) {
@@ -736,7 +736,7 @@ object TraktClient {
                 val ts = parseIsoMs(obj.optString("last_watched_at"))
                 out += WatchedMediaRecord(
                     item = item,
-                    plays = obj.optInt("plays", watchedEps).coerceAtLeast(watchedEps),
+                    plays = obj.optTolerantInt("plays", watchedEps).coerceAtLeast(watchedEps),
                     watchedEpisodesCount = watchedEps,
                     totalEpisodesCount = aired,
                     runtimeMinutes = epRuntime * watchedEps.coerceAtLeast(1),
@@ -765,7 +765,7 @@ object TraktClient {
                 val item = traktMediaToItem(sObj, MediaKind.SERIES) ?: continue
                 if (item.id in hiddenShowIds || item.imdbId in hiddenShowIds) continue
 
-                val aired = sObj.optInt("aired_episodes", 0)
+                val aired = sObj.optTolerantInt("aired_episodes", 0)
                 val seasonsArr = obj.optJSONArray("seasons") ?: continue
                 var watchedEps = 0
                 var maxSeason = 0
@@ -773,12 +773,12 @@ object TraktClient {
                 var maxEpTs = 0L
                 for (sIdx in 0 until seasonsArr.length()) {
                     val sItem = seasonsArr.optJSONObject(sIdx) ?: continue
-                    val sNum = sItem.optInt("number", 0)
+                    val sNum = sItem.optTolerantInt("number", 0)
                     if (sNum <= 0) continue
                     val eArr = sItem.optJSONArray("episodes") ?: continue
                     for (eIdx in 0 until eArr.length()) {
                         val eItem = eArr.optJSONObject(eIdx) ?: continue
-                        val eNum = eItem.optInt("number", 0)
+                        val eNum = eItem.optTolerantInt("number", 0)
                         if (eNum > 0) {
                             watchedEps++
                             if (sNum > maxSeason || (sNum == maxSeason && eNum > maxEp)) {
@@ -850,7 +850,7 @@ object TraktClient {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val rating = obj.optInt("rating", 0)
+                val rating = obj.optTolerantInt("rating", 0)
                 if (rating !in 1..10) continue
                 val type = obj.optString("type")
                 val idKey = extractPrimaryId(obj.optJSONObject(if (type == "show") "show" else "movie")?.optJSONObject("ids")) ?: continue
@@ -866,18 +866,18 @@ object TraktClient {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val progressPct = obj.optDouble("progress", 0.0).toFloat()
+                val progressPct = obj.optTolerantDouble("progress", 0.0).toFloat()
                 if (progressPct < 1f || progressPct >= 95f) continue
                 val type = obj.optString("type")
                 val isEp = type == "episode"
                 val parent = if (isEp) obj.optJSONObject("show") else obj.optJSONObject("movie")
                 val item = parent?.let { traktMediaToItem(it, if (isEp) MediaKind.SERIES else MediaKind.MOVIE) } ?: continue
                 val epObj = if (isEp) obj.optJSONObject("episode") else null
-                val sNum = epObj?.optInt("season", 0)?.takeIf { it > 0 }
-                val eNum = epObj?.optInt("number", 0)?.takeIf { it > 0 }
+                val sNum = epObj?.optTolerantInt("season", 0)?.takeIf { it > 0 }
+                val eNum = epObj?.optTolerantInt("number", 0)?.takeIf { it > 0 }
                 val epTitle = epObj?.optString("title")?.takeIf { it.isNotBlank() && it != "null" }
                 val epLabel = if (sNum != null && eNum != null) "S${sNum} E${eNum}" else null
-                val durMs = (obj.optJSONObject(if (isEp) "episode" else "movie")?.optInt("runtime", 0) ?: 0).let {
+                val durMs = (obj.optJSONObject(if (isEp) "episode" else "movie")?.optTolerantInt("runtime", 0) ?: 0).let {
                     if (it > 0) it * 60_000L else if (isEp) 45 * 60_000L else 110 * 60_000L
                 }
                 val posMs = ((progressPct / 100f) * durMs).toLong().coerceAtLeast(10_000L)
@@ -903,10 +903,10 @@ object TraktClient {
         val primaryId = extractPrimaryId(ids) ?: return null
         val imdb = ids.optString("imdb").takeIf { it.startsWith("tt") }
         val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return null
-        val year = obj.optInt("year", 0).takeIf { it > 1900 }?.toString()
-        val rating = obj.optDouble("rating", 0.0).takeIf { it > 0.0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
+        val year = obj.optTolerantInt("year", 0).takeIf { it > 1900 }?.toString()
+        val rating = obj.optTolerantDouble("rating", 0.0).takeIf { it > 0.0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
         val overview = obj.optString("overview").takeIf { it.isNotBlank() && it != "null" }
-        val runtime = obj.optInt("runtime", 0).takeIf { it > 0 }?.let { Util.formatRuntimeMinutes(it) }
+        val runtime = obj.optTolerantInt("runtime", 0).takeIf { it > 0 }?.let { Util.formatRuntimeMinutes(it) }
         val cert = obj.optString("certification").takeIf { it.isNotBlank() && it != "null" }
         val genresArr = obj.optJSONArray("genres")
         val genres = if (genresArr != null) {

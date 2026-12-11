@@ -9,6 +9,7 @@ import android.util.Rational
 import android.widget.Toast
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.LocalContext
+import com.dwip.flux.data.TorrentSearchAggregator
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -438,6 +439,12 @@ private fun FluxRoot(
                                             backdrop = ambientBackdrop,
                                             onItemClick = vm::openDetail,
                                             onHistoryClick = vm::openHistoryOrNextUp,
+                                            localTorrents = vm.localTorrents,
+                                            onPlayLocalTorrent = { entry ->
+                                                TorrentSearchAggregator.localToFileLinks(listOf(entry)).firstOrNull()
+                                                    ?.let { vm.resolveAndPlay(it) }
+                                            },
+                                            onRemoveLocalTorrent = vm::removeLocalTorrent,
                                             onPlayDownload = vm::playOfflineDownload,
                                             onPauseDownload = vm::pauseDownload,
                                             onResumeDownload = vm::resumeDownload,
@@ -479,6 +486,10 @@ private fun FluxRoot(
                                             simklPinCode = vm.simklPinCode,
                                             simklSyncBusy = vm.simklSyncBusy,
                                             simklStatusMessage = vm.simklStatusMessage,
+                                            stremioCoreMessage = vm.stremioCoreMessage,
+                                            anilistMessage = vm.anilistMessage,
+                                            debridVerifyMessage = vm.debridVerifyMessage,
+                                            debridVerifyBusy = vm.debridVerifyBusy,
                                             customLists = vm.customLists,
                                             profiles = vm.profiles,
                                             activeProfile = vm.activeProfile,
