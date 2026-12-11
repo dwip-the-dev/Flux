@@ -1,6 +1,8 @@
 package com.dwip.flux.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,12 +41,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.PersonCreditItem
 import com.dwip.flux.data.PersonDetail
@@ -73,6 +76,7 @@ fun PersonDetailScreen(
 ) {
     BackHandler { onBack() }
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     val person = state.person
     val displayName = person?.name ?: state.queryName
     val displayPhoto = person?.photo ?: state.fallbackPhoto
@@ -99,6 +103,7 @@ fun PersonDetailScreen(
             ) {
                 // Header Portrait + Metadata (matches Screenshot)
                 item(key = "person_header") {
+                    val portraitModel = remember(context, displayPhoto) { posterRequest(context, displayPhoto) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -114,8 +119,8 @@ fun PersonDetailScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             if (!displayPhoto.isNullOrBlank()) {
-                                SubcomposeAsyncImage(
-                                    model = displayPhoto,
+                                AsyncImage(
+                                    model = portraitModel,
                                     contentDescription = displayName,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
@@ -261,12 +266,21 @@ private fun PersonCreditCarousel(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(credits, key = { "${title}_${it.mediaItem.id}_${it.characterOrJob.orEmpty()}" }) { credit ->
+            items(
+                credits,
+                key = { "${title}_${it.mediaItem.id}_${it.characterOrJob.orEmpty()}" },
+                contentType = { "person_credit" },
+            ) { credit ->
                 val mi = credit.mediaItem
                 val key = mi.imdbId ?: mi.id
                 val isWatched = mi.id in watchedIds || key in watchedIds
                 Column(
-                    modifier = Modifier.width(122.dp),
+                    modifier = Modifier
+                        .animateItem(
+                            placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                            fadeInSpec = tween(220),
+                        )
+                        .width(122.dp),
                 ) {
                     NuvioPosterCard(
                         item = mi,

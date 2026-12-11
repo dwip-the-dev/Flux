@@ -1,5 +1,7 @@
 package com.dwip.flux.ui
 
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -453,7 +455,7 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(visibleItems, key = { "${it.source.key}_${it.id}" }) { item ->
+                    items(visibleItems, key = { "${it.source.key}_${it.id}" }, contentType = { "poster" }) { item ->
                         val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                         NuvioPosterCard(
                             item = item,
@@ -461,6 +463,10 @@ fun SearchScreen(
                             onLongClick = if (onItemLongClick != null) { { onItemLongClick(item) } } else null,
                             compact = true,
                             isWatched = isW,
+                            modifier = Modifier.animateItem(
+                                placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                fadeInSpec = tween(220),
+                            ),
                         )
                     }
 

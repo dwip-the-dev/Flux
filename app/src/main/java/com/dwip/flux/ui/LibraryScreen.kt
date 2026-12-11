@@ -52,14 +52,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import com.dwip.flux.data.AiringRef
 import com.dwip.flux.data.DebridCloudFile
 import com.dwip.flux.data.DownloadStatus
@@ -145,6 +149,7 @@ fun LibraryScreen(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var watchlistOptions by remember { mutableStateOf(ListOptions()) }
     var listOptionsSheetOpen by remember { mutableStateOf(false) }
@@ -312,6 +317,10 @@ fun LibraryScreen(
                                 onClick = { onItemClick(item) },
                                 compact = true,
                                 isWatched = isW,
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                    fadeInSpec = tween(220),
+                                ),
                             )
                         }
                     }
@@ -335,7 +344,13 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         gridItems(keyedOngoing, key = { it.first }, contentType = { "ongoing_poster" }) { (_, rec) ->
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                    fadeInSpec = tween(220),
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 NuvioPosterCard(
                                     item = rec.item,
                                     onClick = { onItemClick(rec.item) },
@@ -375,7 +390,13 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         gridItems(keyedCompleted, key = { it.first }, contentType = { "watched_poster" }) { (_, rec) ->
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                    fadeInSpec = tween(220),
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 NuvioPosterCard(
                                     item = rec.item,
                                     onClick = { onItemClick(rec.item) },
@@ -418,11 +439,17 @@ fun LibraryScreen(
                             // No Role.Button on the container: it always contains the
                             // MoreVert LiquidGlassOrb button, so the orb is the row's button.
                             // Long-press mirrors the orb: both open the action dialog.
+                            val thumbUrl = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster
+                            val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
                                 lightweight = true,
                                 modifier = Modifier
+                                    .animateItem(
+                                        placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                        fadeInSpec = tween(220),
+                                    )
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
                                     .combinedClickable(
@@ -436,10 +463,11 @@ fun LibraryScreen(
                                         .padding(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    SubcomposeAsyncImage(
-                                        model = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster,
+                                    AsyncImage(
+                                        model = thumbModel,
                                         contentDescription = entry.item.title,
                                         contentScale = ContentScale.Crop,
+                                        placeholder = ColorPainter(palette.surfaceCard),
                                         modifier = Modifier
                                             .width(114.dp)
                                             .height(66.dp)
@@ -494,6 +522,7 @@ fun LibraryScreen(
                                         onClick = { historyActionEntry = entry },
                                         backdrop = backdrop,
                                         size = 36.dp,
+                                        lightweight = true,
                                     ) {
                                         Icon(
                                             Icons.Rounded.MoreVert,
@@ -546,6 +575,10 @@ fun LibraryScreen(
                                 cornerRadius = 18.dp,
                                 lightweight = true,
                                 modifier = Modifier
+                                    .animateItem(
+                                        placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                        fadeInSpec = tween(220),
+                                    )
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
                                     .clickable { onPlayLocalTorrent(entry) },
@@ -590,11 +623,11 @@ fun LibraryScreen(
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onPlayLocalTorrent(entry) }, backdrop = backdrop, size = 36.dp, active = true) {
+                                    LiquidGlassOrb(onClick = { onPlayLocalTorrent(entry) }, backdrop = backdrop, size = 36.dp, active = true, lightweight = true) {
                                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Play torrent", tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onRemoveLocalTorrent(entry.infoHash) }, backdrop = backdrop, size = 36.dp) {
+                                    LiquidGlassOrb(onClick = { onRemoveLocalTorrent(entry.infoHash) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove local torrent", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                     }
                                 }
@@ -632,14 +665,24 @@ fun LibraryScreen(
                                 }
                             }
                         }
-                        itemsIndexed(keyedDownloads, key = { it.first }) { index, (_, dl) ->
+                        itemsIndexed(
+                            keyedDownloads,
+                            key = { _, pair -> pair.first },
+                            contentType = { _, _ -> "download_row" },
+                        ) { index, (_, dl) ->
                             // No Role.Button on the container: every row contains
                             // play/pause/resume + delete LiquidGlassOrb buttons.
+                            val thumbUrl = dl.item.backdrop ?: dl.item.poster
+                            val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
                                 lightweight = true,
                                 modifier = Modifier
+                                    .animateItem(
+                                        placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                        fadeInSpec = tween(220),
+                                    )
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
                                     .clickable(enabled = dl.status == DownloadStatus.COMPLETED) {
@@ -652,10 +695,11 @@ fun LibraryScreen(
                                         .padding(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    SubcomposeAsyncImage(
-                                        model = dl.item.backdrop ?: dl.item.poster,
+                                    AsyncImage(
+                                        model = thumbModel,
                                         contentDescription = dl.item.title,
                                         contentScale = ContentScale.Crop,
+                                        placeholder = ColorPainter(palette.surfaceCard),
                                         modifier = Modifier
                                             .width(104.dp)
                                             .height(64.dp)
@@ -745,23 +789,23 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     when (dl.status) {
                                         DownloadStatus.COMPLETED -> {
-                                            LiquidGlassOrb(onClick = { onPlayDownload(dl) }, backdrop = backdrop, size = 36.dp, active = true) {
+                                            LiquidGlassOrb(onClick = { onPlayDownload(dl) }, backdrop = backdrop, size = 36.dp, active = true, lightweight = true) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Play offline", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                         DownloadStatus.DOWNLOADING -> {
-                                            LiquidGlassOrb(onClick = { onPauseDownload(dl.id) }, backdrop = backdrop, size = 36.dp) {
+                                            LiquidGlassOrb(onClick = { onPauseDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
                                                 Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                         else -> {
-                                            LiquidGlassOrb(onClick = { onResumeDownload(dl.id) }, backdrop = backdrop, size = 36.dp) {
+                                            LiquidGlassOrb(onClick = { onResumeDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onRemoveDownload(dl.id) }, backdrop = backdrop, size = 36.dp) {
+                                    LiquidGlassOrb(onClick = { onRemoveDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                     }
                                 }
@@ -830,11 +874,16 @@ fun LibraryScreen(
                                     )
                                 }
                             }
-                            items(keyedDebridCloud, key = { it.first }) { (_, cf) ->
+                            items(keyedDebridCloud, key = { it.first }, contentType = { "debrid_row" }) { (_, cf) ->
                                 LiquidGlassCard(
                                     backdrop = backdrop,
                                     cornerRadius = 18.dp,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .animateItem(
+                                            placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                            fadeInSpec = tween(220),
+                                        )
+                                        .fillMaxWidth(),
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -877,11 +926,11 @@ fun LibraryScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        LiquidGlassOrb(onClick = { onStreamDebridFile(cf) }, backdrop = backdrop, size = 38.dp, active = true) {
+                                        LiquidGlassOrb(onClick = { onStreamDebridFile(cf) }, backdrop = backdrop, size = 38.dp, active = true, lightweight = true) {
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Stream", tint = Color.White, modifier = Modifier.size(19.dp))
                                         }
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        LiquidGlassOrb(onClick = { onDeleteDebridFile(cf) }, backdrop = backdrop, size = 38.dp) {
+                                        LiquidGlassOrb(onClick = { onDeleteDebridFile(cf) }, backdrop = backdrop, size = 38.dp, lightweight = true) {
                                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete from cloud", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                         }
                                     }
@@ -1132,6 +1181,9 @@ private fun CalendarAiringRow(
     onItemClick: (MediaItem) -> Unit,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    val thumbUrl = item?.backdrop ?: item?.poster
+    val thumbModel = remember(context, thumbUrl) { posterRequest(context, thumbUrl) }
     val days = ReleaseCalendar.daysUntil(ref.airEpochMs, nowMs, zone)
     val countdown = when {
         days == 0L -> "Today"
@@ -1162,10 +1214,11 @@ private fun CalendarAiringRow(
             modifier = Modifier.fillMaxWidth().padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SubcomposeAsyncImage(
-                model = item?.backdrop ?: item?.poster,
+            AsyncImage(
+                model = thumbModel,
                 contentDescription = ref.title,
                 contentScale = ContentScale.Crop,
+                placeholder = ColorPainter(palette.surfaceCard),
                 modifier = Modifier
                     .width(56.dp)
                     .height(72.dp)

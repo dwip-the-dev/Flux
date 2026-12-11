@@ -116,10 +116,15 @@ data class EpisodeGuideRow(
  *
  * Every public method is `runCatching`-safe and returns a neutral default
  * (no-op / `null` / empty / 0) on any database error instead of throwing.
- * Database and cursor handles are closed via `use {}` blocks; note the
- * database is therefore closed after each call and reopened on the next —
- * acceptable for these low-frequency cache operations, but callers should
- * still `close()` the helper when they are done with it.
+ * Thread confinement: every public method is `@Synchronized` (per helper
+ * instance) and cursor handles are closed via `use {}` blocks. The
+ * `SQLiteDatabase` itself is owned by the helper -- it is deliberately
+ * NOT closed per call (closing the helper-cached connection while
+ * another thread is mid-query on it would surface as swallowed
+ * "database closed"/locked errors and lost cache reads/writes) -- so
+ * callers that create short-lived helpers should `close()` the helper
+ * when done with it. The long-lived `StreamResolver` instance keeps its
+ * connection open for the process lifetime, which is intended.
  *
  * [onUpgrade] drops and recreates all tables. That is acceptable at v1
  * because every table here is a reconstructable cache; a future version
@@ -187,6 +192,21 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // v1: all tables are caches, so drop-and-recreate is acceptable.
+        dropAllTables(db)
+    }
+
+    /**
+     * Downgrades (older build opened over a newer database) get the same
+     * drop-and-recreate treatment. Without this override the helper's
+     * default `onDowngrade` throws, and every method's `runCatching`
+     * would then swallow that forever, leaving the cache permanently
+     * unusable until the user clears app data.
+     */
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        dropAllTables(db)
+    }
+
+    private fun dropAllTables(db: SQLiteDatabase) {
         db.execSQL("DROP TABLE IF EXISTS ${FluxDbPolicy.TABLE_MEDIA_CACHE}")
         db.execSQL("DROP TABLE IF EXISTS ${FluxDbPolicy.TABLE_STREAM_CACHE}")
         db.execSQL("DROP TABLE IF EXISTS ${FluxDbPolicy.TABLE_EPISODE_GUIDE}")
@@ -194,10 +214,11 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     }
 
     /** Inserts or replaces the cached row for [item] (`CONFLICT_REPLACE`). */
+    @Synchronized
     fun upsertMedia(item: MediaItem, nowMs: Long = System.currentTimeMillis()) {
         if (item.id.isBlank()) return
         runCatching {
-            writableDatabase.use { db ->
+            writableDatabase.let { db ->
                 val values = ContentValues().apply {
                     put(FluxDbPolicy.COL_MEDIA_ID, item.id)
                     put(FluxDbPolicy.COL_MEDIA_SOURCE_KEY, item.source.key)
@@ -220,10 +241,11 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     }
 
     /** Returns the cached item for ([id], [sourceKey]), or null if absent. */
+    @Synchronized
     fun getMedia(id: String, sourceKey: String): MediaItem? {
         if (id.isBlank() || sourceKey.isBlank()) return null
         return runCatching {
-            readableDatabase.use { db ->
+            readableDatabase.let { db ->
                 val columns = arrayOf(
                     FluxDbPolicy.COL_MEDIA_ID,
                     FluxDbPolicy.COL_MEDIA_SOURCE_KEY,
@@ -276,6 +298,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     }
 
     /** Inserts or replaces a resolved-stream payload for [url] with a TTL. */
+    @Synchronized
     fun putStreamCache(
         url: String,
         resolvedJson: String,
@@ -291,7 +314,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
                 put(FluxDbPolicy.COL_STREAM_RESOLVED_JSON, resolvedJson)
                 put(FluxDbPolicy.COL_STREAM_EXPIRES_AT, FluxDbPolicy.cacheExpiryMs(nowMs, ttlMs))
             }
-            writableDatabase.use { db ->
+            writableDatabase.let { db ->
                 db.insertWithOnConflict(
                     FluxDbPolicy.TABLE_STREAM_CACHE,
                     null,
@@ -307,12 +330,13 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
      * missing or expired per [FluxDbPolicy.isExpired]. Expired rows are
      * deleted lazily as a side effect of the lookup.
      */
+    @Synchronized
     fun getStreamCache(url: String, nowMs: Long = System.currentTimeMillis()): String? {
         if (url.isBlank()) return null
         return runCatching {
             val hash = FluxDbPolicy.streamCacheKey(url)
             // Writable handle: an expired hit must be deletable in the same pass.
-            writableDatabase.use { db ->
+            writableDatabase.let { db ->
                 var resolvedJson: String? = null
                 var expiresAt = 0L
                 var found = false
@@ -361,8 +385,9 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
      * `expires_at <= nowMs`; rows with no expiry are kept) and returns the
      * number of rows deleted.
      */
+    @Synchronized
     fun clearExpiredStreamCache(nowMs: Long): Int = runCatching {
-        writableDatabase.use { db ->
+        writableDatabase.let { db ->
             db.delete(
                 FluxDbPolicy.TABLE_STREAM_CACHE,
                 "${FluxDbPolicy.COL_STREAM_EXPIRES_AT} > 0 AND ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} <= ?",
@@ -371,13 +396,27 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         }
     }.getOrDefault(0)
 
-    /** Inserts or replaces all [episodes] for [seriesKey] in one transaction. */
+    /**
+     * Replaces the cached guide for [seriesKey] with [episodes] in one
+     * transaction: existing rows for the series are deleted first, then
+     * the new rows are inserted (`CONFLICT_REPLACE` within the batch).
+     * Replace-set (not merge) semantics: callers pass the full current
+     * guide, so episodes removed/renumbered upstream cannot linger as
+     * ghost rows in [getEpisodes]. An empty [episodes] list is a no-op
+     * (it never wipes a previously cached guide).
+     */
+    @Synchronized
     fun putEpisodes(seriesKey: String, episodes: List<EpisodeGuideRow>) {
         if (seriesKey.isBlank() || episodes.isEmpty()) return
         runCatching {
-            writableDatabase.use { db ->
+            writableDatabase.let { db ->
                 db.beginTransaction()
                 try {
+                    db.delete(
+                        FluxDbPolicy.TABLE_EPISODE_GUIDE,
+                        "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
+                        arrayOf(seriesKey),
+                    )
                     episodes.forEach { episode ->
                         val values = ContentValues().apply {
                             put(FluxDbPolicy.COL_EPISODE_SERIES_KEY, seriesKey)
@@ -402,10 +441,11 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     }
 
     /** Returns cached episodes for [seriesKey], sorted by season then episode. */
+    @Synchronized
     fun getEpisodes(seriesKey: String): List<EpisodeGuideRow> {
         if (seriesKey.isBlank()) return emptyList()
         return runCatching {
-            readableDatabase.use { db ->
+            readableDatabase.let { db ->
                 val rows = mutableListOf<EpisodeGuideRow>()
                 db.query(
                     FluxDbPolicy.TABLE_EPISODE_GUIDE,
@@ -444,9 +484,10 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     }
 
     /** Deletes every row from all three cache tables. */
+    @Synchronized
     fun clearAllCaches() {
         runCatching {
-            writableDatabase.use { db ->
+            writableDatabase.let { db ->
                 db.beginTransaction()
                 try {
                     db.delete(FluxDbPolicy.TABLE_MEDIA_CACHE, null, null)

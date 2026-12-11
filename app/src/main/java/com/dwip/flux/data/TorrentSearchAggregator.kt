@@ -100,9 +100,10 @@ object TorrentSearchAggregator {
     /**
      * Converts local-index entries (already filtered by the caller, e.g. via
      * `LocalTorrentIndex.search`) into [FileLink]s:
-     * - `label` = non-blank `displayName`, else `infoHash`, else the magnet URI.
-     * - `url` = `magnetUri`; `infoHash` = the entry hash (trimmed), falling back to
-     *   [Util.extractInfoHash] on the magnet when the entry hash is blank.
+     * - `label` = non-blank `displayName`, else the normalised infoHash, else the magnet URI.
+     * - `url` = `magnetUri`; `infoHash` = [MagnetParser.normalizeInfoHash] of the
+     *   entry hash when it is a valid hash (40-hex kept lowercase, 32-char
+     *   base32 converted to hex), else of the magnet URI, else null.
      * - `size` = [Util.formatBytes] of `sizeBytes` (null for null/non-positive sizes).
      * - `sourceLabel` = `"Local"`; `seeders` stays null (the index tracks no peer counts, and
      *   ranking treats null as -1, behind any known peer count at equal quality).
@@ -112,17 +113,28 @@ object TorrentSearchAggregator {
      *
      * The sibling entry declares `sizeBytes` as `Long?`; `?: 0L` maps unknown size to
      * [Util.formatBytes]' own null result for non-positive input.
+     *
+     * Hash normalisation matters for dedupe correctness: two distinct
+     * torrents whose stored `infoHash` is the same invalid placeholder
+     * (e.g. `"unknown"` from a tolerant deserialiser) would previously
+     * share a dedupe key and be merged into one entry, while the same
+     * torrent stored as base32 locally and hex remotely would never
+     * merge. Normalising through [MagnetParser.normalizeInfoHash]
+     * (invalid -> null -> magnet extraction -> null) avoids both: an
+     * unusable hash falls back to the URL/label dedupe keys instead of
+     * colliding with other unusable hashes.
      */
     fun localToFileLinks(entries: List<LocalTorrentEntry>): List<FileLink> = entries.map { entry ->
-        val hash = entry.infoHash.trim()
+        val normalizedHash = MagnetParser.normalizeInfoHash(entry.infoHash)
+            ?: MagnetParser.normalizeInfoHash(entry.magnetUri)
         FileLink(
             label = entry.displayName?.takeIf { it.isNotBlank() }
-                ?: hash.takeIf { it.isNotBlank() }
+                ?: normalizedHash
                 ?: entry.magnetUri,
             url = entry.magnetUri,
             size = Util.formatBytes(entry.sizeBytes ?: 0L),
             sourceLabel = "Local",
-            infoHash = hash.takeIf { it.isNotBlank() } ?: Util.extractInfoHash(entry.magnetUri),
+            infoHash = normalizedHash,
             seeders = null,
         )
     }
@@ -160,6 +172,10 @@ object TorrentSearchAggregator {
      *   priority is assumed) queried concurrently via `async`, each bounded by
      *   [TorrentAggregatorConfig.perSiteTimeoutMs] and failure-isolated by [searchSiteOrEmpty].
      * - Combined through [merge] (dedupe by infoHash via [rankResults], composite rank, cap).
+     * - A blank [query] short-circuits to an empty list: `LocalTorrentIndex.search`
+     *   returns every entry for a blank query (its documented contract for
+     *   library listing), which would flood search results with unrelated
+     *   local torrents, and remote sites would be queried with an empty string.
      */
     suspend fun searchAll(
         query: String,
@@ -168,6 +184,7 @@ object TorrentSearchAggregator {
         config: TorrentAggregatorConfig = TorrentAggregatorConfig(),
         decodes4kMain10: Boolean = true,
     ): List<FileLink> {
+        if (query.isBlank()) return emptyList()
         val localLinks: List<FileLink> = try {
             localToFileLinks(LocalTorrentIndex.search(localEntries, query))
         } catch (e: CancellationException) {

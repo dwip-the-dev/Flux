@@ -23,6 +23,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.foundation.layout.Arrangement
@@ -42,7 +43,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -82,7 +83,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
-import coil.compose.SubcomposeAsyncImage
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -94,6 +94,7 @@ import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
 import kotlin.math.absoluteValue
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     state: HomeUiState,
@@ -172,6 +173,7 @@ fun HomeScreen(
                     (state.filter == HomeFilter.ALL && (history.isNotEmpty() || customListRows.any { it.items.isNotEmpty() }))
                 LazyColumn(
                     state = listState,
+                    cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.0f, behindFraction = 0.2f),
                     contentPadding = PaddingValues(bottom = 114.dp),
                     verticalArrangement = Arrangement.spacedBy(0.dp),
                     modifier = Modifier
@@ -219,7 +221,7 @@ fun HomeScreen(
                         }
                     }
 
-                    itemsIndexed(visibleRows, key = { index, it -> "${state.filter.name}_${it.id}_$index" }) { _, row ->
+                    items(visibleRows, key = { it.id }, contentType = { "poster_row" }) { row ->
                         if (row.items.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(22.dp))
                             PosterCarouselRow(
@@ -229,12 +231,16 @@ fun HomeScreen(
                                 watchedIds = watchedIds,
                                 onItemClick = onItemClick,
                                 onItemLongClick = onItemLongClick,
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                    fadeInSpec = tween(220),
+                                ),
                             )
                         }
                     }
 
                     if (state.filter == HomeFilter.ALL && customListRows.isNotEmpty()) {
-                        itemsIndexed(customListRows, key = { index, it -> "clist_${it.config.id}_$index" }) { _, clRow ->
+                        items(customListRows, key = { "clist_${it.config.id}" }, contentType = { "poster_row" }) { clRow ->
                             if (clRow.items.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(22.dp))
                                 PosterCarouselRow(
@@ -244,6 +250,10 @@ fun HomeScreen(
                                     watchedIds = watchedIds,
                                     onItemClick = onItemClick,
                                     onItemLongClick = onItemLongClick,
+                                    modifier = Modifier.animateItem(
+                                        placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                        fadeInSpec = tween(220),
+                                    ),
                                 )
                             }
                         }
@@ -336,6 +346,7 @@ private fun GlassHeroSection(
     onLongPressItem: (MediaItem) -> Unit,
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val pagerState = rememberPagerState(pageCount = { items.size })
     var autoScrolling by remember { mutableStateOf(false) }
@@ -389,6 +400,8 @@ private fun GlassHeroSection(
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val item = items.getOrNull(page) ?: return@HorizontalPager
+            val heroUrl = item.backdrop ?: item.poster
+            val heroModel = remember(context, heroUrl) { backdropRequest(context, heroUrl) }
             var logoFailed by remember(item.id, item.logo) { mutableStateOf(false) }
 
             Box(
@@ -449,7 +462,7 @@ private fun GlassHeroSection(
                         .clipToBounds(),
                 ) {
                     AsyncImage(
-                        model = item.backdrop ?: item.poster,
+                        model = heroModel,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -495,16 +508,14 @@ private fun GlassHeroSection(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (!item.logo.isNullOrBlank() && !logoFailed) {
-                        SubcomposeAsyncImage(
+                        AsyncImage(
                             model = item.logo,
                             contentDescription = item.title,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth(0.76f)
                                 .height(82.dp),
-                            error = {
-                                LaunchedEffect(Unit) { logoFailed = true }
-                            },
+                            onError = { logoFailed = true },
                         )
                     } else {
                         Text(

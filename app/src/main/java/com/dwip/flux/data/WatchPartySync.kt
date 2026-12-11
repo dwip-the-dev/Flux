@@ -37,13 +37,17 @@ object WatchPartySync {
         }
     }
 
-    /** Serialises [p] to a JSON string (keys match the data-class fields). */
+    /**
+     * Serialises [p] to a JSON string (keys match the data-class fields).
+     * A non-finite [PartySyncPayload.rate] is written as 1.0: org.json
+     * rejects NaN/Infinity doubles outright, so encoding would throw.
+     */
     fun encode(p: PartySyncPayload): String = JSONObject().apply {
         put("partyCode", p.partyCode)
         put("mediaKey", p.mediaKey)
         put("positionMs", p.positionMs)
         put("playing", p.playing)
-        put("rate", p.rate.toDouble())
+        put("rate", if (p.rate.isFinite()) p.rate.toDouble() else 1.0)
         put("hostEpochMs", p.hostEpochMs)
     }.toString()
 
@@ -51,6 +55,8 @@ object WatchPartySync {
      * Parses a payload produced by [encode]. Returns null for null/blank
      * input, malformed JSON, or a payload missing a party code or media
      * key. Other missing fields default: position/epoch 0, paused, rate 1.
+     * Sanitised on the way in: a negative position clamps to 0, and a
+     * missing/non-finite/non-positive rate becomes 1.
      */
     fun decode(json: String?): PartySyncPayload? {
         if (json.isNullOrBlank()) return null
@@ -65,9 +71,9 @@ object WatchPartySync {
                 PartySyncPayload(
                     partyCode = partyCode,
                     mediaKey = mediaKey,
-                    positionMs = obj.optLong("positionMs", 0L),
+                    positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
                     playing = obj.optBoolean("playing", false),
-                    rate = if (rawRate.isFinite()) rawRate.toFloat() else 1f,
+                    rate = if (rawRate.isFinite() && rawRate > 0.0) rawRate.toFloat() else 1f,
                     hostEpochMs = obj.optLong("hostEpochMs", 0L),
                 )
             }
@@ -84,15 +90,31 @@ object WatchPartySync {
      *             ? (localReceiveEpochMs - payload.hostEpochMs) * payload.rate
      *             : 0)
      * drift = expected - localPositionMs
+     *
+     * Clock guards (both clocks are wall clocks on different devices, so
+     * raw subtraction is not trustworthy at the edges):
+     * - a missing [PartySyncPayload.hostEpochMs] (0; [decode] defaults it
+     *   when absent) carries no timing information, so the advance is 0
+     *   rather than "everything since the epoch";
+     * - a host epoch in the guest's future (clock skew) clamps the
+     *   elapsed time to 0 instead of rewinding the expected position.
+     * A non-finite/non-positive rate (only possible on a directly-built
+     * payload; [decode] already sanitises wire payloads) falls back to 1,
+     * and a negative host position clamps to 0.
      */
     fun driftMs(localPositionMs: Long, payload: PartySyncPayload, localReceiveEpochMs: Long): Long {
-        val advanceMs = if (payload.playing) {
-            val elapsedMs = localReceiveEpochMs - payload.hostEpochMs
-            (elapsedMs.toDouble() * payload.rate.toDouble()).toLong()
+        val safeRate = payload.rate.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val elapsedMs = if (payload.hostEpochMs > 0L) {
+            (localReceiveEpochMs - payload.hostEpochMs).coerceAtLeast(0L)
         } else {
             0L
         }
-        return payload.positionMs + advanceMs - localPositionMs
+        val advanceMs = if (payload.playing) {
+            (elapsedMs.toDouble() * safeRate.toDouble()).toLong()
+        } else {
+            0L
+        }
+        return payload.positionMs.coerceAtLeast(0L) + advanceMs - localPositionMs
     }
 
     /**
@@ -115,10 +137,10 @@ object WatchPartySync {
      *
      * Positive drift (guest behind) speeds up, negative slows down, by at
      * most 0.08 either way, and the resulting total rate stays in
-     * [0.5, 2]. A non-finite [baseRate] falls back to 1f.
+     * [0.5, 2]. A non-finite/non-positive [baseRate] falls back to 1f.
      */
     fun suggestedRate(driftMs: Long, baseRate: Float = 1f): Float {
-        val safeBase = if (baseRate.isFinite()) baseRate else 1f
+        val safeBase = baseRate.takeIf { it.isFinite() && it > 0f } ?: 1f
         val adjustment = (driftMs.toFloat() / 100_000f).coerceIn(-0.08f, 0.08f)
         return (safeBase + adjustment).coerceIn(0.5f, 2f)
     }

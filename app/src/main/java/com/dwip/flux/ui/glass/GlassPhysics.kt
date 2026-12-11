@@ -8,6 +8,7 @@ import androidx.compose.foundation.MutatorMutex
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -26,7 +27,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.util.fastFirstOrNull
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -98,6 +99,10 @@ class InteractiveHighlight(
         Animatable(Offset.Zero, Offset.VectorConverter, Offset.VisibilityThreshold)
 
     private var startPosition = Offset.Zero
+
+    // The single in-flight drag-position snap (coalesced; see gestureModifier).
+    private var dragPositionJob: Job? = null
+
     val pressProgress: Float get() = pressProgressAnimation.value
     val offset: Offset get() = positionAnimation.value - startPosition
 
@@ -131,7 +136,14 @@ class InteractiveHighlight(
                 }
             },
         ) { change, _ ->
-            animationScope.launch { positionAnimation.snapTo(change.position) }
+            // Coalesced snap: cancel any not-yet-run snap so a main-thread
+            // backlog (120Hz drag events) queues at most one pending snap —
+            // the latest position — instead of one coroutine per pointer
+            // event. Intermediate snaps between frames are never drawn, so
+            // the visible tracking (and the end-of-gesture animate-back
+            // above) is unchanged.
+            dragPositionJob?.cancel()
+            dragPositionJob = animationScope.launch { positionAnimation.snapTo(change.position) }
         }
     }
 }
@@ -148,7 +160,11 @@ class DampedDragAnimation(
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
     // Interrupted gestures (system takeover, parent scroll-steal) must not commit
     // the pending change the way a completed drag does; null falls back to onDragStopped.
-    val onDragCancelled: DampedDragAnimation.() -> Unit? = null,
+    // NB the parentheses + `?`: the FUNCTION type is nullable (default null =
+    // absent). Writing `... -> Unit?` would instead make the return type
+    // nullable Unit on a non-null function type — an illegal null default, and
+    // lambdas ending in a Job launch then fail the (non-coercible) Unit? return.
+    val onDragCancelled: (DampedDragAnimation.() -> Unit)? = null,
 ) {
     private val valueSpec = spring<Float>(1f, 1000f, visibilityThreshold)
     private val velocitySpec = spring<Float>(0.5f, 300f, visibilityThreshold * 10f)
@@ -164,6 +180,12 @@ class DampedDragAnimation(
 
     private val mutatorMutex = MutatorMutex()
     private val velocityTracker = VelocityTracker()
+
+    // In-flight value/velocity animations, cancelled-and-replaced by the
+    // next drag update (coalesced; see updateValue/updateVelocity) rather
+    // than queueing one animateTo coroutine per pointer event.
+    private var valueJob: Job? = null
+    private var velocityJob: Job? = null
 
     val value: Float get() = valueAnimation.value
     val progress: Float
@@ -205,7 +227,11 @@ class DampedDragAnimation(
     fun release() {
         val generation = pressGeneration.get()
         animationScope.launch {
-            delay(16L)
+            // One frame-clock tick instead of a hardcoded 16ms: ~16.7ms on a
+            // 60Hz panel (unchanged feel), ~8.3ms on 120Hz. animationScope
+            // already drives Animatable springs via the same frame clock, so
+            // withFrameNanos is available here exactly where animateTo is.
+            withFrameNanos { }
             if (generation != pressGeneration.get()) return@launch
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
@@ -222,8 +248,16 @@ class DampedDragAnimation(
 
     fun updateValue(value: Float) {
         val target = value.coerceIn(valueRange)
-        animationScope.launch {
-            launch { valueAnimation.animateTo(target, valueSpec) { updateVelocity() } }
+        // Coalesced drag update: cancel the previous tracked animation
+        // instead of queueing a new animateTo per drag event (the nested
+        // launch this replaces queued two coroutines per event). Animatable's
+        // own mutex still serializes against animateToValue(), and
+        // interrupting the in-flight spring toward the new target is exactly
+        // what animateTo did when the calls raced — same feel, no backlog
+        // of stale targets waiting on the mutex at 120Hz.
+        valueJob?.cancel()
+        valueJob = animationScope.launch {
+            valueAnimation.animateTo(target, valueSpec) { updateVelocity() }
         }
     }
 
@@ -245,6 +279,10 @@ class DampedDragAnimation(
         velocityTracker.addPosition(System.currentTimeMillis(), Offset(value, 0f))
         val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.001f)
         val targetVelocity = velocityTracker.calculateVelocity().x / span
-        animationScope.launch { velocityAnimation.animateTo(targetVelocity, velocitySpec) }
+        // Same coalescing as updateValue: updateVelocity runs on every
+        // animation frame of a drag, so keep at most one in-flight velocity
+        // spring (animateTo interruption semantics are unchanged).
+        velocityJob?.cancel()
+        velocityJob = animationScope.launch { velocityAnimation.animateTo(targetVelocity, velocitySpec) }
     }
 }

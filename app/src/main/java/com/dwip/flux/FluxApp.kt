@@ -38,9 +38,11 @@ class FluxApp : Application(), ImageLoaderFactory {
         prefs.syncSources()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { EpisodeReleaseNotifier.checkAndNotify(this@FluxApp, prefs) }
+            // Same IO hop: initFromPrefs parses the persisted downloads JSON,
+            // which must not block Application.onCreate on the main thread.
+            runCatching { DownloadService.initFromPrefs(this@FluxApp) }
         }
         TmdbSource.apiKeyProvider = { prefs.tmdbApiKey }
-        DownloadService.initFromPrefs(this)
         // Persist crash diagnostics, then DELEGATE to the previous handler so the
         // process still crashes visibly (no swallowed crash / swallow-loop).
         val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -64,17 +66,19 @@ class FluxApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
             .okHttpClient(Http.playerClient)
-            .crossfade(160)
+            // No global crossfade: heroes/backdrops opt in per-request
+            // (see backdropRequest in Components.kt); poster rows decode
+            // without a transient crossfade layer during flings.
             .allowRgb565(true)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.28)
+                    .maxSizePercent(0.13)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(cacheDir, "flux_image_cache"))
-                    .maxSizeBytes(220L * 1024L * 1024L)
+                    .maxSizeBytes(128L * 1024L * 1024L)
                     .build()
             }
             .respectCacheHeaders(false)

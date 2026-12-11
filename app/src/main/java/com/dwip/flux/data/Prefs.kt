@@ -339,7 +339,11 @@ class Prefs(context: Context) {
 
     fun saveProfiles(list: List<HouseholdProfile>) {
         val nonEmpty = list.ifEmpty { HouseholdProfile.defaultProfiles() }
-        prefs.edit().putString(KEY_PROFILES, HouseholdProfile.listToJson(nonEmpty)).apply()
+        val json = HouseholdProfile.listToJson(nonEmpty)
+        // Only-if-changed: profile switches re-save the list with refreshed
+        // credentials even when nothing actually changed.
+        if (prefs.getString(KEY_PROFILES, null) == json) return
+        prefs.edit().putString(KEY_PROFILES, json).apply()
     }
 
     val activeProfile: HouseholdProfile
@@ -420,6 +424,16 @@ class Prefs(context: Context) {
     var hasCompletedOnboarding: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDED, false)
         set(value) = prefs.edit().putBoolean(KEY_ONBOARDED, value).apply()
+
+    /**
+     * Whether the cinematic intro overlay has been shown to completion at
+     * least once. Starts false (first launch shows the intro); the VM marks
+     * it seen via `markIntroSeen()` when the overlay finishes, after which
+     * MainActivity can skip the intro on subsequent launches.
+     */
+    var seenIntro: Boolean
+        get() = prefs.getBoolean(KEY_SEEN_INTRO, false)
+        set(value) = prefs.edit().putBoolean(KEY_SEEN_INTRO, value).apply()
 
     fun getWatchedRecords(): List<WatchedMediaRecord> =
         WatchedMediaRecord.listFromJson(prefs.getString(pKey(KEY_WATCHED_RECORDS), null))
@@ -1114,6 +1128,7 @@ class Prefs(context: Context) {
         private const val KEY_ACTIVE_PROFILE = "active_profile_id_v1"
         private const val KEY_PROFILES = "household_profiles_v1"
         private const val KEY_ONBOARDED = "has_completed_onboarding_v1"
+        private const val KEY_SEEN_INTRO = "seen_intro_v1"
         private const val KEY_WATCHED_RECORDS = "watched_records_v1"
         private const val KEY_TMDB_API_KEY = "tmdb_api_key_v1"
         private const val KEY_ARCHIVE_SOURCE_ENABLED = "archive_source_enabled"

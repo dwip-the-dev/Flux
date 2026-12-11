@@ -99,7 +99,7 @@ class StreamResolver {
             if (!visited.add(url)) continue
 
             val host = Util.hostOf(url).lowercase()
-            if (host in DEAD_HUBCLOUD_HOSTS) {
+            if (isDeadHubCloudHost(host)) {
                 note("skip dead · $host")
                 continue
             }
@@ -124,8 +124,21 @@ class StreamResolver {
                         if (page.body.length < 300 && hop.referer != null) {
                             runCatching { Http.get(hop.referer) }
                             page = Http.get(url, referer = hop.referer)
+                            // The re-fetch can itself redirect straight to media;
+                            // without this check its directUrl was discarded and
+                            // the (empty) body fell through to HTML extraction.
+                            page.directUrl?.let { direct ->
+                                addOption(options, StreamOption(labelForDirect(direct), direct, prefersMpv = hintPrefersMpv || shouldPreferMpv(direct)))
+                                note("direct · ${Util.hostOf(direct)}")
+                            }
+                            if (page.directUrl != null) continue
                         }
-                        val target = resolveRedirectorHtml(page.body, page.url, ::note)
+                        val target = resolveRedirectorHtml(
+                            page.body,
+                            page.url,
+                            ::note,
+                            deadlineMs = resolveStartMs + MAX_RESOLVE_TIME_MS,
+                        )
                         if (target != null) {
                             note("-> ${Util.hostOf(target)}")
                             queue.add(Hop(target, page.url, hop.depth + 1))
@@ -146,6 +159,10 @@ class StreamResolver {
                             .map { it.absUrl("href").ifBlank { it.attr("href") } }
                             .filter { Util.isHubHost(it) || Util.hostOf(it).lowercase().contains("gdflix") }
                             .distinct()
+                            // Same queue bound as the generic branch below: an
+                            // unbounded link farm page must not grow the hop
+                            // queue far past what the visited cap will process.
+                            .take(12)
                         note("hblinks · ${links.size} servers")
                         links.forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
                     }
@@ -241,7 +258,15 @@ class StreamResolver {
                     }
 
                     host.contains("gamerxyt") || url.contains("hubcloud.php", ignoreCase = true) -> {
-                        val page = Http.get(url, referer = hop.referer ?: lastHubCloud, cookie = "xla=s4t")
+                        // Seed the cookie into the host-scoped jar instead of
+                        // passing it as Http.get's `cookie` header: that header
+                        // is re-sent on every redirect hop inside Http.get,
+                        // leaking `xla=s4t` to whatever host the chain
+                        // redirects to. The jar only sends it to this host
+                        // (mirrors the stck cookie handling in the hubcloud
+                        // branch above).
+                        Http.setCookie(url, "xla=s4t; Path=/")
+                        val page = Http.get(url, referer = hop.referer ?: lastHubCloud)
                         if (page.directUrl != null) {
                             addOption(options, StreamOption(labelForDirect(page.directUrl), page.directUrl, prefersMpv = hintPrefersMpv || shouldPreferMpv(page.directUrl)))
                             continue
@@ -307,7 +332,12 @@ class StreamResolver {
                             addOption(options, StreamOption(labelForDirect(direct), direct, prefersMpv = hintPrefersMpv || shouldPreferMpv(direct)))
                             continue
                         }
-                        val decodedTarget = resolveRedirectorHtml(page.body, page.url, ::note)
+                        val decodedTarget = resolveRedirectorHtml(
+                            page.body,
+                            page.url,
+                            ::note,
+                            deadlineMs = resolveStartMs + MAX_RESOLVE_TIME_MS,
+                        )
                         if (decodedTarget != null) {
                             queue.add(Hop(decodedTarget, page.url, hop.depth + 1))
                             continue
@@ -442,9 +472,37 @@ class StreamResolver {
         return page?.body?.let { extractVideoFromHtml(it) }
     }
 
+    /**
+     * Whether [host] is (or is a subdomain of) a dead HubCloud domain.
+     * The hop dispatch matches hosts by `contains`, so an exact-set
+     * membership test let `www.hubcloud.ink`-style hosts slip past the
+     * dead check into the hubcloud branch; the dot-boundary suffix test
+     * also keeps look-alikes such as `hubcloud.ink.evil.com` or
+     * `fakehubcloud.ink` out of the dead set.
+     */
+    internal fun isDeadHubCloudHost(host: String): Boolean {
+        val normalized = host.trim().lowercase()
+        if (normalized.isBlank()) return false
+        return DEAD_HUBCLOUD_HOSTS.any { dead -> normalized == dead || normalized.endsWith(".$dead") }
+    }
+
+    /**
+     * Whether [url]'s final path segment ends in `.zip`. Checking the
+     * whole URL string (the previous test) also rejected playable
+     * streams whose signed query merely contained the substring
+     * `.zip` (e.g. `movie.mkv?next=file.zip`), silently dropping an
+     * otherwise direct-media option in [addOption].
+     */
+    internal fun isZipUrl(url: String): Boolean {
+        val lastSegment = (url.toHttpUrlOrNull()?.pathSegments?.lastOrNull { it.isNotBlank() }
+            ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/'))
+            .lowercase()
+        return lastSegment.endsWith(".zip")
+    }
+
     private fun addOption(map: LinkedHashMap<String, StreamOption>, option: StreamOption) {
         if (option.url.isBlank()) return
-        if (option.url.contains(".zip", ignoreCase = true)) return
+        if (isZipUrl(option.url)) return
         if (!map.containsKey(option.url)) map[option.url] = option
     }
 
@@ -467,7 +525,7 @@ class StreamResolver {
         for (anchor in doc.select("a[href]")) {
             val label = anchor.text().trim()
             val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
-            if (href.isBlank() || href.contains(".zip", ignoreCase = true)) continue
+            if (href.isBlank() || isZipUrl(href)) continue
 
             when {
                 label.contains("FSLv2", ignoreCase = true) -> {
@@ -538,7 +596,7 @@ class StreamResolver {
         for (anchor in doc.select("a[href]")) {
             val text = anchor.text().trim()
             val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
-            if (href.isBlank() || href.contains(".zip", ignoreCase = true)) continue
+            if (href.isBlank() || isZipUrl(href)) continue
             when {
                 text.contains("Instant DL", ignoreCase = true) ||
                     text.contains("Fast Cloud", ignoreCase = true) ||
@@ -652,10 +710,19 @@ class StreamResolver {
         baseUrl.toHttpUrlOrNull()?.newBuilder()?.addQueryParameter(name, value)?.build()?.toString()
             ?: "$baseUrl?$name=${java.net.URLEncoder.encode(value, "UTF-8")}"
 
+    /**
+     * [deadlineMs] is an epoch-ms budget for the network legs below
+     * (blog_url fetch, wp_http1 timer wait + retries): once it passes,
+     * those legs are skipped instead of started, so a redirector page
+     * cannot outlive the caller's overall resolve deadline (which the
+     * hop loop only re-checks between hops). Pure local decoding (`o`
+     * payloads) is unaffected. The default imposes no deadline.
+     */
     internal suspend fun resolveRedirectorHtml(
         html: String,
         pageUrl: String,
         note: (String) -> Unit = {},
+        deadlineMs: Long = Long.MAX_VALUE,
     ): String? {
         // Pattern-anchored candidates first, then long base64 runs: a decoy
         // blob must not shadow the real payload, and a decodable JSON with
@@ -672,7 +739,7 @@ class StreamResolver {
                 val data = decoded.optString("data").trim()
 
                 val blogUrl = decoded.optString("blog_url").trim()
-                if (blogUrl.isNotBlank() && data.isNotBlank()) {
+                if (blogUrl.isNotBlank() && data.isNotBlank() && System.currentTimeMillis() < deadlineMs) {
                     note("redirector · blog_url")
                     // Percent-encode the token: raw base64 '+'/'&' in a query string corrupts it server-side.
                     val res = runCatching { Http.get(urlWithQueryParam(blogUrl, "re", data), referer = pageUrl) }.getOrNull()
@@ -686,11 +753,17 @@ class StreamResolver {
                     val capped = totalTime.coerceIn(0L, MAX_TOTAL_TIME_SECONDS)
                     val waitMs = (capped + 3L) * 1000L
                     note("timer · waiting ${(waitMs / 1000)}s")
-                    delay(waitMs)
+                    // Never sleep past the caller's deadline, and stop
+                    // issuing retries once it has passed. With the default
+                    // Long.MAX_VALUE deadline both checks are inert
+                    // (remainingMs stays huge, min() keeps waitMs).
+                    val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                    delay(minOf(waitMs, remainingMs))
 
                     val token = java.util.Base64.getEncoder().encodeToString(data.toByteArray(Charsets.UTF_8))
                     val retryUrl = urlWithQueryParam(wpHttp1, "re", token)
                     for (attempt in 0 until WP_HTTP_MAX_RETRIES) {
+                        if (System.currentTimeMillis() >= deadlineMs) break
                         val res = runCatching { Http.get(retryUrl, referer = pageUrl) }.getOrNull()
                         val body = res?.body.orEmpty()
                         if (body.isNotBlank() && !body.contains("Invalid Request", ignoreCase = true)) {

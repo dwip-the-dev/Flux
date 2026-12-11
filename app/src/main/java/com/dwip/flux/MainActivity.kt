@@ -19,7 +19,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -71,11 +70,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.ui.AmbientAuroraWallpaper
 import com.dwip.flux.ui.DetailScreen
 import com.dwip.flux.ui.FirstLaunchOnboardingScreen
 import com.dwip.flux.ui.FloatingGlassNavBar
+import com.dwip.flux.ui.FluxMotion
 import com.dwip.flux.ui.FluxTheme
 import com.dwip.flux.ui.FluxViewModel
 import com.dwip.flux.ui.HomeScreen
@@ -258,6 +261,13 @@ private fun FluxRoot(
             !(previousActiveLayer == RootLayer.PLAYER && activeLayer != RootLayer.PLAYER)
         SideEffect { previousActiveLayer = activeLayer }
 
+        // Recomposition hygiene: these derivations used to run inline on every
+        // FluxRoot recomposition (map/filter over the full lists). Remember
+        // them keyed on their source lists so they only recompute when the
+        // watchlist/addons actually change.
+        val watchlistIds = remember(vm.watchlist) { vm.watchlist.map { it.id }.toSet() }
+        val enabledAddonNames = remember(vm.addons) { vm.addons.filter { it.enabled }.map { it.name } }
+
         // Calendar refs are built on demand when the Library tab opens
         // (throttled inside the VM), not at every cold start.
         LaunchedEffect(activeTab, activeLayer) {
@@ -266,7 +276,7 @@ private fun FluxRoot(
 
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
-        var showIntro by rememberSaveable { mutableStateOf(true) }
+        var showIntro by rememberSaveable { mutableStateOf(!vm.introAlreadySeen) }
 
         // Predictive back: as the back gesture starts, the whole app
         // surface follows/zooms slightly (see the root Box graphicsLayer),
@@ -323,6 +333,53 @@ private fun FluxRoot(
                 activeLayer != RootLayer.TABS || activeTab != 0
         }
 
+        // Refresh-rate governor (API 30+): outside the PLAYER layer, prefer
+        // the display's highest advertised mode (<= 120 Hz, see
+        // DeviceCapabilities.maxSupportedRefreshRate) so Compose scrolling
+        // and animations can use 90/120 Hz panels. During PLAYER the
+        // preference is 0f (unset) — the video surface owns pacing and a
+        // window hint must never fight content frame rate. SideEffect
+        // applies it synchronously with the composition (same rationale as
+        // the onFullscreenPlayerChanged SideEffect above); the lifecycle
+        // observer clears it on ON_PAUSE/dispose so a backgrounded activity
+        // never holds a high-refresh request, and re-applies it on ON_RESUME
+        // in case no recomposition happens after returning.
+        val maxRefreshRate = remember(context) {
+            DeviceCapabilities.maxSupportedRefreshRate(context)
+        }
+        fun applyPreferredRefreshRate(rate: Float) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val activityWindow = (context as? Activity)?.window ?: return
+                val attrs = activityWindow.attributes
+                if (attrs.preferredRefreshRate != rate) {
+                    attrs.preferredRefreshRate = rate
+                    activityWindow.attributes = attrs
+                }
+            }
+        }
+        SideEffect {
+            applyPreferredRefreshRate(
+                if (activeLayer == RootLayer.PLAYER) 0f else maxRefreshRate,
+            )
+        }
+        val refreshGovernorLifecycleOwner = context as? ComponentActivity
+        DisposableEffect(refreshGovernorLifecycleOwner, maxRefreshRate) {
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE -> applyPreferredRefreshRate(0f)
+                    Lifecycle.Event.ON_RESUME -> applyPreferredRefreshRate(
+                        if (latestActiveLayer == RootLayer.PLAYER) 0f else maxRefreshRate,
+                    )
+                    else -> Unit
+                }
+            }
+            refreshGovernorLifecycleOwner?.lifecycle?.addObserver(observer)
+            onDispose {
+                refreshGovernorLifecycleOwner?.lifecycle?.removeObserver(observer)
+                applyPreferredRefreshRate(0f)
+            }
+        }
+
         // On Home, double-press Back is required so single Back never closes Flux accidentally.
         BackHandler(enabled = activeLayer == RootLayer.TABS && activeTab == 0) {
             if (vm.homeState.filter != com.dwip.flux.ui.HomeFilter.ALL) {
@@ -364,13 +421,13 @@ private fun FluxRoot(
             AnimatedContent(
                 targetState = activeLayer,
                 transitionSpec = {
-                    val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.86f, stiffness = 360f)
+                    // FluxMotion.pageSpec preserves the pre-token 0.86/360 spring.
                     if (targetState.ordinal > initialState.ordinal) {
-                        (slideInVertically(slideSpec) { it / 8 } + scaleIn(initialScale = 0.96f) + fadeIn()) togetherWith
-                            (scaleOut(targetScale = 0.96f) + fadeOut())
+                        (slideInVertically(FluxMotion.pageSpec) { it / 8 } + scaleIn(initialScale = 0.96f) + fadeIn(FluxMotion.fadeInSpec)) togetherWith
+                            (scaleOut(targetScale = 0.96f) + fadeOut(FluxMotion.fadeOutSpec))
                     } else {
-                        (scaleIn(initialScale = 0.96f) + fadeIn()) togetherWith
-                            (slideOutVertically(slideSpec) { it / 8 } + scaleOut(targetScale = 0.96f) + fadeOut())
+                        (scaleIn(initialScale = 0.96f) + fadeIn(FluxMotion.fadeInSpec)) togetherWith
+                            (slideOutVertically(FluxMotion.pageSpec) { it / 8 } + scaleOut(targetScale = 0.96f) + fadeOut(FluxMotion.fadeOutSpec))
                     }
                 },
                 label = "rootLayer",
@@ -468,8 +525,8 @@ private fun FluxRoot(
                                 AnimatedContent(
                                     targetState = activeTab,
                                     transitionSpec = {
-                                        (fadeIn() + scaleIn(initialScale = 0.985f)) togetherWith
-                                            (fadeOut() + scaleOut(targetScale = 0.985f))
+                                        (fadeIn(FluxMotion.fadeInSpec) + scaleIn(initialScale = 0.985f)) togetherWith
+                                            (fadeOut(FluxMotion.fadeOutSpec) + scaleOut(targetScale = 0.985f))
                                     },
                                     label = "tabCrossfade",
                                 ) { tab ->
@@ -477,7 +534,7 @@ private fun FluxRoot(
                                         0 -> HomeScreen(
                                             state = vm.homeState,
                                             history = vm.continueWatching,
-                                            watchlistIds = vm.watchlist.map { it.id }.toSet(),
+                                            watchlistIds = watchlistIds,
                                             watchedIds = vm.watchedIds,
                                             customListRows = vm.customListRows,
                                             activeProfile = vm.activeProfile,
@@ -590,7 +647,7 @@ private fun FluxRoot(
                                             streamExcludeText = vm.streamExcludeText,
                                             safeModeEnabled = vm.safeModeEnabled,
                                             preferredSourceLabels = vm.preferredSourceLabels,
-                                            enabledAddonNames = vm.addons.filter { it.enabled }.map { it.name },
+                                            enabledAddonNames = enabledAddonNames,
                                             downloadConfig = vm.downloadConfig,
                                             traktClientId = vm.traktClientId,
                                             traktClientSecret = vm.traktClientSecret,
@@ -896,7 +953,10 @@ private fun FluxRoot(
             if (showIntro) {
                 BackHandler {}
                 NetflixFluxIntroOverlay(
-                    onFinished = { showIntro = false },
+                    onFinished = {
+                        showIntro = false
+                        vm.markIntroSeen()
+                    },
                 )
             }
         }

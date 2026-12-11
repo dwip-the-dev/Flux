@@ -63,9 +63,15 @@ android {
             ) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            // Minify intentionally still off until the minified build is device-tested
-            // (mpv/QuickJS/libtorrent/dispose paths); proguard-rules.pro is ready for it.
-            isMinifyEnabled = false
+            // R8 step 1 (device-test pending): shrink code + resources only,
+            // no renaming yet (-dontobfuscate in proguard-rules.pro, which
+            // keeps the mpv/libVLC/QuickJS/libtorrent JNI surfaces and the
+            // com.lagradost.cloudstream3 plugin-DEX shim intact). Full
+            // obfuscation stays off until the minified build passes the
+            // on-device matrix (engines, CloudStream plugins, torrent
+            // playback/dispose, persisted-enum restore). Debug unaffected.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -135,6 +141,10 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.10.2")
 
     implementation("io.coil-kt:coil-compose:2.7.0")
+    // Artwork tint extraction (androidx.palette Palette); not managed by the
+    // compose BOM above, so pin the known-good 1.0.0 like the other
+    // non-compose androidx pins in this block.
+    implementation("androidx.palette:palette-ktx:1.0.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.18.3")
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
