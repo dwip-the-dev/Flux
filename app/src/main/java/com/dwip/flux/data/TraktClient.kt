@@ -422,6 +422,20 @@ object TraktClient {
 
     fun parseRedirectState(uri: String): String? = parseRedirectParam(uri, "state")
 
+    /** Trakt token-endpoint error text (`error_description` / `error` / `message`), if present. */
+    internal fun parseTokenError(json: String): String? = try {
+        if (json.isBlank()) {
+            null
+        } else {
+            val obj = JSONObject(json)
+            obj.optString("error_description").takeIf { it.isNotBlank() }
+                ?: obj.optString("error").takeIf { it.isNotBlank() }
+                ?: obj.optString("message").takeIf { it.isNotBlank() }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     suspend fun exchangeAuthorizationCode(
         clientId: String,
         clientSecret: String,
@@ -454,7 +468,7 @@ object TraktClient {
             val user = fetchUsername(clientId, access)
             TraktTokenPoll.Success(access, refresh, user)
         } else {
-            TraktTokenPoll.Failed("Trakt OAuth error HTTP ${res.code}")
+            TraktTokenPoll.Failed(parseTokenError(res.body) ?: "Trakt OAuth error HTTP ${res.code}")
         }
     }
 

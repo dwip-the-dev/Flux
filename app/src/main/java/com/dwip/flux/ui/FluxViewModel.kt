@@ -3447,6 +3447,10 @@ class FluxViewModel : ViewModel() {
             return true
         }
 
+        // Capture the verifier BEFORE clearing it from prefs: the exchange
+        // below runs in a coroutine that reads prefs lazily, by which time
+        // the clear would have wiped it (PKCE exchange then fails HTTP 400).
+        val verifier = prefs.traktCodeVerifier.takeIf { it.isNotBlank() }
         pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
         traktPollJob?.cancel()
         traktSyncBusy = true
@@ -3460,7 +3464,6 @@ class FluxViewModel : ViewModel() {
                     "Trakt sign-in failed: missing Client ID. Enter it in Settings → Trakt, Simkl & Lists first."
                 return@launch
             }
-            val verifier = prefs.traktCodeVerifier.takeIf { it.isNotBlank() }
             when (val tok = TraktClient.exchangeAuthorizationCode(clientId, clientSecret, code, codeVerifier = verifier)) {
                 is TraktTokenPoll.Success -> {
                     prefs.traktAccessToken = tok.accessToken
