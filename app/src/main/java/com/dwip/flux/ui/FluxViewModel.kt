@@ -3461,8 +3461,8 @@ class FluxViewModel : ViewModel() {
         return clean.isNotBlank() && preferredSourceLabels.any { it.equals(clean, ignoreCase = true) }
     }
 
-    /** Sets the preferred subtitle language code (blank resets to "en"). */
-    fun setPreferredSubtitleLanguage(language: String) {
+    /** Sets the preferred subtitle language code (blank resets to "en"). Named `update*`: `set*` would clash with the property's JVM setter. */
+    fun updatePreferredSubtitleLanguage(language: String) {
         val clean = language.trim().lowercase().ifBlank { "en" }
         if (clean == preferredSubtitleLanguage) return
         prefs.preferredSubtitleLanguage = clean
