@@ -62,4 +62,28 @@ class TraktBrowserAuthTest {
         assertNull(TraktClient.parseRedirectCode(""))
         assertNull(TraktClient.parseRedirectError("not a uri"))
     }
+
+    @Test
+    fun `resolveBrowserCredentials prefers user values and trims`() {
+        assertEquals(
+            "id1" to "secret1",
+            TraktClient.resolveBrowserCredentials("  id1  ", "  secret1  "),
+        )
+        assertEquals(
+            "id1" to "secret1",
+            TraktClient.resolveBrowserCredentials("id1", "secret1"),
+        )
+    }
+
+    @Test
+    fun `resolveBrowserCredentials falls back to baked defaults then null`() {
+        // No baked-in defaults in unit tests (BuildConfig fields are empty
+        // unless injected at build time), so blanks resolve to null.
+        assertEquals("", TraktClient.DEFAULT_CLIENT_ID)
+        assertEquals("", TraktClient.DEFAULT_CLIENT_SECRET)
+        assertNull(TraktClient.resolveBrowserCredentials("", ""))
+        assertNull(TraktClient.resolveBrowserCredentials("only-id", ""))
+        assertNull(TraktClient.resolveBrowserCredentials("", "only-secret"))
+        assertNull(TraktClient.resolveBrowserCredentials("  ", "  "))
+    }
 }

@@ -798,7 +798,7 @@ fun ProfileScreen(
                                             .fillMaxWidth()
                                             .clip(CircleShape)
                                             .background(Color.White)
-                                            .clickable { onConnectTraktOneTap() }
+                                            .clickable { onConnectTraktSmart() }
                                             .padding(vertical = 13.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {

@@ -358,6 +358,37 @@ class StremioCoreSyncTest {
         assertNull(StremioCoreSync.parseAuthResponse("""[{"authKey": "k"}]"""))
     }
 
+    @Test
+    fun `parseStoredUserJson parses web-app stored user session`() {
+        val session = StremioCoreSync.parseStoredUserJson(
+            """{"authKey": "key123abc", "email": "user@example.com", "_id": "u42"}"""
+        )
+        assertEquals("key123abc", session?.authKey)
+        assertEquals("u42", session?.userId)
+        assertEquals("user@example.com", session?.email)
+
+        val wrapped = StremioCoreSync.parseStoredUserJson(
+            """{"user": {"authKey": "k9", "email": "wrap@example.com"}}"""
+        )
+        assertEquals("k9", wrapped?.authKey)
+        assertEquals("wrap@example.com", wrapped?.email)
+
+        assertNull(StremioCoreSync.parseStoredUserJson("""{"email": "no-auth@example.com"}"""))
+        assertNull(StremioCoreSync.parseStoredUserJson(""))
+        assertNull(StremioCoreSync.parseStoredUserJson(null))
+        assertNull(StremioCoreSync.parseStoredUserJson("not json"))
+    }
+
+    @Test
+    fun `parseStoredAuthKeyRaw strips quotes and rejects blanks`() {
+        assertEquals("key123abc", StremioCoreSync.parseStoredAuthKeyRaw("\"key123abc\""))
+        assertEquals("key123abc", StremioCoreSync.parseStoredAuthKeyRaw("  key123abc  "))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("\"\""))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw("null"))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw(""))
+        assertNull(StremioCoreSync.parseStoredAuthKeyRaw(null))
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).map { optString(it) }
 }

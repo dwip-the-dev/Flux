@@ -1,5 +1,7 @@
 package com.dwip.flux.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -325,6 +327,9 @@ class FluxViewModel : ViewModel() {
         private set
 
     var stremioCoreMessage by mutableStateOf<String?>(null)
+
+    var stremioWebLoginOpen by mutableStateOf(false)
+        private set
         private set
 
     var debridVerifyBusy by mutableStateOf(false)
@@ -3345,13 +3350,13 @@ class FluxViewModel : ViewModel() {
      * into the app is handled by [handleTraktRedirectIfPresent].
      */
     fun prepareTraktBrowserAuth(clientId: String, clientSecret: String): String? {
-        val cleanId = clientId.trim()
-        val cleanSecret = clientSecret.trim()
-        if (cleanId.isBlank() || cleanSecret.isBlank()) {
+        val resolved = TraktClient.resolveBrowserCredentials(clientId, clientSecret)
+        if (resolved == null) {
             traktStatusMessage =
                 "Enter your Trakt Client ID and Secret first (create an app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI})."
             return null
         }
+        val (cleanId, cleanSecret) = resolved
         traktPollJob?.cancel()
         prefs.traktClientId = cleanId
         prefs.traktClientSecret = cleanSecret
@@ -3362,6 +3367,43 @@ class FluxViewModel : ViewModel() {
         traktSyncBusy = true
         traktStatusMessage = "Opening Trakt in your browser… authorize, then you'll return to Flux."
         return TraktClient.buildAuthorizeUrl(cleanId, state)
+    }
+
+    /**
+     * Smart Trakt connect for entry points without credential fields
+     * (onboarding/profile): opens the system browser when saved or
+     * baked-in credentials exist, else falls back to the in-app
+     * WebView 1-tap flow.
+     */
+    fun openTraktConnectSmart() {
+        val url = prepareTraktBrowserAuth(prefs.traktClientId, prefs.traktClientSecret)
+        if (url != null) {
+            launchTraktBrowser(url)
+            return
+        }
+        traktStatusMessage = null
+        openTraktWebAuth()
+    }
+
+    private fun launchTraktBrowser(url: String) {
+        val ctx = FluxApp.instance
+        val uri = Uri.parse(url)
+        val chromeLaunched = runCatching {
+            ctx.startActivity(
+                Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.android.chrome")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            true
+        }.getOrDefault(false)
+        if (!chromeLaunched) {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
     }
 
     /**
@@ -3651,6 +3693,10 @@ class FluxViewModel : ViewModel() {
                     Http.request(
                         url = "${StremioCoreSync.AUTH_BASE}/login",
                         method = "POST",
+                        headers = mapOf(
+                            "Origin" to "https://app.strem.io",
+                            "Referer" to "https://app.strem.io/",
+                        ),
                         body = StremioCoreSync.loginPayload(cleanEmail, password),
                         contentType = "application/json",
                     )
@@ -3663,14 +3709,13 @@ class FluxViewModel : ViewModel() {
                             null
                         }
                         if (session != null) {
-                            prefs.stremioCoreAuthKey = session.authKey
-                            prefs.stremioCoreEmail = cleanEmail
-                            stremioCoreConnected = true
-                            stremioCoreMessage = "Signed in to Stremio as $cleanEmail"
+                            connectStremioFromWeb(session.authKey, session.email ?: cleanEmail)
                         } else {
                             val serverMessage = StremioCoreSync.parseAuthError(resp.body)
                             stremioCoreMessage = if (!serverMessage.isNullOrBlank()) {
                                 "Stremio sign-in failed: $serverMessage"
+                            } else if (resp.code == 403) {
+                                "Stremio sign-in failed: blocked by bot protection (HTTP 403). Use 'Sign in via browser window' below or try another network."
                             } else if (resp.code in 200..299) {
                                 "Stremio sign-in failed: no session returned."
                             } else {
@@ -3696,6 +3741,31 @@ class FluxViewModel : ViewModel() {
         stremioCoreConnected = false
         stremioCoreBusy = false
         stremioCoreMessage = "Disconnected from Stremio"
+    }
+
+    fun openStremioWebLogin() {
+        stremioWebLoginOpen = true
+    }
+
+    fun closeStremioWebLogin() {
+        stremioWebLoginOpen = false
+    }
+
+    /** Applies a Stremio session from either the API login or the WebView fallback. */
+    fun connectStremioFromWeb(authKey: String, email: String?) {
+        val cleanKey = authKey.trim()
+        if (cleanKey.isBlank()) return
+        val cleanEmail = email?.trim().orEmpty()
+        prefs.stremioCoreAuthKey = cleanKey
+        if (cleanEmail.isNotBlank()) prefs.stremioCoreEmail = cleanEmail
+        stremioCoreConnected = true
+        stremioWebLoginOpen = false
+        stremioCoreBusy = false
+        stremioCoreMessage = if (cleanEmail.isNotBlank()) {
+            "Signed in to Stremio as $cleanEmail"
+        } else {
+            "Signed in to Stremio"
+        }
     }
 
     fun verifyServiceKey(provider: String, key: String) {

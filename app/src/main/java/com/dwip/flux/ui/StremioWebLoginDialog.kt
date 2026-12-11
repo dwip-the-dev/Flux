@@ -1,0 +1,213 @@
+package com.dwip.flux.ui
+
+import android.annotation.SuppressLint
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.dwip.flux.data.StremioCoreSync
+
+/** Only Stremio hosts may load in the login WebView or call the JS bridge. */
+private fun isStremioHost(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "strem.io" || host.endsWith(".strem.io")
+}
+
+private const val STREMIO_SESSION_JS =
+    "(function(){try{var u=localStorage.getItem('user')||'';" +
+        "var k=localStorage.getItem('authKey')||'';" +
+        "if((u||k)&&window.FluxStremioBridge){window.FluxStremioBridge.onStoredSession(u,k);}}catch(e){}})()"
+
+/**
+ * In-app browser-window Stremio sign-in fallback.
+ *
+ * Direct API login (`POST api.strem.io/api/login`) is bot-protected:
+ * Cloudflare answers many clients with 403. The official web app at
+ * app.strem.io runs in a real Chromium WebView here instead; once the
+ * user signs in there, the session the web app stores in localStorage
+ * (`user` / `authKey`, same keys the official client uses) is captured
+ * through the JS bridge and handed to Flux. Guest mode stores no user,
+ * so it is never captured.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun StremioWebLoginDialog(
+    onSuccess: (authKey: String, email: String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var statusLabel by remember { mutableStateOf("Sign in with your Stremio account") }
+    var capturedDone by remember { mutableStateOf(false) }
+    var stremioWebView by remember { mutableStateOf<WebView?>(null) }
+
+    fun finish(authKey: String, email: String?) {
+        if (capturedDone || authKey.isBlank()) return
+        capturedDone = true
+        onSuccess(authKey, email)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF111114))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Connect Stremio",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFB0B3BE),
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        stremioWebView = this
+                        val hostWebView = this
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        // Keep the default WebView UA: a real Chromium engine is
+                        // exactly what gets past Stremio's bot protection.
+
+                        val bridge = object {
+                            @JavascriptInterface
+                            fun onStoredSession(userJson: String, authKeyRaw: String) {
+                                if (!isStremioHost(hostWebView.url)) return
+                                if (capturedDone) return
+                                post {
+                                    val fromUser = StremioCoreSync.parseStoredUserJson(userJson)
+                                    val authKey = fromUser?.authKey
+                                        ?: StremioCoreSync.parseStoredAuthKeyRaw(authKeyRaw)
+                                    if (!authKey.isNullOrBlank()) {
+                                        statusLabel = "Signed in! Finishing…"
+                                        finish(authKey, fromUser?.email)
+                                    }
+                                }
+                            }
+                        }
+                        addJavascriptInterface(bridge, "FluxStremioBridge")
+
+                        var pollStarted = false
+                        val pollRunnable = object : Runnable {
+                            override fun run() {
+                                if (capturedDone) return
+                                runCatching { hostWebView.evaluateJavascript(STREMIO_SESSION_JS, null) }
+                                hostWebView.postDelayed(this, 1_500L)
+                            }
+                        }
+
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                val target = request?.url?.toString().orEmpty()
+                                return if (isStremioHost(target)) {
+                                    false
+                                } else {
+                                    // Block any navigation/redirect away from Stremio hosts.
+                                    view?.stopLoading()
+                                    true
+                                }
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                if (!isStremioHost(url)) {
+                                    view?.removeJavascriptInterface("FluxStremioBridge")
+                                    return
+                                }
+                                if (!capturedDone) {
+                                    statusLabel = "Log in above — you're signed in automatically once done."
+                                }
+                                if (!pollStarted) {
+                                    pollStarted = true
+                                    view?.postDelayed(pollRunnable, 800L)
+                                }
+                            }
+                        }
+
+                        loadUrl("https://app.strem.io/")
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stremioWebView?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.removeJavascriptInterface("FluxStremioBridge")
+                    wv.loadUrl("about:blank")
+                    wv.destroy()
+                }
+            }
+        }
+    }
+}
