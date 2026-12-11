@@ -7,6 +7,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
 data class TraktSyncSnapshot(
@@ -34,6 +37,17 @@ sealed class TraktTokenPoll {
 
 object TraktClient {
     private const val API = "https://api.trakt.tv"
+
+    /**
+     * Deep-link redirect for the browser OAuth flow (authorize in the
+     * system browser, Trakt redirects back here with `?code=`). Claimed
+     * by the `flux` BROWSABLE scheme in the manifest. The user's Trakt
+     * API app must register this exact redirect URI.
+     */
+    const val REDIRECT_URI = "flux://trakt-auth"
+
+    private const val LEGACY_OOB_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob"
+    private const val LEGACY_WEB_REDIRECT_URI = "https://trakt.tv"
     private const val PAGE_LIMIT = 250
     private const val MAX_WATCHED_PAGES = 5
 
@@ -107,7 +121,7 @@ object TraktClient {
         clientId: String,
         clientSecret: String,
         refreshToken: String,
-        redirectUri: String = "https://trakt.tv",
+        redirectUri: String = REDIRECT_URI,
     ): TraktRefreshedTokens? {
         if (clientId.isBlank() || refreshToken.isBlank()) return null
         return tokenRefreshMutex.withLock {
@@ -115,32 +129,56 @@ object TraktClient {
             if (refreshToken.trim() == lastRefreshAttemptToken) {
                 lastRefreshedTokens?.let { return@withLock it }
             }
-            val payload = JSONObject().apply {
-                put("refresh_token", refreshToken.trim())
-                put("client_id", clientId.trim())
-                if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
-                put("redirect_uri", redirectUri)
-                put("grant_type", "refresh_token")
-            }.toString()
-            val res = runCatching {
-                Http.request(
-                    url = "$API/oauth/token",
-                    method = "POST",
-                    headers = baseHeaders(clientId),
-                    body = payload,
-                    contentType = "application/json",
-                )
-            }.getOrNull() ?: return@withLock null
-            if (res.code !in 200..299) return@withLock null
-            val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return@withLock null
-            val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return@withLock null
-            val newRefresh = obj.optString("refresh_token").ifBlank { refreshToken.trim() }
-            resetCircuit()
-            TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh).also {
-                lastRefreshAttemptToken = refreshToken.trim()
-                lastRefreshedTokens = it
+            // Tokens minted before the browser OAuth flow were authorized
+            // against the oob / trakt.tv redirect URIs; the token endpoint
+            // can expect the same redirect_uri back on refresh, so fall
+            // through the candidates until one succeeds.
+            val candidates = listOf(
+                redirectUri,
+                REDIRECT_URI,
+                LEGACY_OOB_REDIRECT_URI,
+                LEGACY_WEB_REDIRECT_URI,
+            ).distinct()
+            for (candidate in candidates) {
+                val refreshed = refreshWithRedirect(clientId, clientSecret, refreshToken, candidate)
+                if (refreshed != null) {
+                    lastRefreshAttemptToken = refreshToken.trim()
+                    lastRefreshedTokens = refreshed
+                    return@withLock refreshed
+                }
             }
+            null
         }
+    }
+
+    private suspend fun refreshWithRedirect(
+        clientId: String,
+        clientSecret: String,
+        refreshToken: String,
+        redirectUri: String,
+    ): TraktRefreshedTokens? {
+        val payload = JSONObject().apply {
+            put("refresh_token", refreshToken.trim())
+            put("client_id", clientId.trim())
+            if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
+            put("redirect_uri", redirectUri)
+            put("grant_type", "refresh_token")
+        }.toString()
+        val res = runCatching {
+            Http.request(
+                url = "$API/oauth/token",
+                method = "POST",
+                headers = baseHeaders(clientId),
+                body = payload,
+                contentType = "application/json",
+            )
+        }.getOrNull() ?: return null
+        if (res.code !in 200..299) return null
+        val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return null
+        val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return null
+        val newRefresh = obj.optString("refresh_token").ifBlank { refreshToken.trim() }
+        resetCircuit()
+        return TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh)
     }
 
     private suspend fun executeAuthorized(
@@ -280,11 +318,52 @@ object TraktClient {
         } else null
     }.getOrNull()
 
+    /**
+     * Browser OAuth authorize URL (Nuvio-style flow): open in the system
+     * browser, Trakt redirects back to [REDIRECT_URI] with `?code=`
+     * (and the echoed [state] for CSRF validation).
+     */
+    fun buildAuthorizeUrl(clientId: String, state: String): String {
+        val encId = URLEncoder.encode(clientId.trim(), "UTF-8")
+        val encRedirect = URLEncoder.encode(REDIRECT_URI, "UTF-8")
+        val encState = URLEncoder.encode(state.trim(), "UTF-8")
+        return "https://trakt.tv/oauth/authorize?response_type=code" +
+            "&client_id=$encId&redirect_uri=$encRedirect&state=$encState"
+    }
+
+    /** Random OAuth `state` nonce (128-bit hex) persisted across the browser round-trip. */
+    fun createOAuthState(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun parseRedirectParam(uri: String, name: String): String? {
+        val query = uri.substringAfter("?", "").substringBefore("#")
+        if (query.isBlank()) return null
+        for (part in query.split("&")) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            if (part.substring(0, eq) == name) {
+                val raw = part.substring(eq + 1)
+                val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+                return decoded.trim().takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    fun parseRedirectCode(uri: String): String? = parseRedirectParam(uri, "code")
+
+    fun parseRedirectError(uri: String): String? = parseRedirectParam(uri, "error")
+
+    fun parseRedirectState(uri: String): String? = parseRedirectParam(uri, "state")
+
     suspend fun exchangeAuthorizationCode(
         clientId: String,
         clientSecret: String,
         code: String,
-        redirectUri: String = "urn:ietf:wg:oauth:2.0:oob",
+        redirectUri: String = REDIRECT_URI,
     ): TraktTokenPoll {
         val payload = JSONObject()
             .put("code", code.trim())

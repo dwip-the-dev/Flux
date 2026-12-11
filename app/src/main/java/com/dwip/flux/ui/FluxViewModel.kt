@@ -406,6 +406,8 @@ class FluxViewModel : ViewModel() {
         private set
 
     var traktWebAuthOpen by mutableStateOf(false)
+
+    private var pendingTraktOAuthState: String? = null
         private set
 
     var requestedLibraryTab by mutableStateOf<Int?>(null)
@@ -3256,6 +3258,100 @@ class FluxViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Persists the user's own Trakt API app credentials, mints the OAuth
+     * `state` nonce, and returns the authorize URL for the UI to open in
+     * the system browser (Nuvio-style flow). Returns null (with a status
+     * message) when credentials are blank. The redirect deep link back
+     * into the app is handled by [handleTraktRedirectIfPresent].
+     */
+    fun prepareTraktBrowserAuth(clientId: String, clientSecret: String): String? {
+        val cleanId = clientId.trim()
+        val cleanSecret = clientSecret.trim()
+        if (cleanId.isBlank() || cleanSecret.isBlank()) {
+            traktStatusMessage =
+                "Enter your Trakt Client ID and Secret first (create an app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI})."
+            return null
+        }
+        traktPollJob?.cancel()
+        prefs.traktClientId = cleanId
+        prefs.traktClientSecret = cleanSecret
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        val state = TraktClient.createOAuthState()
+        pendingTraktOAuthState = state
+        traktSyncBusy = true
+        traktStatusMessage = "Opening Trakt in your browser… authorize, then you'll return to Flux."
+        return TraktClient.buildAuthorizeUrl(cleanId, state)
+    }
+
+    /**
+     * Handles the OAuth browser-flow return (`flux://trakt-auth?...`).
+     * Returns true when [uri] is a Trakt redirect (consumed here),
+     * false when the caller should treat it as a normal deep link.
+     */
+    fun handleTraktRedirectIfPresent(uri: String): Boolean {
+        if (!uri.trim().startsWith(TraktClient.REDIRECT_URI, ignoreCase = true)) return false
+
+        val error = TraktClient.parseRedirectError(uri)
+        if (!error.isNullOrBlank()) {
+            pendingTraktOAuthState = null
+            traktSyncBusy = false
+            traktStatusMessage = "Trakt sign-in failed: $error"
+            return true
+        }
+        val code = TraktClient.parseRedirectCode(uri)
+        if (code.isNullOrBlank()) {
+            pendingTraktOAuthState = null
+            traktSyncBusy = false
+            traktStatusMessage = "Trakt sign-in failed: no authorization code returned."
+            return true
+        }
+        val expectedState = pendingTraktOAuthState
+        val callbackState = TraktClient.parseRedirectState(uri)
+        if (!expectedState.isNullOrBlank() && callbackState != expectedState) {
+            pendingTraktOAuthState = null
+            traktSyncBusy = false
+            traktStatusMessage = "Trakt sign-in failed: invalid authorization state. Please try again."
+            return true
+        }
+
+        pendingTraktOAuthState = null
+        traktPollJob?.cancel()
+        traktSyncBusy = true
+        traktStatusMessage = "Completing Trakt sign-in…"
+        traktPollJob = viewModelScope.launch {
+            val clientId = prefs.traktClientId
+            val clientSecret = prefs.traktClientSecret
+            if (clientId.isBlank() || clientSecret.isBlank()) {
+                traktSyncBusy = false
+                traktStatusMessage =
+                    "Trakt sign-in failed: missing Client ID/Secret. Enter them in Settings → Trakt, Simkl & Lists first."
+                return@launch
+            }
+            when (val tok = TraktClient.exchangeAuthorizationCode(clientId, clientSecret, code)) {
+                is TraktTokenPoll.Success -> {
+                    prefs.traktAccessToken = tok.accessToken
+                    prefs.traktRefreshToken = tok.refreshToken
+                    prefs.traktUsername = tok.username.orEmpty()
+                    traktUsername = prefs.traktUsername
+                    traktConnected = true
+                    traktSyncBusy = false
+                    syncTraktFull(silent = false)
+                }
+                is TraktTokenPoll.Failed -> {
+                    traktSyncBusy = false
+                    traktStatusMessage = "Trakt sign-in failed: ${tok.reason}"
+                }
+                TraktTokenPoll.Pending -> {
+                    traktSyncBusy = false
+                    traktStatusMessage = "Trakt sign-in is still pending; try again from Settings."
+                }
+            }
+        }
+        return true
+    }
+
     fun completeFirstLaunchOnboarding(
         name: String,
         avatarId: String,
@@ -3296,6 +3392,8 @@ class FluxViewModel : ViewModel() {
         traktConnected = false
         traktUsername = ""
         traktDeviceCode = null
+        pendingTraktOAuthState = null
+        traktSyncBusy = false
         traktStatusMessage = "Disconnected from Trakt (local device tracking active)"
     }
 

@@ -177,7 +177,10 @@ fun TraktWebAuthDialog(
                                         busyProvisioning = true
                                         statusLabel = "Completing sign-in…"
                                         scope.launch {
-                                            when (val tok = TraktClient.exchangeAuthorizationCode(cid, sec, cleanCode)) {
+                                            when (val tok = TraktClient.exchangeAuthorizationCode(
+                                                cid, sec, cleanCode,
+                                                redirectUri = "urn:ietf:wg:oauth:2.0:oob",
+                                            )) {
                                                 is TraktTokenPoll.Success -> {
                                                     finishWithToken(cid, sec, tok.accessToken, tok.refreshToken, tok.username)
                                                 }
