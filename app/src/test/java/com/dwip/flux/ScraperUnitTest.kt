@@ -901,4 +901,125 @@ class ScraperUnitTest {
         assertEquals(5, seeds[0].episode)
         assertEquals("S1 E5", seeds[0].episodeLabel)
     }
+
+    // ---- Bug-bounty batch 1 regressions ----
+
+    @Test
+    fun `qualityOf returns highest mentioned and handles fps suffixes`() {
+        assertEquals("1080p", Util.qualityOf("Pack 480p/720p/1080p"))
+        assertEquals("4K", Util.qualityOf("Movie 4k60 HEVC"))
+        assertEquals("4K", Util.qualityOf("Movie.2160p60"))
+        assertEquals("720p", Util.qualityOf("Show 720p x264"))
+    }
+
+    @Test
+    fun `fileComparator orders sizes numerically not lexicographically`() {
+        val nine = FileLink("A 1080p", "https://a", size = "9 GB", quality = "1080p")
+        val twelve = FileLink("B 1080p", "https://b", size = "12 GB", quality = "1080p")
+        val small = FileLink("C 1080p", "https://c", size = "700 MB", quality = "1080p")
+        val sorted = listOf(nine, small, twelve).sortedWith(Util.fileComparator(decodes4kMain10 = true))
+        assertEquals(listOf("12 GB", "9 GB", "700 MB"), sorted.map { it.size })
+        assertEquals(12L * 1024 * 1024 * 1024, Util.sizeToBytes("12 GB"))
+        assertEquals(null, Util.sizeToBytes("huge"))
+    }
+
+    @Test
+    fun `isLikelyHevc10Bit does not match Adventure DVDRip or bare HEVC`() {
+        assertFalse(Util.isLikelyHevc10Bit("Adventure Time 1080p x264"))
+        assertFalse(Util.isLikelyHevc10Bit("Movie DVDrip"))
+        assertFalse(Util.isLikelyHevc10Bit("Movie 1080p HEVC x265"))
+        assertTrue(Util.isLikelyHevc10Bit("Movie 2160p DV HDR10"))
+        assertTrue(Util.isLikelyHevc10Bit("Movie 2160p 10bit HEVC"))
+    }
+
+    @Test
+    fun `isDirectMedia checks final path segment only`() {
+        assertFalse(Util.isDirectMedia("https://p/x?next=a.mp4"))
+        assertFalse(Util.isDirectMedia("https://p/a.mp4.html"))
+        assertTrue(Util.isDirectMedia("https://p/a.mp4?tok=1"))
+        assertTrue(Util.isDirectMedia("https://pub-49bc80.r2.dev/3eb53589"))
+    }
+
+    @Test
+    fun `extractInfoHash handles space terminator and bare base32`() {
+        val hex = "a".repeat(40)
+        assertEquals(hex, Util.extractInfoHash("magnet:?xt=urn:btih:$hex "))
+        assertEquals("a".repeat(32), Util.extractInfoHash("a".repeat(32)))
+        assertEquals(null, Util.extractInfoHash("magnet:?xt=urn:btih:short"))
+    }
+
+    @Test
+    fun `listFromJson keeps valid entries around a junk element`() {
+        val raw = """[{"id":"tt1","title":"Ok"},"junk",{"id":"tt2","title":"Ok2"}]"""
+        val items = MediaItem.listFromJson(raw)
+        assertEquals(2, items.size)
+        assertEquals("tt1", items[0].id)
+        assertEquals("tt2", items[1].id)
+    }
+
+    @Test
+    fun `torrServeIndex converts zero based fileIdx to one based`() {
+        assertEquals(1, DebridResolver.torrServeIndex(0))
+        assertEquals(2, DebridResolver.torrServeIndex(1))
+        assertEquals(3, DebridResolver.torrServeIndex(2))
+        assertEquals(1, DebridResolver.torrServeIndex(null))
+        assertEquals(1, DebridResolver.torrServeIndex(-3))
+    }
+
+    @Test
+    fun `cinemeta malformed meta falls back and tmdb ids are not imdbIds`() {
+        val fallback = MediaItem(id = "tt1", title = "Fallback", poster = null, source = SourceId.CINEMETA)
+        val detail = CinemetaSource.parseMetaJson("<html>503</html>", fallback)
+        assertEquals("tt1", detail.item.id)
+        assertTrue(detail.files.isEmpty())
+
+        val catalog = CinemetaSource.parseCatalogJson(
+            """{"metas":[{"id":"tmdb:27205","type":"movie","name":"Inception"}]}""",
+            MediaKind.MOVIE,
+        )
+        assertEquals(1, catalog.size)
+        assertEquals(null, catalog[0].imdbId)
+    }
+
+    @Test
+    fun `parseStreamsJson rejects invalid infoHash and negative fileIdx`() {
+        val raw = """
+            {"streams":[
+              {"name":"Bad","title":"Movie","infoHash":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},
+              {"name":"Good","title":"Movie","infoHash":"0123456789abcdef0123456789abcdef01234567","fileIdx":-1}
+            ]}
+        """.trimIndent()
+        val links = StremioAddonClient.parseStreamsJson(raw, "TestAddon")
+        assertEquals(1, links.size)
+        assertEquals(null, links[0].fileIdx)
+    }
+
+    @Test
+    fun `parseServerPage extracts pixeldrain file ids from slash file urls`() {
+        val html = """
+            <html><body>
+              <a href="https://pixeldrain.com/file/abc123">Download [PixelServer : 2]</a>
+            </body></html>
+        """.trimIndent()
+        val options = resolver.parseServerPage(html, "https://gamerxyt.com/hubcloud.php")
+        assertEquals(1, options.size)
+        assertEquals("https://pixeldrain.com/api/file/abc123?download", options[0].url)
+    }
+
+    @Test
+    fun `torrent range parser handles case invalid and unsatisfiable ranges`() {
+        val cased = TorrentHttpRange.parseRangeHeader("Bytes=0-99", 1000L)
+        assertEquals(0L, cased?.start)
+        assertEquals(99L, cased?.end)
+        assertTrue(cased!!.partial)
+
+        val invalid = TorrentHttpRange.parseRangeHeader("bytes=abc", 1000L)
+        assertEquals(0L, invalid?.start)
+        assertEquals(999L, invalid?.end)
+        assertFalse(invalid!!.partial)
+
+        assertFalse(TorrentHttpRange.parseRangeHeader("bytes=900-100", 1000L)!!.partial)
+        assertFalse(TorrentHttpRange.parseRangeHeader("bytes=-0", 1000L)!!.partial)
+        assertEquals(null, TorrentHttpRange.parseRangeHeader("bytes=2000-", 1000L))
+    }
 }

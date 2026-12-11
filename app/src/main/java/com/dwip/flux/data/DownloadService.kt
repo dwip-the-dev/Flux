@@ -13,7 +13,9 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.provider.DocumentsContract
+import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.dwip.flux.FluxApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +55,11 @@ class DownloadService : Service() {
             ACTION_PAUSE -> if (taskId != null) pauseTask(taskId)
             ACTION_CANCEL -> if (taskId != null) cancelTask(taskId)
             ACTION_RESUME, ACTION_START -> {
-                startForeground(NOTIF_ID, buildNotification("Preparing downloads…", 0, 0, true))
+                // Pass the declared dataSync type explicitly (required on targetSdk 34+/35).
+                ServiceCompat.startForeground(
+                    this, NOTIF_ID, buildNotification("Preparing downloads…", 0, 0, true),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
                 processQueue()
             }
         }
@@ -63,6 +69,13 @@ class DownloadService : Service() {
     override fun onDestroy() {
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    // Android 15 dataSync daily-quota timeout: task state is persisted to prefs on every
+    // progress tick, so stopping cleanly here loses nothing.
+    override fun onTimeout(startId: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     private fun processQueue() {
@@ -138,25 +151,30 @@ class DownloadService : Service() {
         try {
             val existingBytes = existingSizeBytes(this, initial.localUri)
             val safeName = buildSafeFilename(initial.item.title, initial.quality, downloadUrl)
-            val targetPair = openTargetOutput(this, cfg.downloadTreeUri, initial.localUri, safeName, append = existingBytes > 0L)
-                ?: throw IllegalStateException("Could not open download folder. Re-select directory in Settings.")
-            val (targetUri, outputStream) = targetPair
-
-            updateTask(initial.id) { it.copy(localUri = targetUri, bytesDownloaded = existingBytes) }
 
             val reqBuilder = Request.Builder().url(downloadUrl).header("User-Agent", Http.UA)
             initial.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
             if (existingBytes > 0L) reqBuilder.header("Range", "bytes=$existingBytes-")
 
+            // Decide append vs restart from the actual response BEFORE opening the target:
+            // a Range-ignoring server replies 200 with the whole file, and appending that
+            // to the partial file (old behavior) corrupted the download.
             Http.playerClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
                     throw IllegalStateException("HTTP ${resp.code}")
                 }
                 val body = resp.body ?: throw IllegalStateException("Empty stream body")
-                val bodyLen = body.contentLength()
-                val total = if (resp.code == 206 && bodyLen > 0) existingBytes + bodyLen else bodyLen.coerceAtLeast(0L)
+                val resumeAccepted = resp.code == 206 && existingBytes > 0L
+                val effectiveExisting = if (resumeAccepted) existingBytes else 0L
+                val targetPair = openTargetOutput(this, cfg.downloadTreeUri, initial.localUri, safeName, append = resumeAccepted)
+                    ?: throw IllegalStateException("Could not open download folder. Re-select directory in Settings.")
+                val (targetUri, outputStream) = targetPair
+                updateTask(initial.id) { it.copy(localUri = targetUri, bytesDownloaded = effectiveExisting) }
 
-                var written = existingBytes
+                val bodyLen = body.contentLength()
+                val total = if (resumeAccepted && bodyLen > 0) existingBytes + bodyLen else bodyLen.coerceAtLeast(0L)
+
+                var written = effectiveExisting
                 var lastTickMs = System.currentTimeMillis()
                 var bytesSinceTick = 0L
 
@@ -205,6 +223,7 @@ class DownloadService : Service() {
                         .setSmallIcon(android.R.drawable.stat_sys_download_done)
                         .setContentTitle("Downloaded ${initial.item.title}")
                         .setContentText("Ready to watch offline in Library → Downloads")
+                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                         .setAutoCancel(true)
                         .build(),
                 )
@@ -230,6 +249,15 @@ class DownloadService : Service() {
             .setContentText(title)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            // Don't leak media titles on the lock screen.
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("Flux Downloads")
+                    .setContentText("Downloading…")
+                    .build(),
+            )
             .setProgress(max, progress, indeterminate)
             .build()
 

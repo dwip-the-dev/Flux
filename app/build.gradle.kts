@@ -18,8 +18,28 @@ android {
         versionName = "1.1.0"
     }
 
+    signingConfigs {
+        create("release") {
+            // Release signing from an untracked keystore.properties in the repo root
+            // (storeFile/storePassword/keyAlias/keyPassword). Absent file = unsigned release.
+            val keystorePropsFile = rootProject.file("keystore.properties")
+            if (keystorePropsFile.exists()) {
+                val props = java.util.Properties().apply { load(keystorePropsFile.inputStream()) }
+                storeFile = file(props.getProperty("storeFile") ?: "")
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (rootProject.file("keystore.properties").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // Minify intentionally still off until the minified build is device-tested
+            // (mpv/QuickJS/libtorrent/dispose paths); proguard-rules.pro is ready for it.
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -31,6 +51,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // java.time is used at minSdk 24 (API 26+ API); desugar instead of silently degrading.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     buildFeatures {
@@ -43,13 +65,8 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
-            pickFirsts += listOf(
-                "lib/*/libc++_shared.so",
-                "lib/*/libavcodec.so",
-                "lib/*/libavutil.so",
-                "lib/*/libswscale.so",
-                "lib/*/libswresample.so",
-            )
+            // No pickFirsts: mpv is the sole shipper of its native libs today, so any future
+            // duplicate should fail the build loudly instead of silently picking a copy.
         }
     }
 }
@@ -81,7 +98,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.18.3")
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // 1.11.0 is what already resolves transitively (QuickJS/mpv); declare it so the
+    // build file describes the build instead of silently resolving a different version.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
@@ -96,14 +116,17 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
 
 configurations.configureEach {
     if (name.contains("UnitTest", ignoreCase = true)) {
-        resolutionStrategy.dependencySubstitution {
-            substitute(module("io.github.dokar3:quickjs-kt-android:1.0.15"))
-                .using(module("io.github.dokar3:quickjs-kt-jvm:1.0.15"))
+        // Version-agnostic: an exact-version substitution silently stops applying on the
+        // next QuickJS bump, leaving unit tests on the Android AAR (native load failure).
+        resolutionStrategy.eachDependency {
+            if (requested.group == "io.github.dokar3" && requested.name == "quickjs-kt-android") {
+                useTarget("io.github.dokar3:quickjs-kt-jvm:${requested.version}")
+            }
         }
     }
 }

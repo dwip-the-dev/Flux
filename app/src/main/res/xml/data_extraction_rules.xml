@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- flux_prefs.xml holds debrid/Trakt/Simkl tokens and viewing history: never back it up. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="flux_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="flux_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

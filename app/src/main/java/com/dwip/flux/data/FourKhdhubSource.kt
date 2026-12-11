@@ -38,7 +38,10 @@ object FourKhdhubSource : Source {
         cachedBase?.let { return it }
         for (candidate in listOf(PRIMARY) + fallbacks) {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
-            if (page.code in 200..399 && page.body.isNotBlank()) {
+            // Only cache auto-discovered bases whose final (post-redirect) host is still a
+            // 4khdhub host: a parked/compromised redirect must not poison the trusted base.
+            val finalHostOk = Util.hostOf(page.url).contains("4khdhub", ignoreCase = true)
+            if (page.code in 200..399 && page.body.isNotBlank() && finalHostOk) {
                 val base = page.url.trimEnd('/')
                 cachedBase = base
                 return base
@@ -82,22 +85,25 @@ object FourKhdhubSource : Source {
             val titleOk = item.title.contains(title, ignoreCase = true) ||
                 cleanQuery.split(" ").filter { it.length > 2 }.all { w -> item.title.contains(w, ignoreCase = true) }
             kindOk && yearOk && titleOk
-        } ?: results.firstOrNull { it.kind == targetKind } ?: results.first()
+        } ?: return emptyList() // fail closed: never stream a loosely-related wrong title
 
         val detail = runCatching { detail(matched) }.getOrNull() ?: return emptyList()
         if (!isSeries || episode == null) return detail.files
 
         val epPad = episode.toString().padStart(2, '0')
         val sPad = season?.toString()?.padStart(2, '0')
-        val epRegex = Regex("(?i)(?:episode-?0?$episode\\b|ep-?0?$episode\\b|e0?$episode\\b)")
-        val sRegex = if (sPad != null) Regex("(?i)(?:s0?$season\\b|s$sPad\\b|season\\s*$season\\b)") else null
+        // (?![0-9]) instead of \b after the number: in "S02E05" there is no word boundary
+        // between the season digit and 'E', so \b made the season pattern never match.
+        val epRegex = Regex("(?i)(?:episode-?0?$episode(?![0-9])|ep-?0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        val sRegex = if (sPad != null) Regex("(?i)(?:s0?$season(?![0-9])|s$sPad(?![0-9])|season\\s*0?$season(?![0-9]))") else null
 
         val scoped = detail.files.filter { file ->
             val epMatch = epRegex.containsMatchIn(file.label)
             val sMatch = sRegex == null || sRegex.containsMatchIn(file.label) || !file.label.contains(Regex("(?i)s\\d{1,2}"))
             epMatch && sMatch
         }
-        return scoped.ifEmpty { detail.files }
+        // Fail closed: no matching episode-labelled file means no streams, not every file.
+        return scoped
     }
 
     override suspend fun detail(item: MediaItem): MediaDetail {
@@ -175,8 +181,8 @@ object FourKhdhubSource : Source {
                     if (!size.isNullOrBlank()) append(" · ").append(size)
                     if (hostLabel.isNotBlank()) append(" · ").append(hostLabel)
                 }
-                val hevc10 = Util.isLikelyHevc10Bit("$fileTitle $containerText") ||
-                    quality.equals("4K", ignoreCase = true)
+                // A bare 4K tag is not a 10-bit signal.
+                val hevc10 = Util.isLikelyHevc10Bit("$fileTitle $containerText")
 
                 files += FileLink(
                     label = label,

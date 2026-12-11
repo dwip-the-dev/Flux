@@ -30,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +51,13 @@ import kotlinx.coroutines.launch
  * registering developer API keys. Automatically captures either the SPA Bearer + API key from
  * `api.trakt.tv` requests / storage OR seamlessly automates Trakt OAuth app authorization.
  */
+/** Only these hosts may load in the Trakt auth WebView or call the JS bridge. */
+private fun isTraktHost(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "trakt.tv" || host == "www.trakt.tv" || host == "app.trakt.tv" || host == "api.trakt.tv"
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TraktWebAuthDialog(
@@ -63,6 +71,7 @@ fun TraktWebAuthDialog(
 
     var savedAppClientId by remember { mutableStateOf("") }
     var savedAppSecret by remember { mutableStateOf("") }
+    var traktWebView by remember { mutableStateOf<WebView?>(null) }
 
     fun finishWithToken(cid: String, secret: String, access: String, refresh: String, user: String?) {
         if (capturedDone) return
@@ -118,7 +127,8 @@ fun TraktWebAuthDialog(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                         setBackgroundColor(android.graphics.Color.BLACK)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        traktWebView = this
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -126,6 +136,8 @@ fun TraktWebAuthDialog(
                         val bridge = object {
                             @JavascriptInterface
                             fun onAuthHeaders(apiKey: String, bearer: String) {
+                                // Bridge is callable by JS in any frame: only trust Trakt pages.
+                                if (!isTraktHost(traktWebView?.url)) return
                                 if (apiKey.isNotBlank() && bearer.isNotBlank() && !capturedDone) {
                                     post {
                                         busyProvisioning = true
@@ -140,6 +152,7 @@ fun TraktWebAuthDialog(
 
                             @JavascriptInterface
                             fun onAppCredsFound(cid: String, secret: String) {
+                                if (!isTraktHost(traktWebView?.url)) return
                                 if (cid.isNotBlank() && secret.isNotBlank() && !capturedDone) {
                                     savedAppClientId = cid
                                     savedAppSecret = secret
@@ -155,6 +168,7 @@ fun TraktWebAuthDialog(
 
                             @JavascriptInterface
                             fun onOobCode(code: String) {
+                                if (!isTraktHost(traktWebView?.url)) return
                                 val cleanCode = code.trim()
                                 val cid = savedAppClientId
                                 val sec = savedAppSecret
@@ -180,9 +194,20 @@ fun TraktWebAuthDialog(
                         addJavascriptInterface(bridge, "FluxTraktBridge")
 
                         webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                val target = request?.url?.toString().orEmpty()
+                                return if (isTraktHost(target)) {
+                                    false
+                                } else {
+                                    // Block any navigation/redirect away from Trakt hosts.
+                                    view?.stopLoading()
+                                    true
+                                }
+                            }
+
                             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString().orEmpty()
-                                if (reqUrl.contains("api.trakt.tv", true)) {
+                                if (isTraktHost(reqUrl) && reqUrl.contains("api.trakt.tv", true)) {
                                     val hdrs = request?.requestHeaders.orEmpty()
                                     val apiKey = hdrs.entries.firstOrNull { it.key.equals("trakt-api-key", true) }?.value.orEmpty()
                                     val auth = hdrs.entries.firstOrNull { it.key.equals("authorization", true) }?.value.orEmpty()
@@ -196,6 +221,10 @@ fun TraktWebAuthDialog(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 val cur = url.orEmpty()
+                                if (!isTraktHost(cur)) {
+                                    view?.removeJavascriptInterface("FluxTraktBridge")
+                                    return
+                                }
                                 // Inject XHR/fetch & localStorage hook on all Trakt pages
                                 view?.evaluateJavascript(
                                     """
@@ -307,6 +336,20 @@ fun TraktWebAuthDialog(
                 },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+
+        // Actually destroy the WebView on dispose (previously leaked per open).
+        DisposableEffect(Unit) {
+            onDispose {
+                traktWebView?.let { wv ->
+                    runCatching {
+                        wv.stopLoading()
+                        wv.removeJavascriptInterface("FluxTraktBridge")
+                        wv.loadUrl("about:blank")
+                        wv.destroy()
+                    }
+                }
+            }
         }
     }
 }

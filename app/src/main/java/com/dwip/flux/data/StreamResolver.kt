@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -24,6 +25,8 @@ class StreamResolver {
         )
 
         private const val MAX_TOTAL_TIME_SECONDS = 10L
+        private const val MAX_RESOLVE_TIME_MS = 120_000L
+        private const val MAX_HOP_DEPTH = 12
         private const val WP_HTTP_MAX_RETRIES = 5
         private const val WP_HTTP_RETRY_DELAY_MS = 2000L
         private const val HUBCLOUD_RETRY_DELAY_MS = 2500L
@@ -56,9 +59,17 @@ class StreamResolver {
         val visited = HashSet<String>()
         var lastHubCloud: String? = null
         var retriedGamer = false
+        val resolveStartMs = System.currentTimeMillis()
 
         while (queue.isNotEmpty() && visited.size < 35) {
+            // Overall deadline + per-hop depth cap: with 60s per-hop timeouts an unbounded
+            // chain could otherwise spin for many minutes after the user cancels/leaves.
+            if (System.currentTimeMillis() - resolveStartMs > MAX_RESOLVE_TIME_MS) {
+                note("timeout · giving up after ${MAX_RESOLVE_TIME_MS / 1000}s")
+                break
+            }
             val hop = queue.removeFirst()
+            if (hop.depth > MAX_HOP_DEPTH) continue
             val url = hop.url.trim().replace(" ", "%20")
             if (url.isBlank()) continue
             if (!visited.add(url)) continue
@@ -103,6 +114,9 @@ class StreamResolver {
 
                     host.contains("hblinks") -> {
                         val page = Http.get(url, referer = hop.referer)
+                        page.directUrl?.let {
+                            addOption(options, StreamOption(labelForDirect(it), it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
                         val links = Jsoup.parse(page.body, page.url)
                             .select("a[href]")
                             .map { it.absUrl("href").ifBlank { it.attr("href") } }
@@ -114,6 +128,9 @@ class StreamResolver {
 
                     host.contains("hubdrive") -> {
                         val page = Http.get(url, referer = hop.referer)
+                        page.directUrl?.let {
+                            addOption(options, StreamOption(labelForDirect(it), it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
                         val doc = Jsoup.parse(page.body, page.url)
                         val hub = doc.select("a[href]")
                             .firstOrNull { anchor ->
@@ -166,7 +183,7 @@ class StreamResolver {
                                 } else {
                                     val resolved = resolveFinalOrQueue(opt.url, page.url)
                                     if (resolved != null && Util.isDirectMedia(resolved)) {
-                                        addOption(options, opt.copy(url = resolved, prefersMpv = hintPrefersMpv || shouldPreferMpv(resolved)))
+                                        addOption(options, opt.copy(url = resolved, isHls = resolved.contains(".m3u8", ignoreCase = true), prefersMpv = hintPrefersMpv || shouldPreferMpv(resolved)))
                                     } else {
                                         queue.add(Hop(resolved ?: opt.url, page.url, hop.depth + 1))
                                     }
@@ -201,6 +218,10 @@ class StreamResolver {
 
                     host.contains("gamerxyt") || url.contains("hubcloud.php", ignoreCase = true) -> {
                         val page = Http.get(url, referer = hop.referer ?: lastHubCloud, cookie = "xla=s4t")
+                        if (page.directUrl != null) {
+                            addOption(options, StreamOption(labelForDirect(page.directUrl), page.directUrl, prefersMpv = hintPrefersMpv || shouldPreferMpv(page.directUrl)))
+                            continue
+                        }
                         val doc = Jsoup.parse(page.body, page.url)
                         val titleHint = doc.title()
                         val valid = hasValidHubCloudDownloadContent(doc)
@@ -221,6 +242,10 @@ class StreamResolver {
                             note("token refresh · retrying")
                             delay(HUBCLOUD_RETRY_DELAY_MS)
                             visited.remove(lastHubCloud)
+                            // Also un-mark the current GamerXYT hop: if the refreshed HubCloud
+                            // page yields the same URL string, the dequeue visited-check
+                            // would otherwise silently drop the retry.
+                            visited.remove(url)
                             queue.add(Hop(lastHubCloud!!, null, 0))
                         } else {
                             extractRedirect(page.body, page.url)?.let {
@@ -230,7 +255,7 @@ class StreamResolver {
                     }
 
                     host.contains("pixeldrain") -> {
-                        val id = url.substringAfterLast('/').substringBefore('?')
+                        val id = pixelDrainFileId(url).orEmpty()
                         val pdHost = if (host.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
                         if (id.isNotBlank()) {
                             val apiUrl = "https://$pdHost/api/file/$id?download"
@@ -275,6 +300,9 @@ class StreamResolver {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                // Cancellation must propagate: swallowing it kept hopping/networking after cancel.
+                throw e
             } catch (e: Exception) {
                 note("  ! ${e.message ?: e.javaClass.simpleName}")
             }
@@ -312,7 +340,7 @@ class StreamResolver {
             lower.contains("workers.dev")
         ) {
             val resolved = resolveFinalOrQueue(url, referer) ?: return option
-            return option.copy(url = resolved)
+            return option.copy(url = resolved, isHls = resolved.contains(".m3u8", ignoreCase = true))
         }
 
         return option
@@ -382,8 +410,8 @@ class StreamResolver {
                     val host = Util.hostOf(href).lowercase().let {
                         if (it.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
                     }
-                    val id = href.substringAfterLast("/u/").substringAfterLast("/api/file/").substringBefore('?')
-                    if (id.isNotBlank() && !id.contains("://")) {
+                    val id = pixelDrainFileId(href)
+                    if (!id.isNullOrBlank()) {
                         result += StreamOption(
                             "PixelServer",
                             "https://$host/api/file/$id?download",
@@ -400,8 +428,8 @@ class StreamResolver {
                     val host = Util.hostOf(href).lowercase().let {
                         if (it.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
                     }
-                    val id = href.substringAfterLast('/').substringBefore('?')
-                    if (id.isNotBlank() && !id.contains("://")) {
+                    val id = pixelDrainFileId(href)
+                    if (!id.isNullOrBlank()) {
                         result += StreamOption(
                             "PixelServer · PDL",
                             "https://$host/api/file/$id?download",
@@ -447,7 +475,7 @@ class StreamResolver {
                 }
 
                 text.contains("PixelDrain", ignoreCase = true) || href.contains("pixeldrain", ignoreCase = true) -> {
-                    val id = href.substringAfterLast('/').substringBefore('?')
+                    val id = pixelDrainFileId(href).orEmpty()
                     val host = if (href.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
                     if (id.isNotBlank()) {
                         result += StreamOption("GDFlix · PixelDrain", "https://$host/api/file/$id?download")
@@ -461,6 +489,9 @@ class StreamResolver {
         }
         return result.distinctBy { it.url }
     }
+
+    private fun pixelDrainFileId(url: String): String? =
+        url.toHttpUrlOrNull()?.pathSegments?.lastOrNull { it.isNotBlank() }
 
     private fun optionPriority(label: String): Int = when {
         label.contains("FSLv2", ignoreCase = true) -> 0
@@ -541,6 +572,10 @@ class StreamResolver {
     private fun extractStckCookieName(html: String): String? =
         Regex("stck\\(\\s*['\"](\\w+)['\"]\\s*,").find(html)?.groupValues?.get(1)
 
+    private fun urlWithQueryParam(baseUrl: String, name: String, value: String): String =
+        baseUrl.toHttpUrlOrNull()?.newBuilder()?.addQueryParameter(name, value)?.build()?.toString()
+            ?: "$baseUrl?$name=${java.net.URLEncoder.encode(value, "UTF-8")}"
+
     internal suspend fun resolveRedirectorHtml(
         html: String,
         pageUrl: String,
@@ -561,7 +596,8 @@ class StreamResolver {
                 val blogUrl = decoded.optString("blog_url").trim()
                 if (blogUrl.isNotBlank() && data.isNotBlank()) {
                     note("redirector · blog_url")
-                    val res = runCatching { Http.get("$blogUrl?re=$data", referer = pageUrl) }.getOrNull()
+                    // Percent-encode the token: raw base64 '+'/'&' in a query string corrupts it server-side.
+                    val res = runCatching { Http.get(urlWithQueryParam(blogUrl, "re", data), referer = pageUrl) }.getOrNull()
                     val target = res?.body?.trim()?.takeIf { it.startsWith("http") }
                     if (target != null) return target
                 }
@@ -575,7 +611,7 @@ class StreamResolver {
                     delay(waitMs)
 
                     val token = java.util.Base64.getEncoder().encodeToString(data.toByteArray(Charsets.UTF_8))
-                    val retryUrl = "$wpHttp1?re=$token"
+                    val retryUrl = urlWithQueryParam(wpHttp1, "re", token)
                     for (attempt in 0 until WP_HTTP_MAX_RETRIES) {
                         val res = runCatching { Http.get(retryUrl, referer = pageUrl) }.getOrNull()
                         val body = res?.body.orEmpty()

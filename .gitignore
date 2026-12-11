@@ -7,6 +7,11 @@ app/build/
 # Local config (machine-specific SDK path)
 local.properties
 
+# Release signing secrets (never commit)
+keystore.properties
+*.keystore
+*.jks
+
 # Kotlin
 .kotlin/
 

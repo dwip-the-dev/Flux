@@ -47,7 +47,9 @@ object Hdhub4uSource : Source {
 
         discoverFromCdn()?.let { discovered ->
             val probe = runCatching { Http.get(discovered) }.getOrNull()
-            if (probe != null && probe.code in 200..399 && probe.body.isNotBlank()) {
+            val hostOk = Util.hostOf(discovered).contains("hdhub4u", ignoreCase = true) &&
+                Util.hostOf(probe?.url.orEmpty()).contains("hdhub4u", ignoreCase = true)
+            if (probe != null && hostOk && probe.code in 200..399 && probe.body.isNotBlank() && !isCloudflareChallenge(probe.body)) {
                 val base = probe.url.trimEnd('/')
                 cachedBase = base
                 return base
@@ -57,7 +59,8 @@ object Hdhub4uSource : Source {
         val candidates = (listOf(PRIMARY) + fallbacks).distinct()
         for (candidate in candidates) {
             val page = runCatching { Http.get(candidate) }.getOrNull() ?: continue
-            if (page.code in 200..399 && page.body.isNotBlank() && !isCloudflareChallenge(page.body)) {
+            val hostOk = Util.hostOf(page.url).contains("hdhub4u", ignoreCase = true)
+            if (page.code in 200..399 && page.body.isNotBlank() && hostOk && !isCloudflareChallenge(page.body)) {
                 val base = page.url.trimEnd('/')
                 cachedBase = base
                 return base
@@ -85,7 +88,10 @@ object Hdhub4uSource : Source {
             if (encoded.isBlank()) return@runCatching null
             val decoded = encoded.decodeBase64()?.utf8()?.trim() ?: return@runCatching null
             decoded.replace(Regex("[?&]utm=[^&]*"), "").trimEnd('/')
-                .takeIf { it.startsWith("http") }
+                .takeIf {
+                    it.startsWith("https://", ignoreCase = true) &&
+                        Util.hostOf(it).contains("hdhub4u", ignoreCase = true)
+                }
         }.getOrNull()
     }
 
@@ -162,11 +168,10 @@ object Hdhub4uSource : Source {
 
         val filtered = if (season != null) {
             val sPad = season.toString().padStart(2, '0')
-            candidates.filter {
-                it.title.contains("Season $season", ignoreCase = true) ||
-                    it.title.contains("S$sPad", ignoreCase = true) ||
-                    it.title.contains("S$season ", ignoreCase = true)
-            }.ifEmpty { candidates }
+            // Boundary-safe season match: substring "Season 1" also matched "Season 12".
+            val seasonTitleRegex = Regex("(?i)(?:season\\s*0?$season(?![0-9])|\\bs0?$season(?![0-9])|\\bs$sPad(?![0-9]))")
+            candidates.filter { seasonTitleRegex.containsMatchIn(it.title) }
+                .ifEmpty { candidates }
         } else {
             candidates
         }
@@ -176,14 +181,23 @@ object Hdhub4uSource : Source {
 
         if (episode == null) return detail.files
 
-        val epPad = episode.toString().padStart(2, '0')
-        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode\\b|e0?$episode\\b|ep-$epPad\\b)")
-        val anyEpRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*\\d+|\\be\\d{1,2}\\b)")
+        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        val seasonEpisodeRegex = Regex("(?i)\\bs(\\d{1,2})e(\\d{1,3})(?![0-9])")
 
+        // Fail closed: a label carrying SxxExx must match both numbers; a label with an
+        // explicit episode marker must match it; unmarked files no longer pass for every
+        // episode, and a no-match yields empty instead of the full unfiltered list.
         val matching = detail.files.filter { file ->
-            epRegex.containsMatchIn(file.label) || !anyEpRegex.containsMatchIn(file.label)
+            val se = seasonEpisodeRegex.find(file.label)
+            if (se != null) {
+                val fileSeason = se.groupValues[1].toIntOrNull()
+                val fileEpisode = se.groupValues[2].toIntOrNull()
+                fileEpisode == episode && (season == null || fileSeason == season)
+            } else {
+                epRegex.containsMatchIn(file.label)
+            }
         }
-        return matching.ifEmpty { detail.files }
+        return matching
     }
 
     internal fun parseSearchJson(rawJson: String, activeBase: String): List<MediaItem> {
@@ -302,8 +316,8 @@ object Hdhub4uSource : Source {
             val episodePrefix = if (heading.contains(Regex("(?i)(ep|episode|season|e\\d{1,2})"))) "$heading · " else ""
             val cleanText = label.ifBlank { quality ?: "Stream" }
             val fullLabel = "$episodePrefix$cleanText"
-            val hevc10 = Util.isLikelyHevc10Bit("$fullLabel $heading $title") ||
-                quality.equals("4K", ignoreCase = true)
+            // Label/heading only: the movie title ("Adventure…") and a bare 4K tag are not 10-bit signals.
+            val hevc10 = Util.isLikelyHevc10Bit("$fullLabel $heading")
 
             if (!seen.add(href)) continue
             files += FileLink(

@@ -57,23 +57,36 @@ internal object TorrentHttpRange {
         if (rangeHeader.isNullOrBlank()) {
             return ByteRange(0L, totalLength - 1L, partial = false)
         }
-        val clean = rangeHeader.trim().removePrefix("bytes=").substringBefore(",").trim()
+        val raw = rangeHeader.trim()
+        // Unit is case-insensitive ("Bytes=0-99"); a non-bytes unit means "ignore Range".
+        val clean = if (raw.startsWith("bytes=", ignoreCase = true)) {
+            raw.substring(6).substringBefore(",").trim()
+        } else {
+            return ByteRange(0L, totalLength - 1L, partial = false)
+        }
+        val full = ByteRange(0L, totalLength - 1L, partial = false)
         val dash = clean.indexOf('-')
-        if (dash < 0) return ByteRange(0L, totalLength - 1L, partial = false)
+        if (dash < 0) return full // syntactically invalid Range: ignore it (RFC 9110 §14.2)
 
         val startPart = clean.substring(0, dash).trim()
         val endPart = clean.substring(dash + 1).trim()
         val start: Long
         val end: Long
         if (startPart.isEmpty()) {
-            val suffixLen = endPart.toLongOrNull()?.coerceAtLeast(1L) ?: return null
+            val suffixLen = endPart.toLongOrNull() ?: return full
+            if (suffixLen <= 0L) return full // "bytes=-0" is invalid syntax: ignore Range
             start = (totalLength - suffixLen).coerceAtLeast(0L)
             end = totalLength - 1L
         } else {
-            start = startPart.toLongOrNull() ?: return null
-            end = (endPart.toLongOrNull() ?: (totalLength - 1L)).coerceAtMost(totalLength - 1L)
+            start = startPart.toLongOrNull() ?: return full
+            end = if (endPart.isEmpty()) {
+                totalLength - 1L // open-ended "bytes=256-"
+            } else {
+                (endPart.toLongOrNull() ?: return full).coerceAtMost(totalLength - 1L)
+            }
         }
-        if (start < 0L || start > end || start >= totalLength) return null
+        if (start < 0L || start >= totalLength) return null // valid but unsatisfiable: caller serves 416
+        if (start > end) return full // invalid range-set: ignore Range, serve 200
         return ByteRange(start, end, partial = true)
     }
 
@@ -128,6 +141,8 @@ object TorrentStreamEngine {
     @Volatile private var activeFirstPiece: Int = 0
     @Volatile private var activeLastPiece: Int = 0
     @Volatile private var activeMime: String = "video/x-matroska"
+    // Random per-session URL token: the handler validates it, so stale/forged local URLs get 404.
+    @Volatile private var activeStreamToken: String? = null
 
     private val _statsFlow = MutableStateFlow<TorrentStats?>(null)
     val statsFlow: StateFlow<TorrentStats?> = _statsFlow.asStateFlow()
@@ -315,7 +330,9 @@ object TorrentStreamEngine {
         }
 
         val ext = selectedPath.substringAfterLast('.', "mkv").lowercase(Locale.US)
-        val localUrl = "http://127.0.0.1:$port/stream/$token.$ext"
+        val streamToken = java.util.UUID.randomUUID().toString()
+        activeStreamToken = streamToken
+        val localUrl = "http://127.0.0.1:$port/stream/$streamToken.$ext"
         onLog("p2p · streaming -> $localUrl")
 
         ResolveResult.Success(
@@ -365,6 +382,7 @@ object TorrentStreamEngine {
         val h = activeHandle
         activeHandle = null
         activeFile = null
+        activeStreamToken = null
         synchronized(pieceLock) { pieceLock.notifyAll() }
         if (h != null) {
             runCatching {
@@ -399,6 +417,10 @@ object TorrentStreamEngine {
                 val parts = reqLine.split(' ')
                 if (parts.size < 2) return
                 val method = parts[0].uppercase(Locale.US)
+                // Validate the per-session token in the path; wrong/stale tokens get 404 below.
+                val requestPath = parts[1].substringBefore('?')
+                val pathToken = Regex("^/stream/([A-Za-z0-9-]+)\\.[A-Za-z0-9]+$")
+                    .matchEntire(requestPath)?.groupValues?.get(1)
 
                 var rangeHeader: String? = null
                 while (true) {
@@ -413,7 +435,8 @@ object TorrentStreamEngine {
                 val handle = activeHandle
                 val file = activeFile
                 val totalLen = activeFileSize
-                if (handle == null || file == null || totalLen <= 0L) {
+                if (handle == null || file == null || totalLen <= 0L ||
+                    pathToken == null || pathToken != activeStreamToken) {
                     val out = BufferedOutputStream(s.getOutputStream(), 256 * 1024)
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                     out.flush()

@@ -42,7 +42,9 @@ object ImdbWebFetcher {
                     wv.loadUrl(url)
 
                     var capturedHtml: String? = null
-                    repeat(28) {
+                    // Labeled for+break: return@repeat only exited one iteration, so every
+                    // fetch burned the full ~7s polling window even after capture.
+                    poll@ for (pollIndex in 0 until 28) {
                         delay(250L)
                         var raw = kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
                             wv.evaluateJavascript(
@@ -57,7 +59,7 @@ object ImdbWebFetcher {
                             val matchesTokens = requiredTokens.isEmpty() || requiredTokens.any { raw.contains(it, ignoreCase = true) }
                             if (!isChallenge && raw.length > 400 && matchesTokens) {
                                 capturedHtml = raw
-                                return@repeat
+                                break@poll
                             }
                         }
                     }

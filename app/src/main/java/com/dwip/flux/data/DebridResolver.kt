@@ -32,6 +32,12 @@ object DebridResolver {
                 allDebridKey.isNotBlank()
     }
 
+    /**
+     * TorrServe uses 1-based file indices while Stremio [FileLink.fileIdx] is 0-based.
+     * `(fileIdx ?: 1).coerceAtLeast(1)` mapped both 0 and 1 to 1 (wrong-file bug).
+     */
+    internal fun torrServeIndex(fileIdx: Int?): Int = (fileIdx ?: 0).coerceAtLeast(0) + 1
+
     suspend fun resolveTorrent(
         file: FileLink,
         config: Config,
@@ -50,11 +56,12 @@ object DebridResolver {
         if (config.torrServeUrl.isNotBlank()) {
             val base = config.torrServeUrl.trim().trimEnd('/')
             note("torrserve · streaming via $base")
-            val indexParam = (file.fileIdx ?: 1).coerceAtLeast(1)
+            val indexParam = torrServeIndex(file.fileIdx)
             val encMagnet = URLEncoder.encode(magnet, "UTF-8")
             val streamUrl = "$base/stream/video.mkv?link=$encMagnet&index=$indexParam&play"
-            // Best-effort add to TorrServe cache first (non-fatal if already present)
-            runCatching {
+            // Add to TorrServe first and only report success on a 2xx: previously any
+            // failure (incl. server unreachable) was swallowed and fake-succeeded.
+            val addRes = runCatching {
                 val payload = JSONObject().apply {
                     put("action", "add")
                     put("link", magnet)
@@ -66,34 +73,35 @@ object DebridResolver {
                     body = payload,
                     contentType = "application/json",
                 )
-            }
-            return ResolveResult.Success(
-                options = listOf(
-                    StreamOption(
-                        label = "TorrServe · ${file.label}",
-                        url = streamUrl,
-                        prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
-                        subtitles = file.subtitles,
+            }.getOrNull()
+            if (addRes != null && addRes.code in 200..299) {
+                return ResolveResult.Success(
+                    options = listOf(
+                        StreamOption(
+                            label = "TorrServe · ${file.label}",
+                            url = streamUrl,
+                            prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                            subtitles = file.subtitles,
+                        ),
                     ),
-                ),
-                log = log,
-            )
+                    log = log,
+                )
+            }
+            note("torrserve · add failed (HTTP ${addRes?.code ?: "unreachable"}) – trying next resolver")
         }
 
-        // 2. Real-Debrid API
+        // 2. Real-Debrid API (failure falls through to the next resolver, never terminal)
         if (config.realDebridKey.isNotBlank()) {
             val res = resolveViaRealDebrid(hash, magnet, file, config.realDebridKey.trim(), ::note, log)
-            if (res is ResolveResult.Success || (config.torBoxKey.isBlank() && config.allDebridKey.isBlank())) {
-                return res
-            }
+            if (res is ResolveResult.Success) return res
+            note("realdebrid · failed – trying next resolver")
         }
 
-        // 3. TorBox API
+        // 3. TorBox API (failure falls through to the next resolver, never terminal)
         if (config.torBoxKey.isNotBlank()) {
             val res = resolveViaTorBox(magnet, file, config.torBoxKey.trim(), ::note, log)
-            if (res is ResolveResult.Success || config.allDebridKey.isBlank()) {
-                return res
-            }
+            if (res is ResolveResult.Success) return res
+            note("torbox · failed – trying next resolver")
         }
 
         // 4. AllDebrid API
@@ -242,7 +250,8 @@ object DebridResolver {
         val fileId = file.fileIdx ?: 0
         note("torbox · requesting CDN link")
         val dlRes = Http.request(
-            url = "https://api.torbox.app/v1/api/torrents/requestdl?token=${URLEncoder.encode(token, "UTF-8")}&torrent_id=$torrentId&file_id=$fileId&zip_link=false",
+            // Bearer header in `auth` carries the credential; never put the token in the URL (logs/proxies).
+            url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=$torrentId&file_id=$fileId&zip_link=false",
             headers = auth,
         )
         if (dlRes.code !in 200..299) {
@@ -405,7 +414,7 @@ object DebridResolver {
                 val token = config.torBoxKey.trim().takeIf { it.isNotBlank() }
                     ?: error("Missing TorBox API key")
                 val res = Http.request(
-                    url = "https://api.torbox.app/v1/api/torrents/requestdl?token=${URLEncoder.encode(token, "UTF-8")}&torrent_id=${file.id}&file_id=${file.fileId}&zip_link=false",
+                    url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=${file.id}&file_id=${file.fileId}&zip_link=false",
                     headers = mapOf("Authorization" to "Bearer $token"),
                 )
                 val dl = JSONObject(res.body).optString("data").takeIf { it.startsWith("http") }

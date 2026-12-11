@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-API-31 backup rules (fullBackupContent): keep flux_prefs.xml (tokens/history) out of backups. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="flux_prefs.xml" />
+</full-backup-content>
