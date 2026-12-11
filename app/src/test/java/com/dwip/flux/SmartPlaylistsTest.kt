@@ -193,7 +193,7 @@ class SmartPlaylistsTest {
         val ctx = inputs()
         val movie = mediaItem("m1", "Film")
         val series = mediaItem("s1", "Show", kind = MediaKind.SERIES)
-        val unknown = mediaItem("u1", "Mystery")
+        val unknown = mediaItem("u1", "Mystery", kind = MediaKind.UNKNOWN)
         assertTrue(matchesRule(rule(SmartRuleField.KIND, SmartRuleOperator.EQUALS, "movie"), movie, ctx))
         assertFalse(matchesRule(rule(SmartRuleField.KIND, SmartRuleOperator.EQUALS, "movie"), series, ctx))
         assertTrue(matchesRule(rule(SmartRuleField.KIND, SmartRuleOperator.EQUALS, "series"), series, ctx))
