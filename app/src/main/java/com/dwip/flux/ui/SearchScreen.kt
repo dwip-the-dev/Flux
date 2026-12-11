@@ -43,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -87,7 +88,25 @@ fun SearchScreen(
     val store = remember(context) { SearchHistoryStore(context) }
     var history by remember { mutableStateOf(store.history()) }
     val gridState = rememberLazyGridState()
-    val visibleItems = state.items.take(state.visibleLimit)
+    var searchListOptions by remember { mutableStateOf(ListOptions()) }
+    var listOptionsSheetOpen by remember { mutableStateOf(false) }
+    // Default options keep addon order; the sheet re-sorts/filters client-side.
+    // No history is available here, so watched state is watched/unwatched only.
+    val optionedItems = remember(state.items, searchListOptions, watchedIds) {
+        ListOptionsLogic.apply(
+            items = state.items,
+            options = searchListOptions,
+            title = { it.title },
+            year = { parseMediaYear(it.year) },
+            rating = { parseMediaRating(it.rating) },
+            watchedState = { item ->
+                val watched = watchedIds.contains(item.id) ||
+                    (item.imdbId != null && watchedIds.contains(item.imdbId))
+                if (watched) ListWatchedState.WATCHED else ListWatchedState.UNWATCHED
+            },
+        )
+    }
+    val visibleItems = optionedItems.take(state.visibleLimit)
 
     // Live suggestions while typing. The VM already debounces catalog
     // searches (360ms, >=2 chars) into state.items, so catalog suggestions
@@ -120,7 +139,10 @@ fun SearchScreen(
     val catalogMatches = remember(state.items, state.searched, state.loading) {
         if (state.searched && !state.loading) state.items.take(5) else emptyList()
     }
-    val showSuggestions = dismissedSuggestionsFor != state.query &&
+    // Compare against the trimmed query: after submitting "dune " the raw
+    // query still differs from the stored trimmed dismissal and the dropdown
+    // would immediately reopen.
+    val showSuggestions = dismissedSuggestionsFor != trimmedQuery &&
         trimmedQuery.length >= 2 &&
         (historyMatches.isNotEmpty() || catalogMatches.isNotEmpty() || state.loading)
 
@@ -136,6 +158,10 @@ fun SearchScreen(
         if (searchEpoch > 0) gridState.requestScrollToItem(0)
     }
 
+    // snapshotFlow collects with the effect's captured state; without
+    // rememberUpdatedState the loading/limit reads go stale between relaunches.
+    val currentSearchState by rememberUpdatedState(state)
+    val currentOnLoadMore by rememberUpdatedState(onLoadMore)
     LaunchedEffect(gridState, state.items.size, state.visibleLimit, state.loadingMore, state.canLoadMore) {
         snapshotFlow {
             val lastIdx = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -144,8 +170,9 @@ fun SearchScreen(
         }
             .distinctUntilChanged()
             .collect { nearBottom ->
-                if (nearBottom && !state.loading && (state.visibleLimit < state.items.size || state.canLoadMore)) {
-                    onLoadMore()
+                val s = currentSearchState
+                if (nearBottom && !s.loading && (s.visibleLimit < s.items.size || s.canLoadMore)) {
+                    currentOnLoadMore()
                 }
             }
     }
@@ -270,7 +297,7 @@ fun SearchScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SearchMode.entries.forEach { mode ->
@@ -278,6 +305,15 @@ fun SearchScreen(
                     label = mode.label,
                     selected = state.mode == mode,
                     onClick = { onModeChange(mode) },
+                    backdrop = backdrop,
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            if (state.items.isNotEmpty()) {
+                LiquidGlassChip(
+                    label = "Options",
+                    selected = !searchListOptions.isDefault,
+                    onClick = { listOptionsSheetOpen = true },
                     backdrop = backdrop,
                 )
             }
@@ -393,10 +429,10 @@ fun SearchScreen(
             visibleItems.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = if (state.query.isBlank()) {
-                            "No results in ${state.mode.label}"
-                        } else {
-                            "No results for \"${state.query}\" in ${state.mode.label}"
+                        text = when {
+                            state.items.isNotEmpty() -> "No titles match the selected list filter."
+                            state.query.isBlank() -> "No results in ${state.mode.label}"
+                            else -> "No results for \"${state.query}\" in ${state.mode.label}"
                         },
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textMuted,
@@ -446,6 +482,20 @@ fun SearchScreen(
                     }
                 }
             }
+        }
+
+        if (listOptionsSheetOpen) {
+            ListOptionsSheet(
+                options = searchListOptions,
+                onOptionsChange = { searchListOptions = it },
+                onDismiss = { listOptionsSheetOpen = false },
+                availableSortFields = setOf(
+                    ListSortField.ORIGINAL_ORDER,
+                    ListSortField.TITLE,
+                    ListSortField.YEAR,
+                    ListSortField.RATING,
+                ),
+            )
         }
     }
 }

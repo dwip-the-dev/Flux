@@ -83,6 +83,7 @@ import com.dwip.flux.ui.InAppPipMiniPlayer
 import com.dwip.flux.ui.LibraryScreen
 import com.dwip.flux.ui.PersonDetailScreen
 import com.dwip.flux.ui.PlayerScreen
+import com.dwip.flux.ui.ProfilePinEntryScreen
 import com.dwip.flux.ui.ProfileScreen
 import com.dwip.flux.ui.SearchScreen
 import com.dwip.flux.ui.SettingsDestination
@@ -388,6 +389,8 @@ private fun FluxRoot(
                                 playerAudioConfig = vm.playerAudioConfig,
                                 auddApiToken = vm.auddApiToken,
                                 preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
+                                playerDefaults = vm.playerDefaults,
+                                onSetPlayerDefaults = vm::savePlayerDefaults,
                                 onSwitchOption = vm::switchPlayerOption,
                                 onSwitchSourceFile = vm::switchPlayerSourceFile,
                                 onTryAutoFailover = vm::tryAutoFailover,
@@ -434,6 +437,7 @@ private fun FluxRoot(
                             onSubmitRating = vm::submitUserRating,
                             onSelectSeason = vm::selectSeason,
                             onPlayPrimary = vm::playPrimaryOrEpisode,
+                            onPlayFromBeginning = vm::playPrimaryFromBeginning,
                             onOpenStreams = vm::openStreamSheet,
                             onRefreshStreams = vm::refreshStreamsForCurrent,
                             onDownloadClick = { vm.onDownloadClicked() },
@@ -472,7 +476,7 @@ private fun FluxRoot(
                                     when (tab) {
                                         0 -> HomeScreen(
                                             state = vm.homeState,
-                                            history = vm.history,
+                                            history = vm.continueWatching,
                                             watchlistIds = vm.watchlist.map { it.id }.toSet(),
                                             watchedIds = vm.watchedIds,
                                             customListRows = vm.customListRows,
@@ -545,11 +549,20 @@ private fun FluxRoot(
                                             calendarRefs = vm.calendarRefs,
                                             calendarItems = vm.calendarItems,
                                             onRemoveHistory = vm::removeHistoryItem,
+                                            onRemoveFromContinueWatching = vm::removeFromContinueWatching,
+                                            onHideHistoryItem = vm::hideHistoryItem,
                                             onClearHistory = vm::clearHistory,
                                             onClearWatchlist = vm::clearWatchlist,
                                         )
 
-                                        3 -> SettingsScreen(
+                                        3 -> if (vm.settingsPinLocked) {
+                                            ProfilePinEntryScreen(
+                                                profile = vm.activeProfile,
+                                                backdrop = ambientBackdrop,
+                                                onVerifyPin = vm::verifySettingsPin,
+                                                errorMessage = vm.profilePinMessage,
+                                            )
+                                        } else SettingsScreen(
                                             addons = vm.addons,
                                             nuvioPlugins = vm.nuvioPlugins,
                                             nuvioPluginsEnabled = vm.nuvioPluginsEnabled,
@@ -664,6 +677,16 @@ private fun FluxRoot(
                                             onSaveUrls = vm::saveBaseUrls,
                                             onResetUrls = vm::resetBaseUrls,
                                             onAutoPlayChange = vm::setAutoPlay,
+                                            hasActiveProfilePin = vm.activeProfile.id in vm.pinProtectedProfileIds,
+                                            lockSettingsWithPin = vm.lockSettingsWithPin,
+                                            requirePinOnLaunch = vm.requirePinOnLaunch,
+                                            autoPlayNextEpisode = vm.autoPlayNextEpisode,
+                                            onSetProfilePin = { pin -> vm.setProfilePin(vm.activeProfile.id, pin) },
+                                            onClearProfilePin = { vm.clearProfilePin(vm.activeProfile.id) },
+                                            onUpdateRequirePinOnLaunch = vm::updateRequirePinOnLaunch,
+                                            onUpdateLockSettingsWithPin = vm::updateLockSettingsWithPin,
+                                            onLockActiveProfileNow = vm::lockActiveProfileForSession,
+                                            onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             onEngineChange = vm::setEngine,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
@@ -831,6 +854,18 @@ private fun FluxRoot(
                         vm.openSettingsSection(SettingsDestination.PROFILES)
                     },
                     onDismiss = { vm.openProfileSwitcher(false) },
+                    pinProtectedProfileIds = vm.pinProtectedProfileIds,
+                )
+            }
+            // PIN gate: overlays everything while a PIN-locked profile is locked.
+            vm.lockedProfileKey?.let { lockedKey ->
+                val lockedProfile = vm.profiles.firstOrNull { it.id == lockedKey } ?: vm.activeProfile
+                ProfilePinEntryScreen(
+                    profile = lockedProfile,
+                    backdrop = ambientBackdrop,
+                    onVerifyPin = { pin -> vm.verifyProfilePin(lockedKey, pin) },
+                    errorMessage = vm.profilePinMessage,
+                    onCancel = null,
                 )
             }
             if (!showIntro && !vm.hasCompletedOnboarding) {

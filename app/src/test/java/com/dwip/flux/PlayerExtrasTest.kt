@@ -1,13 +1,20 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.AutoSubtitlePolicy
 import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.EscalatingSkipPolicy
+import com.dwip.flux.data.EscalatingSkipTracker
 import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PlayerDefaults
+import com.dwip.flux.data.PlayerDefaultsKeys
+import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.SeekbarTimeMode
 import com.dwip.flux.data.SeekbarTimePolicy
+import com.dwip.flux.data.SleepTimerPolicy
 import com.dwip.flux.data.SelectedVideoFormat
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.StreamInfoPolicy
@@ -621,5 +628,317 @@ class PlayerExtrasTest {
         assertEquals(0.25, PlayerAudioConfig(delayMs = 250).delaySec, 0.0)
         assertEquals(-0.25, PlayerAudioConfig(delayMs = -250, nightMode = true).delaySec, 0.0)
         assertTrue(PlayerAudioConfig(delayMs = 100, nightMode = true).nightMode)
+    }
+
+    // ---------- SleepTimerPolicy ----------
+
+    @Test
+    fun `sleep timer presets are off fifteen thirty sixty ninety`() {
+        assertEquals(listOf(0, 15, 30, 60, 90), SleepTimerPolicy.PRESET_MINUTES)
+        assertEquals(0, SleepTimerPolicy.OFF_MINUTES)
+        assertTrue(SleepTimerPolicy.isPreset(0))
+        assertTrue(SleepTimerPolicy.isPreset(90))
+        assertFalse(SleepTimerPolicy.isPreset(45))
+    }
+
+    @Test
+    fun `sleep timer durations and custom clamping`() {
+        assertEquals(0L, SleepTimerPolicy.durationMsForMinutes(0))
+        assertEquals(0L, SleepTimerPolicy.durationMsForMinutes(-5))
+        assertEquals(900_000L, SleepTimerPolicy.durationMsForMinutes(15))
+        assertEquals(5_400_000L, SleepTimerPolicy.durationMsForMinutes(90))
+        assertEquals(45, SleepTimerPolicy.clampCustomMinutes(45))
+        assertEquals(1, SleepTimerPolicy.clampCustomMinutes(0))
+        assertEquals(1, SleepTimerPolicy.clampCustomMinutes(-30))
+        assertEquals(480, SleepTimerPolicy.clampCustomMinutes(10_000))
+        assertEquals(0, SleepTimerPolicy.normalizeMinutes(0))
+        assertEquals(0, SleepTimerPolicy.normalizeMinutes(-1))
+        assertEquals(480, SleepTimerPolicy.normalizeMinutes(10_000))
+        // A custom duration beyond the max clamps instead of overflowing.
+        assertEquals(480L * 60_000L, SleepTimerPolicy.durationMsForMinutes(10_000))
+    }
+
+    @Test
+    fun `sleep timer counts only while playing and not buffering`() {
+        assertTrue(SleepTimerPolicy.shouldCount(isPlaying = true, isBuffering = false, playIntent = true))
+        assertFalse(SleepTimerPolicy.shouldCount(isPlaying = true, isBuffering = true, playIntent = true))
+        assertFalse(SleepTimerPolicy.shouldCount(isPlaying = false, isBuffering = false, playIntent = false))
+        // Poll lag: engine still reports playing but intent is paused.
+        assertFalse(SleepTimerPolicy.shouldCount(isPlaying = true, isBuffering = false, playIntent = false))
+        assertEquals(0L, SleepTimerPolicy.accumulatedAfterPick())
+        assertEquals(1_000L, SleepTimerPolicy.advanceAccumulated(0L, 1_000L, counts = true))
+        assertEquals(5_000L, SleepTimerPolicy.advanceAccumulated(5_000L, 1_000L, counts = false))
+        assertEquals(0L, SleepTimerPolicy.advanceAccumulated(-100L, 1_000L, counts = false))
+    }
+
+    @Test
+    fun `sleep timer remaining and expiry respect off and boundaries`() {
+        val fifteenMin = SleepTimerPolicy.durationMsForMinutes(15)
+        assertEquals(fifteenMin, SleepTimerPolicy.remainingMs(fifteenMin, 0L))
+        assertEquals(1L, SleepTimerPolicy.remainingMs(fifteenMin, fifteenMin - 1L))
+        assertEquals(0L, SleepTimerPolicy.remainingMs(fifteenMin, fifteenMin))
+        assertEquals(0L, SleepTimerPolicy.remainingMs(fifteenMin, fifteenMin * 2L))
+        assertFalse(SleepTimerPolicy.shouldExpire(fifteenMin, fifteenMin - 1L))
+        assertTrue(SleepTimerPolicy.shouldExpire(fifteenMin, fifteenMin))
+        // Off never expires, however long playback ran.
+        assertEquals(0L, SleepTimerPolicy.remainingMs(0L, Long.MAX_VALUE / 2))
+        assertFalse(SleepTimerPolicy.shouldExpire(0L, Long.MAX_VALUE / 2))
+    }
+
+    @Test
+    fun `sleep timer remaining label rounds up to whole minutes`() {
+        assertEquals("0m", SleepTimerPolicy.formatRemainingLabel(0L))
+        assertEquals("0m", SleepTimerPolicy.formatRemainingLabel(-5_000L))
+        assertEquals("1m", SleepTimerPolicy.formatRemainingLabel(1L))
+        assertEquals("1m", SleepTimerPolicy.formatRemainingLabel(60_000L))
+        assertEquals("2m", SleepTimerPolicy.formatRemainingLabel(61_000L))
+        assertEquals("15m", SleepTimerPolicy.formatRemainingLabel(900_000L))
+        assertEquals("59m", SleepTimerPolicy.formatRemainingLabel(59L * 60_000L))
+        assertEquals("1h 00m", SleepTimerPolicy.formatRemainingLabel(60L * 60_000L))
+        assertEquals("1h 30m", SleepTimerPolicy.formatRemainingLabel(90L * 60_000L))
+        assertEquals("2h 05m", SleepTimerPolicy.formatRemainingLabel(125L * 60_000L))
+    }
+
+    // ---------- EscalatingSkipPolicy / Tracker ----------
+
+    @Test
+    fun `escalating skip ladder is ten thirty sixty one eighty`() {
+        assertEquals(listOf(10_000L, 30_000L, 60_000L, 180_000L), EscalatingSkipPolicy.STEPS_MS)
+        assertEquals(10_000L, EscalatingSkipPolicy.BASE_STEP_MS)
+        assertEquals(600L, EscalatingSkipPolicy.WINDOW_MS)
+        assertEquals(30_000L, EscalatingSkipPolicy.nextStepMs(10_000L))
+        assertEquals(60_000L, EscalatingSkipPolicy.nextStepMs(30_000L))
+        assertEquals(180_000L, EscalatingSkipPolicy.nextStepMs(60_000L))
+        assertEquals(180_000L, EscalatingSkipPolicy.nextStepMs(180_000L)) // capped
+        assertEquals(10_000L, EscalatingSkipPolicy.nextStepMs(0L))
+        assertEquals(10_000L, EscalatingSkipPolicy.nextStepMs(5_000L)) // off-ladder restarts
+    }
+
+    @Test
+    fun `escalating skip tracker escalates rapid same-direction taps and caps`() {
+        val tracker = EscalatingSkipTracker()
+        assertEquals(10_000L, tracker.record(direction = 1, nowMs = 1_000L))
+        assertEquals(30_000L, tracker.record(direction = 1, nowMs = 1_400L))
+        assertEquals(60_000L, tracker.record(direction = 1, nowMs = 1_800L))
+        assertEquals(180_000L, tracker.record(direction = 1, nowMs = 2_200L))
+        assertEquals(180_000L, tracker.record(direction = 1, nowMs = 2_600L)) // stays capped
+        assertEquals(1, tracker.lastDirection)
+        assertEquals(180_000L, tracker.lastStepMs)
+        assertEquals(2_600L, tracker.lastTapMs ?: -1L)
+    }
+
+    @Test
+    fun `escalating skip resets after the window and on direction change`() {
+        val tracker = EscalatingSkipTracker()
+        assertEquals(10_000L, tracker.record(direction = -1, nowMs = 0L))
+        assertEquals(30_000L, tracker.record(direction = -1, nowMs = 600L)) // exactly at window edge escalates
+        assertEquals(10_000L, tracker.record(direction = -1, nowMs = 1_201L)) // 601ms gap resets
+        assertEquals(30_000L, tracker.record(direction = -1, nowMs = 1_500L))
+        assertEquals(10_000L, tracker.record(direction = 1, nowMs = 1_700L)) // direction change resets
+        assertEquals(30_000L, tracker.record(direction = 1, nowMs = 1_900L))
+        // Backwards clock also resets instead of escalating.
+        assertEquals(10_000L, tracker.record(direction = 1, nowMs = 1_000L))
+    }
+
+    @Test
+    fun `escalating skip stateless step matches tracker rules and zero direction resets`() {
+        assertEquals(10_000L, EscalatingSkipPolicy.stepMs(0, 0L, null, 100L, 1))
+        assertEquals(10_000L, EscalatingSkipPolicy.stepMs(1, 10_000L, 100L, 200L, 0))
+        assertEquals(30_000L, EscalatingSkipPolicy.stepMs(1, 10_000L, 100L, 200L, 1))
+        assertEquals(10_000L, EscalatingSkipPolicy.stepMs(-1, 30_000L, 100L, 200L, 1))
+        assertEquals(10_000L, EscalatingSkipPolicy.stepMs(1, 30_000L, 100L, 701L, 1))
+        assertEquals(-30_000L, EscalatingSkipPolicy.signedStepMs(30_000L, -1))
+        assertEquals(30_000L, EscalatingSkipPolicy.signedStepMs(30_000L, 7))
+        assertEquals(0L, EscalatingSkipPolicy.signedStepMs(30_000L, 0))
+
+        val tracker = EscalatingSkipTracker()
+        assertEquals(10_000L, tracker.record(direction = 1, nowMs = 0L))
+        assertEquals(10_000L, tracker.record(direction = 0, nowMs = 100L))
+        assertNull(tracker.lastTapMs)
+        assertEquals(10_000L, tracker.record(direction = 1, nowMs = 200L)) // streak was reset
+        tracker.reset()
+        assertEquals(0, tracker.lastDirection)
+        assertEquals(10_000L, tracker.record(direction = -1, nowMs = 300L))
+    }
+
+    @Test
+    fun `escalating skip label shows the actual signed step`() {
+        assertEquals("-10s", EscalatingSkipPolicy.formatLabel(-10_000L))
+        assertEquals("+10s", EscalatingSkipPolicy.formatLabel(10_000L))
+        assertEquals("+30s", EscalatingSkipPolicy.formatLabel(30_000L))
+        assertEquals("-60s", EscalatingSkipPolicy.formatLabel(-60_000L))
+        assertEquals("+180s", EscalatingSkipPolicy.formatLabel(180_000L))
+        assertEquals("0s", EscalatingSkipPolicy.formatLabel(0L))
+    }
+
+    // ---------- PlayerDefaultsPolicy / Keys ----------
+
+    @Test
+    fun `player default keys are stable and distinct from the subtitle language pref`() {
+        assertEquals("player_default_audio_lang_v1", PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT)
+        assertEquals("player_default_subtitle_lang_v1", PlayerDefaultsKeys.KEY_SUB_LANG_HINT)
+        assertEquals("player_default_sub_delay_sec_v1", PlayerDefaultsKeys.KEY_SUB_DELAY_SEC)
+        assertEquals("player_default_audio_delay_ms_v1", PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS)
+    }
+
+    @Test
+    fun `saved player defaults win over per-episode hints when resolving`() {
+        assertEquals("es", PlayerDefaultsPolicy.resolveAudioHint("es", "en"))
+        assertEquals("en", PlayerDefaultsPolicy.resolveAudioHint(null, "en"))
+        assertEquals("en", PlayerDefaultsPolicy.resolveAudioHint("  ", "en"))
+        assertEquals("en", PlayerDefaultsPolicy.resolveAudioHint(" en ", null)!!.trim())
+        assertNull(PlayerDefaultsPolicy.resolveAudioHint(null, null))
+        assertNull(PlayerDefaultsPolicy.resolveAudioHint("", "  "))
+
+        val saved = PreferredSubtitleHint(label = "Spanish", langHint = "es")
+        val perEpisode = PreferredSubtitleHint(label = "English", langHint = "en")
+        assertEquals(saved, PlayerDefaultsPolicy.resolveSubHint(saved, perEpisode))
+        assertEquals(perEpisode, PlayerDefaultsPolicy.resolveSubHint(null, perEpisode))
+        assertNull(PlayerDefaultsPolicy.resolveSubHint(null, null))
+    }
+
+    @Test
+    fun `sub hint from a saved language is matchable and blank yields null`() {
+        val hint = PlayerDefaultsPolicy.subHintFromLangHint("es")!!
+        assertEquals("es", hint.langHint)
+        assertEquals("es", hint.label)
+        assertEquals("es", PlayerDefaultsPolicy.subHintFromLangHint("  es  ")!!.langHint)
+        assertNull(PlayerDefaultsPolicy.subHintFromLangHint(null))
+        assertNull(PlayerDefaultsPolicy.subHintFromLangHint(""))
+        assertNull(PlayerDefaultsPolicy.subHintFromLangHint("   "))
+    }
+
+    @Test
+    fun `player default delays clamp to the player ranges`() {
+        assertEquals(60.0, PlayerDefaultsPolicy.clampedSubDelaySec(999.0), 0.0)
+        assertEquals(-60.0, PlayerDefaultsPolicy.clampedSubDelaySec(-999.0), 0.0)
+        assertEquals(0.25, PlayerDefaultsPolicy.clampedSubDelaySec(0.25), 0.0)
+        assertEquals(0.0, PlayerDefaultsPolicy.clampedSubDelaySec(Double.NaN), 0.0)
+        assertEquals(0.0, PlayerDefaultsPolicy.clampedSubDelaySec(Double.POSITIVE_INFINITY), 0.0)
+        assertEquals(2000, PlayerDefaultsPolicy.clampedAudioDelayMs(9_999))
+        assertEquals(-2000, PlayerDefaultsPolicy.clampedAudioDelayMs(-9_999))
+        assertEquals(150, PlayerDefaultsPolicy.clampedAudioDelayMs(150))
+    }
+
+    @Test
+    fun `player defaults hasAny reflects hints and non-zero clamped delays`() {
+        assertFalse(PlayerDefaults().hasAny())
+        assertFalse(PlayerDefaults(audioLangHint = "  ", subLangHint = "").hasAny())
+        assertTrue(PlayerDefaults(audioLangHint = "es").hasAny())
+        assertTrue(PlayerDefaults(subLangHint = "en").hasAny())
+        assertTrue(PlayerDefaults(subDelaySec = 0.5).hasAny())
+        assertTrue(PlayerDefaults(audioDelayMs = -100).hasAny())
+        // Out-of-range values clamp to a non-zero delay rather than vanishing.
+        assertTrue(PlayerDefaults(subDelaySec = 999.0).hasAny())
+    }
+
+    // ---------- AutoSubtitlePolicy ----------
+
+    @Test
+    fun `back seek of ten seconds or more auto-enables subs when guards pass`() {
+        assertTrue(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -10_000L, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertTrue(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -180_000L, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        // Just under the trigger, forward seeks and zero deltas never fire.
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -9_999L, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = 10_000L, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = 0L, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto subs never override explicit none already-on or no-track states`() {
+        // Explicit "None" this session blocks both triggers.
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -60_000L, hasSubTrack = true, subsOff = true, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableWhenMuted(
+                streamVolume = 0, hasSubTrack = true, subsOff = true, subAlreadySelected = false,
+            ),
+        )
+        // Already showing: nothing to do.
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -60_000L, hasSubTrack = true, subsOff = false, subAlreadySelected = true,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableWhenMuted(
+                streamVolume = 0, hasSubTrack = true, subsOff = false, subAlreadySelected = true,
+            ),
+        )
+        // No subtitle track exists to show.
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableAfterBackSeek(
+                backSeekDeltaMs = -60_000L, hasSubTrack = false, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableWhenMuted(
+                streamVolume = 0, hasSubTrack = false, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `muted trigger requires exactly zero stream volume and combined gate respects trigger kind`() {
+        assertEquals(10_000L, AutoSubtitlePolicy.BACK_SEEK_TRIGGER_MS)
+        assertTrue(
+            AutoSubtitlePolicy.shouldEnableWhenMuted(
+                streamVolume = 0, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldEnableWhenMuted(
+                streamVolume = 1, hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        // Combined: a muted check fires only on the volume gesture/play path...
+        assertTrue(
+            AutoSubtitlePolicy.shouldAutoEnable(
+                backSeekDeltaMs = 0L, streamVolume = 0, mutedTrigger = true,
+                hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldAutoEnable(
+                backSeekDeltaMs = 0L, streamVolume = 0, mutedTrigger = false,
+                hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        // ...while a back-seek fires regardless of the muted flag/volume.
+        assertTrue(
+            AutoSubtitlePolicy.shouldAutoEnable(
+                backSeekDeltaMs = -30_000L, streamVolume = 5, mutedTrigger = false,
+                hasSubTrack = true, subsOff = false, subAlreadySelected = false,
+            ),
+        )
+        assertFalse(
+            AutoSubtitlePolicy.shouldAutoEnable(
+                backSeekDeltaMs = -30_000L, streamVolume = 0, mutedTrigger = true,
+                hasSubTrack = true, subsOff = true, subAlreadySelected = false,
+            ),
+        )
     }
 }

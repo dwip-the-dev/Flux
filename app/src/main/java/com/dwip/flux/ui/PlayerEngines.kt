@@ -75,7 +75,6 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MusicNote
@@ -160,11 +159,14 @@ import com.dwip.flux.data.SubtitleEdgeStyle
 import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.SelectedVideoFormat
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.SubtitleFontStyle
+import com.dwip.flux.data.SubtitlePreferencePolicy
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
+import com.dwip.flux.data.SubtitleTrackCandidate
 import com.dwip.flux.data.TorrentStreamEngine
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -671,12 +673,17 @@ internal fun MpvEngineView(
                         }
                         val audioHint = latestPreferredAudioHint
                         if (!audioHint.isNullOrBlank()) {
-                            val matchingAudio = hostView.readTracks().firstOrNull { trk ->
-                                trk.isAudio && (
-                                    trk.label.contains(audioHint, ignoreCase = true) ||
-                                        trk.langHint?.contains(audioHint, ignoreCase = true) == true
-                                    )
-                            }
+                            // Score-based match (same engine-neutral policy as
+                            // subtitles) instead of substring contains(), which
+                            // false-matched e.g. hint "en" inside "French".
+                            val allTracksNow = hostView.readTracks()
+                            val audioCandidates = allTracksNow.filter { it.isAudio }
+                                .map { SubtitleTrackCandidate(id = it.id, label = it.label, langHint = it.langHint) }
+                            val matchId = SubtitlePreferencePolicy.findMatch(
+                                PreferredSubtitleHint(label = audioHint, langHint = audioHint),
+                                audioCandidates,
+                            )?.id
+                            val matchingAudio = allTracksNow.firstOrNull { it.isAudio && it.id == matchId }
                             if (matchingAudio != null) {
                                 hostView.setAudioTrack(matchingAudio.id) { updated ->
                                     scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }

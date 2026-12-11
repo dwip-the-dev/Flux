@@ -667,20 +667,25 @@ object StremioAddonClient {
         searchQuery: String? = null,
         skip: Int = 0,
     ): List<MediaItem> {
+        // Encode type/id path segments like buildCatalogUrl does: a manifest
+        // catalog id containing spaces or '/' previously produced a malformed
+        // URL (wrong route / 404) instead of the encoded segment.
+        val encType = encodeCatalogSegment(catalog.type)
+        val encId = encodeCatalogSegment(catalog.id)
         val url = when {
             !searchQuery.isNullOrBlank() && skip > 0 -> {
                 val enc = URLEncoder.encode(searchQuery.trim(), "UTF-8").replace("+", "%20")
-                addon.buildEndpointUrl("/catalog/${catalog.type}/${catalog.id}/search=$enc&skip=$skip.json")
+                addon.buildEndpointUrl("/catalog/$encType/$encId/search=$enc&skip=$skip.json")
             }
             !searchQuery.isNullOrBlank() -> {
                 val enc = URLEncoder.encode(searchQuery.trim(), "UTF-8").replace("+", "%20")
-                addon.buildEndpointUrl("/catalog/${catalog.type}/${catalog.id}/search=$enc.json")
+                addon.buildEndpointUrl("/catalog/$encType/$encId/search=$enc.json")
             }
             skip > 0 -> {
-                addon.buildEndpointUrl("/catalog/${catalog.type}/${catalog.id}/skip=$skip.json")
+                addon.buildEndpointUrl("/catalog/$encType/$encId/skip=$skip.json")
             }
             else -> {
-                addon.buildEndpointUrl("/catalog/${catalog.type}/${catalog.id}.json")
+                addon.buildEndpointUrl("/catalog/$encType/$encId.json")
             }
         }
         val page = Http.get(url, acceptJson = true)
@@ -698,10 +703,13 @@ object StremioAddonClient {
             val metas = JSONObject(rawJson).optJSONArray("metas") ?: return@runCatching
             for (i in 0 until metas.length()) {
                 val m = metas.optJSONObject(i) ?: continue
-                val rawId = m.optString("id").takeIf { it.isNotBlank() } ?: continue
+                // optString() renders an explicit JSON null as the string "null",
+                // which passed isNotBlank before and surfaced items literally
+                // titled/id'd "null" from sloppy addons.
+                val rawId = m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
                 val imdb = m.optString("imdb_id").takeIf { it.startsWith("tt") }
                     ?: rawId.takeIf { it.startsWith("tt") }
-                val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
+                val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: continue
                 val typeStr = m.optString("type").ifBlank { defaultType }
                 val kind = when {
                     typeStr.equals("series", true) -> MediaKind.SERIES
@@ -710,7 +718,8 @@ object StremioAddonClient {
                     else -> if (defaultType.equals("movie", true)) MediaKind.MOVIE else MediaKind.SERIES
                 }
                 val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
-                val year = Util.yearOf(releaseInfo.orEmpty()) ?: releaseInfo?.take(4)
+                val year = Util.yearOf(releaseInfo.orEmpty())
+                    ?: releaseInfo?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
                 val poster = m.optString("poster").takeIf { it.startsWith("http") }
                     ?: imdb?.let { "https://images.metahub.space/poster/medium/$it/img" }
                 val backdrop = m.optString("background").takeIf { it.startsWith("http") }
@@ -724,7 +733,7 @@ object StremioAddonClient {
                     ?: emptyList()
                 val overview = m.optString("description").takeIf { it.isNotBlank() && it != "null" }
                 val trailer = m.optJSONArray("trailers")?.optJSONObject(0)?.optString("source")
-                    ?.takeIf { it.isNotBlank() }
+                    ?.takeIf { it.isNotBlank() && it != "null" }
                 val runtimeStr = m.optString("runtime").takeIf { it.isNotBlank() && it != "null" }
                 val cert = m.optString("certification").ifBlank { m.optString("ageRating") }
                     .takeIf { it.isNotBlank() && it != "null" }

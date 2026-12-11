@@ -30,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 suspend fun PointerInputScope.inspectDragGestures(
@@ -145,6 +146,9 @@ class DampedDragAnimation(
     val onDragStarted: DampedDragAnimation.(position: Offset) -> Unit,
     val onDragStopped: DampedDragAnimation.() -> Unit,
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
+    // Interrupted gestures (system takeover, parent scroll-steal) must not commit
+    // the pending change the way a completed drag does; null falls back to onDragStopped.
+    val onDragCancelled: DampedDragAnimation.() -> Unit? = null,
 ) {
     private val valueSpec = spring<Float>(1f, 1000f, visibilityThreshold)
     private val velocitySpec = spring<Float>(0.5f, 300f, visibilityThreshold * 10f)
@@ -163,7 +167,8 @@ class DampedDragAnimation(
 
     val value: Float get() = valueAnimation.value
     val progress: Float
-        get() = ((value - valueRange.start) / (valueRange.endInclusive - valueRange.start)).coerceIn(0f, 1f)
+        get() = ((value - valueRange.start) /
+            (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
     val targetValue: Float get() = valueAnimation.targetValue
     val pressProgress: Float get() = pressProgressAnimation.value
     val scaleX: Float get() = scaleXAnimation.value
@@ -174,11 +179,21 @@ class DampedDragAnimation(
         inspectDragGestures(
             onDragStart = { down -> onDragStarted(down.position); press() },
             onDragEnd = { onDragStopped(); release() },
-            onDragCancel = { onDragStopped(); release() },
+            onDragCancel = {
+                val cb = onDragCancelled
+                if (cb != null) cb(this@DampedDragAnimation) else onDragStopped()
+                release()
+            },
         ) { _, dragAmount -> onDrag(size, dragAmount) }
     }
 
+    // Bumped on every press so a release() still waiting out its settle delay
+    // from an earlier interaction cannot un-press (shrink) the control while a
+    // newer press/drag is holding it.
+    private val pressGeneration = AtomicInteger(0)
+
     fun press() {
+        pressGeneration.incrementAndGet()
         velocityTracker.resetTracking()
         animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressSpec) }
@@ -188,14 +203,17 @@ class DampedDragAnimation(
     }
 
     fun release() {
+        val generation = pressGeneration.get()
         animationScope.launch {
             delay(16L)
+            if (generation != pressGeneration.get()) return@launch
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
                 snapshotFlow { valueAnimation.value }
                     .filter { abs(it - valueAnimation.targetValue) < threshold }
                     .first()
             }
+            if (generation != pressGeneration.get()) return@launch
             launch { pressProgressAnimation.animateTo(0f, pressProgressSpec) }
             launch { scaleXAnimation.animateTo(initialScale, scaleXSpec) }
             launch { scaleYAnimation.animateTo(initialScale, scaleYSpec) }

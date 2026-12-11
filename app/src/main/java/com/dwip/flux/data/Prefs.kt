@@ -2,6 +2,153 @@ package com.dwip.flux.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Mixed-type favourite pin (Kodi-style favourites), distinct from the
+ * watchlist: entries are ordered (most recently pinned first) and keyed by a
+ * [type] plus a free-form [value] string:
+ *  - ITEM: a media item key (`imdbId ?: id`, see [FavoritePinPolicy.itemPin])
+ *  - PERSON: a person/cast name
+ *  - QUERY: a saved search query
+ */
+enum class FavoritePinType { ITEM, PERSON, QUERY }
+
+data class FavoritePin(
+    val type: FavoritePinType,
+    val value: String,
+) {
+    /** Stable identity for dedupe/toggle: `"TYPE:value"`. */
+    val key: String get() = "${type.name}:$value"
+
+    fun toJson(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("type", type.name)
+        put("value", value)
+    }
+
+    companion object {
+        fun fromJson(o: org.json.JSONObject): FavoritePin? {
+            val value = o.optString("value").trim().takeIf { it.isNotBlank() } ?: return null
+            val type = runCatching { FavoritePinType.valueOf(o.optString("type", "")) }
+                .getOrNull() ?: return null
+            return FavoritePin(type = type, value = value)
+        }
+
+        fun listFromJson(raw: String?): List<FavoritePin> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = org.json.JSONArray(raw)
+                (0 until arr.length()).mapNotNull { idx ->
+                    arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() }
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        fun listToJson(pins: List<FavoritePin>): String =
+            org.json.JSONArray().apply { pins.forEach { put(it.toJson()) } }.toString()
+    }
+}
+
+/** Pure favourite-pin policy: normalization, toggle-with-front-insert, caps. */
+object FavoritePinPolicy {
+    const val MAX_PINS = 200
+
+    /** Trims [pin]; blank values normalize to null (never stored). */
+    fun normalize(pin: FavoritePin): FavoritePin? {
+        val clean = pin.value.trim()
+        return if (clean.isBlank()) null else pin.copy(value = clean)
+    }
+
+    fun contains(pins: List<FavoritePin>, pin: FavoritePin): Boolean {
+        val clean = normalize(pin) ?: return false
+        return pins.any { it.key == clean.key }
+    }
+
+    /**
+     * Adds [pin] at the front when absent, removes it when present. Blank
+     * pins are a no-op returning [pins] unchanged (callers can skip writes).
+     */
+    fun toggled(pins: List<FavoritePin>, pin: FavoritePin): List<FavoritePin> {
+        val clean = normalize(pin) ?: return pins
+        return if (pins.any { it.key == clean.key }) {
+            pins.filterNot { it.key == clean.key }
+        } else {
+            (listOf(clean) + pins.filterNot { it.key == clean.key }).take(MAX_PINS)
+        }
+    }
+
+    fun itemPin(item: MediaItem): FavoritePin? {
+        val value = item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: item.id.trim()
+        return if (value.isBlank()) null else FavoritePin(FavoritePinType.ITEM, value)
+    }
+
+    fun personPin(name: String): FavoritePin? =
+        name.trim().takeIf { it.isNotBlank() }?.let { FavoritePin(FavoritePinType.PERSON, it) }
+
+    fun queryPin(query: String): FavoritePin? =
+        query.trim().takeIf { it.isNotBlank() }?.let { FavoritePin(FavoritePinType.QUERY, it) }
+}
+
+/**
+ * Salted SHA-256 hashing for per-profile PINs. Only the salt and the digest
+ * are ever persisted (see Prefs.saveProfilePinHash) — never the plaintext
+ * PIN. Pure JVM (java.security only) so the policy is unit-testable.
+ */
+object ProfilePinHashing {
+    const val MIN_PIN_LENGTH = 4
+    const val MAX_PIN_LENGTH = 8
+    private const val SALT_BYTES = 16
+
+    /** New PINs must be 4–8 digits (after trimming surrounding whitespace). */
+    fun isValidPinFormat(pin: String?): Boolean {
+        val clean = pin?.trim().orEmpty()
+        return clean.length in MIN_PIN_LENGTH..MAX_PIN_LENGTH && clean.all { it.isDigit() }
+    }
+
+    fun newSaltHex(): String {
+        val bytes = ByteArray(SALT_BYTES)
+        SecureRandom().nextBytes(bytes)
+        return toHex(bytes)
+    }
+
+    /** SHA-256 over `saltBytes ++ utf8(pin)` (pin trimmed), lower-case hex. */
+    fun hashPinHex(pin: String, saltHex: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(hexToBytes(saltHex))
+        digest.update(pin.trim().toByteArray(Charsets.UTF_8))
+        return toHex(digest.digest())
+    }
+
+    /** Constant-time comparison of the candidate digest with [expectedHashHex]. */
+    fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean {
+        val expected = expectedHashHex.trim().lowercase()
+        if (expected.isBlank()) return false
+        val actual = hashPinHex(pin, saltHex)
+        return runCatching {
+            MessageDigest.isEqual(hexToBytes(actual), hexToBytes(expected))
+        }.getOrDefault(false)
+    }
+
+    private fun toHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim().lowercase()
+        if (clean.isEmpty() || clean.length % 2 != 0) return ByteArray(0)
+        return runCatching {
+            ByteArray(clean.length / 2) { i ->
+                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }.getOrDefault(ByteArray(0))
+    }
+}
+
+/** Stored per-profile PIN verifier: random salt + SHA-256 digest (hex). */
+data class ProfilePinRecord(
+    val saltHex: String,
+    val hashHex: String,
+)
 
 class Prefs(context: Context) {
     private val prefs: SharedPreferences =
@@ -38,6 +185,29 @@ class Prefs(context: Context) {
     var autoPlayBest: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
+
+    /**
+     * Autoplay the next episode (default OFF — the user explicitly wants
+     * manual stream selection by default). When enabled, the next-episode
+     * handler launches a ready binge-prefetched stream directly; when there
+     * is no resolved option yet it still falls back to manual selection.
+     */
+    var autoPlayNextEpisode: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, value).apply()
+
+    /** Ask for the active profile's PIN on app launch (default off). */
+    var requirePinOnLaunch: Boolean
+        get() = prefs.getBoolean(KEY_REQUIRE_PIN_ON_LAUNCH, false)
+        set(value) = prefs.edit().putBoolean(KEY_REQUIRE_PIN_ON_LAUNCH, value).apply()
+
+    /**
+     * Reuse the active profile's PIN to also gate Settings (default off;
+     * only meaningful while the active profile has a PIN set).
+     */
+    var lockSettingsWithPin: Boolean
+        get() = prefs.getBoolean(KEY_LOCK_SETTINGS_WITH_PIN, false)
+        set(value) = prefs.edit().putBoolean(KEY_LOCK_SETTINGS_WITH_PIN, value).apply()
 
     /**
      * Source labels (e.g. "HDHub4u", an addon/plugin name) whose streams are
@@ -175,6 +345,58 @@ class Prefs(context: Context) {
     val activeProfile: HouseholdProfile
         get() = getProfiles().firstOrNull { it.id == activeProfileId } ?: getProfiles().first()
 
+    /**
+     * Per-profile PIN verifier storage (salt + SHA-256 digest, never the
+     * plaintext PIN — see [ProfilePinHashing]). Deliberately NOT profile
+     * scoped via [pKey]: the verifier for an inactive profile must be
+     * readable before switching to it. The key prefix contains "password"
+     * on purpose so BackupRestore.sensitiveKeys() flags these entries.
+     * Stored value is `"<saltHex>:<hashHex>"`.
+     */
+    private fun profilePinKey(profileId: String): String? {
+        val clean = profileId.trim()
+        if (clean.isBlank()) return null
+        val safe = clean.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        return KEY_PROFILE_PIN_PREFIX + safe
+    }
+
+    /** Hashes [pin] (trimmed, no format check — callers validate) with a fresh salt and stores it for [profileId]. */
+    fun saveProfilePinHash(profileId: String, pin: String): Boolean {
+        val key = profilePinKey(profileId) ?: return false
+        val cleanPin = pin.trim()
+        if (cleanPin.isBlank()) return false
+        val saltHex = ProfilePinHashing.newSaltHex()
+        val record = ProfilePinRecord(saltHex = saltHex, hashHex = ProfilePinHashing.hashPinHex(cleanPin, saltHex))
+        prefs.edit().putString(key, "${record.saltHex}:${record.hashHex}").apply()
+        return true
+    }
+
+    fun getProfilePinRecord(profileId: String): ProfilePinRecord? {
+        val key = profilePinKey(profileId) ?: return null
+        val raw = prefs.getString(key, null)?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        val parts = raw.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val saltHex = parts[0].trim().lowercase()
+        val hashHex = parts[1].trim().lowercase()
+        // 16-byte salt (32 hex chars) + SHA-256 digest (64 hex chars).
+        val hex = Regex("^[0-9a-f]+$")
+        if (saltHex.length != 32 || hashHex.length != 64 || !hex.matches(saltHex) || !hex.matches(hashHex)) {
+            return null
+        }
+        return ProfilePinRecord(saltHex = saltHex, hashHex = hashHex)
+    }
+
+    fun hasProfilePin(profileId: String): Boolean = getProfilePinRecord(profileId) != null
+
+    /** @return true when a stored verifier existed and was removed. */
+    fun clearProfilePinHash(profileId: String): Boolean {
+        val key = profilePinKey(profileId) ?: return false
+        val had = prefs.contains(key)
+        if (had) prefs.edit().remove(key).apply()
+        return had
+    }
+
     fun switchProfile(targetProfileId: String): HouseholdProfile {
         val currentList = getProfiles().toMutableList()
         val oldIdx = currentList.indexOfFirst { it.id == activeProfileId }
@@ -278,6 +500,29 @@ class Prefs(context: Context) {
         val trimmed = items.take(150)
         prefs.edit().putString(pKey(KEY_WATCHLIST), MediaItem.listToJson(trimmed)).apply()
         return trimmed
+    }
+
+    /** Mixed-type favourites (ITEM/PERSON/QUERY pins), profile-scoped like the watchlist. */
+    fun getFavoritePins(): List<FavoritePin> =
+        FavoritePin.listFromJson(prefs.getString(pKey(KEY_FAVORITE_PINS), null))
+
+    fun saveFavoritePins(pins: List<FavoritePin>): List<FavoritePin> {
+        val trimmed = pins.mapNotNull { FavoritePinPolicy.normalize(it) }
+            .distinctBy { it.key }
+            .take(FavoritePinPolicy.MAX_PINS)
+        prefs.edit().putString(pKey(KEY_FAVORITE_PINS), FavoritePin.listToJson(trimmed)).apply()
+        return trimmed
+    }
+
+    fun toggleFavoritePin(pin: FavoritePin): List<FavoritePin> {
+        val next = FavoritePinPolicy.toggled(getFavoritePins(), pin)
+        prefs.edit().putString(pKey(KEY_FAVORITE_PINS), FavoritePin.listToJson(next)).apply()
+        return next
+    }
+
+    fun clearFavoritePins(): List<FavoritePin> {
+        prefs.edit().remove(pKey(KEY_FAVORITE_PINS)).apply()
+        return emptyList()
     }
 
     /**
@@ -417,6 +662,39 @@ class Prefs(context: Context) {
         return updated
     }
 
+    /**
+     * Removes every history entry whose item id OR `imdbId ?: id` key is in
+     * [keys]. Used by hide-history so an item stored under a different id
+     * shape still gets removed.
+     */
+    fun removeHistoryForKeys(keys: Set<String>): List<HistoryEntry> {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (clean.isEmpty()) return getHistory()
+        val updated = getHistory().filterNot { entry ->
+            val entryKey = entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: entry.item.id
+            entry.item.id in clean || entryKey in clean
+        }
+        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(updated)).apply()
+        return updated
+    }
+
+    /**
+     * Items the user removed from Continue Watching (profile-scoped item
+     * keys, `imdbId ?: id`). The history entries themselves stay intact;
+     * only the Continue Watching derivation filters these keys out.
+     */
+    var dismissedContinueWatchingKeys: Set<String>
+        get() = prefs.getStringSet(pKey(KEY_DISMISSED_CONTINUE_WATCHING), emptySet())
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet() ?: emptySet()
+        set(value) = prefs.edit()
+            .putStringSet(
+                pKey(KEY_DISMISSED_CONTINUE_WATCHING),
+                value.map { it.trim() }.filter { it.isNotBlank() }.toSet(),
+            )
+            .apply()
+
     fun clearHistory(): List<HistoryEntry> {
         prefs.edit().remove(pKey(KEY_HISTORY)).apply()
         return emptyList()
@@ -554,6 +832,23 @@ class Prefs(context: Context) {
     var subdlApiKey: String
         get() = prefs.getString(KEY_SUBDL_API_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_SUBDL_API_KEY, value.trim()).apply()
+
+    // Player "set as default for all videos" (PlayerDefaultsKeys in PlayerExtras).
+    var playerDefaultAudioLangHint: String?
+        get() = prefs.getString(PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
+        set(value) = prefs.edit().putString(PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT, value.orEmpty()).apply()
+
+    var playerDefaultSubLangHint: String?
+        get() = prefs.getString(PlayerDefaultsKeys.KEY_SUB_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
+        set(value) = prefs.edit().putString(PlayerDefaultsKeys.KEY_SUB_LANG_HINT, value.orEmpty()).apply()
+
+    var playerDefaultSubDelaySec: Double
+        get() = prefs.getFloat(PlayerDefaultsKeys.KEY_SUB_DELAY_SEC, 0f).toDouble()
+        set(value) = prefs.edit().putFloat(PlayerDefaultsKeys.KEY_SUB_DELAY_SEC, value.toFloat()).apply()
+
+    var playerDefaultAudioDelayMs: Int
+        get() = prefs.getInt(PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS, 0)
+        set(value) = prefs.edit().putInt(PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS, value).apply()
 
     var traktClientId: String
         get() = prefs.getString(pKey(KEY_TRAKT_CLIENT_ID), "").orEmpty()
@@ -830,5 +1125,11 @@ class Prefs(context: Context) {
         private const val KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED = "episode_release_notifications_enabled"
         private const val KEY_EPISODE_NOTIFIED_KEYS = "episode_notified_keys"
         private const val KEY_EPISODE_LAST_CHECK_AT = "episode_last_check_at_ms"
+        private const val KEY_AUTO_PLAY_NEXT_EPISODE = "auto_play_next_episode_v1"
+        private const val KEY_REQUIRE_PIN_ON_LAUNCH = "require_pin_on_launch_v1"
+        private const val KEY_LOCK_SETTINGS_WITH_PIN = "lock_settings_with_pin_v1"
+        private const val KEY_PROFILE_PIN_PREFIX = "profile_password_pin_v1_"
+        private const val KEY_FAVORITE_PINS = "favorite_pins_v1"
+        private const val KEY_DISMISSED_CONTINUE_WATCHING = "dismissed_continue_watching_v1"
     }
 }

@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -66,6 +68,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -315,6 +319,15 @@ fun ProfileScreen(
     onDisconnectSimkl: () -> Unit,
     onJumpLibraryTab: (Int) -> Unit,
     onBack: (() -> Unit)? = null,
+    // Profile PIN (all optional with no-op defaults so existing callers keep compiling):
+    hasActiveProfilePin: Boolean = false,
+    lockSettingsWithPin: Boolean = false,
+    requirePinOnLaunch: Boolean = false,
+    onSetProfilePin: (String) -> Unit = {},
+    onClearProfilePin: () -> Unit = {},
+    onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
+    onUpdateLockSettingsWithPin: (Boolean) -> Unit = {},
+    onLockActiveProfileNow: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
@@ -435,7 +448,9 @@ fun ProfileScreen(
     }
     val movieSeriesRatio = remember(watchedRecords, moviesWatchedCount, completedCount, ongoingCount) {
         val m = moviesWatchedCount.toFloat()
-        val s = (completedCount + ongoingCount).toFloat()
+        // completedCount already includes moviesWatchedCount; series must be
+        // completed series + ongoing series or movies-only profiles read 50/50.
+        val s = (completedCount - moviesWatchedCount + ongoingCount).coerceAtLeast(0).toFloat()
         val sum = (m + s).coerceAtLeast(1f)
         ((m / sum) * 100).toInt() to ((s / sum) * 100).toInt()
     }
@@ -931,6 +946,14 @@ fun ProfileScreen(
                 profile = activeProfile,
                 addons = addons,
                 backdrop = backdrop,
+                hasPin = hasActiveProfilePin,
+                lockSettingsWithPin = lockSettingsWithPin,
+                requirePinOnLaunch = requirePinOnLaunch,
+                onSetPin = onSetProfilePin,
+                onClearPin = onClearProfilePin,
+                onUpdateRequirePinOnLaunch = onUpdateRequirePinOnLaunch,
+                onUpdateLockSettingsWithPin = onUpdateLockSettingsWithPin,
+                onLockNow = onLockActiveProfileNow,
                 onSave = { updated ->
                     onEditProfile(updated)
                     editOpen = false
@@ -974,6 +997,15 @@ private fun EditProfileFullOverlay(
     backdrop: Backdrop,
     onSave: (HouseholdProfile) -> Unit,
     onDismiss: () -> Unit,
+    // Profile PIN management (defaults keep the overlay inert until wired):
+    hasPin: Boolean = false,
+    lockSettingsWithPin: Boolean = false,
+    requirePinOnLaunch: Boolean = false,
+    onSetPin: (String) -> Unit = {},
+    onClearPin: () -> Unit = {},
+    onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
+    onUpdateLockSettingsWithPin: (Boolean) -> Unit = {},
+    onLockNow: () -> Unit = {},
 ) {
     BackHandler { onDismiss() }
     val palette = LocalFluxPalette.current
@@ -983,6 +1015,8 @@ private fun EditProfileFullOverlay(
     var avatarId by remember(profile.id) { mutableStateOf(profile.avatarId) }
     var urlExpanded by remember { mutableStateOf(false) }
     var avatarGridExpanded by remember { mutableStateOf(false) }
+    var pinInput by remember(profile.id) { mutableStateOf("") }
+    var pinMessage by remember(profile.id) { mutableStateOf<String?>(null) }
 
     val selectedPreset = FLUX_AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: FLUX_AVATAR_PRESETS.first()
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -1131,6 +1165,116 @@ private fun EditProfileFullOverlay(
                     }
                 }
             }
+
+            // Card 4: Profile PIN (optional gate when switching to / launching this profile)
+            item {
+                val pinFieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.White,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0xFF141417))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                        Column {
+                            Text("Profile PIN", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (hasPin) "PIN set · required when switching to this profile" else "No PIN · anyone can open this profile",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it.filter(Char::isDigit).take(8) },
+                        label = { Text(if (hasPin) "New PIN (4–8 digits)" else "Set a PIN (4–8 digits)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        colors = pinFieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiquidGlassButton(
+                            onClick = {
+                                if (pinInput.length in 4..8) {
+                                    onSetPin(pinInput)
+                                    pinInput = ""
+                                    pinMessage = "PIN saved"
+                                } else {
+                                    pinMessage = "PIN must be 4–8 digits"
+                                }
+                            },
+                            backdrop = backdrop,
+                            isInteractive = pinInput.length in 4..8,
+                        ) {
+                            Text(if (hasPin) "Change PIN" else "Set PIN", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (hasPin) {
+                            LiquidGlassButton(
+                                onClick = {
+                                    onClearPin()
+                                    pinInput = ""
+                                    pinMessage = "PIN removed"
+                                },
+                                backdrop = backdrop,
+                            ) {
+                                Text("Remove PIN", color = Color(0xFFFF8FA3), fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    pinMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Require PIN on launch", style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("Ask for this profile's PIN when the app opens", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                        }
+                        LiquidGlassToggle(checked = requirePinOnLaunch, onCheckedChange = onUpdateRequirePinOnLaunch, backdrop = backdrop)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Lock Settings with PIN", style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (hasPin) "Settings reuses this profile's PIN" else "Set a PIN first",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                        LiquidGlassToggle(
+                            checked = hasPin && lockSettingsWithPin,
+                            onCheckedChange = { enabled ->
+                                if (enabled && !hasPin) {
+                                    pinMessage = "Set a profile PIN first"
+                                } else {
+                                    onUpdateLockSettingsWithPin(enabled)
+                                }
+                            },
+                            backdrop = backdrop,
+                        )
+                    }
+                    if (hasPin) {
+                        LiquidGlassButton(
+                            onClick = onLockNow,
+                            backdrop = backdrop,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Lock profile now", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1147,6 +1291,7 @@ fun WhosWatchingFullScreen(
     onSelectProfile: (String) -> Unit,
     onManageProfiles: () -> Unit,
     onDismiss: () -> Unit,
+    pinProtectedProfileIds: Set<String> = emptySet(),
 ) {
     BackHandler { onDismiss() }
 
@@ -1211,6 +1356,12 @@ fun WhosWatchingFullScreen(
                             borderWidth = if (isCur) 3.dp else 1.5.dp,
                         )
                         Text(p.name, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                        if (p.id in pinProtectedProfileIds) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "PIN protected", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(12.dp))
+                                Text("PIN", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f))
+                            }
+                        }
                     }
                 }
             }
@@ -1225,6 +1376,133 @@ fun WhosWatchingFullScreen(
                     .padding(horizontal = 24.dp, vertical = 12.dp),
             ) {
                 Text("Manage Profiles", style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/**
+ * PIN entry gate shown while a profile is locked (switching to a
+ * PIN-protected profile, or launching with Require PIN on launch). The
+ * integrator renders this over the app while `lockedProfileKey != null`
+ * and wires [onVerifyPin] to the ViewModel's profile-PIN verification;
+ * [errorMessage] should carry the ViewModel's lockout/wrong-PIN feedback
+ * when available. On success the ViewModel clears the lock and this
+ * screen simply leaves composition.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProfilePinEntryScreen(
+    profile: HouseholdProfile,
+    backdrop: Backdrop,
+    onVerifyPin: (String) -> Boolean,
+    errorMessage: String? = null,
+    onCancel: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    BackHandler(enabled = onCancel != null) { onCancel?.invoke() }
+    val palette = LocalFluxPalette.current
+    var pinInput by remember(profile.id) { mutableStateOf("") }
+    var localError by remember(profile.id) { mutableStateOf<String?>(null) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color.White,
+        unfocusedBorderColor = palette.border,
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (onCancel != null) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    LiquidGlassOrb(onClick = onCancel, backdrop = backdrop, size = 40.dp) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.height(40.dp))
+            }
+            Icon(Icons.Rounded.Lock, contentDescription = null, tint = Color(0xFFE50914), modifier = Modifier.size(34.dp))
+            ProfileAvatarView(
+                avatarId = profile.avatarId,
+                customAvatarUrl = profile.customAvatarUrl,
+                fallbackColorHex = profile.avatarColorHex,
+                size = 84.dp,
+            )
+            Text(
+                text = "Enter PIN for ${profile.name}",
+                style = MaterialTheme.typography.headlineSmall,
+                color = Color.White,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "This profile is PIN protected",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textMuted,
+                textAlign = TextAlign.Center,
+            )
+            OutlinedTextField(
+                value = pinInput,
+                onValueChange = {
+                    pinInput = it.filter(Char::isDigit).take(8)
+                    localError = null
+                },
+                label = { Text("PIN") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val shownError = errorMessage ?: localError
+            if (shownError != null) {
+                Text(shownError, style = MaterialTheme.typography.labelMedium, color = Color(0xFFFF8FA3))
+            }
+            LiquidGlassButton(
+                onClick = {
+                    if (pinInput.length < 4) {
+                        localError = "PIN must be 4–8 digits"
+                    } else if (onVerifyPin(pinInput)) {
+                        pinInput = ""
+                        localError = null
+                    } else {
+                        pinInput = ""
+                        localError = "Incorrect PIN"
+                    }
+                },
+                backdrop = backdrop,
+                primaryWhite = true,
+                isInteractive = pinInput.length >= 4,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Unlock", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+            }
+            if (onCancel != null) {
+                Text(
+                    text = "Cancel",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textMuted,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onCancel)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                )
             }
         }
     }

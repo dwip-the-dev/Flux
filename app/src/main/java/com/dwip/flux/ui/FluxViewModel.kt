@@ -12,6 +12,8 @@ import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
 import com.dwip.flux.data.EpisodeReleaseNotifier
+import com.dwip.flux.data.PlayerDefaults
+import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.CloudStreamClient
 import com.dwip.flux.data.CloudStreamPluginConfig
 import com.dwip.flux.data.ContentAdvisory
@@ -26,6 +28,8 @@ import com.dwip.flux.data.DownloadService
 import com.dwip.flux.data.DownloadStatus
 import com.dwip.flux.data.DownloadTask
 import com.dwip.flux.data.EpisodeItem
+import com.dwip.flux.data.FavoritePin
+import com.dwip.flux.data.FavoritePinPolicy
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.FluxThemePreset
 import com.dwip.flux.data.FourKhdhubSource
@@ -47,6 +51,7 @@ import com.dwip.flux.data.NuvioPluginClient
 import com.dwip.flux.data.NuvioPluginConfig
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.PlayerAudioConfig
+import com.dwip.flux.data.ProfilePinHashing
 import com.dwip.flux.data.ResolveResult
 import com.dwip.flux.data.ServiceLogin
 import com.dwip.flux.data.SimklAndListsClient
@@ -460,6 +465,104 @@ object SeriesSubscriptions {
 }
 
 /**
+ * Per-profile PIN attempt state (in-memory only, per profile id). The lockout
+ * counter resets when a lockout starts, so after expiry the user gets a fresh
+ * window of [ProfilePinLockoutPolicy.MAX_FAILURES] attempts.
+ */
+data class PinAttemptState(
+    val failureCount: Int = 0,
+    val lockedUntilMs: Long = 0L,
+)
+
+/**
+ * Pure PIN lockout policy: [MAX_FAILURES] wrong entries lock further attempts
+ * for [LOCKOUT_MS]. Attempts made while locked never extend the lockout.
+ */
+object ProfilePinLockoutPolicy {
+    const val MAX_FAILURES = 5
+    const val LOCKOUT_MS = 30_000L
+
+    fun isLocked(state: PinAttemptState, nowMs: Long): Boolean =
+        state.lockedUntilMs > nowMs
+
+    fun remainingMs(state: PinAttemptState, nowMs: Long): Long =
+        (state.lockedUntilMs - nowMs).coerceAtLeast(0L)
+
+    fun attemptsLeft(state: PinAttemptState): Int =
+        (MAX_FAILURES - state.failureCount).coerceIn(0, MAX_FAILURES)
+
+    /** Records one failure at [nowMs]; reaching [MAX_FAILURES] starts the lockout (counter resets). */
+    fun recordFailure(state: PinAttemptState, nowMs: Long): PinAttemptState {
+        if (isLocked(state, nowMs)) return state
+        val next = state.failureCount + 1
+        return if (next >= MAX_FAILURES) {
+            PinAttemptState(failureCount = 0, lockedUntilMs = nowMs + LOCKOUT_MS)
+        } else {
+            state.copy(failureCount = next, lockedUntilMs = 0L)
+        }
+    }
+
+    fun recordSuccess(): PinAttemptState = PinAttemptState()
+}
+
+/**
+ * Pure continue-watching derivation: Continue Watching shows the history
+ * entries minus the ones the user explicitly removed from Continue Watching
+ * (see FluxViewModel.removeFromContinueWatching). History itself is never
+ * deleted by that action, so Library/history keep working.
+ */
+object ContinueWatchingPolicy {
+    /** Item key used across watch state: `imdbId` (trimmed, non-blank) ?: id. */
+    fun keyFor(item: MediaItem): String =
+        item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: item.id.trim()
+
+    fun keyFor(entry: HistoryEntry): String = keyFor(entry.item)
+
+    /** [entries] in order, minus any whose item key is in [dismissedKeys] (trimmed, blanks ignored). */
+    fun visible(entries: List<HistoryEntry>, dismissedKeys: Set<String>): List<HistoryEntry> {
+        val clean = dismissedKeys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (clean.isEmpty()) return entries
+        return entries.filterNot { keyFor(it) in clean }
+    }
+}
+
+/**
+ * Pure Top-10 (Netflix-style trending) ranking: first [LIMIT] distinct
+ * movies / series of an already-trending-ordered list. UNKNOWN-kind items
+ * belong to neither list. Ranking order is the input order (TMDB trending
+ * order), deduped by `imdbId ?: id`.
+ */
+object Top10Policy {
+    const val LIMIT = 10
+
+    fun movies(items: List<MediaItem>, limit: Int = LIMIT): List<MediaItem> =
+        ranked(items.filter { it.kind == MediaKind.MOVIE }, limit)
+
+    fun shows(items: List<MediaItem>, limit: Int = LIMIT): List<MediaItem> =
+        ranked(items.filter { it.kind == MediaKind.SERIES }, limit)
+
+    private fun ranked(items: List<MediaItem>, limit: Int): List<MediaItem> {
+        if (limit <= 0 || items.isEmpty()) return emptyList()
+        return items.distinctBy { it.imdbId?.takeIf { id -> id.isNotBlank() } ?: it.id }.take(limit)
+    }
+}
+
+/**
+ * Pure next-episode autoplay decision (default OFF — manual selection).
+ * Direct playback in the player is only allowed with the opt-in enabled AND
+ * a resolved/binge-prefetched option already on hand; every other case
+ * falls back to manual stream selection and never blocks waiting for a
+ * resolve.
+ */
+object AutoplayNextEpisodePolicy {
+    enum class Action { PLAY_PREFETCHED, OPEN_MANUAL_SELECTION }
+
+    fun decide(autoPlayEnabled: Boolean, hasPrefetchedOptions: Boolean): Action =
+        if (autoPlayEnabled && hasPrefetchedOptions) Action.PLAY_PREFETCHED
+        else Action.OPEN_MANUAL_SELECTION
+}
+
+/**
  * Pure pasted-URL classification and title derivation for
  * [FluxViewModel.openPastedStreamUrl]. Kept string-only (no android.net.Uri)
  * so it is unit-testable on the JVM.
@@ -705,6 +808,42 @@ class FluxViewModel : ViewModel() {
     var profileSwitcherOpen by mutableStateOf(false)
         private set
 
+    /**
+     * Profile id currently awaiting PIN entry, or null when no profile gate
+     * is pending. Set when switching to (or launching with) a PIN-protected
+     * profile; cleared by a successful [verifyProfilePin].
+     */
+    var lockedProfileKey by mutableStateOf<String?>(null)
+        private set
+
+    /** True when the current profile gate is satisfied for this session (verified, or no PIN applies). */
+    var pinVerifiedForSession by mutableStateOf(false)
+        private set
+
+    /** Latest PIN set/verify/lockout feedback for the PIN entry UI; null when there is nothing to show. */
+    var profilePinMessage by mutableStateOf<String?>(null)
+        private set
+
+    /** Profile ids that currently have a PIN verifier stored (drives lock badges). */
+    var pinProtectedProfileIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    var requirePinOnLaunch by mutableStateOf(false)
+        private set
+
+    var lockSettingsWithPin by mutableStateOf(false)
+        private set
+
+    /** True while Settings must re-enter the active profile's PIN (see [verifySettingsPin]). */
+    var settingsPinLocked by mutableStateOf(false)
+        private set
+
+    // In-memory PIN attempt/lockout state per profile id, plus the profile
+    // whose PIN was actually entered this session (drives the settings gate:
+    // merely launching with no gate pending does not count as verified).
+    private val pinAttempts = mutableMapOf<String, PinAttemptState>()
+    private var pinEnteredProfileId: String? = null
+
     var personState by mutableStateOf(PersonUiState())
         private set
 
@@ -794,6 +933,15 @@ class FluxViewModel : ViewModel() {
     var homeState by mutableStateOf(HomeUiState())
         private set
 
+    /** Top-10 trending movies/shows (TMDB trending, see [Top10Policy]); empty until the first home load. */
+    var top10Movies by mutableStateOf<List<MediaItem>>(emptyList())
+        private set
+
+    var top10Shows by mutableStateOf<List<MediaItem>>(emptyList())
+        private set
+
+    private var top10Seq = 0
+
     var searchState by mutableStateOf(SearchUiState())
         private set
 
@@ -808,6 +956,22 @@ class FluxViewModel : ViewModel() {
 
     var history by mutableStateOf<List<HistoryEntry>>(emptyList())
         private set
+
+    /** Mixed-type favourite pins (ITEM/PERSON/QUERY), distinct from the watchlist. */
+    var favorites by mutableStateOf<List<FavoritePin>>(emptyList())
+        private set
+
+    /** Item keys removed from Continue Watching (history entries themselves are kept). */
+    var dismissedContinueWatchingKeys by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /**
+     * Continue Watching derivation: [history] minus dismissed items. Home
+     * shows this list (history stays visible in Library), so removing an
+     * item here never deletes its history entry.
+     */
+    val continueWatching: List<HistoryEntry>
+        get() = ContinueWatchingPolicy.visible(history, dismissedContinueWatchingKeys)
 
     var addons by mutableStateOf<List<StremioAddonConfig>>(emptyList())
         private set
@@ -857,12 +1021,22 @@ class FluxViewModel : ViewModel() {
     var autoPlayBest by mutableStateOf(true)
         private set
 
+    /** Opt-in autoplay-next-episode (default OFF: manual selection by default). */
+    var autoPlayNextEpisode by mutableStateOf(false)
+        private set
+
     /** Preferred source labels, sorted for stable display; empty = no boost. */
     var preferredSourceLabels by mutableStateOf<List<String>>(emptyList())
         private set
 
     var preferredSubtitleLanguage by mutableStateOf("en")
         private set
+
+    /** Persisted "set as default for all videos" player defaults; null = none saved. */
+    var playerDefaults by mutableStateOf<PlayerDefaults?>(null)
+        private set
+
+    private var playFromBeginningOnce = false
 
     var streamIncludeText by mutableStateOf("")
         private set
@@ -910,6 +1084,8 @@ class FluxViewModel : ViewModel() {
     init {
         watchlist = prefs.getWatchlist()
         history = prefs.getHistory()
+        favorites = prefs.getFavoritePins()
+        dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys
         addons = prefs.getAddons()
         nuvioPlugins = prefs.getNuvioPlugins()
         nuvioPluginsEnabled = prefs.nuvioPluginsEnabled
@@ -925,8 +1101,10 @@ class FluxViewModel : ViewModel() {
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
         autoPlayBest = prefs.autoPlayBest
+        autoPlayNextEpisode = prefs.autoPlayNextEpisode
         preferredSourceLabels = prefs.preferredSourceLabels.sorted()
         preferredSubtitleLanguage = prefs.preferredSubtitleLanguage
+        loadPlayerDefaults()
         streamIncludeText = prefs.streamIncludeText
         streamExcludeText = prefs.streamExcludeText
         safeModeEnabled = prefs.safeModeEnabled
@@ -950,19 +1128,23 @@ class FluxViewModel : ViewModel() {
         simklConnected = prefs.isSimklConnected
         customLists = prefs.getCustomLists()
         localTorrents = loadLocalTorrents()
-        profiles = prefs.getProfiles().map { p ->
-            if (p.pinCode.isNotBlank() || p.biometricEnabled || p.isKids || p.blockUnrated) {
-                p.copy(pinCode = "", biometricEnabled = false, isKids = false, blockUnrated = false, maxCertification = "")
-            } else p
+        // Legacy plaintext PINs (HouseholdProfile.pinCode) are migrated to
+        // salted-hash storage and cleared from the profiles JSON; Kids /
+        // parental fields are preserved (the old init stripped them on
+        // every launch, silently disabling kids filtering).
+        profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles())
+        activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
+        requirePinOnLaunch = prefs.requirePinOnLaunch
+        lockSettingsWithPin = prefs.lockSettingsWithPin
+        refreshPinProtectedIds()
+        val activeHasPin = activeProfile.id in pinProtectedProfileIds
+        settingsPinLocked = lockSettingsWithPin && activeHasPin
+        if (requirePinOnLaunch && activeHasPin) {
+            lockedProfileKey = activeProfile.id
+            pinVerifiedForSession = false
+        } else {
+            pinVerifiedForSession = true
         }
-        prefs.saveProfiles(profiles)
-        activeProfile = profiles.firstOrNull { it.id == prefs.activeProfile.id } ?: prefs.activeProfile.copy(
-            pinCode = "",
-            biometricEnabled = false,
-            isKids = false,
-            blockUnrated = false,
-            maxCertification = "",
-        )
         watchedRecords = prefs.getWatchedRecords()
         refreshSubscribedSeries()
         hasCompletedOnboarding = prefs.hasCompletedOnboarding
@@ -1127,6 +1309,14 @@ class FluxViewModel : ViewModel() {
                 // overwrite the home cache if this load was cancelled.
                 ensureActive()
 
+                // Top-10 producer: derive from the TMDB trending list this
+                // load already fetched (profile-filtered above); no extra
+                // network call. Bumping top10Seq invalidates any in-flight
+                // refreshTop10() from a previous load/profile.
+                top10Seq++
+                top10Movies = Top10Policy.movies(tmdb)
+                top10Shows = Top10Policy.shows(tmdb)
+
                 if (allRows.isNotEmpty()) {
                     val heroCandidates = allRows
                         .filter { it.category != HomeFilter.ANIME }
@@ -1168,6 +1358,32 @@ class FluxViewModel : ViewModel() {
                     error = if (homeState.rows.isEmpty()) (e.message ?: "Failed to load catalog") else null,
                 )
             }
+        }
+    }
+
+    /**
+     * Refreshes [top10Movies]/[top10Shows] from TMDB trending (the only
+     * trending source that exists; movies/shows are split from the same
+     * interleaved list [TmdbSource.home] already returns). Normally the
+     * lists are refreshed by [loadHome] from its own TMDB fetch with no
+     * extra request; this is for explicit pull-to-refresh of just the
+     * Top 10. With TMDB disabled/no key the lists are cleared.
+     */
+    fun refreshTop10() {
+        val mySeq = ++top10Seq
+        if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) {
+            top10Movies = emptyList()
+            top10Shows = emptyList()
+            return
+        }
+        val curProfile = activeProfile
+        val blockedSet = curProfile.blockedAddonIds.toSet()
+        viewModelScope.launch {
+            val items = runCatching { TmdbSource.home() }.getOrDefault(emptyList())
+                .filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+            if (mySeq != top10Seq || activeProfile.id != curProfile.id) return@launch
+            top10Movies = Top10Policy.movies(items)
+            top10Shows = Top10Policy.shows(items)
         }
     }
 
@@ -2279,6 +2495,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun dismissStreamSheet() {
+        playFromBeginningOnce = false
         resolveJob?.cancel()
         resolveSeq++
         if (playerSession == null) {
@@ -2312,10 +2529,14 @@ class FluxViewModel : ViewModel() {
         // Episode labels are written in differing formats ("S2 E3" from
         // next-episode paths, "S02E03 · Title" from detail), so exact string
         // equality missed valid resumes; compare parsed (season, episode).
-        val resumeMs = history.firstOrNull { entry ->
+        var resumeMs = history.firstOrNull { entry ->
             entry.item.id == item.id && !entry.isNextUp &&
                 StreamFetchGuard.episodeLabelsMatch(entry.episodeLabel, episodeLabel)
         }?.positionMs ?: 0L
+        if (playFromBeginningOnce) {
+            playFromBeginningOnce = false
+            resumeMs = 0L
+        }
         val detail = detailState.detail
         val isSeries = item.kind == MediaKind.SERIES
         val epSeason = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -2509,6 +2730,8 @@ class FluxViewModel : ViewModel() {
     /**
      * Switches directly to the next episode inside the player. If Binge Mode already prefetched
      * it at >= 85% completion, playback starts in < 1 second without returning to the details sheet.
+     * UI entry points should go through [openNextEpisodeStreamSelection], which gates this
+     * behind the opt-in autoplay pref; calling this directly bypasses that decision.
      */
     fun playNextEpisodeInPlayer() {
         val session = playerSession ?: return
@@ -2576,15 +2799,22 @@ class FluxViewModel : ViewModel() {
     }
 
     /**
-     * Opens manual stream selection for the next episode (no autoplay):
-     * leaves the player, then opens Detail's stream sheet for the
-     * adjacent episode via [openManualStreamsDirect].
+     * Next-episode click handler. Manual stream selection is the default
+     * (autoplay is opt-in, see [autoPlayNextEpisode]): only when the user
+     * enabled autoplay AND binge prefetch already resolved options for the
+     * adjacent episode do we launch them directly in the player — otherwise
+     * this opens Detail's stream sheet for the adjacent episode via
+     * [openManualStreamsDirect] and never blocks waiting for a resolve.
      */
     fun openNextEpisodeStreamSelection() {
         val session = playerSession ?: return
         val s = session.activeSeason ?: return
         val e = session.activeEpisode ?: return
         val nextEp = findAdjacentEpisode(s, e, +1) ?: return
+        if (hasPrefetchedNextEpisodeReady(session, nextEp)) {
+            playNextEpisodeInPlayer()
+            return
+        }
         val epLabel = "S${nextEp.season} E${nextEp.episode}"
         val item = session.item
         closePlayer()
@@ -2594,6 +2824,19 @@ class FluxViewModel : ViewModel() {
             episode = nextEp.episode,
             episodeLabel = epLabel,
         )
+    }
+
+    /**
+     * True only when autoplay is enabled and the binge prefetch for
+     * [nextEp] has already resolved playable options (same key/options
+     * check [playNextEpisodeInPlayer] itself performs), so the direct
+     * launch can never fall into its unresolved-fetch path from here.
+     */
+    private fun hasPrefetchedNextEpisodeReady(session: PlayerSession, nextEp: EpisodeItem): Boolean {
+        val key = "${session.item.id}|S${nextEp.season}E${nextEp.episode}"
+        val ready = prefetchedNextEpisode?.takeIf { it.key == key }?.options?.isNotEmpty() == true
+        return AutoplayNextEpisodePolicy.decide(autoPlayNextEpisode, ready) ==
+            AutoplayNextEpisodePolicy.Action.PLAY_PREFETCHED
     }
 
     private fun prefetchNextEpisodeIfNeeded(item: MediaItem, season: Int, episode: Int) {
@@ -2926,6 +3169,16 @@ class FluxViewModel : ViewModel() {
             }
         }
 
+        // Genuine new playback progress re-enters Continue Watching: drop a
+        // previous remove-from-Continue-Watching dismissal for this item.
+        if (positionMs > 5_000L) {
+            val dismissedKey = ContinueWatchingPolicy.keyFor(item)
+            if (dismissedKey.isNotBlank() && dismissedKey in dismissedContinueWatchingKeys) {
+                dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - dismissedKey
+                prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+            }
+        }
+
         val currentEntry = HistoryEntry(
             item = item,
             positionMs = positionMs.coerceAtLeast(0L),
@@ -3017,6 +3270,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun closePlayer() {
+        playFromBeginningOnce = false
         subtitleFetchJob?.cancel()
         introFetchJob?.cancel()
         playerSourceJob?.cancel()
@@ -3060,8 +3314,23 @@ class FluxViewModel : ViewModel() {
     fun switchProfile(profileId: String) {
         syncGeneration.incrementAndGet()
         val switched = prefs.switchProfile(profileId)
-        activeProfile = switched
-        profiles = prefs.getProfiles()
+        profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles())
+        activeProfile = profiles.firstOrNull { it.id == switched.id } ?: profiles.first()
+        // PIN gate: switching to a PIN-protected profile locks it for this
+        // session unless its PIN was already entered this session. The UI
+        // must show PIN entry while lockedProfileKey != null.
+        val targetHasPin = prefs.hasProfilePin(activeProfile.id)
+        if (targetHasPin && pinEnteredProfileId != activeProfile.id) {
+            lockedProfileKey = activeProfile.id
+            pinVerifiedForSession = false
+        } else {
+            lockedProfileKey = null
+            pinVerifiedForSession = true
+        }
+        profilePinMessage = null
+        top10Seq++
+        settingsPinLocked = lockSettingsWithPin && targetHasPin && pinEnteredProfileId != activeProfile.id
+        refreshPinProtectedIds()
         watchedIds = prefs.getWatchedIds()
         watchedEpisodes = prefs.getWatchedEpisodes()
         watchedRecords = prefs.getWatchedRecords()
@@ -3069,6 +3338,8 @@ class FluxViewModel : ViewModel() {
         userRatings = prefs.getUserRatings()
         watchlist = prefs.getWatchlist()
         history = prefs.getHistory()
+        favorites = prefs.getFavoritePins()
+        dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys
         subscribedSeriesKeys = prefs.subscribedSeriesKeys
         refreshSubscribedSeries()
         customLists = prefs.getCustomLists()
@@ -3083,6 +3354,187 @@ class FluxViewModel : ViewModel() {
         else if (prefs.isSimklConnected) syncSimklFull(silent = true)
         refreshCustomLists()
         loadHome(silent = false)
+    }
+
+    // -------------------------------------------------------------------------
+    // Profile PIN lock (hashed in Prefs, never plaintext)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Migrates any legacy plaintext `pinCode` values to salted-hash storage
+     * and returns the list with those fields cleared (persisting when
+     * anything changed). All other fields are preserved untouched.
+     */
+    private fun sanitizeProfilesWithLegacyPinMigration(
+        list: List<HouseholdProfile>,
+    ): List<HouseholdProfile> {
+        var changed = false
+        val sanitized = list.map { p ->
+            val legacyPin = p.pinCode.trim()
+            if (legacyPin.isBlank()) {
+                p
+            } else {
+                changed = true
+                if (!prefs.hasProfilePin(p.id)) {
+                    prefs.saveProfilePinHash(p.id, legacyPin)
+                }
+                p.copy(pinCode = "")
+            }
+        }
+        if (changed) prefs.saveProfiles(sanitized)
+        return sanitized
+    }
+
+    private fun refreshPinProtectedIds() {
+        pinProtectedProfileIds = profiles
+            .filter { prefs.hasProfilePin(it.id) }
+            .map { it.id }
+            .toSet()
+    }
+
+    fun hasProfilePin(profileId: String): Boolean = prefs.hasProfilePin(profileId.trim())
+
+    /**
+     * Sets (or replaces) the PIN for [profileId]; the PIN must be 4–8 digits.
+     * Only a salted SHA-256 verifier is stored. @return false on invalid
+     * format or blank profile id.
+     */
+    fun setProfilePin(profileId: String, pin: String): Boolean {
+        val id = profileId.trim()
+        if (id.isBlank()) return false
+        if (!ProfilePinHashing.isValidPinFormat(pin)) {
+            profilePinMessage = "PIN must be 4–8 digits"
+            return false
+        }
+        if (!prefs.saveProfilePinHash(id, pin)) return false
+        pinAttempts.remove(id)
+        refreshPinProtectedIds()
+        profilePinMessage = "Profile PIN saved"
+        return true
+    }
+
+    /**
+     * Verifies [pin] for [profileId] (5 failures lock attempts for 30s, see
+     * [ProfilePinLockoutPolicy]). On success the profile gate clears and,
+     * for the active profile, the settings gate too. A profile with no PIN
+     * set has nothing to verify and returns true.
+     */
+    fun verifyProfilePin(profileId: String, pin: String): Boolean {
+        val id = profileId.trim()
+        if (id.isBlank()) return false
+        val record = prefs.getProfilePinRecord(id)
+        if (record == null) {
+            pinAttempts.remove(id)
+            if (lockedProfileKey == id) lockedProfileKey = null
+            if (id == activeProfile.id) {
+                pinVerifiedForSession = lockedProfileKey == null
+                settingsPinLocked = false
+            }
+            profilePinMessage = null
+            return true
+        }
+        val nowMs = System.currentTimeMillis()
+        val state = pinAttempts[id] ?: PinAttemptState()
+        if (ProfilePinLockoutPolicy.isLocked(state, nowMs)) {
+            val seconds = (ProfilePinLockoutPolicy.remainingMs(state, nowMs) + 999L) / 1000L
+            profilePinMessage = "Too many attempts · try again in ${seconds}s"
+            return false
+        }
+        return if (ProfilePinHashing.verifyPin(pin, record.saltHex, record.hashHex)) {
+            pinAttempts.remove(id)
+            pinEnteredProfileId = id
+            if (lockedProfileKey == id) lockedProfileKey = null
+            // Session-verified only reflects the gate actually pending: verifying
+            // some other profile must not mark the locked active gate verified.
+            pinVerifiedForSession = lockedProfileKey == null
+            if (id == activeProfile.id) settingsPinLocked = false
+            profilePinMessage = null
+            true
+        } else {
+            val next = ProfilePinLockoutPolicy.recordFailure(state, nowMs)
+            pinAttempts[id] = next
+            profilePinMessage = if (ProfilePinLockoutPolicy.isLocked(next, nowMs)) {
+                "Too many attempts · locked for 30s"
+            } else {
+                "Incorrect PIN · ${ProfilePinLockoutPolicy.attemptsLeft(next)} attempt(s) left"
+            }
+            false
+        }
+    }
+
+    /** Settings gate: reuses the active profile's PIN (no separate settings PIN exists). */
+    fun verifySettingsPin(pin: String): Boolean = verifyProfilePin(activeProfile.id, pin)
+
+    /** Milliseconds left in [profileId]'s PIN lockout, 0 when not locked out. */
+    fun profilePinLockoutRemainingMs(profileId: String = activeProfile.id): Long {
+        val state = pinAttempts[profileId.trim()] ?: return 0L
+        return ProfilePinLockoutPolicy.remainingMs(state, System.currentTimeMillis())
+    }
+
+    /**
+     * Removes [profileId]'s PIN. Clearing the active profile's PIN also
+     * turns the settings-lock pref off (there is nothing left to lock with).
+     * @return true when a stored verifier existed and was removed.
+     */
+    fun clearProfilePin(profileId: String): Boolean {
+        val id = profileId.trim()
+        if (id.isBlank()) return false
+        val removed = prefs.clearProfilePinHash(id)
+        pinAttempts.remove(id)
+        if (pinEnteredProfileId == id) pinEnteredProfileId = null
+        profilePinMessage = null
+        if (lockedProfileKey == id) {
+            lockedProfileKey = null
+            pinVerifiedForSession = true
+        }
+        if (id == activeProfile.id) {
+            settingsPinLocked = false
+            if (lockSettingsWithPin) {
+                lockSettingsWithPin = false
+                prefs.lockSettingsWithPin = false
+            }
+        }
+        refreshPinProtectedIds()
+        return removed
+    }
+
+    fun updateRequirePinOnLaunch(enabled: Boolean) {
+        requirePinOnLaunch = enabled
+        prefs.requirePinOnLaunch = enabled
+        if (!enabled && lockedProfileKey == activeProfile.id && !settingsPinLocked) {
+            // Turning the launch requirement off mid-session opens the
+            // profile gate (the separate settings gate stays as-is).
+            lockedProfileKey = null
+            pinVerifiedForSession = true
+        }
+    }
+
+    /**
+     * Enables/disables gating Settings behind the active profile's PIN.
+     * Enabling requires a PIN on the active profile; returns false (and
+     * changes nothing) without one. Enabling locks Settings immediately
+     * unless the PIN was already entered this session.
+     */
+    fun updateLockSettingsWithPin(enabled: Boolean): Boolean {
+        if (enabled && !hasProfilePin(activeProfile.id)) {
+            profilePinMessage = "Set a profile PIN first"
+            return false
+        }
+        lockSettingsWithPin = enabled
+        prefs.lockSettingsWithPin = enabled
+        settingsPinLocked = enabled && hasProfilePin(activeProfile.id) &&
+            pinEnteredProfileId != activeProfile.id
+        return true
+    }
+
+    /** Locks the active profile for the rest of the session (until its PIN is entered again). */
+    fun lockActiveProfileForSession() {
+        if (!hasProfilePin(activeProfile.id)) return
+        pinEnteredProfileId = null
+        lockedProfileKey = activeProfile.id
+        pinVerifiedForSession = false
+        profilePinMessage = null
+        settingsPinLocked = lockSettingsWithPin
     }
 
     fun createProfile(name: String, isKids: Boolean) {
@@ -3105,11 +3557,21 @@ class FluxViewModel : ViewModel() {
     }
 
     fun updateProfile(updatedProfile: HouseholdProfile) {
-        val updated = profiles.map { if (it.id == updatedProfile.id) updatedProfile else it }
+        // A non-blank pinCode on the incoming copy is a *new* PIN to store
+        // (hashed via setProfilePin); it must never be persisted as
+        // plaintext in the profiles JSON, and a blank one leaves any
+        // existing hashed PIN untouched (clearing is explicit).
+        val incomingPin = updatedProfile.pinCode.trim()
+        val sanitized = if (incomingPin.isBlank()) updatedProfile else updatedProfile.copy(pinCode = "")
+        val updated = profiles.map { if (it.id == sanitized.id) sanitized else it }
         profiles = updated
         prefs.saveProfiles(updated)
-        if (activeProfile.id == updatedProfile.id) {
-            activeProfile = updatedProfile
+        if (incomingPin.isNotBlank()) {
+            setProfilePin(sanitized.id, incomingPin)
+        }
+        refreshPinProtectedIds()
+        if (activeProfile.id == sanitized.id) {
+            activeProfile = sanitized
             loadHome(silent = true)
         }
     }
@@ -3119,6 +3581,11 @@ class FluxViewModel : ViewModel() {
         val updated = profiles.filterNot { it.id == profileId }
         profiles = updated
         prefs.saveProfiles(updated)
+        prefs.clearProfilePinHash(profileId)
+        pinAttempts.remove(profileId)
+        if (pinEnteredProfileId == profileId) pinEnteredProfileId = null
+        if (lockedProfileKey == profileId) lockedProfileKey = null
+        refreshPinProtectedIds()
         if (activeProfile.id == profileId) {
             switchProfile("main")
         }
@@ -3322,6 +3789,14 @@ class FluxViewModel : ViewModel() {
     }
 
     fun isInWatchlist(id: String): Boolean = watchlist.any { it.id == id }
+
+    /** Toggles a favourites pin (ITEM/PERSON/QUERY); newest pins land first. Distinct from the watchlist. */
+    fun toggleFavorite(pin: FavoritePin) {
+        if (FavoritePinPolicy.normalize(pin) == null) return
+        favorites = prefs.toggleFavoritePin(pin)
+    }
+
+    fun isFavorite(pin: FavoritePin): Boolean = FavoritePinPolicy.contains(favorites, pin)
 
     /** Seeds [subscribedItemCache] from known items and rebuilds [subscribedSeries]. */
     private fun refreshSubscribedSeries() {
@@ -3575,12 +4050,69 @@ class FluxViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Hides [item] from history entirely (and therefore from Continue
+     * Watching, which is derived from history): the history entry is
+     * deleted and any Continue-Watching dismissal for the item is dropped,
+     * so a future replay can re-enter both lists naturally.
+     */
+    fun hideHistoryItem(item: MediaItem) {
+        val keys = buildSet {
+            add(ContinueWatchingPolicy.keyFor(item))
+            add(item.id.trim())
+            item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }.filter { it.isNotBlank() }.toSet()
+        history = prefs.removeHistoryForKeys(keys)
+        val dismissedKey = ContinueWatchingPolicy.keyFor(item)
+        if (dismissedKey.isNotBlank() && dismissedKey in dismissedContinueWatchingKeys) {
+            dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - dismissedKey
+            prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+        }
+    }
+
+    fun hideHistoryItem(entry: HistoryEntry) = hideHistoryItem(entry.item)
+
+    /**
+     * Removes [item] from Continue Watching only: its resume position is
+     * cleared (the entry becomes a position-0, non-next-up trace) and its
+     * key is added to the dismissed set, but the history entry itself is
+     * kept. New playback progress past 5s re-adds it to Continue Watching.
+     */
+    fun removeFromContinueWatching(item: MediaItem) {
+        val key = ContinueWatchingPolicy.keyFor(item)
+        if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
+            val next = dismissedContinueWatchingKeys + key
+            dismissedContinueWatchingKeys = next
+            prefs.dismissedContinueWatchingKeys = next
+        }
+        val entry = if (key.isBlank()) null else history.firstOrNull {
+            ContinueWatchingPolicy.keyFor(it) == key || it.item.id == item.id
+        }
+        if (entry != null && (entry.positionMs != 0L || entry.isNextUp)) {
+            history = prefs.saveHistoryEntry(entry.copy(positionMs = 0L, isNextUp = false))
+        }
+    }
+
+    fun removeFromContinueWatching(entry: HistoryEntry) = removeFromContinueWatching(entry.item)
+
     fun removeHistoryItem(id: String) {
+        val entry = history.firstOrNull { it.item.id == id }
         history = prefs.removeHistory(id)
+        if (entry != null) {
+            val key = ContinueWatchingPolicy.keyFor(entry)
+            if (key.isNotBlank() && key in dismissedContinueWatchingKeys) {
+                dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - key
+                prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+            }
+        }
     }
 
     fun clearHistory() {
         history = prefs.clearHistory()
+        if (dismissedContinueWatchingKeys.isNotEmpty()) {
+            dismissedContinueWatchingKeys = emptySet()
+            prefs.dismissedContinueWatchingKeys = emptySet()
+        }
     }
 
     fun clearWatchlist() {
@@ -3737,6 +4269,30 @@ class FluxViewModel : ViewModel() {
         subdlApiKey = prefs.subdlApiKey
     }
 
+    private fun loadPlayerDefaults() {
+        val defaults = PlayerDefaults(
+            audioLangHint = prefs.playerDefaultAudioLangHint,
+            subLangHint = prefs.playerDefaultSubLangHint,
+            subDelaySec = prefs.playerDefaultSubDelaySec,
+            audioDelayMs = prefs.playerDefaultAudioDelayMs,
+        )
+        playerDefaults = defaults.takeIf { it.hasAny() }
+    }
+
+    fun savePlayerDefaults(audioLangHint: String?, subLangHint: String?, subDelaySec: Double, audioDelayMs: Int) {
+        prefs.playerDefaultAudioLangHint = audioLangHint?.trim()?.takeIf { it.isNotBlank() }
+        prefs.playerDefaultSubLangHint = subLangHint?.trim()?.takeIf { it.isNotBlank() }
+        prefs.playerDefaultSubDelaySec = PlayerDefaultsPolicy.clampedSubDelaySec(subDelaySec)
+        prefs.playerDefaultAudioDelayMs = PlayerDefaultsPolicy.clampedAudioDelayMs(audioDelayMs)
+        loadPlayerDefaults()
+    }
+
+    /** Plays the primary CTA target from the beginning instead of resuming. */
+    fun playPrimaryFromBeginning() {
+        playFromBeginningOnce = true
+        playPrimaryOrEpisode()
+    }
+
     fun resetAddons() {
         val defaults = StremioAddonClient.defaultAddons()
         addons = defaults
@@ -3765,6 +4321,12 @@ class FluxViewModel : ViewModel() {
     fun setAutoPlay(enabled: Boolean) {
         prefs.autoPlayBest = enabled
         autoPlayBest = enabled
+    }
+
+    /** Opt-in autoplay-next-episode (default off; manual selection remains the default). Named `update*` to avoid the property-setter clash. */
+    fun updateAutoPlayNextEpisode(enabled: Boolean) {
+        prefs.autoPlayNextEpisode = enabled
+        autoPlayNextEpisode = enabled
     }
 
     /**

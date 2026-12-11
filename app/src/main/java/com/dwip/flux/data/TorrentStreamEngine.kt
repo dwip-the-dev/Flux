@@ -356,6 +356,16 @@ object TorrentStreamEngine {
         val filesList = (0 until storage.numFiles()).map { idx ->
             storage.filePath(idx) to storage.fileSize(idx)
         }
+        // Empty/zero-byte torrents: filePath/piece lookups below assumed at
+        // least one real file and threw out of startStream (or published a
+        // stream the HTTP layer can only 404 with fileSize 0). Fail cleanly.
+        if (filesList.isEmpty() || filesList.all { it.second <= 0L }) {
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure(
+                "Torrent contains no playable files.",
+                listOf("p2p · empty torrent"),
+            )
+        }
         val selectedIdx = TorrentHttpRange.pickBestVideoFile(filesList, desiredFileIdx)
         val selectedPath = storage.filePath(selectedIdx)
         val fileSize = storage.fileSize(selectedIdx)

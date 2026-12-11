@@ -525,3 +525,286 @@ object StreamInfoPolicy {
         return parts.joinToString(" · ").ifEmpty { null }
     }
 }
+
+/**
+ * Sleep-timer policy (Kodi-style).
+ *
+ * The timer counts *playing* time only: paused or buffering time never
+ * advances the accumulator ([shouldCount]), so a manual pause/seek does not
+ * cancel the timer — it merely suspends the countdown. Picking a new timer
+ * (preset or custom) resets the accumulator ([accumulatedAfterPick]).
+ * A duration of 0 minutes means Off and never expires.
+ */
+object SleepTimerPolicy {
+
+    const val OFF_MINUTES = 0
+    const val MIN_CUSTOM_MINUTES = 1
+    const val MAX_CUSTOM_MINUTES = 480
+
+    /** Preset choices offered by the picker; 0 is Off. */
+    val PRESET_MINUTES: List<Int> = listOf(0, 15, 30, 60, 90)
+
+    /** Clamps a custom-minute entry into [MIN_CUSTOM_MINUTES]..[MAX_CUSTOM_MINUTES]. */
+    fun clampCustomMinutes(minutes: Int): Int =
+        minutes.coerceIn(MIN_CUSTOM_MINUTES, MAX_CUSTOM_MINUTES)
+
+    /** Any picked value normalized for storage: <= 0 is Off, otherwise clamped. */
+    fun normalizeMinutes(minutes: Int): Int =
+        if (minutes <= 0) OFF_MINUTES else clampCustomMinutes(minutes)
+
+    fun isPreset(minutes: Int): Boolean = minutes in PRESET_MINUTES
+
+    /** Timer length in ms for [minutes]; 0 (Off) for non-positive values. */
+    fun durationMsForMinutes(minutes: Int): Long =
+        if (minutes <= 0) 0L else normalizeMinutes(minutes) * 60_000L
+
+    /** True only while actually playing: intended playing and not buffering. */
+    fun shouldCount(isPlaying: Boolean, isBuffering: Boolean, playIntent: Boolean): Boolean =
+        isPlaying && playIntent && !isBuffering
+
+    /** Accumulator after one tick: advances only when [counts] is true. */
+    fun advanceAccumulated(accumulatedMs: Long, tickMs: Long, counts: Boolean): Long {
+        val base = accumulatedMs.coerceAtLeast(0L)
+        return if (counts) (base + tickMs.coerceAtLeast(0L)) else base
+    }
+
+    /** Accumulator value right after the user picks a new timer: start over. */
+    fun accumulatedAfterPick(): Long = 0L
+
+    /** Playing ms left until expiry; 0 when Off or already expired. */
+    fun remainingMs(durationMs: Long, accumulatedMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        return (durationMs - accumulatedMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    /** True once a positive duration has been fully counted down. */
+    fun shouldExpire(durationMs: Long, accumulatedMs: Long): Boolean =
+        durationMs > 0L && accumulatedMs.coerceAtLeast(0L) >= durationMs
+
+    /**
+     * Compact remaining-time label for the indicator chip, rounded up to whole
+     * minutes so a freshly picked 15m timer reads "15m", never "14m":
+     * under an hour `"29m"`, from an hour up `"1h 05m"`.
+     */
+    fun formatRemainingLabel(remainingMs: Long): String {
+        if (remainingMs <= 0L) return "0m"
+        val totalMinutes = (remainingMs + 59_999L) / 60_000L
+        val hours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%dh %02dm", hours, minutes)
+        } else {
+            "${minutes}m"
+        }
+    }
+}
+
+/**
+ * Escalating skip-step policy (Kodi-style): rapid same-direction seeks
+ * escalate 10s -> 30s -> 60s -> 180s. A tap more than [WINDOW_MS] after the
+ * previous one, a backwards clock, or a direction change restarts at 10s.
+ */
+object EscalatingSkipPolicy {
+
+    const val BASE_STEP_MS: Long = 10_000L
+    const val WINDOW_MS: Long = 600L
+
+    val STEPS_MS: List<Long> = listOf(10_000L, 30_000L, 60_000L, 180_000L)
+
+    fun normalizedDirection(direction: Int): Int = when {
+        direction < 0 -> -1
+        direction > 0 -> 1
+        else -> 0
+    }
+
+    /** Next step after [currentStepMs] in the ladder, capped at the last rung. */
+    fun nextStepMs(currentStepMs: Long): Long {
+        val index = STEPS_MS.indexOf(currentStepMs)
+        if (index < 0) return BASE_STEP_MS
+        return STEPS_MS[(index + 1).coerceAtMost(STEPS_MS.lastIndex)]
+    }
+
+    /**
+     * Step for a tap given the previous tap's timestamp/direction/step.
+     * Stateless core of [EscalatingSkipTracker.record].
+     */
+    fun stepMs(
+        previousDirection: Int,
+        previousStepMs: Long,
+        previousTapMs: Long?,
+        nowMs: Long,
+        direction: Int,
+    ): Long {
+        val dir = normalizedDirection(direction)
+        if (dir == 0 || previousTapMs == null) return BASE_STEP_MS
+        val deltaMs = nowMs - previousTapMs
+        if (deltaMs < 0L || deltaMs > WINDOW_MS) return BASE_STEP_MS
+        if (normalizedDirection(previousDirection) != dir) return BASE_STEP_MS
+        return nextStepMs(previousStepMs)
+    }
+
+    fun signedStepMs(stepMs: Long, direction: Int): Long =
+        normalizedDirection(direction) * stepMs.coerceAtLeast(0L)
+
+    /** Seek-pulse label showing the actual step used, e.g. `"-10s"`, `"+180s"`. */
+    fun formatLabel(signedStepMs: Long): String {
+        if (signedStepMs == 0L) return "0s"
+        val seconds = kotlin.math.abs(signedStepMs) / 1000L
+        return (if (signedStepMs < 0L) "-" else "+") + "${seconds}s"
+    }
+}
+
+/**
+ * Stateful escalating-skip tracker for the player UI: feed every double-tap
+ * seek zone / skip-orb tap through [record] and apply the returned step.
+ * Main-thread UI state only; not thread-safe by design.
+ */
+class EscalatingSkipTracker {
+    var lastDirection: Int = 0
+        private set
+    var lastStepMs: Long = 0L
+        private set
+    var lastTapMs: Long? = null
+        private set
+
+    /** Records a tap in [direction] (-1 back, +1 forward) and returns its step ms. */
+    fun record(direction: Int, nowMs: Long): Long {
+        val step = EscalatingSkipPolicy.stepMs(lastDirection, lastStepMs, lastTapMs, nowMs, direction)
+        val dir = EscalatingSkipPolicy.normalizedDirection(direction)
+        if (dir == 0) {
+            reset()
+        } else {
+            lastDirection = dir
+            lastStepMs = step
+            lastTapMs = nowMs
+        }
+        return step
+    }
+
+    fun reset() {
+        lastDirection = 0
+        lastStepMs = 0L
+        lastTapMs = null
+    }
+}
+
+/**
+ * Global "set as default for all" player defaults (Kodi OSD), captured from
+ * the current playback session by the track-picker button and persisted by
+ * the Prefs/ViewModel layer (see [PlayerDefaultsKeys] for the storage keys).
+ *
+ * Precedence at load (documented contract):
+ * 1. an explicit per-episode manual choice made this session (subtitle
+ *    "None" via subsOff, or a picked track) wins — it is seeded from the
+ *    default at episode start and overwrites it when the user picks;
+ * 2. otherwise these saved defaults win over every automatic hint (the
+ *    engine/stream's own default track and the global preferred-subtitle
+ *    language setting);
+ * 3. otherwise the engine default stands.
+ *
+ * Audio delay needs no new application path on the next load: it is already
+ * persisted globally as `PlayerAudioConfig` and applied by the engines, so
+ * the integrator may store [audioDelayMs] into that same pref. A null
+ * [PlayerDefaults] (vs. a present instance with zero delays) means "no
+ * defaults saved yet".
+ */
+data class PlayerDefaults(
+    val audioLangHint: String? = null,
+    val subLangHint: String? = null,
+    val subDelaySec: Double = 0.0,
+    val audioDelayMs: Int = 0,
+) {
+    fun hasAny(): Boolean =
+        !audioLangHint.isNullOrBlank() || !subLangHint.isNullOrBlank() ||
+            PlayerDefaultsPolicy.clampedSubDelaySec(subDelaySec) != 0.0 ||
+            PlayerDefaultsPolicy.clampedAudioDelayMs(audioDelayMs) != 0
+}
+
+/** SharedPreferences keys the integrator uses to persist [PlayerDefaults]. */
+object PlayerDefaultsKeys {
+    const val KEY_AUDIO_LANG_HINT = "player_default_audio_lang_v1"
+    const val KEY_SUB_LANG_HINT = "player_default_subtitle_lang_v1"
+    const val KEY_SUB_DELAY_SEC = "player_default_sub_delay_sec_v1"
+    const val KEY_AUDIO_DELAY_MS = "player_default_audio_delay_ms_v1"
+}
+
+/** Pure resolution/clamping rules for [PlayerDefaults]. */
+object PlayerDefaultsPolicy {
+
+    /** Saved default wins over the per-episode/automatic hint when non-blank. */
+    fun resolveAudioHint(playerDefault: String?, perEpisodeHint: String?): String? =
+        playerDefault?.trim()?.takeIf { it.isNotEmpty() }
+            ?: perEpisodeHint?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** Saved default hint wins over the per-episode hint when present. */
+    fun resolveSubHint(
+        playerDefault: PreferredSubtitleHint?,
+        perEpisodeHint: PreferredSubtitleHint?,
+    ): PreferredSubtitleHint? = playerDefault ?: perEpisodeHint
+
+    /** Builds a matchable subtitle hint from a bare saved language hint. */
+    fun subHintFromLangHint(langHint: String?): PreferredSubtitleHint? {
+        val clean = langHint?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        return PreferredSubtitleHint(label = clean, langHint = clean)
+    }
+
+    /** Subtitle delay clamped to the range the player UI allows (+/-60s). */
+    fun clampedSubDelaySec(delaySec: Double): Double =
+        if (delaySec.isFinite()) delaySec.coerceIn(-60.0, 60.0) else 0.0
+
+    /** Audio delay clamped to the range [PlayerAudioConfig] allows. */
+    fun clampedAudioDelayMs(delayMs: Int): Int = delayMs.coerceIn(-2000, 2000)
+}
+
+/**
+ * Auto-subtitle triggers (Apple TV-style), kept conservative: subtitles are
+ * only ever *enabled*, never auto-disabled, and never against an explicit
+ * per-session "None" choice ([subsOff]) or when a subtitle is already on.
+ */
+object AutoSubtitlePolicy {
+
+    /** Backward seek magnitude that counts as a skip-back trigger. */
+    const val BACK_SEEK_TRIGGER_MS: Long = 10_000L
+
+    /**
+     * True after a skip-back of at least [BACK_SEEK_TRIGGER_MS] (negative
+     * [backSeekDeltaMs]) when a subtitle track exists, the user has not
+     * explicitly turned subtitles off this session, and none is showing.
+     */
+    fun shouldEnableAfterBackSeek(
+        backSeekDeltaMs: Long,
+        hasSubTrack: Boolean,
+        subsOff: Boolean,
+        subAlreadySelected: Boolean,
+    ): Boolean = hasSubTrack && !subsOff && !subAlreadySelected &&
+        backSeekDeltaMs <= -BACK_SEEK_TRIGGER_MS
+
+    /**
+     * True when the media stream volume is exactly 0 at trigger time and the
+     * same guards as [shouldEnableAfterBackSeek] pass.
+     */
+    fun shouldEnableWhenMuted(
+        streamVolume: Int,
+        hasSubTrack: Boolean,
+        subsOff: Boolean,
+        subAlreadySelected: Boolean,
+    ): Boolean = hasSubTrack && !subsOff && !subAlreadySelected && streamVolume == 0
+
+    /**
+     * Combined gate for the two triggers. [mutedTrigger] distinguishes a
+     * volume/play-resume check (where [streamVolume] is consulted) from a
+     * pure back-seek check (where it is ignored).
+     */
+    fun shouldAutoEnable(
+        backSeekDeltaMs: Long,
+        streamVolume: Int,
+        mutedTrigger: Boolean,
+        hasSubTrack: Boolean,
+        subsOff: Boolean,
+        subAlreadySelected: Boolean,
+    ): Boolean =
+        shouldEnableAfterBackSeek(backSeekDeltaMs, hasSubTrack, subsOff, subAlreadySelected) ||
+            (mutedTrigger &&
+                shouldEnableWhenMuted(streamVolume, hasSubTrack, subsOff, subAlreadySelected))
+}

@@ -21,6 +21,9 @@ object CinemetaSource {
         fetchCatalog("$CATALOG_BASE/imdbRating/catalog/series/imdbRating.json", MediaKind.SERIES)
 
     suspend fun search(query: String): List<MediaItem> {
+        // A blank query would fetch `search=.json`, which catalog servers may
+        // answer with the full top catalog masquerading as search results.
+        if (query.isBlank()) return emptyList()
         // URLEncoder is form-encoding (space='+'); this is a path segment, so use %20.
         val q = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
         val movies = runCatching {
@@ -65,7 +68,8 @@ object CinemetaSource {
                     else -> defaultKind
                 }
                 val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
-                val year = Util.yearOf(releaseInfo.orEmpty()) ?: releaseInfo?.take(4)
+                val year = Util.yearOf(releaseInfo.orEmpty())
+                    ?: releaseInfo?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
                 val isTtId = Regex("^tt\\d+$").matches(imdb)
                 val poster = m.optString("poster").takeIf { it.startsWith("http") }
                     ?: if (isTtId) "https://images.metahub.space/poster/medium/$imdb/img" else null
@@ -185,8 +189,8 @@ object CinemetaSource {
         if (videos != null) {
             for (i in 0 until videos.length()) {
                 val v = videos.optJSONObject(i) ?: continue
-                val season = v.optInt("season", 1)
-                val episode = v.optInt("episode", v.optInt("number", -1))
+                val season = v.optTolerantInt("season", 1)
+                val episode = v.optTolerantInt("episode", v.optTolerantInt("number", -1))
                 if (season < 0 || episode <= 0) continue
                 val epId = v.optString("id").takeIf { it.isNotBlank() && it != "null" }
                     ?: "${imdb ?: rawId}:$season:$episode"
@@ -246,8 +250,25 @@ object CinemetaSource {
         )
     }
 
+    // String elements only: optString() on a JSONObject element returns its
+    // JSON text, which used to surface as garbage genre/cast/director names
+    // ("{\"name\":\"Action\"}") from addons that object-encode these lists.
     private fun JSONArray.toStringList(): List<String> =
-        (0 until length()).mapNotNull { optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }
+        (0 until length()).mapNotNull { i ->
+            (opt(i) as? String)?.takeIf { s -> s.isNotBlank() && s != "null" }
+        }
+
+    /**
+     * Tolerant numeric read (Android org.json optInt does not coerce numeric
+     * strings), so a string-typed season/episode groups correctly instead of
+     * collapsing to the defaults on-device.
+     */
+    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int {
+        val raw = opt(key) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        val text = raw.toString().trim()
+        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+    }
 
     private fun interleave(a: List<MediaItem>, b: List<MediaItem>): List<MediaItem> {
         val out = mutableListOf<MediaItem>()

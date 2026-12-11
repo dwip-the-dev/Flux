@@ -58,8 +58,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
@@ -105,6 +107,7 @@ fun LiquidGlassButton(
     primaryWhite: Boolean = false,
     tint: Color = Color.Unspecified,
     isInteractive: Boolean = true,
+    enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
@@ -160,6 +163,7 @@ fun LiquidGlassButton(
             .combinedClickable(
                 interactionSource = null,
                 indication = if (isInteractive) null else LocalIndication.current,
+                enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
                 onLongClick = onLongClick?.let { cb ->
@@ -169,8 +173,11 @@ fun LiquidGlassButton(
                     }
                 },
             )
+            // Clip after the backdrop layer so the press-glow rect (drawn by
+            // InteractiveHighlight below) cannot paint square corners outside the pill.
+            .clip(RoundedCornerShape(100.dp))
             .then(
-                if (isInteractive) {
+                if (isInteractive && enabled) {
                     Modifier
                         .then(interactiveHighlight.modifier)
                         .then(interactiveHighlight.gestureModifier)
@@ -186,6 +193,11 @@ fun LiquidGlassButton(
 
 /**
  * Pure transparent optical droplet orb that bends pixels behind it without heavy blur lag.
+ *
+ * [lightweight] swaps the per-item backdrop lens for a flat translucent disc:
+ * required wherever orbs repeat inside Lazy lists (row play/delete actions),
+ * where N simultaneous backdrop draws stall scrolling. Static hero/player orbs
+ * keep the default optical path.
  */
 @Composable
 fun LiquidGlassOrb(
@@ -194,31 +206,48 @@ fun LiquidGlassOrb(
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
     active: Boolean = false,
+    enabled: Boolean = true,
+    lightweight: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val animationScope = rememberCoroutineScope()
     val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
 
+    val surface = if (lightweight) {
+        Modifier
+            .clip(CircleShape)
+            .graphicsLayer {
+                val s = lerp(1f, 1.10f, highlight.pressProgress)
+                scaleX = s
+                scaleY = s
+            }
+            .drawBehind {
+                drawRect(Color.White.copy(alpha = if (active) 0.24f else 0.10f))
+            }
+    } else {
+        Modifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { CircleShape },
+            effects = {
+                vibrancy()
+                lens(12f.dp.toPx(), 24f.dp.toPx(), chromaticAberration = false)
+            },
+            highlight = { Highlight.Default },
+            shadow = { Shadow(radius = 10.dp, color = Color.Black.copy(alpha = 0.24f)) },
+            layerBlock = {
+                val s = lerp(1f, 1.10f, highlight.pressProgress)
+                scaleX = s
+                scaleY = s
+            },
+            onDrawSurface = {
+                drawRect(Color.White.copy(alpha = if (active) 0.24f else 0.10f))
+            },
+        )
+    }
+
     Box(
         modifier = modifier
-            .drawBackdrop(
-                backdrop = backdrop,
-                shape = { CircleShape },
-                effects = {
-                    vibrancy()
-                    lens(12f.dp.toPx(), 24f.dp.toPx(), chromaticAberration = false)
-                },
-                highlight = { Highlight.Default },
-                shadow = { Shadow(radius = 10.dp, color = Color.Black.copy(alpha = 0.24f)) },
-                layerBlock = {
-                    val s = lerp(1f, 1.10f, highlight.pressProgress)
-                    scaleX = s
-                    scaleY = s
-                },
-                onDrawSurface = {
-                    drawRect(Color.White.copy(alpha = if (active) 0.24f else 0.10f))
-                },
-            )
+            .then(surface)
             .size(size)
             .clip(CircleShape)
             .border(
@@ -231,9 +260,15 @@ fun LiquidGlassOrb(
                 ),
                 shape = CircleShape,
             )
-            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)
-            .then(highlight.modifier)
-            .then(highlight.gestureModifier),
+            .clickable(
+                interactionSource = null,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .then(if (enabled) highlight.modifier else Modifier)
+            .then(if (enabled) highlight.gestureModifier else Modifier),
         contentAlignment = Alignment.Center,
         content = content,
     )
@@ -356,6 +391,7 @@ fun LiquidGlassChip(
                 },
             )
             .clickable(interactionSource = null, indication = null, role = Role.Tab, onClick = onClick)
+            .semantics { this.selected = selected }
             .then(highlight.modifier)
             .then(highlight.gestureModifier)
             .padding(horizontal = 15.dp, vertical = 8.dp),
@@ -390,6 +426,11 @@ fun LiquidGlassToggle(
     // updated-state delegates instead of capturing the first composition's `checked`.
     val currentChecked by rememberUpdatedState(checked)
     val currentOnCheckedChange by rememberUpdatedState(onCheckedChange)
+    // The drag callbacks below are created once (remember) and would otherwise
+    // capture the first composition's layout direction / drag width forever
+    // (rotation or locale change flipped drag direction incorrectly).
+    val currentIsLtr by rememberUpdatedState(isLtr)
+    val currentDragWidth by rememberUpdatedState(dragWidth)
 
     val drag = remember(animationScope) {
         DampedDragAnimation(
@@ -412,8 +453,14 @@ fun LiquidGlassToggle(
             },
             onDrag = { _, dragAmount ->
                 if (!didDrag) didDrag = dragAmount.x != 0f
-                val delta = dragAmount.x / dragWidth
-                fraction = if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f) else (fraction - delta).fastCoerceIn(0f, 1f)
+                val delta = dragAmount.x / currentDragWidth.coerceAtLeast(1f)
+                fraction = if (currentIsLtr) (fraction + delta).fastCoerceIn(0f, 1f) else (fraction - delta).fastCoerceIn(0f, 1f)
+            },
+            // Interrupted drag: settle back to the pre-drag state WITHOUT
+            // committing a toggle the user never completed.
+            onDragCancelled = {
+                fraction = if (currentChecked) 1f else 0f
+                didDrag = false
             },
         )
     }
@@ -433,7 +480,23 @@ fun LiquidGlassToggle(
 
     val trackBackdrop = rememberLayerBackdrop()
 
-    Box(modifier, contentAlignment = Alignment.CenterStart) {
+    // Semantics + drag live on the OUTER box so the whole 60x30 track is the
+    // switch touch/activation target — previously only the 34dp thumb (whose
+    // layout bounds sit at the start edge) responded to taps and drags.
+    Box(
+        modifier
+            .semantics {
+                role = Role.Switch
+                stateDescription = if (currentChecked) "On" else "Off"
+                onClick {
+                    fraction = if (currentChecked) 0f else 1f
+                    currentOnCheckedChange(fraction == 1f)
+                    true
+                }
+            }
+            .then(drag.modifier),
+        contentAlignment = Alignment.CenterStart,
+    ) {
         Box(
             Modifier
                 .layerBackdrop(trackBackdrop)
@@ -452,16 +515,6 @@ fun LiquidGlassToggle(
                     val pad = 3f.dp.toPx()
                     translationX = if (isLtr) lerp(pad, pad + dragWidth, f) else lerp(-pad, -(pad + dragWidth), f)
                 }
-                .semantics {
-                    role = Role.Switch
-                    stateDescription = if (currentChecked) "On" else "Off"
-                    onClick {
-                        fraction = if (currentChecked) 0f else 1f
-                        currentOnCheckedChange(fraction == 1f)
-                        true
-                    }
-                }
-                .then(drag.modifier)
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(
                         backdrop,
@@ -538,7 +591,18 @@ fun LiquidGlassSearchField(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            modifier = Modifier.weight(1f),
+            // The placeholder is drawn as a sibling Text, invisible to the
+            // editable node's semantics; expose it while the field is empty so
+            // screen readers announce what the field accepts.
+            modifier = Modifier
+                .weight(1f)
+                .then(
+                    if (value.isEmpty()) {
+                        Modifier.semantics { contentDescription = placeholder }
+                    } else {
+                        Modifier
+                    },
+                ),
             singleLine = true,
             cursorBrush = SolidColor(Color.White),
             textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
@@ -589,7 +653,10 @@ fun LiquidBottomTabs(
         }
 
         val offsetAnimation = remember { Animatable(0f) }
-        val panelOffset by remember(density) {
+        // Keyed on maxWidth too: the derived lambda captured the first layout's
+        // constraints, so after a resize/rotation the panel tilt kept dividing
+        // by the stale width.
+        val panelOffset by remember(density, constraints.maxWidth) {
             derivedStateOf {
                 val fraction = (offsetAnimation.value / constraints.maxWidth.coerceAtLeast(1)).fastCoerceIn(-1f, 1f)
                 with(density) {
@@ -601,7 +668,19 @@ fun LiquidBottomTabs(
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
 
-        val drag = remember(animationScope) {
+        // The drag object is remembered across recompositions; read the latest
+        // geometry/callbacks through updated-state delegates instead of the
+        // values captured at creation (stale tabWidth after rotation/resize
+        // made horizontal drags step by the wrong tab fraction).
+        val currentTabWidth by rememberUpdatedState(tabWidth)
+        val currentIsLtr by rememberUpdatedState(isLtr)
+        val currentOnTabSelected by rememberUpdatedState(onTabSelected)
+        val currentSelectedTabIndex by rememberUpdatedState(selectedTabIndex)
+        val currentPanelOffset by rememberUpdatedState(panelOffset)
+
+        // Keyed on tabsCount: its valueRange must be rebuilt when the tab set
+        // changes size, or animateToValue coerces into the old range.
+        val drag = remember(animationScope, tabsCount) {
             DampedDragAnimation(
                 animationScope = animationScope,
                 initialValue = selectedTabIndex.toFloat(),
@@ -612,18 +691,26 @@ fun LiquidBottomTabs(
                 onDragStarted = {},
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
-                    onTabSelected(targetIndex)
+                    currentOnTabSelected(targetIndex)
                     animateToValue(targetIndex.toFloat())
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
                 },
                 onDrag = { _, dragAmount ->
-                    val nextVal = (targetValue + dragAmount.x / tabWidth.coerceAtLeast(1f) * if (isLtr) 1f else -1f)
+                    val nextVal = (targetValue + dragAmount.x / currentTabWidth.coerceAtLeast(1f) * if (currentIsLtr) 1f else -1f)
                         .fastCoerceIn(0f, (tabsCount - 1).toFloat())
                     updateValue(nextVal)
                     animationScope.launch {
                         offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
+                    }
+                },
+                // Interrupted drag: snap the droplet back to the selected tab
+                // without firing onTabSelected.
+                onDragCancelled = {
+                    animateToValue(currentSelectedTabIndex.toFloat())
+                    animationScope.launch {
+                        offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
                 },
             )
@@ -641,8 +728,8 @@ fun LiquidBottomTabs(
                 animationScope = animationScope,
                 position = { size, _ ->
                     Offset(
-                        if (isLtr) (drag.value + 0.5f) * tabWidth + panelOffset
-                        else size.width - (drag.value + 0.5f) * tabWidth + panelOffset,
+                        if (currentIsLtr) (drag.value + 0.5f) * currentTabWidth + currentPanelOffset
+                        else size.width - (drag.value + 0.5f) * currentTabWidth + currentPanelOffset,
                         size.height / 2f,
                     )
                 },
@@ -672,6 +759,9 @@ fun LiquidBottomTabs(
                         drawRect(Color.White.copy(alpha = 0.04f))
                     },
                 )
+                // Clip before the press-glow modifier, same reason as the button:
+                // otherwise its rect paints square corners outside the pill dock.
+                .clip(RoundedCornerShape(100.dp))
                 .then(interactiveHighlight.modifier)
                 .height(64.dp)
                 .fillMaxWidth()
@@ -752,6 +842,7 @@ fun LiquidBottomTabs(
 fun RowScope.LiquidBottomTab(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scale = LocalLiquidBottomTabScale.current
@@ -764,6 +855,7 @@ fun RowScope.LiquidBottomTab(
                 role = Role.Tab,
                 onClick = onClick,
             )
+            .semantics { this.selected = selected }
             .fillMaxHeight()
             .weight(1f)
             .graphicsLayer {

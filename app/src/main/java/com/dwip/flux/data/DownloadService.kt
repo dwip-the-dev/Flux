@@ -275,8 +275,10 @@ class DownloadService : Service() {
                         status = DownloadStatus.COMPLETED,
                     )
                 }
+                // Per-task id so back-to-back completions stack instead of the
+                // second silently replacing the first one's notification.
                 notifMgr.notify(
-                    NOTIF_ID + 1,
+                    NOTIF_ID + 1 + (initial.id.hashCode() and 0xFF),
                     NotificationCompat.Builder(this@DownloadService, CHANNEL_ID)
                         .setSmallIcon(android.R.drawable.stat_sys_download_done)
                         .setContentTitle("Downloaded ${initial.item.title}")
@@ -435,15 +437,22 @@ class DownloadService : Service() {
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         }
 
-        private fun buildSafeFilename(title: String, quality: String?, url: String): String {
+        internal fun buildSafeFilename(title: String, quality: String?, url: String): String {
+            // Extension from the URL PATH only: CDN query tokens/fragments often
+            // contain ".mp4"-like substrings and used to mislabel .mkv payloads.
+            val pathOnly = url.substringBefore('?').substringBefore('#')
             val ext = when {
-                url.contains(".mp4", true) -> "mp4"
-                url.contains(".webm", true) -> "webm"
+                pathOnly.endsWith(".mp4", true) || pathOnly.endsWith(".m4v", true) -> "mp4"
+                pathOnly.endsWith(".webm", true) -> "webm"
                 else -> "mkv"
             }
-            val cleanTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim().replace(" ", "_")
+            // Cap the title: document providers reject names over ~255 bytes,
+            // which previously failed the whole download with a misleading
+            // "could not open folder" error.
+            val cleanTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim()
+                .replace(" ", "_").take(100).ifBlank { "FluxVideo" }
             val q = quality?.replace(Regex("[^A-Za-z0-9]"), "")?.takeIf { it.isNotBlank() }
-            return listOfNotNull(cleanTitle.ifBlank { "FluxVideo" }, q).joinToString("_") + ".$ext"
+            return listOfNotNull(cleanTitle, q).joinToString("_") + ".$ext"
         }
 
         private fun openTargetOutput(
