@@ -12,6 +12,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -74,10 +77,13 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,6 +95,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -101,9 +108,11 @@ import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.data.DownloadConfig
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
+import com.dwip.flux.data.Http
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.NuvioPluginConfig
 import com.dwip.flux.data.PlaybackEngineMode
+import com.dwip.flux.data.SimklAndListsClient
 import com.dwip.flux.data.SimklPinCode
 import com.dwip.flux.data.StremioAddonClient
 import com.dwip.flux.data.StremioAddonConfig
@@ -118,6 +127,7 @@ import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.dwip.flux.ui.glass.LiquidGlassSearchField
 import com.dwip.flux.ui.glass.LiquidGlassToggle
 import com.kashif_e.backdrop.Backdrop
+import kotlinx.coroutines.launch
 
 enum class SettingsDestination {
     HUB,
@@ -210,6 +220,9 @@ fun SettingsScreen(
     onUpdateProfile: (HouseholdProfile) -> Unit = {},
     onDeleteProfile: (String) -> Unit = {},
     onSaveTmdbAndAuddKeys: (String, String) -> Unit = { _, _ -> },
+    onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
+    onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
+    onLoginAniListToken: (String) -> Unit = {},
     onSaveDebridConfig: (String, String, String, String) -> Unit,
     onResetAddons: () -> Unit,
     onSaveUrls: (String, String) -> Unit,
@@ -373,6 +386,8 @@ fun SettingsScreen(
                 onRemoveCustomList = onRemoveCustomList,
                 onRefreshCustomLists = onRefreshCustomLists,
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
+                onLoginStremioCore = onLoginStremioCore,
+                onLoginAniListToken = onLoginAniListToken,
             )
 
             SettingsDestination.DOWNLOADS -> DownloadsSettingsPanel(
@@ -390,6 +405,7 @@ fun SettingsScreen(
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onSave = onSaveDebridConfig,
+                onVerifyServiceKey = onVerifyServiceKey,
             )
 
             SettingsDestination.PLAYBACK -> PlaybackPanel(
@@ -1212,6 +1228,8 @@ private fun TraktPanel(
     onRemoveCustomList: (String) -> Unit,
     onRefreshCustomLists: () -> Unit,
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
+    onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
+    onLoginAniListToken: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val palette = LocalFluxPalette.current
@@ -1229,8 +1247,44 @@ private fun TraktPanel(
     var traktCardOpen by remember { mutableStateOf(false) }
     var traktManualOpen by remember { mutableStateOf(false) }
     var simklCardOpen by remember { mutableStateOf(false) }
+    var simklManualOpen by remember { mutableStateOf(false) }
+    var simklSecretText by remember { mutableStateOf("") }
+    var simklWebAuthOpen by remember { mutableStateOf(false) }
+    var simklWebAuthError by remember { mutableStateOf<String?>(null) }
+    var stremioEmailText by remember { mutableStateOf("") }
+    var stremioPasswordText by remember { mutableStateOf("") }
+    var anilistTokenText by remember { mutableStateOf("") }
     var listsCardOpen by remember { mutableStateOf(false) }
     var keysCardOpen by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    if (simklWebAuthOpen) {
+        SimklWebAuthDialog(
+            clientId = simklIdText,
+            onCodeCaptured = { code ->
+                simklWebAuthOpen = false
+                simklWebAuthError = null
+                scope.launch {
+                    runCatching {
+                        val res = Http.request(
+                            url = SimklAndListsClient.TOKEN_ENDPOINT,
+                            method = "POST",
+                            body = SimklAndListsClient.exchangeCodePayload(simklIdText, simklSecretText, code),
+                            contentType = "application/json",
+                        )
+                        val token = SimklAndListsClient.parseTokenResponse(res.body)
+                        if (token.isNullOrBlank()) error("Simkl sign-in failed (HTTP ${res.code}). Please try again.")
+                        token
+                    }.onSuccess { token ->
+                        onConnectSimklToken(simklIdText, token)
+                    }.onFailure { err ->
+                        simklWebAuthError = err.message ?: "Simkl sign-in failed. Please try again."
+                    }
+                }
+            },
+            onDismiss = { simklWebAuthOpen = false },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -1303,14 +1357,11 @@ private fun TraktPanel(
                                     primaryWhite = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("Connect Trakt (1-Tap Login)", color = Color.Black, fontWeight = FontWeight.Bold)
+                                    Text("Sign in with Trakt", color = Color.Black, fontWeight = FontWeight.Bold)
                                 }
-                                LiquidGlassChip(
-                                    label = if (traktManualOpen) "Hide Manual API Keys ▴" else "Manual Code / Token (Advanced) ▾",
-                                    selected = false,
-                                    onClick = { traktManualOpen = !traktManualOpen },
-                                    backdrop = backdrop,
-                                )
+                                TextButton(onClick = { traktManualOpen = !traktManualOpen }) {
+                                    Text(if (traktManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
+                                }
                                 AnimatedVisibility(visible = traktManualOpen) {
                                     val fieldColors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = Color.White,
@@ -1387,17 +1438,72 @@ private fun TraktPanel(
                             } else {
                                 val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
                                 OutlinedTextField(value = simklIdText, onValueChange = { simklIdText = it }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = { onStartSimklAuth(simklIdText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(onClick = { simklWebAuthError = null; simklWebAuthOpen = true }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                     if (simklBusy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                    Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.Black, fontWeight = FontWeight.Bold)
+                                    Text("Sign in with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
                                 }
-                                OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = { onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                    Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                simklWebAuthError?.let { err ->
+                                    Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                                }
+                                TextButton(onClick = { simklManualOpen = !simklManualOpen }) {
+                                    Text(if (simklManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
+                                }
+                                AnimatedVisibility(visible = simklManualOpen) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        OutlinedTextField(value = simklSecretText, onValueChange = { simklSecretText = it }, label = { Text("Simkl Client Secret (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                        LiquidGlassButton(onClick = { onStartSimklAuth(simklIdText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                            Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        }
+                                        OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                        LiquidGlassButton(onClick = { onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                            Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
                                 }
                             }
                             simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7)) }
                         }
+                    }
+                }
+            }
+        }
+
+        // Card 2b: Stremio Account (optional core sync)
+        item {
+            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Stremio Account", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Syncs watchlist/progress (optional)", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                    val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                    OutlinedTextField(value = stremioEmailText, onValueChange = { stremioEmailText = it }, label = { Text("Stremio Email") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = stremioPasswordText, onValueChange = { stremioPasswordText = it }, label = { Text("Stremio Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    LiquidGlassButton(onClick = { onLoginStremioCore(stremioEmailText, stremioPasswordText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                        Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // Card 2c: AniList token (optional)
+        item {
+            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("AniList", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Get your token at anilist.co/settings/apps (create an API token for personal use).", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                    val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                    OutlinedTextField(value = anilistTokenText, onValueChange = { anilistTokenText = it }, label = { Text("AniList Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    LiquidGlassButton(onClick = { onLoginAniListToken(anilistTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                        Text("Save AniList token", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1555,6 +1661,26 @@ private fun DownloadsSettingsPanel(
         )
     }
 
+    // Slider drag state: only persist once via onValueChangeFinished (see Max File Size Limit).
+    var maxSizeDragValue by remember { mutableStateOf<Float?>(null) }
+    val displayedMaxSizeGb = maxSizeDragValue?.let { if (it < 1f) 0f else it } ?: config.maxSizeGb
+
+    // The battery-optimization dialog is a separate activity: refresh on return (ON_RESUME),
+    // as the read right after startActivity above always ran before the user answered.
+    // No lifecycle-runtime-compose in deps (only lifecycle-runtime-ktx/viewmodel-compose);
+    // same DisposableEffect pattern PlayerScreen uses for its LifecycleOwner.
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, powerMgr) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                ignoringBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                    powerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
     val resolutions = listOf("Auto", "2160p", "1080p", "720p", "480p")
 
     LazyColumn(
@@ -1626,14 +1752,20 @@ private fun DownloadsSettingsPanel(
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Max File Size Limit", style = MaterialTheme.typography.titleMedium, color = Color.White)
                             Text(
-                                text = if (config.maxSizeGb <= 0.5f) "Unlimited" else "${config.maxSizeGb.toInt()} GB",
+                                text = if (displayedMaxSizeGb <= 0.5f) "Unlimited" else "${displayedMaxSizeGb.toInt()} GB",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = palette.accent,
                             )
                         }
                         Slider(
-                            value = config.maxSizeGb,
-                            onValueChange = { onUpdate(config.copy(maxSizeGb = if (it < 1f) 0f else it)) },
+                            value = maxSizeDragValue ?: config.maxSizeGb,
+                            onValueChange = { maxSizeDragValue = it },
+                            onValueChangeFinished = {
+                                maxSizeDragValue?.let {
+                                    onUpdate(config.copy(maxSizeGb = if (it < 1f) 0f else it))
+                                }
+                                maxSizeDragValue = null
+                            },
                             valueRange = 0f..50f,
                             colors = SliderDefaults.colors(
                                 thumbColor = Color.White,
@@ -1825,6 +1957,7 @@ private fun DebridPanel(
     backdrop: Backdrop,
     onBack: () -> Unit,
     onSave: (String, String, String, String) -> Unit,
+    onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
 ) {
     val palette = LocalFluxPalette.current
     var tsText by remember(torrServeUrl) { mutableStateOf(torrServeUrl) }
@@ -1873,33 +2006,48 @@ private fun DebridPanel(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = rdText,
-                        onValueChange = { rdText = it; savedMsg = false },
-                        label = { Text("Real-Debrid API Token") },
-                        placeholder = { Text("Bearer token") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = tbText,
-                        onValueChange = { tbText = it; savedMsg = false },
-                        label = { Text("TorBox API Key") },
-                        placeholder = { Text("Optional API key") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = adText,
-                        onValueChange = { adText = it; savedMsg = false },
-                        label = { Text("AllDebrid API Key") },
-                        placeholder = { Text("Optional API key") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = rdText,
+                            onValueChange = { rdText = it; savedMsg = false },
+                            label = { Text("Real-Debrid API Token") },
+                            placeholder = { Text("Bearer token") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { onVerifyServiceKey("realdebrid", rdText) }) {
+                            Text("Verify")
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = tbText,
+                            onValueChange = { tbText = it; savedMsg = false },
+                            label = { Text("TorBox API Key") },
+                            placeholder = { Text("Optional API key") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { onVerifyServiceKey("torbox", tbText) }) {
+                            Text("Verify")
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = adText,
+                            onValueChange = { adText = it; savedMsg = false },
+                            label = { Text("AllDebrid API Key") },
+                            placeholder = { Text("Optional API key") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { onVerifyServiceKey("alldebrid", adText) }) {
+                            Text("Verify")
+                        }
+                    }
                     if (savedMsg) {
                         Text("Saved Debrid & TorrServe settings.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7))
                     }
@@ -2027,6 +2175,15 @@ private fun SubtitlesPanel(
         "Green" to 0xFF6EE7B7L,
     )
 
+    // Slider drag state: labels/preview read these live, but persist (onUpdate -> prefs)
+    // only once in onValueChangeFinished instead of on every drag tick.
+    var fontSizeDragValue by remember { mutableStateOf<Float?>(null) }
+    var backgroundOpacityDragValue by remember { mutableStateOf<Float?>(null) }
+    var bottomPaddingDragValue by remember { mutableStateOf<Float?>(null) }
+    val displayedFontSizeSp = fontSizeDragValue ?: style.fontSizeSp
+    val displayedBackgroundOpacity = backgroundOpacityDragValue ?: style.backgroundOpacity
+    val displayedBottomPaddingDp = bottomPaddingDragValue ?: style.bottomPaddingDp
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -2056,19 +2213,19 @@ private fun SubtitlesPanel(
                             .align(Alignment.TopStart)
                             .padding(14.dp),
                     )
-                    val bottomPad = (style.bottomPaddingDp * 0.45f).dp.coerceIn(6.dp, 36.dp)
+                    val bottomPad = (displayedBottomPaddingDp * 0.45f).dp.coerceIn(6.dp, 36.dp)
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = 16.dp, vertical = bottomPad)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = style.backgroundOpacity))
+                            .background(Color.Black.copy(alpha = displayedBackgroundOpacity))
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text(
                             text = "This is how your subtitles will appear\nduring playback.",
                             color = Color(style.textColorHex.toInt()),
-                            fontSize = (style.fontSizeSp * 0.86f).sp,
+                            fontSize = (displayedFontSizeSp * 0.86f).sp,
                             fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Medium,
                             textAlign = TextAlign.Center,
                             style = MaterialTheme.typography.bodyLarge.copy(
@@ -2096,11 +2253,15 @@ private fun SubtitlesPanel(
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Font Size", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                            Text("${style.fontSizeSp.toInt()} sp", style = MaterialTheme.typography.labelLarge, color = palette.accent)
+                            Text("${displayedFontSizeSp.toInt()} sp", style = MaterialTheme.typography.labelLarge, color = palette.accent)
                         }
                         Slider(
-                            value = style.fontSizeSp,
-                            onValueChange = { onUpdate(style.copy(fontSizeSp = it)) },
+                            value = displayedFontSizeSp,
+                            onValueChange = { fontSizeDragValue = it },
+                            onValueChangeFinished = {
+                                fontSizeDragValue?.let { onUpdate(style.copy(fontSizeSp = it)) }
+                                fontSizeDragValue = null
+                            },
                             valueRange = 14f..34f,
                             colors = SliderDefaults.colors(
                                 thumbColor = Color.White,
@@ -2148,11 +2309,15 @@ private fun SubtitlesPanel(
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Background Opacity", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                            Text("${(style.backgroundOpacity * 100).toInt()}%", style = MaterialTheme.typography.labelLarge, color = palette.accent)
+                            Text("${(displayedBackgroundOpacity * 100).toInt()}%", style = MaterialTheme.typography.labelLarge, color = palette.accent)
                         }
                         Slider(
-                            value = style.backgroundOpacity,
-                            onValueChange = { onUpdate(style.copy(backgroundOpacity = it)) },
+                            value = displayedBackgroundOpacity,
+                            onValueChange = { backgroundOpacityDragValue = it },
+                            onValueChangeFinished = {
+                                backgroundOpacityDragValue?.let { onUpdate(style.copy(backgroundOpacity = it)) }
+                                backgroundOpacityDragValue = null
+                            },
                             valueRange = 0f..0.85f,
                             colors = SliderDefaults.colors(
                                 thumbColor = Color.White,
@@ -2183,11 +2348,15 @@ private fun SubtitlesPanel(
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Bottom Position", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                            Text("${style.bottomPaddingDp.toInt()} dp", style = MaterialTheme.typography.labelLarge, color = palette.accent)
+                            Text("${displayedBottomPaddingDp.toInt()} dp", style = MaterialTheme.typography.labelLarge, color = palette.accent)
                         }
                         Slider(
-                            value = style.bottomPaddingDp,
-                            onValueChange = { onUpdate(style.copy(bottomPaddingDp = it)) },
+                            value = displayedBottomPaddingDp,
+                            onValueChange = { bottomPaddingDragValue = it },
+                            onValueChangeFinished = {
+                                bottomPaddingDragValue?.let { onUpdate(style.copy(bottomPaddingDp = it)) }
+                                bottomPaddingDragValue = null
+                            },
                             valueRange = 12f..76f,
                             colors = SliderDefaults.colors(
                                 thumbColor = Color.White,

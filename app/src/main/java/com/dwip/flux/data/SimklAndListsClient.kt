@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 import java.net.URLEncoder
 
 data class SimklPinCode(
@@ -22,6 +23,15 @@ data class SimklPinCode(
 object SimklAndListsClient {
 
     private const val SIMKL_BASE = "https://api.simkl.com"
+
+    /** Custom-scheme redirect registered for the Simkl OAuth (authorization-code) flow. */
+    const val SIMKL_REDIRECT_URI = "flux://simkl-auth"
+
+    /** Simkl OAuth token endpoint used to exchange an authorization code for an access token. */
+    const val TOKEN_ENDPOINT = "https://api.simkl.com/oauth/token"
+
+    private fun encQuery(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun simklHeaders(clientId: String, accessToken: String? = null): Map<String, String> = buildMap {
         put("Content-Type", "application/json")
@@ -63,6 +73,74 @@ object SimklAndListsClient {
             null
         }
     }.getOrNull()
+
+    /**
+     * Builds the Simkl OAuth authorize URL for the authorization-code flow.
+     *
+     * The caller opens this URL (custom tab / browser) and intercepts the redirect back to
+     * [SIMKL_REDIRECT_URI], then passes the redirect URL to [parseRedirectCode]. Values are
+     * form-encoded via [URLEncoder] with `+` rewritten to `%20` (see [encQuery]).
+     */
+    fun buildAuthorizeUrl(clientId: String): String =
+        "https://simkl.com/oauth/authorize/?client_id=${encQuery(clientId.trim())}" +
+            "&redirect_uri=${encQuery(SIMKL_REDIRECT_URI)}&response_type=code"
+
+    /**
+     * Extracts the `code` query parameter from an OAuth redirect URL, falling back to the
+     * fragment (`#code=...`) when the query carries no code. Blank/missing codes yield null.
+     * Handles e.g. `flux://simkl-auth?code=ABC`, `https://simkl.com/...?code=ABC&state=x`
+     * and `#code=ABC`. Values are URL-decoded (`%20` -> space, `+` -> space).
+     */
+    fun parseRedirectCode(url: String?): String? {
+        val raw = url?.trim().takeIf { !it.isNullOrEmpty() } ?: return null
+
+        fun codeFrom(params: String?): String? {
+            if (params.isNullOrEmpty()) return null
+            for (part in params.split('&')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                if (part.substring(0, eq) != "code") continue
+                val encoded = part.substring(eq + 1)
+                val decoded = runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrElse { encoded }
+                val trimmed = decoded.trim()
+                if (trimmed.isNotEmpty()) return trimmed
+            }
+            return null
+        }
+
+        val query = raw.substringAfter('?', missingDelimiterValue = "").substringBefore('#')
+        codeFrom(query)?.let { return it }
+        val fragment = raw.substringAfter('#', missingDelimiterValue = "")
+        codeFrom(fragment)?.let { return it }
+        // Tolerate a bare "code=..." param string with neither '?' nor '#'.
+        return if ('?' !in raw && '#' !in raw) codeFrom(raw) else null
+    }
+
+    /**
+     * Builds the JSON body for exchanging an authorization code at [TOKEN_ENDPOINT].
+     *
+     * Mirrors this file's existing POST style: a `JSONObject` body (see e.g. [markWatched])
+     * sent with [simklHeaders], which sets `Content-Type: application/json`. Note [pollPinToken]
+     * itself is a GET with no body; the JSON-body convention here follows the file's POST calls.
+     * `client_secret` is included only when non-blank (public-client apps may omit it).
+     */
+    fun exchangeCodePayload(clientId: String, clientSecret: String, code: String): String {
+        val obj = JSONObject()
+            .put("grant_type", "authorization_code")
+            .put("code", code.trim())
+            .put("client_id", clientId.trim())
+            .put("redirect_uri", SIMKL_REDIRECT_URI)
+        clientSecret.trim().takeIf { it.isNotBlank() }?.let { obj.put("client_secret", it) }
+        return obj.toString()
+    }
+
+    /** Returns the trimmed `access_token` from a Simkl token response, else null (incl. malformed). */
+    fun parseTokenResponse(json: String?): String? {
+        val raw = json?.trim().takeIf { !it.isNullOrEmpty() } ?: return null
+        return runCatching {
+            JSONObject(raw).optString("access_token").trim().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
 
     suspend fun fetchLibrarySnapshot(clientId: String, accessToken: String): Result<TraktSyncSnapshot> = runCatching {
         val cid = clientId.trim()

@@ -532,10 +532,16 @@ fun DetailScreen(
             val episodes = detail?.episodes.orEmpty()
             if (episodes.isNotEmpty()) {
                 val seasons = episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
-                val visibleEpisodes = episodes.filter { it.season == state.selectedSeason || (seasons.isEmpty() && it.season >= 0) }
+                // Coerce a stale selectedSeason (episodes shrank after refresh) to an existing season.
+                val effectiveSeason = if (seasons.isEmpty() || state.selectedSeason in seasons) {
+                    state.selectedSeason
+                } else {
+                    seasons.firstOrNull() ?: state.selectedSeason
+                }
+                val visibleEpisodes = episodes.filter { it.season == effectiveSeason || (seasons.isEmpty() && it.season >= 0) }
 
                 item(key = "detail_episodes_header") {
-                    SectionHeader(title = "Episodes", subtitle = "${visibleEpisodes.size} in S${state.selectedSeason}")
+                    SectionHeader(title = "Episodes", subtitle = "${visibleEpisodes.size} in S$effectiveSeason")
                     if (seasons.size > 1) {
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyRow(
@@ -545,7 +551,7 @@ fun DetailScreen(
                             items(seasons) { s ->
                                 LiquidGlassChip(
                                     label = "Season $s",
-                                    selected = s == state.selectedSeason,
+                                    selected = s == effectiveSeason,
                                     onClick = { onSelectSeason(s) },
                                     backdrop = cardAmbientBackdrop,
                                 )
@@ -555,7 +561,7 @@ fun DetailScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                 }
 
-                items(visibleEpisodes, key = { it.id }, contentType = { "episode_row" }) { ep ->
+                itemsIndexed(visibleEpisodes, key = { idx, ep -> "${ep.id}#$idx" }, contentType = { _, _ -> "episode_row" }) { _, ep ->
                     val epKey = TraktClient.formatEpisodeKey(ep.season, ep.episode)
                     val epWatched = watchedEpisodes.contains(epKey)
                     val isCurrentTarget = ep.season == state.recommendedSeason && ep.episode == state.recommendedEpisode
@@ -585,7 +591,7 @@ fun DetailScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(castMembers.take(18)) { member ->
+                        itemsIndexed(castMembers.take(18), key = { idx, member -> "${member.name}#${member.role.orEmpty()}#$idx" }) { _, member ->
                             CastPortraitItem(
                                 member = member,
                                 onClick = { onCastClick(member) },
@@ -606,7 +612,7 @@ fun DetailScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(trailers.take(8), key = { it.ytId }) { tr ->
+                        itemsIndexed(trailers.take(8), key = { idx, tr -> "${tr.ytId}#$idx" }) { _, tr ->
                             TrailerGlassCard(
                                 trailer = tr,
                                 year = item.year,
@@ -774,8 +780,9 @@ fun DetailScreen(
         }
 
         // In-app trailer playback (embedded YouTube), launched from TrailerGlassCard tap.
-        if (trailerDialog != null) {
-            val tr = trailerDialog!!
+        val currentTrailer = trailerDialog
+        if (currentTrailer != null) {
+            val tr = currentTrailer
             val webViewHolder = remember(tr.ytId) { mutableStateOf<WebView?>(null) }
             val allowedHosts = setOf(
                 "youtube.com",
@@ -894,13 +901,17 @@ private fun StreamsBrowserOverlay(
 ) {
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
-    var selectedProvider by remember(item.id) { mutableStateOf("All") }
-    var sortOrder by remember(item.id) { mutableStateOf(StreamSortOrder.BEST_MATCH) }
-    var instantOnly by remember(item.id) { mutableStateOf(false) }
+    var selectedProvider by remember(item.id, state.activeEpisodeLabel) { mutableStateOf("All") }
+    var sortOrder by remember(item.id, state.activeEpisodeLabel) { mutableStateOf(StreamSortOrder.BEST_MATCH) }
+    var instantOnly by remember(item.id, state.activeEpisodeLabel) { mutableStateOf(false) }
 
     val providers = remember(state.matchedFiles) {
         val names = state.matchedFiles.map { it.sourceLabel.ifBlank { it.host }.ifBlank { "Source" } }.distinct()
         listOf("All") + names
+    }
+
+    LaunchedEffect(providers) {
+        if (selectedProvider !in providers) selectedProvider = "All"
     }
 
     val filteredFiles = remember(state.matchedFiles, selectedProvider, sortOrder, instantOnly) {
@@ -915,7 +926,7 @@ private fun StreamsBrowserOverlay(
             StreamSortOrder.FASTEST_SEEDS -> base.sortedByDescending { it.seeders ?: -1 }
             StreamSortOrder.QUALITY -> base.sortedBy { Util.qualityRank(it.quality, decodes4kMain10 = true) }
             StreamSortOrder.INSTANT_FIRST -> base.sortedBy { if (it.directUrl != null) 0 else if (!it.isTorrent) 1 else 2 }
-            StreamSortOrder.SIZE -> base.sortedByDescending { parseSizeMb(it.size) }
+            StreamSortOrder.SIZE -> base.sortedByDescending { Util.sizeToBytes(it.size) ?: -1L }
         }
     }
 
@@ -1153,7 +1164,12 @@ private fun StreamsBrowserOverlay(
             } else {
                 itemsIndexed(
                     items = filteredFiles,
-                    key = { idx, f -> f.infoHash?.let { "ih:$it:${f.fileIdx ?: -1}" } ?: "${f.url}|${f.sourceLabel}|$idx" },
+                    key = { idx, f ->
+                        val base = f.infoHash?.takeIf { it.isNotBlank() }
+                            ?.let { "ih:${it.lowercase()}:${f.fileIdx ?: -1}" }
+                            ?: "url:${f.url}|${f.sourceLabel}"
+                        "$base#$idx"
+                    },
                     contentType = { _, _ -> "stream_card" },
                 ) { _, file ->
                     val isFastest = maxSeeders >= 10 && file.seeders == maxSeeders
@@ -1695,7 +1711,7 @@ private fun DownloadSourcesOverlay(
                     )
                 }
             } else {
-                items(matchingFiles, key = { "dl_${it.sourceLabel}_${it.url}" }) { file ->
+                itemsIndexed(matchingFiles, key = { idx, file -> "dl_${file.sourceLabel}_${file.url}#$idx" }) { _, file ->
                     val sizeMb = parseSizeMb(file.size)
                     val overLimit = config.maxSizeGb > 0f && sizeMb > config.maxSizeGb * 1024.0
                     val resMatch = config.preferredResolution == "Auto" ||

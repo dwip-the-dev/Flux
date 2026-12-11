@@ -32,7 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -60,6 +61,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -171,6 +173,7 @@ fun NuvioPosterCard(
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
+                role = Role.Button,
                 onClick = onClick,
                 onLongClick = if (onLongClick != null) {
                     {
@@ -312,6 +315,7 @@ fun NuvioPosterCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textMuted,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -366,7 +370,7 @@ fun PosterCarouselRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(items, key = { "${title}_${it.source.key}_${it.id}" }) { item ->
+            itemsIndexed(items, key = { index, it -> "${title}_${it.source.key}_${it.id}_$index" }) { _, item ->
                 val watched = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                 NuvioPosterCard(
                     item = item,
@@ -396,7 +400,7 @@ fun ContinueWatchingRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(entries, key = { "${it.item.id}_${it.isNextUp}_${it.season ?: 0}_${it.episode ?: 0}" }) { entry ->
+            itemsIndexed(entries, key = { index, it -> "${it.item.id}_${it.isNextUp}_${it.season ?: 0}_${it.episode ?: 0}_$index" }) { _, entry ->
                 ContinueCard(
                     entry = entry,
                     onClick = { onEntryClick(entry) },
@@ -428,6 +432,7 @@ private fun ContinueCard(
                 shape = RoundedCornerShape(16.dp),
             )
             .combinedClickable(
+                role = Role.Button,
                 onClick = onClick,
                 onLongClick = if (onLongClick != null) {
                     {
@@ -499,6 +504,7 @@ private fun ContinueCard(
                     color = Color.White.copy(alpha = 0.82f),
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
@@ -558,6 +564,8 @@ fun SmallBadge(
             text = text,
             style = MaterialTheme.typography.labelSmall,
             color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -590,7 +598,7 @@ fun FloatingGlassNavBar(
                 LiquidBottomTab(onClick = { onSelect(idx) }) {
                     Icon(
                         imageVector = icon,
-                        contentDescription = label,
+                        contentDescription = null,
                         tint = if (active) Color.White else palette.textMuted,
                         modifier = Modifier.size(if (tabs.size >= 5) 19.dp else 21.dp),
                     )
@@ -661,6 +669,7 @@ fun NetflixFluxIntroOverlay(
     val fScale = remember { Animatable(0.84f) }
     val glowAlpha = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
+    val latestOnFinished by rememberUpdatedState(onFinished)
 
     LaunchedEffect(Unit) {
         // Crisp ~2.4s Netflix-style intro: FLUX reveal -> LUX fades -> F zooms to fill screen -> fades out
@@ -679,7 +688,7 @@ fun NetflixFluxIntroOverlay(
         // Enlarge "F" dramatically to fill the entire viewport, then fade into Flux
         fScale.animateTo(34f, tween(420, easing = androidx.compose.animation.core.EaseInExpo))
         overlayAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
-        onFinished()
+        latestOnFinished()
     }
 
     Box(

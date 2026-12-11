@@ -116,6 +116,28 @@ internal object TorrentHttpRange {
     }
 }
 
+object TorrentStallPolicy {
+    fun metadataTimeoutSec(attempt: Int): Int = when (attempt) {
+        0 -> 20
+        1 -> 30
+        else -> 45
+    }
+
+    fun pieceWaitTimeoutMs(): Long = 45_000L
+
+    fun pieceWaitExpired(nowMs: Long, waitStartMs: Long, timeoutMs: Long = 45_000L): Boolean =
+        nowMs - waitStartMs > timeoutMs
+
+    fun shouldExtendFirstPieceWait(
+        elapsedMs: Long,
+        peers: Int,
+        progress: Float,
+        lastProgressChangeMs: Long,
+        nowMs: Long,
+    ): Boolean = elapsedMs < 90_000L && peers > 0 &&
+        (progress > 0f || nowMs - lastProgressChangeMs < 10_000L)
+}
+
 /**
  * Aggressive, low-latency on-device P2P torrent streamer backed by `libtorrent4j` + an event-driven
  * localhost HTTP/1.1 `206 Partial Content` range server with 16-piece lookahead.
@@ -217,9 +239,21 @@ object TorrentStreamEngine {
         _statsFlow.value = TorrentStats("Searching peers…", title)
         onLog("p2p · aggressive swarm connect (500 peers · DHT/LSD/trackers)…")
 
-        val metaBytes = runCatching {
-            session.fetchMagnet(magnetUri, 25, torrentDir)
-        }.getOrNull()
+        var metaBytes: ByteArray? = null
+        for (attempt in 0..2) {
+            onLog("p2p · metadata attempt ${attempt + 1}…")
+            metaBytes = runCatching {
+                session.fetchMagnet(magnetUri, TorrentStallPolicy.metadataTimeoutSec(attempt), torrentDir)
+            }.getOrNull()
+            if (metaBytes != null && metaBytes.isNotEmpty()) break
+            if (token != sessionSeq.get()) {
+                return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
+            }
+            if (attempt < 2) {
+                if (session.isPaused) session.resume()
+                if (!session.isDhtRunning) session.startDht()
+            }
+        }
 
         if (token != sessionSeq.get()) {
             return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
@@ -232,7 +266,7 @@ object TorrentStreamEngine {
             )
         }
 
-        val info = runCatching { TorrentInfo.bdecode(metaBytes) }.getOrNull()
+        val info = runCatching { TorrentInfo.bdecode(metaBytes!!) }.getOrNull()
             ?: return@withContext ResolveResult.Failure("Corrupt torrent metadata.", listOf("p2p · bdecode failed"))
 
         val storage = info.files()
@@ -289,11 +323,22 @@ object TorrentStreamEngine {
         onLog("p2p · fast-start ${selectedPath.substringAfterLast('/')} (${Util.formatBytes(fileSize).orEmpty()})")
 
         // Start playback as soon as piece #0 is verified (while pieces 1..12 continue streaming at top priority)
-        val startDeadlineMs = System.currentTimeMillis() + 30_000L
+        val waitStartMs = System.currentTimeMillis()
+        val startDeadlineMs = waitStartMs + 30_000L
+        val hardDeadlineMs = waitStartMs + 90_000L
+        var lastProgressValue = 0f
+        var lastProgressChangeMs = waitStartMs
+        var extendedLogged = false
         var lastLogSec = -1
-        while (token == sessionSeq.get() && System.currentTimeMillis() < startDeadlineMs) {
+        while (token == sessionSeq.get() && System.currentTimeMillis() < hardDeadlineMs) {
+            val nowMs = System.currentTimeMillis()
             val hasFirst = handle.havePiece(firstPiece)
             val st = runCatching { handle.status() }.getOrNull()
+            val pollProgress = st?.progress() ?: lastProgressValue
+            if (pollProgress != lastProgressValue) {
+                lastProgressValue = pollProgress
+                lastProgressChangeMs = nowMs
+            }
             if (st != null) {
                 val pct = if (hasFirst) 100 else (st.progress() * 1000).toInt().coerceIn(5, 95)
                 _statsFlow.value = TorrentStats(
@@ -314,6 +359,20 @@ object TorrentStreamEngine {
             }
             if (hasFirst && videoFile.exists()) {
                 break
+            }
+            if (nowMs >= startDeadlineMs) {
+                val peers = st?.numPeers() ?: 0
+                val elapsedMs = nowMs - waitStartMs
+                if (!TorrentStallPolicy.shouldExtendFirstPieceWait(
+                        elapsedMs, peers, pollProgress, lastProgressChangeMs, nowMs
+                    )
+                ) {
+                    break
+                }
+                if (!extendedLogged) {
+                    extendedLogged = true
+                    onLog("p2p · waiting for first piece (peers alive, extending wait)…")
+                }
             }
             delay(100L)
         }
@@ -351,11 +410,24 @@ object TorrentStreamEngine {
     private fun startStatsLoop(token: Int, title: String, handle: TorrentHandle) {
         statsJob?.cancel()
         statsJob = scope.launch {
+            var lastProgress = 0f
+            var lastProgressChangeAt = System.currentTimeMillis()
             while (isActive && token == sessionSeq.get() && handle.isValid) {
                 val st = runCatching { handle.status() }.getOrNull()
                 if (st != null) {
+                    val nowMs = System.currentTimeMillis()
+                    val progress = st.progress()
+                    if (progress != lastProgress) {
+                        lastProgress = progress
+                        lastProgressChangeAt = nowMs
+                    }
+                    val phase = when {
+                        progress >= 1f -> "Streaming"
+                        nowMs - lastProgressChangeAt > 20_000L -> "Stalled"
+                        else -> "Streaming"
+                    }
                     _statsFlow.value = TorrentStats(
-                        phase = "Streaming",
+                        phase = phase,
                         title = title,
                         seeds = st.numSeeds(),
                         peers = st.numPeers(),
@@ -512,11 +584,34 @@ object TorrentStreamEngine {
                     }
                 }
 
+                val waitStartMs = System.currentTimeMillis()
+                var lastRefreshMs = waitStartMs
+                var pieceWaitTimedOut = false
                 while (!handle.havePiece(pieceIdx) && activeHandle == handle && handle.isValid) {
                     synchronized(pieceLock) {
                         pieceLock.wait(120L)
                     }
+                    val waitNowMs = System.currentTimeMillis()
+                    if (TorrentStallPolicy.pieceWaitExpired(
+                            waitNowMs, waitStartMs, TorrentStallPolicy.pieceWaitTimeoutMs()
+                        )
+                    ) {
+                        pieceWaitTimedOut = true
+                        break
+                    }
+                    if (waitNowMs - lastRefreshMs >= 5_000L) {
+                        lastRefreshMs = waitNowMs
+                        for (ahead in 0..15) {
+                            val p = pieceIdx + ahead
+                            if (p > lastPiece) break
+                            if (!handle.havePiece(p)) {
+                                handle.piecePriority(p, Priority.TOP_PRIORITY)
+                                handle.setPieceDeadline(p, ahead * 40)
+                            }
+                        }
+                    }
                 }
+                if (pieceWaitTimedOut) break
                 if (activeHandle != handle || !handle.isValid) break
 
                 val pieceEndInFile = ((pieceIdx + 1).toLong() * pieceLen) - fileOffset
@@ -529,7 +624,8 @@ object TorrentStreamEngine {
                     synchronized(pieceLock) { pieceLock.wait(40L) }
                     continue
                 }
-                out.write(buf, 0, read)
+                val writeResult = runCatching { out.write(buf, 0, read) }
+                if (writeResult.isFailure) break
                 cursor += read
                 if (cursor > end || read < buf.size) {
                     out.flush()

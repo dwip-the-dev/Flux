@@ -2,6 +2,7 @@ package com.dwip.flux.data
 
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 object FourKhdhubSource : Source {
@@ -216,6 +217,26 @@ object FourKhdhubSource : Source {
         )
     }
 
+    private fun posterFromImg(img: Element?): String? {
+        if (img == null) return null
+        val badTokens = listOf("placeholder", "blank.gif", "loader")
+        fun usable(value: String): Boolean {
+            val lower = value.lowercase()
+            return value.isNotBlank() && !lower.startsWith("data:") && badTokens.none { lower.contains(it) }
+        }
+        for (attr in listOf("src", "data-src", "data-lazy-src")) {
+            // Check the raw attribute first so an empty src="" cannot resolve to the base URL.
+            val raw = img.attr(attr).trim()
+            if (!usable(raw)) continue
+            val resolved = img.absUrl(attr).trim()
+            if (usable(resolved) &&
+                (resolved.lowercase().startsWith("http://") || resolved.lowercase().startsWith("https://"))
+            ) return resolved
+            if (raw.lowercase().startsWith("http://") || raw.lowercase().startsWith("https://")) return raw
+        }
+        return null
+    }
+
     internal fun parseCards(doc: Document): List<MediaItem> {
         val seen = HashSet<String>()
         val items = mutableListOf<MediaItem>()
@@ -232,7 +253,7 @@ object FourKhdhubSource : Source {
             )
             if (title.isBlank()) return@forEach
 
-            val poster = card.selectFirst("img")?.attr("src")?.takeIf { it.startsWith("http") }
+            val poster = posterFromImg(card.selectFirst("img"))
             val year = Util.yearOf(card.selectFirst(".movie-card-meta")?.text().orEmpty())
                 ?: Util.yearOf(title)
             val quality = Util.qualityOf(card.select(".quality-badge").joinToString(" ") { it.text() })

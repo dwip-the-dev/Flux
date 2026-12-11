@@ -311,6 +311,11 @@ fun ProfileScreen(
     var traktCardExpanded by remember { mutableStateOf(false) }
     var traktAdvancedOpen by remember { mutableStateOf(false) }
     var simklExpanded by remember { mutableStateOf(false) }
+    var idTxt by remember(traktClientId) { mutableStateOf(traktClientId) }
+    var secTxt by remember(traktClientSecret) { mutableStateOf(traktClientSecret) }
+    var tokTxt by remember { mutableStateOf("") }
+    var sId by remember(simklClientId) { mutableStateOf(simklClientId) }
+    var sTok by remember { mutableStateOf("") }
 
     // Accurate stats aggregated cleanly across Trakt records + local watched episodes/ids + active history
     val watchingCount = remember(history) { history.count { !it.isNextUp } }
@@ -725,10 +730,6 @@ fun ProfileScreen(
             }
 
             item {
-                var idTxt by remember(traktClientId) { mutableStateOf(traktClientId) }
-                var secTxt by remember(traktClientSecret) { mutableStateOf(traktClientSecret) }
-                var tokTxt by remember { mutableStateOf("") }
-
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -801,7 +802,7 @@ fun ProfileScreen(
                                             .padding(vertical = 13.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Text("Connect Trakt (1-Tap Login)", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                                        Text("Sign in with Trakt", color = Color.Black, fontWeight = FontWeight.ExtraBold)
                                     }
                                     Box(
                                         modifier = Modifier
@@ -812,7 +813,7 @@ fun ProfileScreen(
                                             .padding(vertical = 11.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Text("Connect with Code / Token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                        Text("Advanced (manual)", color = Color.White, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -863,8 +864,6 @@ fun ProfileScreen(
 
             // SIMKL Expandable Card (Screenshot 142132)
             item {
-                var sId by remember(simklClientId) { mutableStateOf(simklClientId) }
-                var sTok by remember { mutableStateOf("") }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

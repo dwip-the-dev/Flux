@@ -4,10 +4,13 @@ import com.dwip.flux.FluxApp
 import com.lagradost.cloudstream3.ExtractorLink
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.Plugin
 import com.lagradost.cloudstream3.PluginManager
+import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import dalvik.system.DexClassLoader
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -268,5 +271,242 @@ object CloudStreamClient {
             loadedApis[plugin.id] = after
             after
         }.getOrDefault(emptyList())
+    }
+}
+
+/**
+ * Minimal filter/sort-ready view of a CloudStream search result.
+ *
+ * The existing search models (`SearchResponse` / `MovieSearchResponse` /
+ * `TvSeriesSearchResponse` in `com.lagradost.cloudstream3`) carry only
+ * `name`, `url`, `apiName`, `type`, `posterUrl` and (on the concrete
+ * classes) `year` — they have no genres, status or rating fields, so they
+ * cannot support the full filter set cleanly. This candidate adds those
+ * fields with safe defaults; see [toCloudStreamSearchCandidate] to map an
+ * existing [SearchResponse] onto it (fields the source does not carry stay
+ * null/empty until a provider or caller enriches them).
+ */
+data class CloudStreamSearchCandidate(
+    val title: String,
+    val year: Int? = null,
+    val type: String? = null,
+    val genres: List<String> = emptyList(),
+    val status: String? = null,
+    val rating: Float? = null,
+    val url: String = "",
+    val apiName: String = "",
+    val posterUrl: String? = null,
+)
+
+/**
+ * Maps an existing CloudStream [SearchResponse] onto a
+ * [CloudStreamSearchCandidate]. The concrete movie/TV classes contribute
+ * their `year`; genres/status/rating are not present on the source model
+ * and are left empty/null.
+ */
+fun SearchResponse.toCloudStreamSearchCandidate(): CloudStreamSearchCandidate = CloudStreamSearchCandidate(
+    title = name,
+    year = when (this) {
+        is MovieSearchResponse -> year
+        is TvSeriesSearchResponse -> year
+        else -> null
+    },
+    type = type?.name,
+    genres = emptyList(),
+    status = null,
+    rating = null,
+    url = url,
+    apiName = apiName,
+    posterUrl = posterUrl,
+)
+
+/**
+ * CloudStream-style search filter criteria. All fields are optional; unset
+ * fields (including blank-only strings/sets) impose no constraint.
+ *
+ * - [types]: matched case-insensitively when non-empty. Common aliases are
+ *   normalized on both sides, so `"tv"` matches `"TvSeries"` and `"movie"`
+ *   matches `"Movie"`.
+ * - [minYear]/[maxYear]: inclusive bounds; items with a null year are
+ *   excluded as soon as either bound is set.
+ * - [genres]: **any-match** — an item passes when its genres intersect the
+ *   filter genres (case-insensitively). Items with no genres never pass a
+ *   non-empty genre filter.
+ * - [statuses]: e.g. `"Completed"`/`"Ongoing"`, case-insensitive; items
+ *   with a blank/null status are excluded when set.
+ * - [textMustContain]: case-insensitive substring of the title (handy for
+ *   sub/dub/quality tags embedded in titles); blank is treated as unset.
+ * - [minRating]: items with a null rating are excluded when set.
+ */
+data class CloudStreamSearchFilters(
+    val types: Set<String> = emptySet(),
+    val minYear: Int? = null,
+    val maxYear: Int? = null,
+    val genres: Set<String> = emptySet(),
+    val statuses: Set<String> = emptySet(),
+    val textMustContain: String? = null,
+    val minRating: Float? = null,
+)
+
+/** True when any filter field is set (blank-only values count as unset). */
+fun CloudStreamSearchFilters.isActive(): Boolean =
+    types.any { it.isNotBlank() } ||
+        minYear != null ||
+        maxYear != null ||
+        genres.any { it.isNotBlank() } ||
+        statuses.any { it.isNotBlank() } ||
+        !textMustContain.isNullOrBlank() ||
+        minRating != null
+
+enum class CloudStreamSort {
+    /** Provider/search relevance: input order is preserved unchanged. */
+    RELEVANCE,
+    YEAR_DESC,
+    YEAR_ASC,
+    RATING_DESC,
+    TITLE_ASC,
+}
+
+/**
+ * Pure filter/sort/dedupe helpers for CloudStream-style search results.
+ *
+ * The generic overloads take accessor lambdas, so they work with any item
+ * model (including the existing `SearchResponse` types); the concrete
+ * overloads are a thin convenience layer over
+ * [CloudStreamSearchCandidate]. Sorting is stable: equal keys keep their
+ * input order, and null years/ratings always sort last.
+ */
+object CloudStreamFilters {
+
+    fun <T> apply(
+        items: List<T>,
+        filters: CloudStreamSearchFilters,
+        yearOf: (T) -> Int?,
+        genresOf: (T) -> List<String>,
+        typeOf: (T) -> String?,
+        statusOf: (T) -> String?,
+        ratingOf: (T) -> Float?,
+        titleOf: (T) -> String,
+    ): List<T> {
+        val wantedTypes = filters.types.mapNotNull { normalizeType(it) }.toSet()
+        val wantedGenres = normalizedStrings(filters.genres)
+        val wantedStatuses = normalizedStrings(filters.statuses)
+        val needle = filters.textMustContain?.trim()?.takeIf { it.isNotEmpty() }
+        return items.filter { item ->
+            if (wantedTypes.isNotEmpty()) {
+                val itemType = normalizeType(typeOf(item)) ?: return@filter false
+                if (itemType !in wantedTypes) return@filter false
+            }
+            if (filters.minYear != null || filters.maxYear != null) {
+                val itemYear = yearOf(item) ?: return@filter false
+                if (filters.minYear != null && itemYear < filters.minYear) return@filter false
+                if (filters.maxYear != null && itemYear > filters.maxYear) return@filter false
+            }
+            if (wantedGenres.isNotEmpty()) {
+                val itemGenres = genresOf(item)
+                    .mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }
+                    .toSet()
+                if (itemGenres.intersect(wantedGenres).isEmpty()) return@filter false
+            }
+            if (wantedStatuses.isNotEmpty()) {
+                val itemStatus = statusOf(item)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: return@filter false
+                if (itemStatus !in wantedStatuses) return@filter false
+            }
+            if (needle != null && !titleOf(item).contains(needle, ignoreCase = true)) return@filter false
+            if (filters.minRating != null) {
+                val itemRating = ratingOf(item) ?: return@filter false
+                if (itemRating < filters.minRating) return@filter false
+            }
+            true
+        }
+    }
+
+    fun apply(
+        items: List<CloudStreamSearchCandidate>,
+        filters: CloudStreamSearchFilters,
+    ): List<CloudStreamSearchCandidate> = apply(
+        items = items,
+        filters = filters,
+        yearOf = { it.year },
+        genresOf = { it.genres },
+        typeOf = { it.type },
+        statusOf = { it.status },
+        ratingOf = { it.rating },
+        titleOf = { it.title },
+    )
+
+    fun <T> sort(
+        items: List<T>,
+        mode: CloudStreamSort,
+        yearOf: (T) -> Int?,
+        ratingOf: (T) -> Float?,
+        titleOf: (T) -> String,
+    ): List<T> = when (mode) {
+        CloudStreamSort.RELEVANCE -> items.toList()
+        CloudStreamSort.YEAR_DESC -> items.sortedWith(
+            compareBy<T> { yearOf(it) == null }.thenByDescending { yearOf(it) },
+        )
+        CloudStreamSort.YEAR_ASC -> items.sortedWith(
+            compareBy<T> { yearOf(it) == null }.thenBy { yearOf(it) },
+        )
+        CloudStreamSort.RATING_DESC -> items.sortedWith(
+            compareBy<T> { ratingOf(it) == null }.thenByDescending { ratingOf(it) },
+        )
+        CloudStreamSort.TITLE_ASC -> items.sortedWith(
+            compareBy<T> { titleOf(it).lowercase() },
+        )
+    }
+
+    fun sort(
+        items: List<CloudStreamSearchCandidate>,
+        mode: CloudStreamSort,
+    ): List<CloudStreamSearchCandidate> = sort(
+        items = items,
+        mode = mode,
+        yearOf = { it.year },
+        ratingOf = { it.rating },
+        titleOf = { it.title },
+    )
+
+    /**
+     * Drops later items whose `title.lowercase().trim()` + year key was
+     * already seen; the first occurrence wins and order is preserved.
+     * Items with a null year key on the literal `"null"` year.
+     */
+    fun <T> dedupeByTitleYear(
+        items: List<T>,
+        titleOf: (T) -> String,
+        yearOf: (T) -> Int?,
+    ): List<T> {
+        val seen = mutableSetOf<String>()
+        return items.filter { item ->
+            val key = "${titleOf(item).lowercase().trim()}:${yearOf(item)}"
+            seen.add(key)
+        }
+    }
+
+    fun dedupeByTitleYear(
+        items: List<CloudStreamSearchCandidate>,
+    ): List<CloudStreamSearchCandidate> = dedupeByTitleYear(
+        items = items,
+        titleOf = { it.title },
+        yearOf = { it.year },
+    )
+
+    private fun normalizedStrings(values: Set<String>): Set<String> =
+        values.mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }.toSet()
+
+    private fun normalizeType(raw: String?): String? {
+        val cleaned = raw?.trim()?.lowercase()
+            ?.replace(" ", "")
+            ?.replace("-", "")
+            ?.replace("_", "")
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        return when (cleaned) {
+            "tv", "tvseries", "series", "television" -> "tvseries"
+            "movie", "film" -> "movie"
+            else -> cleaned
+        }
     }
 }

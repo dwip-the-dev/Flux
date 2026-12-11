@@ -24,7 +24,7 @@
             android:name="com.dwip.flux.MainActivity"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode|fontScale|density"
             android:exported="true"
             android:theme="@style/Theme.Flux">
             <intent-filter>

@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -72,6 +73,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -211,7 +214,7 @@ fun HomeScreen(
                         }
                     }
 
-                    items(visibleRows, key = { "${state.filter.name}_${it.id}" }) { row ->
+                    itemsIndexed(visibleRows, key = { index, it -> "${state.filter.name}_${it.id}_$index" }) { _, row ->
                         Spacer(modifier = Modifier.height(22.dp))
                         PosterCarouselRow(
                             title = row.title,
@@ -224,7 +227,7 @@ fun HomeScreen(
                     }
 
                     if (state.filter == HomeFilter.ALL && customListRows.isNotEmpty()) {
-                        items(customListRows, key = { "clist_${it.config.id}" }) { clRow ->
+                        itemsIndexed(customListRows, key = { index, it -> "clist_${it.config.id}_$index" }) { _, clRow ->
                             if (clRow.items.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(22.dp))
                                 PosterCarouselRow(
@@ -354,7 +357,7 @@ private fun GlassHeroSection(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
-            val item = items[page]
+            val item = items.getOrNull(page) ?: return@HorizontalPager
             var logoFailed by remember(item.id) { mutableStateOf(false) }
 
             Box(
@@ -367,6 +370,12 @@ private fun GlassHeroSection(
                         scaleX = s
                         scaleY = s
                         alpha = lerp(0.45f, 1f, 1f - pageOffset)
+                    }
+                    .semantics(mergeDescendants = true) {
+                        onClick(label = "Open details") {
+                            onOpenItem(item)
+                            true
+                        }
                     }
                     .pointerInput(item.id, page) {
                         detectTapGestures(
@@ -495,7 +504,7 @@ private fun GlassHeroSection(
                                 .border(0.9.dp, Color.White.copy(alpha = 0.42f), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
-                            Text(certLabel, style = MaterialTheme.typography.labelMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text(certLabel, style = MaterialTheme.typography.labelMedium, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         item.rating?.let { rating ->
                             Box(

@@ -20,8 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -187,7 +188,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(watchlist, key = { it.id }, contentType = { "poster" }) { item ->
+                        itemsIndexed(watchlist, key = { index, it -> "${it.id}_$index" }, contentType = { "poster" }) { _, item ->
                             val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                             NuvioPosterCard(
                                 item = item,
@@ -213,7 +214,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(ongoingRecords, key = { it.item.imdbId ?: it.item.id }, contentType = { "ongoing_poster" }) { rec ->
+                        itemsIndexed(ongoingRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "ongoing_poster" }) { _, rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -250,7 +251,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(completedRecords, key = { it.item.imdbId ?: it.item.id }, contentType = { "watched_poster" }) { rec ->
+                        itemsIndexed(completedRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "watched_poster" }) { _, rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -285,7 +286,7 @@ fun LibraryScreen(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(history, key = { "${it.item.id}_${it.season ?: 0}_${it.episode ?: 0}" }, contentType = { "history_row" }) { entry ->
+                        itemsIndexed(history, key = { index, it -> "${it.item.id}_${it.season ?: 0}_${it.episode ?: 0}_$index" }, contentType = { "history_row" }) { _, entry ->
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -293,7 +294,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable { onHistoryClick(entry) },
+                                    .clickable(role = Role.Button) { onHistoryClick(entry) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -326,6 +327,7 @@ fun LibraryScreen(
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = palette.accentVariant,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         if (!entry.isNextUp) {
@@ -384,7 +386,7 @@ fun LibraryScreen(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(downloads, key = { it.id }) { dl ->
+                        itemsIndexed(downloads, key = { index, it -> "${it.id}_$index" }) { _, dl ->
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -392,7 +394,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable {
+                                    .clickable(enabled = dl.status == DownloadStatus.COMPLETED, role = Role.Button) {
                                         if (dl.status == DownloadStatus.COMPLETED) onPlayDownload(dl)
                                     },
                             ) {
@@ -427,6 +429,7 @@ fun LibraryScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.textMuted,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         if (dl.status != DownloadStatus.COMPLETED) {
                                             Box(
@@ -461,6 +464,7 @@ fun LibraryScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (dl.status == DownloadStatus.COMPLETED) Color(0xFF6EE7B7) else if (dl.status == DownloadStatus.FAILED) Color(0xFFFF7A7A) else palette.textMuted,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -530,7 +534,7 @@ fun LibraryScreen(
                                     )
                                 }
                             }
-                            items(debridCloudFiles, key = { "${it.provider.key}_${it.kind.name}_${it.id}" }) { cf ->
+                            itemsIndexed(debridCloudFiles, key = { index, it -> "${it.provider.key}_${it.kind.name}_${it.id}_$index" }) { _, cf ->
                                 LiquidGlassCard(
                                     backdrop = backdrop,
                                     cornerRadius = 18.dp,

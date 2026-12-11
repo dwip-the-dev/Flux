@@ -10,21 +10,30 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import okio.Buffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object Http {
     const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+    // Bound for text bodies read into memory (get/request String returns).
+    private const val MAX_TEXT_BODY_BYTES: Long = 8L * 1024 * 1024
+
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
 
     val cookieJar: CookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
-            val host = url.host.lowercase()
-            val list = cookieStore.getOrPut(host) { mutableListOf() }
-            synchronized(list) {
-                for (cookie in cookies) {
+            for (cookie in cookies) {
+                // Key by the cookie's own domain (Domain attribute, or host for
+                // host-only cookies), not the request host, so a Domain cookie
+                // set from a subdomain is also sent to sibling subdomains.
+                val domain = cookie.domain().lowercase().removePrefix(".")
+                if (domain.isBlank()) continue
+                val list = cookieStore.getOrPut(domain) { mutableListOf() }
+                synchronized(list) {
                     list.removeAll { it.name == cookie.name && it.path == cookie.path }
                     list.add(cookie)
                 }
@@ -94,7 +103,24 @@ object Http {
         val contentDisposition: String?,
         val body: String?,
         val finalUrl: String,
+        val overCap: Boolean = false,
     )
+
+    // Reads a text body up to [maxBytes]; returns (body, overCap). On over-cap
+    // the read is aborted and "" is returned instead of an unbounded string.
+    private fun ResponseBody?.readCappedText(
+        maxBytes: Long = MAX_TEXT_BODY_BYTES,
+    ): Pair<String, Boolean> {
+        val body = this ?: return "" to false
+        val source = body.source()
+        val buffer = Buffer()
+        while (true) {
+            val read = source.read(buffer, 8192L)
+            if (read == -1L) break
+            if (buffer.size > maxBytes) return "" to true
+        }
+        return buffer.readString(Charsets.UTF_8) to false
+    }
 
     suspend fun get(
         url: String,
@@ -143,6 +169,9 @@ object Http {
                     type.startsWith("audio/") ||
                     type.contains("octet-stream") ||
                     type.contains("matroska") ||
+                    // Direct-media URL (extension/host) even if mislabelled
+                    // text-ish, missing, zip or octet-stream variant.
+                    Util.isDirectMedia(response.request.url.toString()) ||
                     (disposition?.contains("attachment", ignoreCase = true) == true && !type.contains("text/html"))
 
                 when {
@@ -155,8 +184,12 @@ object Http {
                     }
 
                     else -> {
-                        val body = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
-                        Raw(response.code, null, lastType, disposition, body, response.request.url.toString())
+                        val (body, overCap) = runCatching { response.body.readCappedText() }
+                            .getOrDefault("" to false)
+                        Raw(
+                            response.code, null, lastType, disposition, body,
+                            response.request.url.toString(), overCap = overCap,
+                        )
                     }
                 }
             }
@@ -170,6 +203,11 @@ object Http {
                 current = next
                 ref = parsed.toString()
                 continue
+            }
+
+            if (raw.overCap) {
+                val direct = if (Util.isDirectMedia(raw.finalUrl)) raw.finalUrl else null
+                return@withContext Page(raw.finalUrl, "", raw.code, lastType, directUrl = direct)
             }
 
             if (raw.body == null) {
@@ -264,7 +302,7 @@ object Http {
             for (name in res.headers.names()) {
                 hMap[name.lowercase()] = res.headers[name].orEmpty()
             }
-            val text = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+            val (text, _) = runCatching { res.body.readCappedText() }.getOrDefault("" to false)
             ApiResponse(res.code, res.request.url.toString(), text, hMap)
         }
     }
