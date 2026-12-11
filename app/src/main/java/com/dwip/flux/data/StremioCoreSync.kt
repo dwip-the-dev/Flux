@@ -45,25 +45,29 @@ data class CoreLibraryItem(
 /**
  * Pure payload builders / response parsers for Stremio Core auth + the
  * library datastore. No network code lives here: the caller performs the
- * HTTP requests using these strings and [authHeaders].
+ * HTTP requests using these strings.
  *
- * Reimplemented from the public Stremio Core API shapes; no Stremio source
- * code was copied. Assumptions (verify against a live account before
- * shipping real sync, as these endpoints are not officially documented for
- * third-party clients):
+ * Reconstructed from the wire format used by the official
+ * stremio-api-client (as shipped in the Stremio web app); no Stremio
+ * source code was copied. These endpoints are not officially
+ * documented for third-party clients, so re-verify if the server
+ * contract changes:
  *
- * - Auth: `POST {AUTH_BASE}/login` and `POST {AUTH_BASE}/register`, both
- *   with body `{"email","password"}` (register is assumed to accept the
- *   same two fields; no extra fields are sent), responding with
- *   `{"authKey": "...", "user": {"id", "email", "fbid", ...}}`.
- * - Datastore: `POST {CORE_BASE}/datastore` with a JSON-RPC style envelope
- *   `{"id": <requestId>, "method": "datastore",
- *   "params": {"collection": "libraryItem", "command": "get"|"put",
- *   "keys": [...] | "changes": [...]}}`, responding with
- *   `{"result": [...]}` for get and `{"result": {"success": true}}` for
- *   put. The auth key is sent as an `Authorization: Bearer <authKey>`
- *   header via [authHeaders]; if a deployment instead expects the key
- *   inside the payload, the caller must adapt at the transport layer.
+ * - Transport (verified against the official stremio-api-client):
+ *   every call is `POST {API_BASE}/<method>` with a JSON body that
+ *   merges `authKey` into the payload itself (never a Bearer header),
+ *   and responses are `{"result": ...}` on success or
+ *   `{"error": ...}` on failure.
+ * - Auth: `login` / `register` with body `{"email","password"}`
+ *   (register additionally carries a `gdpr_consent` object in the
+ *   official client; Flux does not register accounts, so
+ *   [registerPayload] stays email/password only), responding
+ *   `{"result": {"authKey": "...", "user": {...}}}`.
+ * - Datastore: `datastoreGet` with `{"collection","ids":[..."]}`,
+ *   `datastorePut` with `{"collection","changes":[...]}` and
+ *   `datastoreMeta` with `{"collection","from"}`. Responses unwrap
+ *   the same `result` envelope (see [parseDatastoreItems] /
+ *   [parseDatastorePutResult]).
  * - `state.lastWatched` is epoch **seconds** on the wire. Parsing converts
  *   it to milliseconds with this heuristic: a value `< 100_000_000_000`
  *   (1e11) is treated as seconds and multiplied by 1000; a value at or
@@ -75,8 +79,9 @@ data class CoreLibraryItem(
  *   entries yield `null` / empty / `false` or are skipped per-item.
  */
 object StremioCoreSync {
-    const val AUTH_BASE = "https://www.strem.io/api/auth"
-    const val CORE_BASE = "https://www.strem.io/sync/stremio-core/api"
+    const val API_BASE = "https://api.strem.io/api"
+    const val AUTH_BASE = API_BASE
+    const val CORE_BASE = API_BASE
 
     /** Datastore collection holding library items. */
     const val LIBRARY_COLLECTION = "libraryItem"
@@ -133,41 +138,56 @@ object StremioCoreSync {
     }
 
     /**
-     * `{"Authorization": "Bearer <authKey>"}` for a non-blank key
-     * (surrounding whitespace on the key is trimmed), or an empty map for
-     * a blank key so callers can simply addAll the result.
+     * Server error message from a failure envelope
+     * (`{"error": {...}}` / `{"error": "..."}`), or null when the
+     * response carries no recognizable error. The official transport
+     * surfaces `error` verbatim to the user, so login failures show
+     * the server's reason instead of a bare HTTP code.
      */
-    fun authHeaders(authKey: String): Map<String, String> =
-        if (authKey.isBlank()) {
-            emptyMap()
+    fun parseAuthError(json: String): String? = try {
+        if (json.isBlank()) {
+            null
         } else {
-            mapOf("Authorization" to "Bearer ${authKey.trim()}")
+            val root = JSONObject(json)
+            val err = root.opt("error")
+                ?: root.optJSONObject("result")?.opt("error")
+                ?: return null
+            when (err) {
+                is String -> err.trim()
+                    .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                is JSONObject -> flexibleString(err, "message")
+                    ?: flexibleString(err, "msg")
+                    ?: flexibleString(err, "error")
+                    ?: flexibleString(err, "code")
+                else -> null
+            }
         }
+    } catch (_: Exception) {
+        null
+    }
 
     // ------------------------------------------------------------------
     // Datastore payloads
     // ------------------------------------------------------------------
 
     /**
-     * Envelope for a datastore `get`:
-     * `{"id": requestId, "method": "datastore",
-     * "params": {"collection", "command": "get", "keys": [...]}}`.
-     * Blank keys are dropped; a blank [collection] falls back to
+     * Body for `datastoreGet` (`POST {API_BASE}/datastoreGet`):
+     * `{authKey?, collection, ids}`. The authKey is merged into the
+     * body (official transport), omitted when blank. Blank ids are
+     * dropped; a blank [collection] falls back to
      * [LIBRARY_COLLECTION].
      */
-    fun datastoreGetPayload(requestId: Long, collection: String, keys: List<String>): String {
-        val params = JSONObject().apply {
+    fun datastoreGetPayload(authKey: String, collection: String, keys: List<String>): String =
+        JSONObject().apply {
+            authKey.trim().takeIf { it.isNotBlank() }?.let { put("authKey", it) }
             put("collection", collection.trim().ifBlank { LIBRARY_COLLECTION })
-            put("command", "get")
-            put("keys", JSONArray().apply {
+            put("ids", JSONArray().apply {
                 keys.forEach { key -> if (key.isNotBlank()) put(key) }
             })
-        }
-        return envelope(requestId, params).toString()
-    }
+        }.toString()
 
     /**
-     * Envelope for a datastore `put`. Each change is serialized minimally
+     * Body for a datastore `put` (`datastorePut`). Each change is serialized minimally
      * as `{_id, removed, state:{timeOffset, duration, lastWatched}}`:
      * null state fields are omitted, the `state` object itself is omitted
      * when every state field is null, `lastWatched` is written in epoch
@@ -175,7 +195,7 @@ object StremioCoreSync {
      * (name, poster, videoId, ...) are intentionally not sent.
      */
     fun datastorePutPayload(
-        requestId: Long,
+        authKey: String,
         collection: String,
         changes: List<CoreLibraryItem>,
     ): String {
@@ -195,18 +215,11 @@ object StremioCoreSync {
             }
             changesArr.put(change)
         }
-        val params = JSONObject().apply {
+        return JSONObject().apply {
+            authKey.trim().takeIf { it.isNotBlank() }?.let { put("authKey", it) }
             put("collection", collection.trim().ifBlank { LIBRARY_COLLECTION })
-            put("command", "put")
             put("changes", changesArr)
-        }
-        return envelope(requestId, params).toString()
-    }
-
-    private fun envelope(requestId: Long, params: JSONObject): JSONObject = JSONObject().apply {
-        put("id", requestId)
-        put("method", "datastore")
-        put("params", params)
+        }.toString()
     }
 
     // ------------------------------------------------------------------
@@ -246,9 +259,10 @@ object StremioCoreSync {
 
     /**
      * True when a datastore `put` response reports success, i.e.
-     * `{"result": {"success": true}}`, `{"result": true}`, or a top-level
-     * `{"success": true}`. Anything else (including malformed input) is
-     * false.
+     * `{"result": {"success": true}}`, `{"result": true}`, a `result`
+     * array, or a top-level `{"success": true}` — and no `error`
+     * envelope is present. Anything else (including malformed input)
+     * is false.
      */
     fun parseDatastorePutResult(json: String): Boolean = try {
         val trimmed = json.trim()
@@ -257,11 +271,16 @@ object StremioCoreSync {
             trimmed.equals("true", ignoreCase = true) -> true
             else -> {
                 val root = JSONObject(trimmed)
-                when (val result = root.opt("result")) {
-                    is Boolean -> result
-                    is JSONObject -> optBooleanFlexible(result, "success", fallback = false)
-                    is String -> result.equals("true", ignoreCase = true)
-                    else -> optBooleanFlexible(root, "success", fallback = false)
+                if (root.has("error") && !root.isNull("error")) {
+                    false
+                } else {
+                    when (val result = root.opt("result")) {
+                        is Boolean -> result
+                        is JSONArray -> true
+                        is JSONObject -> optBooleanFlexible(result, "success", fallback = false)
+                        is String -> result.equals("true", ignoreCase = true)
+                        else -> optBooleanFlexible(root, "success", fallback = false)
+                    }
                 }
             }
         }
