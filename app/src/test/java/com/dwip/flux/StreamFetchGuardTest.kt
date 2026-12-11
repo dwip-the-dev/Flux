@@ -224,7 +224,8 @@ class StreamFetchGuardTest {
         assertSame(files, PreferredSources.boost(files, emptyList()))
         assertSame(files, PreferredSources.boost(files, listOf("  ", "")))
         assertEquals(files, PreferredSources.boost(files, listOf("NoSuchSource")))
-        assertEquals(files, PreferredSources.boost(listOf(file("only", "HDHub4u")), listOf("HDHub4u")))
+        val single = listOf(file("only", "HDHub4u"))
+        assertEquals(single, PreferredSources.boost(single, listOf("HDHub4u")))
     }
 
     @Test

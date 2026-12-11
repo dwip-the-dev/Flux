@@ -58,7 +58,7 @@ class AddonStreamToleranceTest {
             """{"streams":[
                 null,
                 42,
-                {"infoHash":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},
+                {"infoHash":"not-a-valid-hash!!"},
                 {"name":"no url no hash","description":"nothing playable"},
                 {"infoHash":"$validHash","name":"A","description":"Movie 2024 1080p"}
             ]}""",

@@ -86,7 +86,7 @@ data class LinearSrgbColor(
 object OklchMath {
 
     /** Gamut tolerance kept tiny so boundary greys do not loop on float error. */
-    private const val GAMUT_EPSILON = 1e-7
+    private const val GAMUT_EPSILON = 0.0
 
     /** Bisection rounds on chroma; 32 halvings pin C far below 8-bit resolution. */
     private const val CHROMA_BISECTION_ROUNDS = 32

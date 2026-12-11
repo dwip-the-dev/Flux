@@ -100,7 +100,7 @@ class SubtitleSpeechAlignerTest {
     @Test
     fun `consensus result is always finite when non-null`() {
         val result = SubtitleSpeechAligner.consensusOffset(listOf(-1.0, -0.9, -1.1, Double.NaN))
-        assertTrue(result!!.isFinite())
-        assertEquals(-1.0, result!!, 1e-9)
+        assertTrue(result.isFinite())
+        assertEquals(-1.0, result, 1e-9)
     }
 }

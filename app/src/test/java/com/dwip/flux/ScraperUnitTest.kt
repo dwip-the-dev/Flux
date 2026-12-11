@@ -93,7 +93,7 @@ class ScraperUnitTest {
     }
 
     @Test
-    fun `decodes hubcdn ?r= base64 link parameter`() {
+    fun `decodes hubcdn r= base64 link parameter`() {
         val inner = "https://hubcdn.club/dl/?link=https://pub-49bc80.r2.dev/3eb53589"
         val html = """<script>var reurl = "https://inventoryidea.com/?r=${b64(inner)}";</script>"""
         assertEquals("https://pub-49bc80.r2.dev/3eb53589", resolver.decodeHubCdn(html))

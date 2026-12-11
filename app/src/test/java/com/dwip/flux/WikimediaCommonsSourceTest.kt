@@ -134,8 +134,8 @@ class WikimediaCommonsSourceTest {
             """.trimIndent()
         )
         val best = WikimediaCommonsSource.pickBestDerivative(info)
-        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.h264.mp4", best!!.first)
-        assertEquals(333L, best!!.second)
+        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.h264.mp4", best.first)
+        assertEquals(333L, best.second)
 
         // Webm only: the >1920w renditions (webm and mp4) are filtered out,
         // leaving the 1920w webm as the largest eligible derivative.
@@ -157,8 +157,8 @@ class WikimediaCommonsSourceTest {
             """.trimIndent()
         )
         val webmBest = WikimediaCommonsSource.pickBestDerivative(webmOnly)
-        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.1080p.webm", webmBest!!.first)
-        assertEquals(222L, webmBest!!.second)
+        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.1080p.webm", webmBest.first)
+        assertEquals(222L, webmBest.second)
 
         // No eligible derivative (only >1920w): fall back to the original,
         // carrying the original's own size.
@@ -177,8 +177,8 @@ class WikimediaCommonsSourceTest {
             """.trimIndent()
         )
         val original = WikimediaCommonsSource.pickBestDerivative(tooWide)
-        assertEquals("https://upload.wikimedia.org/wikipedia/commons/original/Big_Buck_Bunny.webm", original!!.first)
-        assertEquals(999999L, original!!.second)
+        assertEquals("https://upload.wikimedia.org/wikipedia/commons/original/Big_Buck_Bunny.webm", original.first)
+        assertEquals(999999L, original.second)
 
         // Real Commons derivatives omit `size`; that yields 0 (unknown), never
         // the original's size. Nothing playable at all yields null.
@@ -194,8 +194,8 @@ class WikimediaCommonsSourceTest {
             """.trimIndent()
         )
         val unsized = WikimediaCommonsSource.pickBestDerivative(noSizes)
-        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.360p.webm", unsized!!.first)
-        assertEquals(0L, unsized!!.second)
+        assertEquals("https://upload.wikimedia.org/transcoded/Big_Buck_Bunny.360p.webm", unsized.first)
+        assertEquals(0L, unsized.second)
         assertNull(WikimediaCommonsSource.pickBestDerivative(JSONObject("""{"derivatives":[]}""")))
     }
 

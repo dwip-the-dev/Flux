@@ -426,7 +426,7 @@ object StreamFilterRules {
             .distinct()
 
     fun haystack(file: FileLink): String =
-        listOf(file.label, file.quality.orEmpty(), file.sourceLabel, file.host)
+        listOf(file.label, file.quality.orEmpty(), file.sourceLabel)
             .joinToString(" ")
             .lowercase()
 
