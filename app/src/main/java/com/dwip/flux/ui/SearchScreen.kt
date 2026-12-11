@@ -30,15 +30,22 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.SearchHistoryStore
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassSearchField
@@ -63,6 +70,9 @@ fun SearchScreen(
 ) {
     val palette = LocalFluxPalette.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
+    val store = remember(context) { SearchHistoryStore(context) }
+    var history by remember { mutableStateOf(store.history()) }
     val gridState = rememberLazyGridState()
     val visibleItems = state.items.take(state.visibleLimit)
 
@@ -109,6 +119,8 @@ fun SearchScreen(
                 }
             },
             onSubmit = {
+                store.record(state.query)
+                history = store.history()
                 keyboard?.hide()
                 onSearch(null)
             },
@@ -158,30 +170,80 @@ fun SearchScreen(
             }
 
             !state.searched -> {
-                LiquidGlassCard(
-                    backdrop = backdrop,
-                    cornerRadius = 22.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Text("Trending Lookups", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                Column {
+                    if (history.isNotEmpty()) {
+                        LiquidGlassCard(
+                            backdrop = backdrop,
+                            cornerRadius = 22.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 0.dp),
                         ) {
-                            QUICK_SEARCHES.forEach { tag ->
-                                LiquidGlassChip(
-                                    label = tag,
-                                    selected = false,
-                                    onClick = {
-                                        keyboard?.hide()
-                                        onSearch(tag)
-                                    },
-                                    backdrop = backdrop,
-                                )
+                            Column(modifier = Modifier.padding(18.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "Recent Searches",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            store.clear()
+                                            history = store.history()
+                                        },
+                                    ) {
+                                        Text("Clear", color = palette.textMuted)
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    history.forEach { tag ->
+                                        LiquidGlassChip(
+                                            label = tag,
+                                            selected = false,
+                                            onClick = {
+                                                keyboard?.hide()
+                                                store.record(tag)
+                                                history = store.history()
+                                                onSearch(tag)
+                                            },
+                                            backdrop = backdrop,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LiquidGlassCard(
+                        backdrop = backdrop,
+                        cornerRadius = 22.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text("Trending Lookups", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Spacer(modifier = Modifier.height(12.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                QUICK_SEARCHES.forEach { tag ->
+                                    LiquidGlassChip(
+                                        label = tag,
+                                        selected = false,
+                                        onClick = {
+                                            keyboard?.hide()
+                                            onSearch(tag)
+                                        },
+                                        backdrop = backdrop,
+                                    )
+                                }
                             }
                         }
                     }

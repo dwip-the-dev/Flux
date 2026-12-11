@@ -4,6 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -65,11 +68,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -91,6 +96,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -178,6 +184,7 @@ fun DetailScreen(
     val detail = state.detail
     var logoFailed by remember(item.id) { mutableStateOf(false) }
     var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
+    var trailerDialog by remember { mutableStateOf<TrailerItem?>(null) }
 
     val listState = rememberLazyListState()
     val cardAmbientBackdrop = rememberLayerBackdrop()
@@ -603,11 +610,7 @@ fun DetailScreen(
                             TrailerGlassCard(
                                 trailer = tr,
                                 year = item.year,
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tr.watchUrl)))
-                                    }
-                                },
+                                onClick = { trailerDialog = tr },
                             )
                         }
                     }
@@ -768,6 +771,112 @@ fun DetailScreen(
                 onStartDownload = onStartDownloadFile,
                 onDismiss = onDismissDownloadSheet,
             )
+        }
+
+        // In-app trailer playback (embedded YouTube), launched from TrailerGlassCard tap.
+        if (trailerDialog != null) {
+            val tr = trailerDialog!!
+            val webViewHolder = remember(tr.ytId) { mutableStateOf<WebView?>(null) }
+            val allowedHosts = setOf(
+                "youtube.com",
+                "www.youtube.com",
+                "youtube-nocookies.com",
+                "m.youtube.com",
+            )
+            Dialog(onDismissRequest = { trailerDialog = null }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF14151B))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = tr.title.ifBlank { "Trailer" },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        key(tr.ytId) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    WebView(ctx).also { webView ->
+                                        webViewHolder.value = webView
+                                        webView.settings.javaScriptEnabled = true
+                                        webView.settings.domStorageEnabled = true
+                                        webView.settings.mediaPlaybackRequiresUserGesture = false
+                                        webView.webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView,
+                                                request: WebResourceRequest,
+                                            ): Boolean {
+                                                val uri = request.url ?: return true
+                                                if (uri.scheme == "about") return false
+                                                return uri.host?.lowercase() !in allowedHosts
+                                            }
+
+                                            @Suppress("DEPRECATION")
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView,
+                                                url: String,
+                                            ): Boolean {
+                                                if (url.startsWith("about:")) return false
+                                                return Uri.parse(url).host?.lowercase() !in allowedHosts
+                                            }
+                                        }
+                                        webView.loadUrl(
+                                            "https://www.youtube.com/embed/${Uri.encode(tr.ytId)}?autoplay=1&rel=0",
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                    DisposableEffect(tr.ytId) {
+                        onDispose {
+                            val webView = webViewHolder.value
+                            if (webView != null) {
+                                runCatching { webView.stopLoading() }
+                                runCatching { webView.removeJavascriptInterface("fluxTrailer") }
+                                runCatching { webView.loadUrl("about:blank") }
+                                runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+                                runCatching { webView.destroy() }
+                            }
+                            webViewHolder.value = null
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tr.watchUrl)))
+                                }
+                            },
+                        ) {
+                            Text("Open in YouTube")
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        TextButton(onClick = { trailerDialog = null }) {
+                            Text("Close")
+                        }
+                    }
+                }
+            }
         }
     }
 }
