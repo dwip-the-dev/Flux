@@ -81,30 +81,25 @@ internal fun VlcEngineView(
 
     fun readTracks(): List<PlayerTrackInfo> = runCatching {
         val list = mutableListOf<PlayerTrackInfo>()
+        // TrackDescription in libVLC 3.7 exposes id/name only (no language).
         mediaPlayer.audioTracks?.forEach { tr ->
-            val label = listOfNotNull(
-                tr.name?.takeIf { it.isNotBlank() },
-                tr.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(),
-            ).distinct().joinToString(" · ").ifBlank { "Audio ${tr.id}" }
+            val label = tr.name?.takeIf { it.isNotBlank() } ?: "Audio ${tr.id}"
             list += PlayerTrackInfo(
                 id = tr.id.toString(),
                 label = label,
                 selected = tr.id == mediaPlayer.audioTrack,
                 isAudio = true,
-                langHint = tr.language?.takeIf { it.isNotBlank() && it != "und" } ?: tr.name,
+                langHint = tr.name,
             )
         }
         mediaPlayer.spuTracks?.forEach { tr ->
-            val label = listOfNotNull(
-                tr.name?.takeIf { it.isNotBlank() },
-                tr.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(),
-            ).distinct().joinToString(" · ").ifBlank { "Subtitle ${tr.id}" }
+            val label = tr.name?.takeIf { it.isNotBlank() } ?: "Subtitle ${tr.id}"
             list += PlayerTrackInfo(
                 id = tr.id.toString(),
                 label = label,
                 selected = tr.id == mediaPlayer.spuTrack,
                 isAudio = false,
-                langHint = tr.language?.takeIf { it.isNotBlank() && it != "und" } ?: tr.name,
+                langHint = tr.name,
             )
         }
         list
@@ -179,9 +174,8 @@ internal fun VlcEngineView(
             m.addOption(":network-caching=1500")
             headers["User-Agent"]?.let { m.addOption(":http-user-agent=$it") }
             headers["Referer"]?.let { m.addOption(":http-referrer=$it") }
-            subtitles.forEach { sub ->
-                runCatching { m.addSlave(Media.Slave.Type.SUBTITLE, sub.url, false) }
-            }
+            // External subtitle slaves are not added in v1 (libVLC 3.7's
+            // addSlave takes an IMedia.Slave object); embedded tracks work.
             mediaPlayer.media = m
             m
         }.getOrNull()
