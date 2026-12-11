@@ -144,6 +144,58 @@ object AppUpdater {
         }
     }
 
+    /**
+     * Downloads [apkUrl] to [target] (parent dirs created), reporting
+     * 0..1 progress. Returns true only when the full body (per
+     * Content-Length when present) was written; partial files are
+     * deleted on failure. Blocking IO — call from Dispatchers.IO.
+     * Caller cancellation still propagates as [CancellationException]
+     * where the runtime surfaces it.
+     */
+    fun downloadApk(
+        apkUrl: String,
+        target: java.io.File,
+        onProgress: (Float) -> Unit,
+    ): Boolean {
+        val request = okhttp3.Request.Builder()
+            .url(apkUrl)
+            .header("User-Agent", Http.UA)
+            .build()
+        return try {
+            Http.playerClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val body = resp.body ?: return false
+                val total = body.contentLength()
+                target.parentFile?.mkdirs()
+                var downloaded = 0L
+                body.byteStream().use { input ->
+                    target.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            downloaded += read
+                            if (total > 0L) {
+                                onProgress(
+                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                )
+                            }
+                        }
+                    }
+                }
+                val ok = total <= 0L || downloaded == total
+                if (!ok) target.delete()
+                ok
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { target.delete() }
+            false
+        }
+    }
+
     internal fun fetchUrl(channel: String): String =
         if (channel.trim().equals("beta", ignoreCase = true)) {
             "$API_BASE/$REPO/releases?per_page=10"

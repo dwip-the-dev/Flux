@@ -238,6 +238,9 @@ fun SettingsScreen(
     onConnectTraktOneTap: () -> Unit = {},
     onPrepareTraktBrowserAuth: (String, String) -> String? = { _, _ -> null },
     onConnectTraktSmart: () -> Unit = {},
+    appUpdateMessage: String? = null,
+    appUpdateChecking: Boolean = false,
+    onCheckForAppUpdate: () -> Unit = {},
     onSyncTraktNow: () -> Unit,
     onDisconnectTrakt: () -> Unit,
     onStartSimklAuth: (String) -> Unit = {},
@@ -1828,6 +1831,9 @@ private fun TraktPanel(
             SourcesSection(
                 sourceToggles = sourceToggles,
                 onToggleSource = onToggleSource,
+                appUpdateMessage = appUpdateMessage,
+                appUpdateChecking = appUpdateChecking,
+                onCheckForAppUpdate = onCheckForAppUpdate,
                 genericSites = genericSites,
                 onAddGenericSite = onAddGenericSite,
                 onRemoveGenericSite = onRemoveGenericSite,
@@ -1949,6 +1955,9 @@ private fun TraktPanel(
 private fun SourcesSection(
     sourceToggles: Map<String, Boolean>,
     onToggleSource: (String, Boolean) -> Unit,
+    appUpdateMessage: String? = null,
+    appUpdateChecking: Boolean = false,
+    onCheckForAppUpdate: () -> Unit = {},
     genericSites: List<Pair<String, String>>,
     onAddGenericSite: (String, String) -> Unit,
     onRemoveGenericSite: (String) -> Unit,
@@ -2074,6 +2083,26 @@ private fun SourcesSection(
                     checked = sourceToggles["app_beta"] ?: false,
                     onCheckedChange = { onToggleSource("app_beta", it) },
                     backdrop = backdrop,
+                )
+            }
+
+            LiquidGlassButton(
+                onClick = onCheckForAppUpdate,
+                backdrop = backdrop,
+                primaryWhite = false,
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+            ) {
+                if (appUpdateChecking) {
+                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                }
+                Text("Check for updates now", color = Color.White, fontWeight = FontWeight.SemiBold)
+            }
+            appUpdateMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = authStatusColor(msg),
+                    modifier = Modifier.padding(top = 6.dp),
                 )
             }
 

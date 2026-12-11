@@ -4,7 +4,6 @@ import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.StillWatchingPolicy
-import com.dwip.flux.data.SubtitleFonts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -287,38 +286,5 @@ class PlayerExtrasTest {
         assertEquals(0.25, PlayerAudioConfig(delayMs = 250).delaySec, 0.0)
         assertEquals(-0.25, PlayerAudioConfig(delayMs = -250, nightMode = true).delaySec, 0.0)
         assertTrue(PlayerAudioConfig(delayMs = 100, nightMode = true).nightMode)
-    }
-
-    // ---------- SubtitleFonts ----------
-
-    @Test
-    fun `subtitle font keys are exactly the supported set`() {
-        assertEquals(
-            listOf("sans", "serif", "monospace", "sans_bold"),
-            SubtitleFonts.KEYS,
-        )
-    }
-
-    @Test
-    fun `subtitle font normalizeKey trims lowercases and falls back to sans`() {
-        assertEquals("sans", SubtitleFonts.normalizeKey(null))
-        assertEquals("sans", SubtitleFonts.normalizeKey(""))
-        assertEquals("sans", SubtitleFonts.normalizeKey("   "))
-        assertEquals("sans", SubtitleFonts.normalizeKey("unknown"))
-        assertEquals("sans", SubtitleFonts.normalizeKey("sans"))
-        assertEquals("serif", SubtitleFonts.normalizeKey("serif"))
-        assertEquals("serif", SubtitleFonts.normalizeKey("  SERIF "))
-        assertEquals("monospace", SubtitleFonts.normalizeKey("Monospace"))
-        assertEquals("sans_bold", SubtitleFonts.normalizeKey("sans_bold"))
-    }
-
-    @Test
-    fun `subtitle font labels match keys and unknown keys label as Sans`() {
-        assertEquals("Sans", SubtitleFonts.labelFor("sans"))
-        assertEquals("Serif", SubtitleFonts.labelFor("serif"))
-        assertEquals("Monospace", SubtitleFonts.labelFor("monospace"))
-        assertEquals("Sans Bold", SubtitleFonts.labelFor("sans_bold"))
-        assertEquals("Sans", SubtitleFonts.labelFor("bogus"))
-        assertEquals("Serif", SubtitleFonts.labelFor(" SERIF "))
     }
 }

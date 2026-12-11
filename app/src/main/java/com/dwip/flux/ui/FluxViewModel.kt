@@ -71,6 +71,7 @@ import com.dwip.flux.data.TraktTokenPoll
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.YtsSource
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -440,6 +441,18 @@ class FluxViewModel : ViewModel() {
 
     var appUpdateMessage by mutableStateOf<String?>(null)
         private set
+
+    var showUpdatePopup by mutableStateOf(false)
+        private set
+
+    var updateDownloadProgress by mutableStateOf<Float?>(null)
+        private set
+
+    var updateDownloadError by mutableStateOf<String?>(null)
+        private set
+
+    private var downloadedUpdateFile: File? = null
+    private var updateDownloadJob: Job? = null
 
     var requestedLibraryTab by mutableStateOf<Int?>(null)
         private set
@@ -3541,6 +3554,7 @@ class FluxViewModel : ViewModel() {
                         !isAppUpdateDismissed(candidate.versionName) &&
                         (!candidate.apkUrl.isNullOrBlank() || candidate.htmlUrl.isNotBlank())
                 }
+                showUpdatePopup = appUpdateEnabled && appUpdateAvailable != null
                 if (force) {
                     appUpdateMessage = when {
                         rel == null -> "Couldn't check for updates right now."
@@ -3564,6 +3578,89 @@ class FluxViewModel : ViewModel() {
             prefs.appUpdateDismissedVersion = version
         }
         appUpdateAvailable = null
+        showUpdatePopup = false
+    }
+
+    fun showUpdatePopup() {
+        if (appUpdateAvailable != null && appUpdateEnabled) {
+            showUpdatePopup = true
+        }
+    }
+
+    fun checkForAppUpdateNow() {
+        checkForAppUpdate(force = true)
+    }
+
+    /** Downloads the available update APK in-app (progress via [updateDownloadProgress]). */
+    fun downloadAppUpdate() {
+        val rel = appUpdateAvailable ?: return
+        val apkUrl = rel.apkUrl
+        if (apkUrl.isNullOrBlank()) {
+            openUpdateUrl(rel.htmlUrl)
+            return
+        }
+        if (updateDownloadProgress != null) return
+        updateDownloadError = null
+        updateDownloadProgress = 0f
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(FluxApp.instance.cacheDir, "updates").apply { mkdirs() }
+                    val target = File(dir, "flux-${rel.versionName}.apk")
+                    val ok = AppUpdater.downloadApk(apkUrl, target) { fraction ->
+                        updateDownloadProgress = fraction
+                    }
+                    if (ok) target else null
+                }
+                if (file != null) {
+                    downloadedUpdateFile = file
+                    updateDownloadProgress = 1f
+                } else {
+                    updateDownloadProgress = null
+                    updateDownloadError = "Download failed. Check your connection and try again."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateDownloadProgress = null
+                updateDownloadError = e.message ?: "Download failed."
+            }
+        }
+    }
+
+    /** Opens the system installer for the downloaded update APK. */
+    fun installDownloadedUpdate() {
+        val file = downloadedUpdateFile ?: return
+        val ctx = FluxApp.instance
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            ctx,
+            "${ctx.packageName}.fileprovider",
+            file,
+        )
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { ctx.startActivity(intent) }
+            .onFailure {
+                updateDownloadError =
+                    "Couldn't open the installer. Allow installs from this app in system settings, then try again."
+            }
+    }
+
+    fun openUpdateReleasePage() {
+        val rel = appUpdateAvailable ?: return
+        openUpdateUrl(rel.htmlUrl)
+    }
+
+    private fun openUpdateUrl(url: String) {
+        if (url.isBlank()) return
+        runCatching {
+            FluxApp.instance.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
     }
 
     fun updateAppUpdateEnabled(enabled: Boolean) {
@@ -3571,6 +3668,7 @@ class FluxViewModel : ViewModel() {
         appUpdateEnabled = enabled
         if (!enabled) {
             appUpdateAvailable = null
+            showUpdatePopup = false
         } else {
             checkForAppUpdate(force = true)
         }

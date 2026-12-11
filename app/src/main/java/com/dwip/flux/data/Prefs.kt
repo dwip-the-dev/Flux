@@ -67,6 +67,10 @@ class Prefs(context: Context) {
         get() = prefs.getStringSet(KEY_EPISODE_NOTIFIED_KEYS, emptySet())?.toMutableSet() ?: mutableSetOf()
         set(value) = prefs.edit().putStringSet(KEY_EPISODE_NOTIFIED_KEYS, value.toMutableSet()).apply()
 
+    var episodeLastCheckAtMs: Long
+        get() = prefs.getLong(KEY_EPISODE_LAST_CHECK_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_EPISODE_LAST_CHECK_AT, value).apply()
+
     var engineMode: PlaybackEngineMode
         get() = PlaybackEngineMode.from(prefs.getString(KEY_ENGINE_MODE, null))
         set(value) = prefs.edit().putString(KEY_ENGINE_MODE, value.key).apply()
@@ -741,5 +745,6 @@ class Prefs(context: Context) {
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"
         private const val KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED = "episode_release_notifications_enabled"
         private const val KEY_EPISODE_NOTIFIED_KEYS = "episode_notified_keys"
+        private const val KEY_EPISODE_LAST_CHECK_AT = "episode_last_check_at_ms"
     }
 }

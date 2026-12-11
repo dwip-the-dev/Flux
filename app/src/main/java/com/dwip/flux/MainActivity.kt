@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.widget.Toast
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.LocalContext
 import com.dwip.flux.data.TorrentSearchAggregator
@@ -82,6 +83,7 @@ import com.dwip.flux.ui.SearchScreen
 import com.dwip.flux.ui.SettingsDestination
 import com.dwip.flux.ui.SettingsScreen
 import com.dwip.flux.ui.StremioWebLoginDialog
+import com.dwip.flux.ui.UpdatePopupDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
 import com.dwip.flux.ui.WhosWatchingFullScreen
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -169,7 +171,10 @@ private fun FluxRoot(
         }
 
         LaunchedEffect(Unit) {
-            vm.checkForAppUpdate()
+            while (true) {
+                vm.checkForAppUpdate()
+                delay(6L * 60L * 60L * 1000L)
+            }
         }
 
         LaunchedEffect(vm.requestSwitchToSettings) {
@@ -561,6 +566,9 @@ private fun FluxRoot(
                                             onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
                                             onLoginStremioCore = vm::loginStremioCore,
                                             onLoginStremioWeb = vm::openStremioWebLogin,
+                                            appUpdateMessage = vm.appUpdateMessage,
+                                            appUpdateChecking = vm.appUpdateChecking,
+                                            onCheckForAppUpdate = vm::checkForAppUpdateNow,
                                             onVerifyServiceKey = vm::verifyServiceKey,
                                             onLoginAniListToken = vm::loginAniListWithToken,
                                             onSaveDebridConfig = vm::saveDebridConfig,
@@ -629,7 +637,7 @@ private fun FluxRoot(
             }
 
             AnimatedVisibility(
-                visible = vm.appUpdateAvailable != null,
+                visible = vm.appUpdateEnabled && vm.appUpdateAvailable != null,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
                 modifier = Modifier
@@ -673,16 +681,7 @@ private fun FluxRoot(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(Color.White)
-                                    .clickable {
-                                        val target = rel.apkUrl?.takeIf { it.isNotBlank() } ?: rel.htmlUrl
-                                        if (target.isNotBlank()) {
-                                            runCatching {
-                                                bannerContext.startActivity(
-                                                    Intent(Intent.ACTION_VIEW, android.net.Uri.parse(target))
-                                                )
-                                            }
-                                        }
-                                    }
+                                    .clickable { vm.showUpdatePopup() }
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
                             ) {
                                 Text("Update", style = MaterialTheme.typography.labelLarge, color = Color.Black)
@@ -696,6 +695,21 @@ private fun FluxRoot(
                             )
                         }
                     }
+                }
+            }
+
+            if (vm.appUpdateEnabled && vm.showUpdatePopup) {
+                vm.appUpdateAvailable?.let { rel ->
+                    UpdatePopupDialog(
+                        release = rel,
+                        downloadProgress = vm.updateDownloadProgress,
+                        downloadError = vm.updateDownloadError,
+                        onDownload = vm::downloadAppUpdate,
+                        onInstall = vm::installDownloadedUpdate,
+                        onDismiss = vm::dismissAppUpdate,
+                        onViewRelease = vm::openUpdateReleasePage,
+                        backdrop = ambientBackdrop,
+                    )
                 }
             }
 

@@ -1,6 +1,5 @@
 package com.dwip.flux.data
 
-import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -187,30 +186,5 @@ data class PlayerAudioConfig(
 
     companion object {
         val DEFAULT: PlayerAudioConfig = PlayerAudioConfig()
-    }
-}
-
-/**
- * Subtitle font keys. The UI layer maps each key to a platform typeface
- * (e.g. Android `Typeface` for ExoPlayer captions, mpv `sub-font` for libmpv,
- * Compose `FontFamily` for previews); only the stable keys/labels live here.
- */
-object SubtitleFonts {
-
-    val KEYS: List<String> = listOf("sans", "serif", "monospace", "sans_bold")
-
-    private const val DEFAULT_KEY = "sans"
-
-    fun labelFor(key: String): String = when (normalizeKey(key)) {
-        "serif" -> "Serif"
-        "monospace" -> "Monospace"
-        "sans_bold" -> "Sans Bold"
-        else -> "Sans"
-    }
-
-    /** Trims and lowercases [key]; null/blank/unknown keys become `"sans"`. */
-    fun normalizeKey(key: String?): String {
-        val normalized = key?.trim()?.lowercase(Locale.ROOT)
-        return if (normalized != null && normalized in KEYS) normalized else DEFAULT_KEY
     }
 }

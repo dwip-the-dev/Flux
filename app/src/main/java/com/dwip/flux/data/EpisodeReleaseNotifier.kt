@@ -101,6 +101,16 @@ object EpisodeReleaseNotifier {
             return
         }
 
+        // Throttle: this runs at every cold start; without a bound it would
+        // re-fetch Cinemeta details for up to 25 series on each launch.
+        val throttleNowMs = System.currentTimeMillis()
+        if (prefs.episodeLastCheckAtMs > 0L &&
+            throttleNowMs - prefs.episodeLastCheckAtMs < 6L * 60L * 60L * 1000L
+        ) {
+            return
+        }
+        prefs.episodeLastCheckAtMs = throttleNowMs
+
         val seriesItems = (prefs.getWatchlist() + prefs.getHistory().map { it.item })
             .filter { it.kind == MediaKind.SERIES }
             .distinctBy { it.imdbId?.takeIf { id -> id.isNotBlank() } ?: it.id }
