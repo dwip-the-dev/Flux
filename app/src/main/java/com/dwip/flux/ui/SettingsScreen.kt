@@ -223,6 +223,11 @@ fun SettingsScreen(
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
+    sourceToggles: Map<String, Boolean> = emptyMap(),
+    onToggleSource: (String, Boolean) -> Unit = { _, _ -> },
+    genericSites: List<Pair<String, String>> = emptyList(),
+    onAddGenericSite: (String, String) -> Unit = { _, _ -> },
+    onRemoveGenericSite: (String) -> Unit = {},
     onSaveDebridConfig: (String, String, String, String) -> Unit,
     onResetAddons: () -> Unit,
     onSaveUrls: (String, String) -> Unit,
@@ -388,6 +393,11 @@ fun SettingsScreen(
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
                 onLoginStremioCore = onLoginStremioCore,
                 onLoginAniListToken = onLoginAniListToken,
+                sourceToggles = sourceToggles,
+                onToggleSource = onToggleSource,
+                genericSites = genericSites,
+                onAddGenericSite = onAddGenericSite,
+                onRemoveGenericSite = onRemoveGenericSite,
             )
 
             SettingsDestination.DOWNLOADS -> DownloadsSettingsPanel(
@@ -1230,6 +1240,11 @@ private fun TraktPanel(
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
+    sourceToggles: Map<String, Boolean> = emptyMap(),
+    onToggleSource: (String, Boolean) -> Unit = { _, _ -> },
+    genericSites: List<Pair<String, String>> = emptyList(),
+    onAddGenericSite: (String, String) -> Unit = { _, _ -> },
+    onRemoveGenericSite: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val palette = LocalFluxPalette.current
@@ -1509,6 +1524,18 @@ private fun TraktPanel(
             }
         }
 
+        // Card 2d: Sources
+        item {
+            SourcesSection(
+                sourceToggles = sourceToggles,
+                onToggleSource = onToggleSource,
+                genericSites = genericSites,
+                onAddGenericSite = onAddGenericSite,
+                onRemoveGenericSite = onRemoveGenericSite,
+                backdrop = backdrop,
+            )
+        }
+
         // Card 3: Custom Lists -> Home Screen Rows (folded by default)
         item {
             LiquidGlassCard(
@@ -1614,6 +1641,125 @@ private fun TraktPanel(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourcesSection(
+    sourceToggles: Map<String, Boolean>,
+    onToggleSource: (String, Boolean) -> Unit,
+    genericSites: List<Pair<String, String>>,
+    onAddGenericSite: (String, String) -> Unit,
+    onRemoveGenericSite: (String) -> Unit,
+    backdrop: Backdrop,
+) {
+    val palette = LocalFluxPalette.current
+    var siteNameText by remember { mutableStateOf("") }
+    var siteBaseUrlText by remember { mutableStateOf("") }
+    var siteUrlError by remember { mutableStateOf<String?>(null) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color.White,
+        unfocusedBorderColor = palette.border,
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+    )
+
+    LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Sources", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Internet Archive", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Public-domain & community films", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["archive"] ?: true,
+                    onCheckedChange = { onToggleSource("archive", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("TMDB", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Trending/discover metadata (needs TMDB API key)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["tmdb"] ?: false,
+                    onCheckedChange = { onToggleSource("tmdb", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Text(
+                text = "Custom sites (WordPress): add any movie site URL with default layout detection.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textMuted,
+            )
+
+            genericSites.forEach { (siteName, siteBase) ->
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(siteName, style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        Text(siteBase, style = MaterialTheme.typography.labelSmall, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    IconButton(onClick = { onRemoveGenericSite(siteBase) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove site", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = siteNameText,
+                onValueChange = { siteNameText = it },
+                label = { Text("Site name") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = siteBaseUrlText,
+                onValueChange = { siteBaseUrlText = it; siteUrlError = null },
+                label = { Text("Base URL") },
+                placeholder = { Text("https://example.com") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            siteUrlError?.let { err ->
+                Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+            }
+            LiquidGlassButton(
+                onClick = {
+                    val base = siteBaseUrlText.trim()
+                    if (!base.startsWith("http://", ignoreCase = true) && !base.startsWith("https://", ignoreCase = true)) {
+                        siteUrlError = "Enter a base URL starting with http:// or https://"
+                    } else {
+                        siteUrlError = null
+                        onAddGenericSite(siteNameText.trim().ifBlank { "Custom Site" }, base)
+                        siteNameText = ""
+                        siteBaseUrlText = ""
+                    }
+                },
+                backdrop = backdrop,
+                primaryWhite = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Add site", color = Color.Black, fontWeight = FontWeight.Bold)
             }
         }
     }
