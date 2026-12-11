@@ -1,0 +1,583 @@
+package com.dwip.flux
+
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import android.widget.Toast
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.platform.LocalContext
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import com.dwip.flux.ui.NetflixFluxIntroOverlay
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dwip.flux.ui.AmbientAuroraWallpaper
+import com.dwip.flux.ui.DetailScreen
+import com.dwip.flux.ui.FirstLaunchOnboardingScreen
+import com.dwip.flux.ui.FloatingGlassNavBar
+import com.dwip.flux.ui.FluxTheme
+import com.dwip.flux.ui.FluxViewModel
+import com.dwip.flux.ui.HomeScreen
+import com.dwip.flux.ui.InAppPipMiniPlayer
+import com.dwip.flux.ui.LibraryScreen
+import com.dwip.flux.ui.PersonDetailScreen
+import com.dwip.flux.ui.PlayerScreen
+import com.dwip.flux.ui.ProfileScreen
+import com.dwip.flux.ui.SearchScreen
+import com.dwip.flux.ui.SettingsDestination
+import com.dwip.flux.ui.SettingsScreen
+import com.dwip.flux.ui.TraktWebAuthDialog
+import com.dwip.flux.ui.WhosWatchingFullScreen
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.kashif_e.backdrop.backdrops.layerBackdrop
+import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+
+class MainActivity : ComponentActivity() {
+    private var incomingDeepLink by mutableStateOf<String?>(null)
+    private var activeFullscreenPlayer = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        incomingDeepLink = intent?.dataString
+        setContent {
+            FluxRoot(
+                incomingDeepLink = incomingDeepLink,
+                onDeepLinkConsumed = { incomingDeepLink = null },
+                onFullscreenPlayerChanged = { activeFullscreenPlayer = it },
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let { uri ->
+            incomingDeepLink = uri
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (activeFullscreenPlayer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+}
+
+private val TABS = listOf(
+    "Home" to Icons.Rounded.Home,
+    "Search" to Icons.Rounded.Search,
+    "Library" to Icons.Rounded.Bookmark,
+    "Settings" to Icons.Rounded.Settings,
+)
+
+private enum class RootLayer { TABS, DETAIL, PERSON, PLAYER }
+
+@Composable
+private fun FluxRoot(
+    incomingDeepLink: String? = null,
+    onDeepLinkConsumed: () -> Unit = {},
+    onFullscreenPlayerChanged: (Boolean) -> Unit = {},
+    vm: FluxViewModel = viewModel(),
+) {
+    FluxTheme(preset = vm.themePreset) {
+        var activeTab by remember { mutableIntStateOf(0) }
+        var heroArtworkUrl by remember { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(incomingDeepLink) {
+            if (!incomingDeepLink.isNullOrBlank()) {
+                vm.handleInstallDeepLink(incomingDeepLink)
+                onDeepLinkConsumed()
+            }
+        }
+
+        LaunchedEffect(vm.requestSwitchToSettings) {
+            if (vm.requestSwitchToSettings) {
+                vm.closePlayer()
+                vm.closeDetail()
+                activeTab = 3
+                vm.consumeDeepLinkNavigation()
+            }
+        }
+
+        // Ambient wallpaper backdrop (for cards inside scrollable containers)
+        val ambientBackdrop = rememberLayerBackdrop()
+        // Live content backdrop capturing the actual rendered tab screen (for floating nav dock refraction)
+        val liveContentBackdrop = rememberLayerBackdrop()
+
+        val playerSession = vm.playerSession
+        val detailState = vm.detailState
+        val personState = vm.personState
+        val activeLayer = when {
+            playerSession != null && !playerSession.isPipDocked -> RootLayer.PLAYER
+            personState.queryName.isNotBlank() -> RootLayer.PERSON
+            detailState.item != null -> RootLayer.DETAIL
+            else -> RootLayer.TABS
+        }
+
+        LaunchedEffect(activeLayer) {
+            onFullscreenPlayerChanged(activeLayer == RootLayer.PLAYER)
+        }
+
+        val context = LocalContext.current
+        var lastBackPressAt by remember { mutableLongStateOf(0L) }
+        var showIntro by rememberSaveable { mutableStateOf(true) }
+
+        if (activeLayer == RootLayer.PLAYER) {
+            BackHandler { vm.closePlayer() }
+        } else if (activeLayer == RootLayer.PERSON) {
+            BackHandler { vm.closePersonDetail() }
+        } else if (activeLayer == RootLayer.DETAIL) {
+            BackHandler {
+                when {
+                    detailState.previewOption != null || detailState.previewBusy -> vm.dismissDownloadPreview()
+                    detailState.downloadSheetOpen -> vm.dismissDownloadSheet()
+                    detailState.streamSheetOpen -> vm.dismissStreamSheet()
+                    else -> vm.closeDetail()
+                }
+            }
+        } else {
+            // In Tabs root: non-Home tabs return to Home; on Home, double-press Back is required so single Back never closes Flux accidentally
+            BackHandler(enabled = activeTab != 0) {
+                activeTab = 0
+            }
+            BackHandler(enabled = activeTab == 0) {
+                if (vm.homeState.filter != com.dwip.flux.ui.HomeFilter.ALL) {
+                    vm.setHomeFilter(com.dwip.flux.ui.HomeFilter.ALL)
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (now - lastBackPressAt < 2000L) {
+                        (context as? Activity)?.moveTaskToBack(true)
+                    } else {
+                        lastBackPressAt = now
+                        Toast.makeText(context, "Press back again to exit Flux", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            AmbientAuroraWallpaper(
+                artworkUrl = if (activeLayer == RootLayer.TABS && activeTab == 0) heroArtworkUrl else null,
+                modifier = Modifier.layerBackdrop(ambientBackdrop),
+            )
+
+            AnimatedContent(
+                targetState = activeLayer,
+                transitionSpec = {
+                    val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.86f, stiffness = 360f)
+                    if (targetState.ordinal > initialState.ordinal) {
+                        (slideInVertically(slideSpec) { it / 8 } + scaleIn(initialScale = 0.96f) + fadeIn()) togetherWith
+                            (scaleOut(targetScale = 0.96f) + fadeOut())
+                    } else {
+                        (scaleIn(initialScale = 0.96f) + fadeIn()) togetherWith
+                            (slideOutVertically(slideSpec) { it / 8 } + scaleOut(targetScale = 0.96f) + fadeOut())
+                    }
+                },
+                label = "rootLayer",
+            ) { layer ->
+                when (layer) {
+                    RootLayer.PLAYER -> {
+                        val session = playerSession
+                        if (session != null) {
+                            PlayerScreen(
+                                session = session,
+                                subtitleStyle = vm.subtitleStyle,
+                                auddApiToken = vm.auddApiToken,
+                                onSwitchOption = vm::switchPlayerOption,
+                                onSwitchSourceFile = vm::switchPlayerSourceFile,
+                                onTryAutoFailover = vm::tryAutoFailover,
+                                onPlayNextEpisode = vm::playNextEpisodeInPlayer,
+                                onDockPip = vm::dockPlayerInPip,
+                                onRefreshSources = vm::refreshPlayerSources,
+                                onSaveProgress = vm::savePlaybackProgress,
+                                onBack = vm::closePlayer,
+                            )
+                        }
+                    }
+
+                    RootLayer.PERSON -> {
+                        PersonDetailScreen(
+                            state = personState,
+                            watchedIds = vm.watchedIds,
+                            backdrop = ambientBackdrop,
+                            onBack = vm::closePersonDetail,
+                            onOpenItem = { item ->
+                                vm.closePersonDetail()
+                                vm.openDetail(item)
+                            },
+                        )
+                    }
+
+                    RootLayer.DETAIL -> {
+                        val activeDetailItem = detailState.item
+                        val dSeriesKey = activeDetailItem?.let { it.imdbId ?: it.id }.orEmpty()
+                        DetailScreen(
+                            state = detailState,
+                            inWatchlist = activeDetailItem?.let { vm.isInWatchlist(it.id) } ?: false,
+                            inHistory = activeDetailItem?.let { item -> vm.history.any { it.item.id == item.id } } ?: false,
+                            isWatched = activeDetailItem?.let { vm.isItemWatched(it) } ?: false,
+                            watchedEpisodes = vm.watchedEpisodes[dSeriesKey].orEmpty(),
+                            userRating10 = activeDetailItem?.let { vm.getUserRating(it) } ?: 0,
+                            downloadConfig = vm.downloadConfig,
+                            onBack = vm::closeDetail,
+                            onRetry = { detailState.item?.let(vm::openDetail) },
+                            onToggleWatchlist = vm::toggleWatchlist,
+                            onToggleWatched = vm::toggleWatched,
+                            onToggleEpisodeWatched = vm::toggleEpisodeWatched,
+                            onSubmitRating = vm::submitUserRating,
+                            onSelectSeason = vm::selectSeason,
+                            onPlayPrimary = vm::playPrimaryOrEpisode,
+                            onOpenStreams = vm::openStreamSheet,
+                            onRefreshStreams = vm::refreshStreamsForCurrent,
+                            onDownloadClick = { vm.onDownloadClicked() },
+                            onDownloadEpisode = vm::downloadEpisode,
+                            onDismissDownloadSheet = vm::dismissDownloadSheet,
+                            onPreviewDownloadFile = vm::previewFileForDownload,
+                            onDismissDownloadPreview = vm::dismissDownloadPreview,
+                            onStartDownloadFile = vm::enqueueDownload,
+                            onPlayFile = { file, force -> vm.resolveAndPlay(file, force) },
+                            onLongPressDownloadFile = vm::downloadSourceDirect,
+                            onSelectOption = { item, opts, idx -> vm.launchPlayer(item, opts, idx) },
+                            onCastClick = vm::openPersonDetail,
+                            onOpenSimilarItem = vm::openDetail,
+                            onDismissSheet = vm::dismissStreamSheet,
+                        )
+                    }
+
+                    RootLayer.TABS -> {
+                        val downloads by vm.downloadsFlow.collectAsState()
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            // Record rendered tab screens into liveContentBackdrop so FloatingGlassNavBar
+                            // genuinely refracts the posters & UI scrolling directly underneath it!
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .layerBackdrop(liveContentBackdrop),
+                            ) {
+                                AnimatedContent(
+                                    targetState = activeTab,
+                                    transitionSpec = {
+                                        (fadeIn() + scaleIn(initialScale = 0.985f)) togetherWith
+                                            (fadeOut() + scaleOut(targetScale = 0.985f))
+                                    },
+                                    label = "tabCrossfade",
+                                ) { tab ->
+                                    when (tab) {
+                                        0 -> HomeScreen(
+                                            state = vm.homeState,
+                                            history = vm.history,
+                                            watchlistIds = vm.watchlist.map { it.id }.toSet(),
+                                            watchedIds = vm.watchedIds,
+                                            customListRows = vm.customListRows,
+                                            activeProfile = vm.activeProfile,
+                                            onOpenProfiles = { vm.openProfileSwitcher(true) },
+                                            ambientBackdrop = ambientBackdrop,
+                                            onHeroArtworkChanged = { heroArtworkUrl = it },
+                                            onSelectFilter = vm::setHomeFilter,
+                                            onRefresh = vm::loadHome,
+                                            onOpenSearch = { activeTab = 1 },
+                                            onOpenAddons = { activeTab = 3 },
+                                            onItemClick = vm::openDetail,
+                                            onItemLongClick = { vm.openManualStreamsDirect(it) },
+                                            onHistoryClick = vm::openHistoryOrNextUp,
+                                            onHistoryLongClick = { entry ->
+                                                vm.openManualStreamsDirect(
+                                                    item = entry.item,
+                                                    season = entry.season,
+                                                    episode = entry.episode,
+                                                    episodeLabel = entry.episodeLabel,
+                                                )
+                                            },
+                                            onToggleWatchlist = vm::toggleWatchlist,
+                                        )
+
+                                        1 -> SearchScreen(
+                                            state = vm.searchState,
+                                            backdrop = ambientBackdrop,
+                                            watchedIds = vm.watchedIds,
+                                            onQueryChange = vm::updateSearchQuery,
+                                            onModeChange = vm::setSearchMode,
+                                            onSearch = vm::runSearch,
+                                            onLoadMore = vm::loadMoreSearchResults,
+                                            onItemClick = vm::openDetail,
+                                            onItemLongClick = { vm.openManualStreamsDirect(it) },
+                                        )
+
+                                        2 -> LibraryScreen(
+                                            watchlist = vm.watchlist,
+                                            history = vm.history,
+                                            watchedRecords = vm.watchedRecords,
+                                            downloads = downloads,
+                                            watchedIds = vm.watchedIds,
+                                            requestedTab = vm.requestedLibraryTab,
+                                            onTabConsumed = vm::consumeLibraryTab,
+                                            hasDebridCloud = vm.hasDebridCloudBrowser,
+                                            debridCloudFiles = vm.debridCloudFiles,
+                                            debridCloudLoading = vm.debridCloudLoading,
+                                            debridCloudError = vm.debridCloudError,
+                                            onRefreshDebridCloud = vm::refreshDebridCloud,
+                                            onStreamDebridFile = vm::streamDebridCloudFile,
+                                            onDeleteDebridFile = vm::deleteDebridCloudFile,
+                                            backdrop = ambientBackdrop,
+                                            onItemClick = vm::openDetail,
+                                            onHistoryClick = vm::openHistoryOrNextUp,
+                                            onPlayDownload = vm::playOfflineDownload,
+                                            onPauseDownload = vm::pauseDownload,
+                                            onResumeDownload = vm::resumeDownload,
+                                            onRemoveDownload = vm::removeDownload,
+                                            onRemoveHistory = vm::removeHistoryItem,
+                                            onClearHistory = vm::clearHistory,
+                                            onClearWatchlist = vm::clearWatchlist,
+                                        )
+
+                                        3 -> SettingsScreen(
+                                            addons = vm.addons,
+                                            nuvioPlugins = vm.nuvioPlugins,
+                                            nuvioPluginsEnabled = vm.nuvioPluginsEnabled,
+                                            nuvioGroupByRepo = vm.nuvioGroupByRepo,
+                                            cloudStreamPlugins = vm.cloudStreamPlugins,
+                                            cloudStreamEnabled = vm.cloudStreamEnabled,
+                                            addonInstallState = vm.addonInstallState,
+                                            torrServeUrl = vm.torrServeUrl,
+                                            realDebridKey = vm.realDebridKey,
+                                            torBoxKey = vm.torBoxKey,
+                                            allDebridKey = vm.allDebridKey,
+                                            hdhubOverride = vm.hdhubOverride,
+                                            fourKOverride = vm.fourKOverride,
+                                            autoPlayBest = vm.autoPlayBest,
+                                            engineMode = vm.engineMode,
+                                            subtitleStyle = vm.subtitleStyle,
+                                            downloadConfig = vm.downloadConfig,
+                                            traktClientId = vm.traktClientId,
+                                            traktClientSecret = vm.traktClientSecret,
+                                            traktUsername = vm.traktUsername,
+                                            traktConnected = vm.traktConnected,
+                                            traktDeviceCode = vm.traktDeviceCode,
+                                            traktSyncBusy = vm.traktSyncBusy,
+                                            traktStatusMessage = vm.traktStatusMessage,
+                                            simklClientId = vm.simklClientId,
+                                            simklConnected = vm.simklConnected,
+                                            simklPinCode = vm.simklPinCode,
+                                            simklSyncBusy = vm.simklSyncBusy,
+                                            simklStatusMessage = vm.simklStatusMessage,
+                                            customLists = vm.customLists,
+                                            profiles = vm.profiles,
+                                            activeProfile = vm.activeProfile,
+                                            history = vm.history,
+                                            watchlist = vm.watchlist,
+                                            watchedRecords = vm.watchedRecords,
+                                            watchedIds = vm.watchedIds,
+                                            watchedEpisodes = vm.watchedEpisodes,
+                                            tmdbApiKey = vm.tmdbApiKey,
+                                            auddApiToken = vm.auddApiToken,
+                                            diagnosticState = vm.diagnosticState,
+                                            backdrop = ambientBackdrop,
+                                            requestedDestination = vm.requestedSettingsDest,
+                                            onDestinationConsumed = vm::consumeSettingsDestination,
+                                            onOpenWhosWatching = { vm.openProfileSwitcher(true) },
+                                            onJumpLibraryTab = { tabIdx ->
+                                                vm.requestLibraryTab(tabIdx)
+                                                activeTab = 2
+                                            },
+                                            onInstallAddon = vm::installAddon,
+                                            onToggleAddon = vm::toggleAddon,
+                                            onRefreshAddon = vm::refreshAddon,
+                                            onMoveAddonDown = vm::moveAddonDown,
+                                            onRemoveAddon = vm::removeAddon,
+                                            onToggleNuvioPlugin = vm::toggleNuvioPlugin,
+                                            onRefreshNuvioRepo = vm::refreshNuvioRepo,
+                                            onRemoveNuvioRepo = vm::removeNuvioRepo,
+                                            onNuvioGlobalEnabledChange = vm::updateNuvioPluginsEnabled,
+                                            onNuvioGroupByRepoChange = vm::updateNuvioGroupByRepo,
+                                            onToggleCloudStreamPlugin = vm::toggleCloudStreamPlugin,
+                                            onRemoveCloudStreamRepo = vm::removeCloudStreamRepo,
+                                            onCloudStreamEnabledChange = vm::updateCloudStreamEnabled,
+                                            onUpdateDownloadConfig = vm::updateDownloadConfig,
+                                            onStartTraktAuth = vm::startTraktDeviceAuth,
+                                            onConnectTraktToken = vm::connectTraktWithToken,
+                                            onConnectTraktOneTap = vm::openTraktWebAuth,
+                                            onSyncTraktNow = { vm.syncTraktFull(silent = false) },
+                                            onDisconnectTrakt = vm::disconnectTrakt,
+                                            onStartSimklAuth = vm::startSimklDeviceAuth,
+                                            onConnectSimklToken = vm::connectSimklToken,
+                                            onSyncSimklNow = { vm.syncSimklFull(silent = false) },
+                                            onDisconnectSimkl = vm::disconnectSimkl,
+                                            onAddCustomList = vm::addCustomList,
+                                            onRemoveCustomList = vm::removeCustomList,
+                                            onRefreshCustomLists = vm::refreshCustomLists,
+                                            onSwitchProfile = vm::switchProfile,
+                                            onCreateProfile = vm::createProfile,
+                                            onUpdateProfile = vm::updateProfile,
+                                            onDeleteProfile = vm::deleteProfile,
+                                            onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
+                                            onSaveDebridConfig = vm::saveDebridConfig,
+                                            onResetAddons = vm::resetAddons,
+                                            onSaveUrls = vm::saveBaseUrls,
+                                            onResetUrls = vm::resetBaseUrls,
+                                            onAutoPlayChange = vm::setAutoPlay,
+                                            onEngineChange = vm::setEngine,
+                                            onUpdateSubtitleStyle = vm::updateSubtitleStyle,
+                                            onResetSubtitleStyle = vm::resetSubtitleStyle,
+                                            onRunDiagnostics = vm::runDiagnostics,
+                                        )
+                                    }
+                                }
+                            }
+
+                            FloatingGlassNavBar(
+                                tabs = TABS,
+                                selectedIndex = activeTab,
+                                backdrop = liveContentBackdrop,
+                                onSelect = { activeTab = it },
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                            )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = vm.deepLinkBanner != null,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                LiquidGlassCard(
+                    backdrop = ambientBackdrop,
+                    cornerRadius = 18.dp,
+                    frosted = true,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.Extension, contentDescription = null, tint = Color(0xFF6EE7B7))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = vm.deepLinkBanner.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss",
+                            tint = Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.clickable { vm.dismissDeepLinkBanner() },
+                        )
+                    }
+                }
+            }
+
+            if (playerSession != null && playerSession.isPipDocked) {
+                InAppPipMiniPlayer(
+                    session = playerSession,
+                    onExpand = vm::expandPipToFull,
+                    onClose = vm::closePip,
+                )
+            }
+            if (vm.profileSwitcherOpen) {
+                WhosWatchingFullScreen(
+                    profiles = vm.profiles,
+                    activeProfileId = vm.activeProfile.id,
+                    backdrop = ambientBackdrop,
+                    onSelectProfile = vm::switchProfile,
+                    onManageProfiles = {
+                        vm.openProfileSwitcher(false)
+                        activeTab = 3
+                        vm.openSettingsSection(SettingsDestination.PROFILES)
+                    },
+                    onDismiss = { vm.openProfileSwitcher(false) },
+                )
+            }
+            if (!showIntro && !vm.hasCompletedOnboarding) {
+                BackHandler {}
+                FirstLaunchOnboardingScreen(
+                    backdrop = ambientBackdrop,
+                    onConnectTraktOneTap = vm::openTraktWebAuth,
+                    traktConnected = vm.traktConnected,
+                    traktUsername = vm.traktUsername,
+                    onComplete = vm::completeFirstLaunchOnboarding,
+                )
+            }
+            if (vm.traktWebAuthOpen) {
+                BackHandler { vm.closeTraktWebAuth() }
+                TraktWebAuthDialog(
+                    onSuccess = vm::connectTraktFromWeb,
+                    onDismiss = vm::closeTraktWebAuth,
+                )
+            }
+            if (showIntro) {
+                BackHandler {}
+                NetflixFluxIntroOverlay(
+                    onFinished = { showIntro = false },
+                )
+            }
+        }
+    }
+}

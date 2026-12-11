@@ -1,0 +1,924 @@
+package com.dwip.flux.data
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
+
+data class TraktSyncSnapshot(
+    val username: String?,
+    val watchedIds: Set<String>,
+    val watchedEpisodes: Map<String, Set<String>>,
+    val ratings: Map<String, Int>,
+    val watchlist: List<MediaItem>,
+    val history: List<HistoryEntry>,
+    val watchedRecords: List<WatchedMediaRecord> = emptyList(),
+    val hiddenShowIds: Set<String> = emptySet(),
+    val activitiesSig: String = "",
+)
+
+data class TraktRefreshedTokens(
+    val accessToken: String,
+    val refreshToken: String,
+)
+
+sealed class TraktTokenPoll {
+    data class Success(val accessToken: String, val refreshToken: String, val username: String?) : TraktTokenPoll()
+    object Pending : TraktTokenPoll()
+    data class Failed(val reason: String) : TraktTokenPoll()
+}
+
+object TraktClient {
+    private const val API = "https://api.trakt.tv"
+    private const val PAGE_LIMIT = 250
+    private const val MAX_WATCHED_PAGES = 5
+
+    // NuvioTV-style Auth Rate Limit, Circuit Breaker, Token Refresh & Write Serialization
+    private val writeMutex = Mutex()
+    private val tokenRefreshMutex = Mutex()
+    private val scrobbleMutex = Mutex()
+    @Volatile private var lastWriteRequestAtMs = 0L
+    private const val MIN_WRITE_INTERVAL_MS = 1_000L
+
+    @Volatile private var circuitOpenUntilMs = 0L
+    private val circuitFailures = AtomicInteger(0)
+    private const val CIRCUIT_BASE_COOLDOWN_MS = 2 * 60_000L
+    private const val CIRCUIT_MAX_COOLDOWN_MS = 30 * 60_000L
+
+    private val transientRetryCodes = setOf(429, 502, 503, 504, 520, 521, 522)
+
+    private data class ScrobbleStamp(
+        val action: String,
+        val itemKey: String,
+        val progressPct: Float,
+        val timestampMs: Long,
+    )
+
+    @Volatile private var lastScrobbleStamp: ScrobbleStamp? = null
+    private const val SCROBBLE_DEDUP_WINDOW_MS = 8_000L
+    private const val SCROBBLE_PROGRESS_WINDOW = 1.5f
+
+    private fun baseHeaders(clientId: String, accessToken: String? = null): Map<String, String> = buildMap {
+        put("Content-Type", "application/json")
+        put("trakt-api-version", "2")
+        put("trakt-api-key", clientId.trim())
+        if (!accessToken.isNullOrBlank()) {
+            put("Authorization", "Bearer ${accessToken.trim()}")
+        }
+    }
+
+    private fun tripCircuit() {
+        val failures = circuitFailures.incrementAndGet()
+        val cooldown = (CIRCUIT_BASE_COOLDOWN_MS shl (failures - 1).coerceAtMost(4)).coerceAtMost(CIRCUIT_MAX_COOLDOWN_MS)
+        circuitOpenUntilMs = System.currentTimeMillis() + cooldown
+    }
+
+    private fun resetCircuit() {
+        circuitFailures.set(0)
+        circuitOpenUntilMs = 0L
+    }
+
+    internal fun isScrobbleDuplicate(
+        prevAction: String?,
+        prevKey: String?,
+        prevPct: Float,
+        prevAtMs: Long,
+        newAction: String,
+        newKey: String,
+        newPct: Float,
+        nowMs: Long,
+    ): Boolean {
+        if (prevAction != newAction || prevKey != newKey) return false
+        if (newAction == "stop" && newPct >= 80f && prevPct < 80f) return false
+        return (nowMs - prevAtMs) < SCROBBLE_DEDUP_WINDOW_MS &&
+            kotlin.math.abs(newPct - prevPct) < SCROBBLE_PROGRESS_WINDOW
+    }
+
+    suspend fun refreshAccessToken(
+        clientId: String,
+        clientSecret: String,
+        refreshToken: String,
+        redirectUri: String = "https://trakt.tv",
+    ): TraktRefreshedTokens? {
+        if (clientId.isBlank() || refreshToken.isBlank()) return null
+        return tokenRefreshMutex.withLock {
+            val payload = JSONObject().apply {
+                put("refresh_token", refreshToken.trim())
+                put("client_id", clientId.trim())
+                if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
+                put("redirect_uri", redirectUri)
+                put("grant_type", "refresh_token")
+            }.toString()
+            val res = runCatching {
+                Http.request(
+                    url = "$API/oauth/token",
+                    method = "POST",
+                    headers = baseHeaders(clientId),
+                    body = payload,
+                    contentType = "application/json",
+                )
+            }.getOrNull() ?: return@withLock null
+            if (res.code !in 200..299) return@withLock null
+            val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return@withLock null
+            val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return@withLock null
+            val newRefresh = obj.optString("refresh_token").ifBlank { refreshToken.trim() }
+            resetCircuit()
+            TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh)
+        }
+    }
+
+    private suspend fun executeAuthorized(
+        clientId: String,
+        accessToken: String,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+        url: String,
+        method: String = "GET",
+        body: String? = null,
+        maxRetries: Int = 2,
+    ): Http.ApiResponse {
+        if (System.currentTimeMillis() < circuitOpenUntilMs) {
+            return Http.ApiResponse(code = 503, url = url, body = """{"error":"circuit_open"}""")
+        }
+        var activeToken = accessToken
+        var attemptedRefresh = false
+        var lastResult: Http.ApiResponse? = null
+
+        for (attempt in 0..maxRetries) {
+            if (method != "GET") {
+                writeMutex.withLock {
+                    val elapsed = System.currentTimeMillis() - lastWriteRequestAtMs
+                    if (elapsed < MIN_WRITE_INTERVAL_MS) {
+                        delay(MIN_WRITE_INTERVAL_MS - elapsed)
+                    }
+                    lastWriteRequestAtMs = System.currentTimeMillis()
+                }
+            }
+
+            val res = runCatching {
+                Http.request(
+                    url = url,
+                    method = method,
+                    headers = baseHeaders(clientId, activeToken),
+                    body = body,
+                    contentType = "application/json",
+                )
+            }.getOrElse { err ->
+                lastResult = Http.ApiResponse(code = 599, url = url, body = err.message.orEmpty())
+                if (attempt < maxRetries) {
+                    delay(1_200L * (attempt + 1))
+                    continue
+                }
+                return lastResult
+            }
+            lastResult = res
+
+            if (res.code == 401 && !attemptedRefresh && refreshToken.isNotBlank()) {
+                attemptedRefresh = true
+                val refreshed = refreshAccessToken(clientId, clientSecret, refreshToken)
+                if (refreshed != null) {
+                    activeToken = refreshed.accessToken
+                    onTokenRefreshed?.invoke(refreshed)
+                    continue
+                }
+            }
+
+            if (res.code in transientRetryCodes && attempt < maxRetries) {
+                val backoffMs = if (res.code == 429) 4_000L else 1_800L * (attempt + 1)
+                delay(backoffMs)
+                continue
+            }
+
+            if (res.code in 200..299 || res.code == 409) {
+                resetCircuit()
+            } else if (res.code >= 500) {
+                tripCircuit()
+            }
+            return res
+        }
+        return lastResult ?: Http.ApiResponse(code = 599, url = url, body = "")
+    }
+
+    suspend fun requestDeviceCode(clientId: String): Result<TraktDeviceCode> = runCatching {
+        require(clientId.isNotBlank()) { "Enter your Trakt Client ID first." }
+        val payload = JSONObject().put("client_id", clientId.trim()).toString()
+        val res = Http.request(
+            url = "$API/oauth/device/code",
+            method = "POST",
+            headers = baseHeaders(clientId),
+            body = payload,
+            contentType = "application/json",
+        )
+        require(res.code in 200..299) { "Trakt error HTTP ${res.code}: ${res.body.take(120)}" }
+        val obj = JSONObject(res.body)
+        TraktDeviceCode(
+            deviceCode = obj.getString("device_code"),
+            userCode = obj.getString("user_code"),
+            verificationUrl = obj.optString("verification_url", "https://trakt.tv/activate"),
+            expiresInSec = obj.optInt("expires_in", 600),
+            intervalSec = obj.optInt("interval", 5).coerceAtLeast(3),
+        )
+    }
+
+    suspend fun pollDeviceToken(
+        clientId: String,
+        clientSecret: String,
+        deviceCode: String,
+    ): TraktTokenPoll {
+        val payload = JSONObject()
+            .put("code", deviceCode)
+            .put("client_id", clientId.trim())
+            .put("client_secret", clientSecret.trim())
+            .toString()
+        val res = Http.request(
+            url = "$API/oauth/device/token",
+            method = "POST",
+            headers = baseHeaders(clientId),
+            body = payload,
+            contentType = "application/json",
+        )
+        return when (res.code) {
+            in 200..299 -> {
+                val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return TraktTokenPoll.Failed("Invalid Trakt token JSON")
+                val access = obj.optString("access_token")
+                val refresh = obj.optString("refresh_token")
+                if (access.isBlank()) return TraktTokenPoll.Failed("Missing access token")
+                val user = fetchUsername(clientId, access)
+                TraktTokenPoll.Success(access, refresh, user)
+            }
+            400 -> TraktTokenPoll.Pending
+            404 -> TraktTokenPoll.Failed("Invalid Trakt device code")
+            409 -> TraktTokenPoll.Failed("Code already used")
+            410 -> TraktTokenPoll.Failed("Code expired")
+            418 -> TraktTokenPoll.Failed("Authorization denied on Trakt")
+            429 -> TraktTokenPoll.Pending
+            else -> TraktTokenPoll.Failed("HTTP ${res.code}")
+        }
+    }
+
+    suspend fun fetchUsername(clientId: String, accessToken: String): String? = runCatching {
+        val res = Http.request("$API/users/settings", headers = baseHeaders(clientId, accessToken))
+        if (res.code in 200..299) {
+            JSONObject(res.body).optJSONObject("user")?.optString("username")?.takeIf { it.isNotBlank() }
+        } else null
+    }.getOrNull()
+
+    suspend fun exchangeAuthorizationCode(
+        clientId: String,
+        clientSecret: String,
+        code: String,
+        redirectUri: String = "urn:ietf:wg:oauth:2.0:oob",
+    ): TraktTokenPoll {
+        val payload = JSONObject()
+            .put("code", code.trim())
+            .put("client_id", clientId.trim())
+            .put("client_secret", clientSecret.trim())
+            .put("redirect_uri", redirectUri)
+            .put("grant_type", "authorization_code")
+            .toString()
+        val res = Http.request(
+            url = "$API/oauth/token",
+            method = "POST",
+            headers = baseHeaders(clientId),
+            body = payload,
+            contentType = "application/json",
+        )
+        return if (res.code in 200..299) {
+            val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return TraktTokenPoll.Failed("Invalid token response")
+            val access = obj.optString("access_token")
+            val refresh = obj.optString("refresh_token")
+            if (access.isBlank()) return TraktTokenPoll.Failed("Missing access token")
+            val user = fetchUsername(clientId, access)
+            TraktTokenPoll.Success(access, refresh, user)
+        } else {
+            TraktTokenPoll.Failed("Trakt OAuth error HTTP ${res.code}")
+        }
+    }
+
+    suspend fun fetchLastActivitiesSignature(
+        clientId: String,
+        accessToken: String,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ): String? {
+        val res = executeAuthorized(
+            clientId = clientId,
+            accessToken = accessToken,
+            clientSecret = clientSecret,
+            refreshToken = refreshToken,
+            onTokenRefreshed = onTokenRefreshed,
+            url = "$API/sync/last_activities",
+        )
+        if (res.code !in 200..299) return null
+        return parseLastActivitiesSig(res.body)
+    }
+
+    internal fun parseLastActivitiesSig(rawJson: String): String {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ""
+        val mov = root.optJSONObject("movies")
+        val epi = root.optJSONObject("episodes")
+        val shw = root.optJSONObject("shows")
+        return listOfNotNull(
+            mov?.optString("watched_at"),
+            mov?.optString("paused_at"),
+            mov?.optString("watchlisted_at"),
+            mov?.optString("rated_at"),
+            epi?.optString("watched_at"),
+            epi?.optString("paused_at"),
+            epi?.optString("watchlisted_at"),
+            shw?.optString("watchlisted_at"),
+            shw?.optString("hidden_at"),
+            root.optJSONObject("lists")?.optString("updated_at"),
+        ).filter { it.isNotBlank() && it != "null" }.joinToString("|")
+    }
+
+    private suspend fun fetchPagedJsonArray(
+        clientId: String,
+        accessToken: String,
+        clientSecret: String,
+        refreshToken: String,
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)?,
+        pathWithQuery: String,
+    ): Pair<Int, String> {
+        val sep = if ('?' in pathWithQuery) "&" else "?"
+        val merged = JSONArray()
+        var lastCode = 200
+        for (page in 1..MAX_WATCHED_PAGES) {
+            val res = executeAuthorized(
+                clientId = clientId,
+                accessToken = accessToken,
+                clientSecret = clientSecret,
+                refreshToken = refreshToken,
+                onTokenRefreshed = onTokenRefreshed,
+                url = "$API$pathWithQuery${sep}page=$page&limit=$PAGE_LIMIT",
+            )
+            lastCode = res.code
+            if (res.code == 401) return 401 to res.body
+            if (res.code !in 200..299) break
+            val arr = runCatching { JSONArray(res.body) }.getOrNull() ?: break
+            for (i in 0 until arr.length()) {
+                merged.put(arr.get(i))
+            }
+            if (arr.length() < PAGE_LIMIT) break
+        }
+        return lastCode to merged.toString()
+    }
+
+    suspend fun fetchFullSync(
+        clientId: String,
+        accessToken: String,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ): Result<TraktSyncSnapshot> = runCatching {
+        coroutineScope {
+            var currentToken = accessToken
+            val tokenBridge: (TraktRefreshedTokens) -> Unit = { tok ->
+                currentToken = tok.accessToken
+                onTokenRefreshed?.invoke(tok)
+            }
+            val actDef = async { fetchLastActivitiesSignature(clientId, currentToken, clientSecret, refreshToken, tokenBridge).orEmpty() }
+            val userDef = async { fetchUsername(clientId, currentToken) }
+            val moviesDef = async {
+                fetchPagedJsonArray(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "/sync/watched/movies?extended=full")
+            }
+            val showsDef = async {
+                fetchPagedJsonArray(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "/sync/watched/shows?extended=full,progress")
+            }
+            val hiddenDef = async {
+                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/users/hidden/progress_watched?type=show&limit=100")
+            }
+            val watchlistDef = async {
+                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/watchlist?extended=full")
+            }
+            val ratingsDef = async {
+                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/ratings")
+            }
+            val playbackDef = async {
+                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/playback?extended=full")
+            }
+
+            val (mCode, mBody) = moviesDef.await()
+            val (sCode, sBody) = showsDef.await()
+            if (mCode == 401 || sCode == 401) {
+                error("Trakt token unauthorized or expired (HTTP 401). Please reconnect.")
+            }
+
+            val hiddenIds = hiddenDef.await().let { res ->
+                if (res.code in 200..299) parseHiddenShowsJson(res.body) else emptySet()
+            }
+            val watchedMovies = if (mCode in 200..299) parseWatchedMoviesJson(mBody) else emptySet()
+            val watchedShowsMap = if (sCode in 200..299) parseWatchedShowsJson(sBody) else emptyMap()
+            val watchedMovieRecords = if (mCode in 200..299) parseWatchedMovieRecords(mBody) else emptyList()
+            val watchedShowRecords = if (sCode in 200..299) parseWatchedShowRecords(sBody) else emptyList()
+            val watchlist = watchlistDef.await().let { res ->
+                if (res.code in 200..299) parseWatchlistJson(res.body) else emptyList()
+            }
+            val ratings = ratingsDef.await().let { res ->
+                if (res.code in 200..299) parseRatingsJson(res.body) else emptyMap()
+            }
+            val playbackHistory = playbackDef.await().let { res ->
+                if (res.code in 200..299) parsePlaybackJson(res.body).filterNot { it.item.id in hiddenIds || it.item.imdbId in hiddenIds } else emptyList()
+            }
+            val ongoingSeeds = if (sCode in 200..299) parseOngoingShowSeeds(sBody, hiddenIds) else emptyList()
+            val mergedHistory = mergePlaybackAndOngoingSeeds(playbackHistory, ongoingSeeds)
+
+            TraktSyncSnapshot(
+                username = userDef.await(),
+                watchedIds = watchedMovies,
+                watchedEpisodes = watchedShowsMap,
+                ratings = ratings,
+                watchlist = watchlist,
+                history = mergedHistory,
+                watchedRecords = (watchedMovieRecords + watchedShowRecords).sortedByDescending { it.lastWatchedAtMs },
+                hiddenShowIds = hiddenIds,
+                activitiesSig = actDef.await(),
+            )
+        }
+    }
+
+    suspend fun syncWatched(
+        clientId: String,
+        accessToken: String,
+        item: MediaItem,
+        watched: Boolean,
+        season: Int? = null,
+        episode: Int? = null,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ) {
+        val idsObj = buildTraktIdsObject(item) ?: return
+        val endpoint = if (watched) "/sync/history" else "/sync/history/remove"
+        val body = buildMediaPayload(item.kind, idsObj, season, episode).toString()
+        runCatching {
+            executeAuthorized(
+                clientId = clientId,
+                accessToken = accessToken,
+                clientSecret = clientSecret,
+                refreshToken = refreshToken,
+                onTokenRefreshed = onTokenRefreshed,
+                url = "$API$endpoint",
+                method = "POST",
+                body = body,
+            )
+        }
+    }
+
+    suspend fun syncWatchlist(
+        clientId: String,
+        accessToken: String,
+        item: MediaItem,
+        add: Boolean,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ) {
+        val idsObj = buildTraktIdsObject(item) ?: return
+        val endpoint = if (add) "/sync/watchlist" else "/sync/watchlist/remove"
+        val body = buildMediaPayload(item.kind, idsObj, null, null).toString()
+        runCatching {
+            executeAuthorized(
+                clientId = clientId,
+                accessToken = accessToken,
+                clientSecret = clientSecret,
+                refreshToken = refreshToken,
+                onTokenRefreshed = onTokenRefreshed,
+                url = "$API$endpoint",
+                method = "POST",
+                body = body,
+            )
+        }
+    }
+
+    suspend fun syncRating(
+        clientId: String,
+        accessToken: String,
+        item: MediaItem,
+        rating10: Int,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ) {
+        val idsObj = buildTraktIdsObject(item) ?: return
+        val endpoint = if (rating10 <= 0) "/sync/ratings/remove" else "/sync/ratings"
+        val entry = JSONObject().put("ids", idsObj)
+        if (rating10 > 0) entry.put("rating", rating10.coerceIn(1, 10))
+        val key = if (item.kind == MediaKind.SERIES) "shows" else "movies"
+        val body = JSONObject().put(key, JSONArray().put(entry)).toString()
+        runCatching {
+            executeAuthorized(
+                clientId = clientId,
+                accessToken = accessToken,
+                clientSecret = clientSecret,
+                refreshToken = refreshToken,
+                onTokenRefreshed = onTokenRefreshed,
+                url = "$API$endpoint",
+                method = "POST",
+                body = body,
+            )
+        }
+    }
+
+    suspend fun scrobble(
+        clientId: String,
+        accessToken: String,
+        item: MediaItem,
+        progressPct: Float,
+        action: String, // "start", "pause", "stop"
+        season: Int? = null,
+        episode: Int? = null,
+        clientSecret: String = "",
+        refreshToken: String = "",
+        onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
+    ): Boolean {
+        val idsObj = buildTraktIdsObject(item) ?: return false
+        val clampedPct = progressPct.coerceIn(0f, 100f)
+        // NuvioTV threshold guardrail: never emit "stop" below 80% completion (prevents false watched mark!)
+        val effectiveAction = if (action == "stop" && clampedPct < 80f) "pause" else action
+        val itemKey = "${item.imdbId ?: item.id}:${season ?: 0}:${episode ?: 0}"
+        val shouldSkip = scrobbleMutex.withLock {
+            val prev = lastScrobbleStamp
+            val now = System.currentTimeMillis()
+            prev != null && isScrobbleDuplicate(
+                prevAction = prev.action,
+                prevKey = prev.itemKey,
+                prevPct = prev.progressPct,
+                prevAtMs = prev.timestampMs,
+                newAction = effectiveAction,
+                newKey = itemKey,
+                newPct = clampedPct,
+                nowMs = now,
+            )
+        }
+        if (shouldSkip) return true
+
+        val root = JSONObject().put("progress", clampedPct.toDouble())
+        if (item.kind == MediaKind.SERIES && season != null && episode != null) {
+            root.put("show", JSONObject().put("ids", idsObj))
+            root.put("episode", JSONObject().put("season", season).put("number", episode))
+        } else {
+            root.put("movie", JSONObject().put("ids", idsObj))
+        }
+        val res = runCatching {
+            executeAuthorized(
+                clientId = clientId,
+                accessToken = accessToken,
+                clientSecret = clientSecret,
+                refreshToken = refreshToken,
+                onTokenRefreshed = onTokenRefreshed,
+                url = "$API/scrobble/$effectiveAction",
+                method = "POST",
+                body = root.toString(),
+                maxRetries = if (effectiveAction == "stop") 2 else 0,
+            )
+        }.getOrNull() ?: return false
+        val ok = res.code in 200..299 || res.code == 409
+        if (ok) {
+            scrobbleMutex.withLock {
+                lastScrobbleStamp = ScrobbleStamp(
+                    action = effectiveAction,
+                    itemKey = itemKey,
+                    progressPct = clampedPct,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            }
+        }
+        return ok
+    }
+
+    private fun buildTraktIdsObject(item: MediaItem): JSONObject? {
+        val imdb = item.imdbId?.takeIf { it.startsWith("tt") } ?: item.id.takeIf { it.startsWith("tt") }
+        val tmdb = item.id.removePrefix("tmdb:").toIntOrNull()?.takeIf { item.id.startsWith("tmdb:") || it > 0 && !item.id.startsWith("tt") }
+        val traktId = item.id.removePrefix("trakt:").toIntOrNull()?.takeIf { item.id.startsWith("trakt:") }
+        if (imdb == null && tmdb == null && traktId == null) return null
+        return JSONObject().apply {
+            if (imdb != null) put("imdb", imdb)
+            if (tmdb != null) put("tmdb", tmdb)
+            if (traktId != null) put("trakt", traktId)
+        }
+    }
+
+    private fun extractPrimaryId(ids: JSONObject?): String? {
+        if (ids == null) return null
+        val imdb = ids.optString("imdb").takeIf { it.isNotBlank() && it != "null" }
+        if (imdb != null) return imdb
+        val tmdb = ids.optInt("tmdb", 0).takeIf { it > 0 }
+        if (tmdb != null) return "tmdb:$tmdb"
+        val trakt = ids.optInt("trakt", 0).takeIf { it > 0 }
+        if (trakt != null) return "trakt:$trakt"
+        return null
+    }
+
+    private fun buildMediaPayload(kind: MediaKind, idsObj: JSONObject, season: Int?, episode: Int?): JSONObject {
+        val root = JSONObject()
+        if (kind == MediaKind.SERIES && season != null && episode != null) {
+            val epObj = JSONObject().put("number", episode)
+            val seaObj = JSONObject().put("number", season).put("episodes", JSONArray().put(epObj))
+            val showObj = JSONObject().put("ids", idsObj).put("seasons", JSONArray().put(seaObj))
+            root.put("shows", JSONArray().put(showObj))
+        } else {
+            val key = if (kind == MediaKind.SERIES) "shows" else "movies"
+            root.put(key, JSONArray().put(JSONObject().put("ids", idsObj)))
+        }
+        return root
+    }
+
+    internal fun parseHiddenShowsJson(raw: String): Set<String> {
+        val set = mutableSetOf<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val ids = arr.optJSONObject(i)?.optJSONObject("show")?.optJSONObject("ids")
+                extractPrimaryId(ids)?.let { set += it }
+            }
+        }
+        return set
+    }
+
+    internal fun parseWatchedMoviesJson(raw: String): Set<String> {
+        val set = mutableSetOf<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val id = extractPrimaryId(arr.optJSONObject(i)?.optJSONObject("movie")?.optJSONObject("ids"))
+                if (!id.isNullOrBlank()) set += id
+            }
+        }
+        return set
+    }
+
+    internal fun parseWatchedShowsJson(raw: String): Map<String, Set<String>> {
+        val map = mutableMapOf<String, MutableSet<String>>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val showKey = extractPrimaryId(obj.optJSONObject("show")?.optJSONObject("ids")) ?: continue
+                val seasonsArr = obj.optJSONArray("seasons") ?: continue
+                val eps = map.getOrPut(showKey) { mutableSetOf() }
+                for (sIdx in 0 until seasonsArr.length()) {
+                    val sObj = seasonsArr.optJSONObject(sIdx) ?: continue
+                    val sNum = sObj.optInt("number", -1)
+                    if (sNum <= 0) continue
+                    val eArr = sObj.optJSONArray("episodes") ?: continue
+                    for (eIdx in 0 until eArr.length()) {
+                        val eNum = eArr.optJSONObject(eIdx)?.optInt("number", -1) ?: -1
+                        if (eNum > 0) {
+                            eps += formatEpisodeKey(sNum, eNum)
+                        }
+                    }
+                }
+            }
+        }
+        return map.mapValues { it.value.toSet() }
+    }
+
+    internal fun parseWatchedMovieRecords(raw: String): List<WatchedMediaRecord> {
+        val out = mutableListOf<WatchedMediaRecord>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val mObj = obj.optJSONObject("movie") ?: continue
+                val item = traktMediaToItem(mObj, MediaKind.MOVIE) ?: continue
+                val runtime = mObj.optInt("runtime", 105).coerceAtLeast(1)
+                val plays = obj.optInt("plays", 1).coerceAtLeast(1)
+                val ts = parseIsoMs(obj.optString("last_watched_at"))
+                out += WatchedMediaRecord(
+                    item = item,
+                    plays = plays,
+                    watchedEpisodesCount = 1,
+                    totalEpisodesCount = 1,
+                    runtimeMinutes = runtime,
+                    lastWatchedAtMs = ts,
+                )
+            }
+        }
+        return out
+    }
+
+    internal fun parseWatchedShowRecords(raw: String): List<WatchedMediaRecord> {
+        val out = mutableListOf<WatchedMediaRecord>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sObj = obj.optJSONObject("show") ?: continue
+                val item = traktMediaToItem(sObj, MediaKind.SERIES) ?: continue
+                val epRuntime = sObj.optInt("runtime", 42).coerceAtLeast(1)
+                val aired = sObj.optInt("aired_episodes", 0)
+                val seasonsArr = obj.optJSONArray("seasons")
+                var watchedEps = 0
+                if (seasonsArr != null) {
+                    for (sIdx in 0 until seasonsArr.length()) {
+                        watchedEps += seasonsArr.optJSONObject(sIdx)?.optJSONArray("episodes")?.length() ?: 0
+                    }
+                }
+                val ts = parseIsoMs(obj.optString("last_watched_at"))
+                out += WatchedMediaRecord(
+                    item = item,
+                    plays = obj.optInt("plays", watchedEps).coerceAtLeast(watchedEps),
+                    watchedEpisodesCount = watchedEps,
+                    totalEpisodesCount = aired,
+                    runtimeMinutes = epRuntime * watchedEps.coerceAtLeast(1),
+                    lastWatchedAtMs = ts,
+                )
+            }
+        }
+        return out
+    }
+
+    /**
+     * NuvioTV-style Ongoing Continue Watching seed generator: for any show with >=1 watched episode
+     * and < aired_episodes (and not hidden), synthesizes a Next-Up Continue Watching card after
+     * the highest watched (season, episode) so ongoing series always appear on the Home screen.
+     */
+    internal fun parseOngoingShowSeeds(
+        rawShowsJson: String,
+        hiddenShowIds: Set<String> = emptySet(),
+    ): List<HistoryEntry> {
+        val out = mutableListOf<HistoryEntry>()
+        runCatching {
+            val arr = JSONArray(rawShowsJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sObj = obj.optJSONObject("show") ?: continue
+                val item = traktMediaToItem(sObj, MediaKind.SERIES) ?: continue
+                if (item.id in hiddenShowIds || item.imdbId in hiddenShowIds) continue
+
+                val aired = sObj.optInt("aired_episodes", 0)
+                val seasonsArr = obj.optJSONArray("seasons") ?: continue
+                var watchedEps = 0
+                var maxSeason = 0
+                var maxEp = 0
+                var maxEpTs = 0L
+                for (sIdx in 0 until seasonsArr.length()) {
+                    val sItem = seasonsArr.optJSONObject(sIdx) ?: continue
+                    val sNum = sItem.optInt("number", 0)
+                    if (sNum <= 0) continue
+                    val eArr = sItem.optJSONArray("episodes") ?: continue
+                    for (eIdx in 0 until eArr.length()) {
+                        val eItem = eArr.optJSONObject(eIdx) ?: continue
+                        val eNum = eItem.optInt("number", 0)
+                        if (eNum > 0) {
+                            watchedEps++
+                            if (sNum > maxSeason || (sNum == maxSeason && eNum > maxEp)) {
+                                maxSeason = sNum
+                                maxEp = eNum
+                            }
+                            val ts = parseIsoMs(eItem.optString("last_watched_at"))
+                            if (ts > maxEpTs) maxEpTs = ts
+                        }
+                    }
+                }
+                if (watchedEps <= 0 || (aired > 0 && watchedEps >= aired) || maxSeason <= 0) continue
+                val nextEp = maxEp + 1
+                val lastTs = maxOf(maxEpTs, parseIsoMs(obj.optString("last_watched_at")))
+                out += HistoryEntry(
+                    item = item,
+                    positionMs = 0L,
+                    durationMs = 0L,
+                    updatedAt = lastTs,
+                    episodeLabel = "S$maxSeason E$nextEp",
+                    isNextUp = true,
+                    season = maxSeason,
+                    episode = nextEp,
+                )
+            }
+        }
+        return out.sortedByDescending { it.updatedAt }
+    }
+
+    internal fun mergePlaybackAndOngoingSeeds(
+        playback: List<HistoryEntry>,
+        ongoingSeeds: List<HistoryEntry>,
+    ): List<HistoryEntry> {
+        val byKey = LinkedHashMap<String, HistoryEntry>()
+        for (p in playback.sortedByDescending { it.updatedAt }) {
+            val key = p.item.imdbId ?: p.item.id
+            byKey.putIfAbsent(key, p)
+        }
+        for (seed in ongoingSeeds.sortedByDescending { it.updatedAt }) {
+            val key = seed.item.imdbId ?: seed.item.id
+            byKey.putIfAbsent(key, seed)
+        }
+        return byKey.values.sortedByDescending { it.updatedAt }
+    }
+
+    private fun parseIsoMs(iso: String?): Long {
+        if (iso.isNullOrBlank()) return System.currentTimeMillis()
+        return runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrElse { System.currentTimeMillis() }
+    }
+
+    internal fun parseWatchlistJson(raw: String): List<MediaItem> {
+        val out = mutableListOf<MediaItem>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val type = obj.optString("type")
+                val mediaObj = obj.optJSONObject(if (type == "show") "show" else "movie") ?: continue
+                val item = traktMediaToItem(mediaObj, if (type == "show") MediaKind.SERIES else MediaKind.MOVIE) ?: continue
+                out += item
+            }
+        }
+        return out
+    }
+
+    internal fun parseRatingsJson(raw: String): Map<String, Int> {
+        val map = mutableMapOf<String, Int>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rating = obj.optInt("rating", 0)
+                if (rating !in 1..10) continue
+                val type = obj.optString("type")
+                val idKey = extractPrimaryId(obj.optJSONObject(if (type == "show") "show" else "movie")?.optJSONObject("ids")) ?: continue
+                map[idKey] = rating
+            }
+        }
+        return map
+    }
+
+    internal fun parsePlaybackJson(raw: String): List<HistoryEntry> {
+        val out = mutableListOf<HistoryEntry>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val progressPct = obj.optDouble("progress", 0.0).toFloat()
+                if (progressPct < 1f || progressPct >= 95f) continue
+                val type = obj.optString("type")
+                val isEp = type == "episode"
+                val parent = if (isEp) obj.optJSONObject("show") else obj.optJSONObject("movie")
+                val item = parent?.let { traktMediaToItem(it, if (isEp) MediaKind.SERIES else MediaKind.MOVIE) } ?: continue
+                val epObj = if (isEp) obj.optJSONObject("episode") else null
+                val sNum = epObj?.optInt("season", 0)?.takeIf { it > 0 }
+                val eNum = epObj?.optInt("number", 0)?.takeIf { it > 0 }
+                val epTitle = epObj?.optString("title")?.takeIf { it.isNotBlank() && it != "null" }
+                val epLabel = if (sNum != null && eNum != null) "S${sNum} E${eNum}" else null
+                val durMs = (obj.optJSONObject(if (isEp) "episode" else "movie")?.optInt("runtime", 0) ?: 0).let {
+                    if (it > 0) it * 60_000L else if (isEp) 45 * 60_000L else 110 * 60_000L
+                }
+                val posMs = ((progressPct / 100f) * durMs).toLong().coerceAtLeast(10_000L)
+                val pausedMs = parseIsoMs(obj.optString("paused_at"))
+                out += HistoryEntry(
+                    item = item,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    updatedAt = pausedMs - i,
+                    episodeLabel = epLabel,
+                    isNextUp = false,
+                    season = sNum,
+                    episode = eNum,
+                    episodeTitle = epTitle,
+                )
+            }
+        }
+        return out.sortedByDescending { it.updatedAt }
+    }
+
+    internal fun traktMediaToItem(obj: JSONObject, kind: MediaKind): MediaItem? {
+        val ids = obj.optJSONObject("ids") ?: return null
+        val primaryId = extractPrimaryId(ids) ?: return null
+        val imdb = ids.optString("imdb").takeIf { it.startsWith("tt") }
+        val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return null
+        val year = obj.optInt("year", 0).takeIf { it > 1900 }?.toString()
+        val rating = obj.optDouble("rating", 0.0).takeIf { it > 0.0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
+        val overview = obj.optString("overview").takeIf { it.isNotBlank() && it != "null" }
+        val runtime = obj.optInt("runtime", 0).takeIf { it > 0 }?.let { Util.formatRuntimeMinutes(it) }
+        val cert = obj.optString("certification").takeIf { it.isNotBlank() && it != "null" }
+        val genresArr = obj.optJSONArray("genres")
+        val genres = if (genresArr != null) {
+            (0 until genresArr.length()).mapNotNull { genresArr.optString(it).takeIf { g -> g.isNotBlank() }?.replaceFirstChar(Char::uppercase) }
+        } else emptyList()
+
+        return MediaItem(
+            id = primaryId,
+            title = title,
+            poster = imdb?.let { "https://images.metahub.space/poster/medium/$it/img" },
+            source = SourceId.CINEMETA,
+            year = year,
+            kind = kind,
+            backdrop = imdb?.let { "https://images.metahub.space/background/medium/$it/img" },
+            logo = imdb?.let { "https://images.metahub.space/logo/medium/$it/img" },
+            rating = rating,
+            genres = genres,
+            overview = overview,
+            imdbId = imdb,
+            runtime = runtime,
+            certification = cert,
+        )
+    }
+
+    fun formatEpisodeKey(season: Int, episode: Int): String =
+        "S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}"
+}

@@ -1,0 +1,147 @@
+package com.dwip.flux.data
+
+import android.media.MediaCodecInfo
+import android.media.MediaCodecInfo.CodecProfileLevel
+import android.media.MediaCodecList
+import android.os.Build
+
+data class DeviceVideoCapabilities(
+    val hasHardwareHevc: Boolean,
+    val hasHevcMain10: Boolean,
+    val decodes4kHevcMain10: Boolean,
+    val hasHardwareAv1: Boolean,
+    val decodes4kAv1: Boolean = false,
+    val hasDolbyVision: Boolean = false,
+    val hasDolbyVisionProfile7: Boolean = false,
+    val hasHardwareTrueHd: Boolean = false,
+    val hasHardwareDts: Boolean = false,
+) {
+    fun summary(): String = buildString {
+        append("HW HEVC: ").append(if (hasHardwareHevc) "Yes" else "No")
+        append(" · Main10 4K: ").append(if (decodes4kHevcMain10) "Yes" else "libmpv")
+        append(" · AV1: ").append(if (hasHardwareAv1) (if (decodes4kAv1) "4K HW" else "1080p HW") else "No")
+        append(" · DV P7: ").append(if (hasDolbyVisionProfile7) "Yes" else "No")
+        append(" · TrueHD/DTS: ").append(if (hasHardwareTrueHd || hasHardwareDts) "HW" else "SW/libmpv")
+    }
+}
+
+object DeviceCapabilities {
+    private const val MIME_HEVC = "video/hevc"
+    private const val MIME_AV1 = "video/av01"
+    private const val MIME_DV = "video/dolby-vision"
+    private const val MIME_TRUEHD = "audio/true-hd"
+    private const val MIME_DTS = "audio/vnd.dts"
+    private const val MIME_DTS_HD = "audio/vnd.dts.hd"
+
+    val current: DeviceVideoCapabilities by lazy { detect() }
+
+    private fun detect(): DeviceVideoCapabilities = runCatching {
+        val allDecoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder }
+        val decoders = allDecoders.filter { it.isHardwareDecoder() }
+
+        val hevcDecoders = decoders.filter { it.supportsMime(MIME_HEVC) }
+        val av1Decoders = decoders.filter { it.supportsMime(MIME_AV1) }
+        val dvDecoders = decoders.filter { it.supportsMime(MIME_DV) }
+
+        val hasMain10 = hevcDecoders.any { it.supportsProfile(MIME_HEVC, CodecProfileLevel.HEVCProfileMain10) }
+        val decodes4kMain10 = hevcDecoders.any { it.decodes4kMain10(MIME_HEVC, CodecProfileLevel.HEVCProfileMain10) }
+        val decodes4kAv1 = av1Decoders.any { info ->
+            runCatching {
+                val vc = info.getCapabilitiesForType(info.supportedTypes.first { it.equals(MIME_AV1, true) }).videoCapabilities
+                vc?.isSizeSupported(3840, 2160) == true
+            }.getOrDefault(false)
+        }
+        // Dolby Vision Profile 7 constant is 0x40 (64 = DolbyVisionProfileDvheStn) on API 24+; Profile 8 = 0x100
+        val hasDvP7 = dvDecoders.any { info ->
+            runCatching {
+                val type = info.supportedTypes.first { it.equals(MIME_DV, true) }
+                info.getCapabilitiesForType(type).profileLevels.any {
+                    it.profile == CodecProfileLevel.DolbyVisionProfileDvheStn || it.profile == 0x40
+                }
+            }.getOrDefault(false)
+        }
+        val hasTrueHd = allDecoders.any { it.supportsMime(MIME_TRUEHD) && it.isHardwareDecoder() }
+        val hasDts = allDecoders.any { (it.supportsMime(MIME_DTS) || it.supportsMime(MIME_DTS_HD)) && it.isHardwareDecoder() }
+
+        DeviceVideoCapabilities(
+            hasHardwareHevc = hevcDecoders.isNotEmpty(),
+            hasHevcMain10 = hasMain10,
+            decodes4kHevcMain10 = decodes4kMain10,
+            hasHardwareAv1 = av1Decoders.isNotEmpty(),
+            decodes4kAv1 = decodes4kAv1,
+            hasDolbyVision = dvDecoders.isNotEmpty(),
+            hasDolbyVisionProfile7 = hasDvP7,
+            hasHardwareTrueHd = hasTrueHd,
+            hasHardwareDts = hasDts,
+        )
+    }.getOrElse {
+        DeviceVideoCapabilities(
+            hasHardwareHevc = true,
+            hasHevcMain10 = false,
+            decodes4kHevcMain10 = false,
+            hasHardwareAv1 = false,
+        )
+    }
+
+    /**
+     * Inspects release tags against device hardware decoders so incompatible HDR/audio releases
+     * (e.g., Dolby Vision Profile 7 without fallback, AV1 without HW AV1, TrueHD Atmos) get a clear badge
+     * and can be auto-deprioritized under compatible streams.
+     */
+    fun checkStreamCompatibility(
+        label: String,
+        quality: String? = null,
+        caps: DeviceVideoCapabilities = current,
+    ): StreamCompatibility {
+        val text = "$label ${quality.orEmpty()}".lowercase()
+        val isDvP7 = Regex("(?i)(?:dv\\s*p(?:rofile)?\\s*7|p7\\b|dolby\\s*vision.*profile\\s*7|uhd\\.bluray.*\\bdv\\b|\\bdv\\b.*remux)").containsMatchIn(text) &&
+            !text.contains("hdr10") && !text.contains("p8")
+        val isAnyDv = Regex("(?i)(?:\\bdv\\b|dolby\\s*vision|dovi)").containsMatchIn(text) &&
+            !text.contains("hdr")
+        val isAv1 = Regex("(?i)\\bav1\\b").containsMatchIn(text)
+        val isTrueHd = Regex("(?i)(?:truehd|true-hd|dts-hd|dts:x|dtsx)").containsMatchIn(text)
+        val is4k10 = (quality?.contains("4K", true) == true || text.contains("2160p")) &&
+            Util.isLikelyHevc10Bit(text)
+
+        return when {
+            isDvP7 && !caps.hasDolbyVisionProfile7 ->
+                StreamCompatibility(compatible = false, warningBadge = "⚠ No HW DV P7", usesSoftwareFallback = true)
+            isAnyDv && !caps.hasDolbyVision ->
+                StreamCompatibility(compatible = false, warningBadge = "⚠ No HW DV -> SDR/SW", usesSoftwareFallback = true)
+            isAv1 && !caps.hasHardwareAv1 ->
+                StreamCompatibility(compatible = false, warningBadge = "⚠ No HW AV1", usesSoftwareFallback = true)
+            is4k10 && !caps.decodes4kHevcMain10 && isTrueHd && !caps.hasHardwareTrueHd ->
+                StreamCompatibility(compatible = false, warningBadge = "⚠ 4K10+TrueHD -> libmpv", usesSoftwareFallback = true)
+            isTrueHd && !caps.hasHardwareTrueHd && !caps.hasHardwareDts ->
+                StreamCompatibility(compatible = true, warningBadge = "SW Audio (TrueHD/DTS)", usesSoftwareFallback = true)
+            else -> StreamCompatibility(compatible = true)
+        }
+    }
+
+    private fun MediaCodecInfo.isHardwareDecoder(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            isHardwareAccelerated
+        } else {
+            val lower = name.lowercase()
+            !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.") && !lower.contains(".sw.")
+        }
+
+    private fun MediaCodecInfo.supportsMime(mime: String): Boolean =
+        supportedTypes.any { it.equals(mime, ignoreCase = true) }
+
+    private fun MediaCodecInfo.supportsProfile(mime: String, profile: Int): Boolean = runCatching {
+        val type = supportedTypes.first { it.equals(mime, ignoreCase = true) }
+        getCapabilitiesForType(type).profileLevels.any { it.profile == profile }
+    }.getOrDefault(false)
+
+    private fun MediaCodecInfo.decodes4kMain10(mime: String, main10Profile: Int): Boolean = runCatching {
+        val type = supportedTypes.first { it.equals(mime, ignoreCase = true) }
+        val caps = getCapabilitiesForType(type)
+        val video = caps.videoCapabilities ?: return@runCatching false
+        val sizeOk = video.isSizeSupported(3840, 2160) || video.isSizeSupported(3840, 1600)
+        val rateOk = video.areSizeAndRateSupported(3840, 2160, 23.976) ||
+            video.areSizeAndRateSupported(3840, 1600, 23.976)
+        val main10 = caps.profileLevels.any { it.profile == main10Profile }
+        sizeOk && rateOk && main10
+    }.getOrDefault(false)
+}

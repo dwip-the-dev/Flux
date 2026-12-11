@@ -1,0 +1,312 @@
+package com.dwip.flux.ui
+
+import android.annotation.SuppressLint
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.dwip.flux.data.TraktClient
+import com.dwip.flux.data.TraktTokenPoll
+import kotlinx.coroutines.launch
+
+/**
+ * 1-Tap Trakt Sign-In Sheet: lets normal users log into `app.trakt.tv` cleanly without manually
+ * registering developer API keys. Automatically captures either the SPA Bearer + API key from
+ * `api.trakt.tv` requests / storage OR seamlessly automates Trakt OAuth app authorization.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun TraktWebAuthDialog(
+    onSuccess: (clientId: String, clientSecret: String, accessToken: String, refreshToken: String, username: String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var statusLabel by remember { mutableStateOf("Sign in with your Trakt account") }
+    var busyProvisioning by remember { mutableStateOf(false) }
+    var capturedDone by remember { mutableStateOf(false) }
+
+    var savedAppClientId by remember { mutableStateOf("") }
+    var savedAppSecret by remember { mutableStateOf("") }
+
+    fun finishWithToken(cid: String, secret: String, access: String, refresh: String, user: String?) {
+        if (capturedDone) return
+        capturedDone = true
+        onSuccess(cid, secret, access, refresh, user)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF111114))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Connect Trakt.tv",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (busyProvisioning) {
+                        CircularProgressIndicator(color = Color(0xFFE50914), strokeWidth = 2.dp, modifier = Modifier.size(12.dp))
+                    }
+                    Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = Color(0xFFB0B3BE))
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+                        val bridge = object {
+                            @JavascriptInterface
+                            fun onAuthHeaders(apiKey: String, bearer: String) {
+                                if (apiKey.isNotBlank() && bearer.isNotBlank() && !capturedDone) {
+                                    post {
+                                        busyProvisioning = true
+                                        statusLabel = "Captured Trakt session! Syncing library…"
+                                        scope.launch {
+                                            val uname = TraktClient.fetchUsername(apiKey, bearer)
+                                            finishWithToken(apiKey, "", bearer, "", uname)
+                                        }
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onAppCredsFound(cid: String, secret: String) {
+                                if (cid.isNotBlank() && secret.isNotBlank() && !capturedDone) {
+                                    savedAppClientId = cid
+                                    savedAppSecret = secret
+                                    post {
+                                        busyProvisioning = true
+                                        statusLabel = "Tap Authorize on Trakt to finish…"
+                                        loadUrl(
+                                            "https://trakt.tv/oauth/authorize?response_type=code&client_id=$cid&redirect_uri=urn:ietf:wg:oauth:2.0:oob",
+                                        )
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onOobCode(code: String) {
+                                val cleanCode = code.trim()
+                                val cid = savedAppClientId
+                                val sec = savedAppSecret
+                                if (cleanCode.length >= 6 && cid.isNotBlank() && !capturedDone) {
+                                    post {
+                                        busyProvisioning = true
+                                        statusLabel = "Completing sign-in…"
+                                        scope.launch {
+                                            when (val tok = TraktClient.exchangeAuthorizationCode(cid, sec, cleanCode)) {
+                                                is TraktTokenPoll.Success -> {
+                                                    finishWithToken(cid, sec, tok.accessToken, tok.refreshToken, tok.username)
+                                                }
+                                                else -> {
+                                                    busyProvisioning = false
+                                                    statusLabel = "Could not verify Trakt code; retry Authorize."
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        addJavascriptInterface(bridge, "FluxTraktBridge")
+
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                val reqUrl = request?.url?.toString().orEmpty()
+                                if (reqUrl.contains("api.trakt.tv", true)) {
+                                    val hdrs = request?.requestHeaders.orEmpty()
+                                    val apiKey = hdrs.entries.firstOrNull { it.key.equals("trakt-api-key", true) }?.value.orEmpty()
+                                    val auth = hdrs.entries.firstOrNull { it.key.equals("authorization", true) }?.value.orEmpty()
+                                    if (apiKey.isNotBlank() && auth.startsWith("Bearer ", true)) {
+                                        bridge.onAuthHeaders(apiKey, auth.substringAfter(" ").trim())
+                                    }
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                val cur = url.orEmpty()
+                                // Inject XHR/fetch & localStorage hook on all Trakt pages
+                                view?.evaluateJavascript(
+                                    """
+                                    (function(){
+                                      try {
+                                        if (!window.__fluxHooked) {
+                                          window.__fluxHooked = true;
+                                          var origSet = XMLHttpRequest.prototype.setRequestHeader;
+                                          XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+                                            if (k.toLowerCase() === 'authorization' && v.toLowerCase().indexOf('bearer ') === 0) this.__bearer = v.slice(7).trim();
+                                            if (k.toLowerCase() === 'trakt-api-key') this.__key = v.trim();
+                                            if (this.__bearer && this.__key && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(this.__key, this.__bearer);
+                                            return origSet.apply(this, arguments);
+                                          };
+                                          var origFetch = window.fetch;
+                                          window.fetch = function(input, init) {
+                                            try {
+                                              var h = (init && init.headers) || {};
+                                              var auth = h['Authorization'] || h['authorization'] || '';
+                                              var key = h['trakt-api-key'] || h['Trakt-Api-Key'] || '';
+                                              if (auth.indexOf('Bearer ') === 0 && key && window.FluxTraktBridge) {
+                                                window.FluxTraktBridge.onAuthHeaders(key, auth.slice(7).trim());
+                                              }
+                                            } catch(e){}
+                                            return origFetch.apply(this, arguments);
+                                          };
+                                        }
+                                        // Inspect storage for Trakt SPA token
+                                        for (var i = 0; i < localStorage.length; i++) {
+                                          var k = localStorage.key(i);
+                                          var val = localStorage.getItem(k) || '';
+                                          if (val.indexOf('access_token') >= 0 && val.indexOf('trakt') >= 0) {
+                                            try {
+                                              var parsed = JSON.parse(val);
+                                              var tok = parsed.access_token || (parsed.auth && parsed.auth.access_token) || '';
+                                              var cid = parsed.client_id || '';
+                                              if (tok && cid && window.FluxTraktBridge) window.FluxTraktBridge.onAuthHeaders(cid, tok);
+                                            } catch(e){}
+                                          }
+                                        }
+                                      } catch(e) {}
+                                    })();
+                                    """.trimIndent(),
+                                    null,
+                                )
+
+                                // Fallback step 1: signed in cleanly -> auto-locate/provision OAuth app if SPA headers weren't exposed
+                                val signedInLanding = (
+                                    (cur.startsWith("https://app.trakt.tv") && !cur.contains("login") && !cur.contains("sign_in") && !cur.contains("auth")) ||
+                                        cur.contains("trakt.tv/dashboard") ||
+                                        cur.contains("trakt.tv/users/")
+                                    ) && !cur.contains("/oauth")
+                                if (signedInLanding) {
+                                    postDelayed({
+                                        if (!capturedDone && savedAppClientId.isBlank()) {
+                                            busyProvisioning = true
+                                            statusLabel = "Configuring secure Flux Trakt connection…"
+                                            loadUrl("https://trakt.tv/oauth/applications")
+                                        }
+                                    }, 1800L)
+                                } else if (cur.endsWith("/oauth/applications") || cur.contains("/oauth/applications/")) {
+                                    view?.evaluateJavascript(
+                                        """
+                                        (function(){
+                                          var txt = document.body ? document.body.innerText : '';
+                                          var cidMatch = txt.match(/Client ID[:\s]*([a-f0-9]{40,80})/i);
+                                          var secMatch = txt.match(/Client Secret[:\s]*([a-f0-9]{40,80})/i);
+                                          if (cidMatch && secMatch && window.FluxTraktBridge) {
+                                            window.FluxTraktBridge.onAppCredsFound(cidMatch[1], secMatch[1]);
+                                            return;
+                                          }
+                                          var firstApp = document.querySelector('a[href*="/oauth/applications/"]');
+                                          if (firstApp && firstApp.getAttribute('href').match(/applications\/\d+/)) {
+                                            firstApp.click();
+                                            return;
+                                          }
+                                          var nameInput = document.querySelector('#doorkeeper_application_name, input[name*="name"]');
+                                          var redirInput = document.querySelector('#doorkeeper_application_redirect_uri, input[name*="redirect_uri"]');
+                                          var form = nameInput && nameInput.closest('form');
+                                          if (nameInput && redirInput && form) {
+                                            nameInput.value = 'Flux Stream';
+                                            redirInput.value = 'urn:ietf:wg:oauth:2.0:oob';
+                                            form.submit();
+                                          } else if (document.querySelector('a[href="/oauth/applications/new"]')) {
+                                            window.location.href = 'https://trakt.tv/oauth/applications/new';
+                                          }
+                                        })();
+                                        """.trimIndent(),
+                                        null,
+                                    )
+                                } else if (cur.contains("/oauth/authorize/native") || cur.contains("/oauth/authorize/")) {
+                                    view?.evaluateJavascript(
+                                        """
+                                        (function(){
+                                          var codeEl = document.querySelector('#authorization_code, code, .authorization-code');
+                                          var txt = (codeEl && codeEl.innerText) || (document.body && document.body.innerText) || '';
+                                          var m = txt.match(/\b([a-f0-9]{8,64})\b/i);
+                                          if (m && window.FluxTraktBridge) window.FluxTraktBridge.onOobCode(m[1]);
+                                        })();
+                                        """.trimIndent(),
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+
+                        loadUrl("https://trakt.tv/login")
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}

@@ -1,0 +1,1825 @@
+package com.dwip.flux.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.view.LayoutInflater
+import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import com.dwip.flux.R
+import com.dwip.flux.data.CastMember
+import com.dwip.flux.data.DeviceCapabilities
+import com.dwip.flux.data.DownloadConfig
+import com.dwip.flux.data.EpisodeItem
+import com.dwip.flux.data.FileLink
+import com.dwip.flux.data.Http
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.StreamOption
+import com.dwip.flux.data.TrailerItem
+import com.dwip.flux.data.TraktClient
+import com.dwip.flux.data.Util
+import com.dwip.flux.ui.glass.LiquidGlassButton
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassChip
+import com.dwip.flux.ui.glass.LiquidGlassOrb
+import com.kashif_e.backdrop.Backdrop
+import com.kashif_e.backdrop.backdrops.layerBackdrop
+import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+
+private enum class StreamSortOrder(val label: String) {
+    BEST_MATCH("Best match"),
+    FASTEST_SEEDS("Fastest (Seeds ↓)"),
+    QUALITY("Quality ↓"),
+    INSTANT_FIRST("Instant first"),
+    SIZE("Largest size"),
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DetailScreen(
+    state: DetailUiState,
+    inWatchlist: Boolean,
+    inHistory: Boolean,
+    isWatched: Boolean = false,
+    watchedEpisodes: Set<String> = emptySet(),
+    userRating10: Int = 0,
+    downloadConfig: DownloadConfig = DownloadConfig(),
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onToggleWatchlist: (MediaItem) -> Unit,
+    onToggleWatched: (MediaItem) -> Unit = {},
+    onToggleEpisodeWatched: (MediaItem, EpisodeItem) -> Unit = { _, _ -> },
+    onSubmitRating: (MediaItem, Int) -> Unit = { _, _ -> },
+    onSelectSeason: (Int) -> Unit,
+    onPlayPrimary: (EpisodeItem?, Boolean) -> Unit,
+    onOpenStreams: () -> Unit,
+    onRefreshStreams: () -> Unit,
+    onDownloadClick: () -> Unit = {},
+    onDownloadEpisode: (EpisodeItem) -> Unit = {},
+    onDismissDownloadSheet: () -> Unit = {},
+    onPreviewDownloadFile: (FileLink) -> Unit = {},
+    onDismissDownloadPreview: () -> Unit = {},
+    onStartDownloadFile: (FileLink) -> Unit = {},
+    onPlayFile: (FileLink, Boolean) -> Unit,
+    onLongPressDownloadFile: (FileLink) -> Unit = onStartDownloadFile,
+    onSelectOption: (MediaItem, List<StreamOption>, Int) -> Unit,
+    onCastClick: (CastMember) -> Unit = {},
+    onOpenSimilarItem: (MediaItem) -> Unit,
+    onDismissSheet: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    val item = state.detail?.item ?: state.item ?: return
+
+    BackHandler(enabled = state.previewOption != null || state.previewBusy || state.downloadSheetOpen || state.streamSheetOpen) {
+        when {
+            state.previewOption != null || state.previewBusy -> onDismissDownloadPreview()
+            state.downloadSheetOpen -> onDismissDownloadSheet()
+            state.streamSheetOpen -> onDismissSheet()
+        }
+    }
+    val detail = state.detail
+    var logoFailed by remember(item.id) { mutableStateOf(false) }
+    var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
+
+    val listState = rememberLazyListState()
+    val cardAmbientBackdrop = rememberLayerBackdrop()
+
+    val showStickyHeader by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 300
+        }
+    }
+    val stickyHeaderAlpha by animateFloatAsState(
+        targetValue = if (showStickyHeader) 1f else 0f,
+        animationSpec = tween(220),
+        label = "stickyDetailBar",
+    )
+
+    Box(modifier = modifier.fillMaxSize()) {
+        AmbientAuroraWallpaper(
+            artworkUrl = detail?.backdrop ?: item.backdrop ?: item.poster,
+            modifier = Modifier.layerBackdrop(cardAmbientBackdrop),
+        )
+
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(bottom = 52.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            // 1. Cinematic Parallax Hero + Centered Logo + Genres (matches Nuvio hero composition)
+            item(key = "detail_hero") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(500.dp)
+                        .clipToBounds(),
+                ) {
+                    AsyncImage(
+                        model = detail?.backdrop ?: item.backdrop ?: item.poster,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                                translationY = off * 0.36f
+                                scaleX = 1.07f
+                                scaleY = 1.07f
+                            },
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to Color.Black.copy(alpha = 0.45f),
+                                        0.20f to Color.Transparent,
+                                        0.48f to Color.Black.copy(alpha = 0.14f),
+                                        0.70f to Color.Black.copy(alpha = 0.60f),
+                                        0.87f to Color.Black.copy(alpha = 0.92f),
+                                        1.00f to Color.Black,
+                                    ),
+                                ),
+                            ),
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 14.dp)
+                            .graphicsLayer {
+                                val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                                translationY = off * 0.10f
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (!item.logo.isNullOrBlank() && !logoFailed) {
+                            SubcomposeAsyncImage(
+                                model = item.logo,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.76f)
+                                    .height(86.dp),
+                                error = { LaunchedEffect(Unit) { logoFailed = true } },
+                            )
+                        } else {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.displaySmall,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (item.genres.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = item.genres.take(3).joinToString("  •  "),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Full-Width Play CTA (Tap = Auto-Play Best · Hold = Choose Any Stream) + Circular Orbs
+            item(key = "detail_actions") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    val primaryLabel = when {
+                        item.kind == MediaKind.SERIES -> {
+                            val sNum = state.recommendedSeason ?: state.selectedSeason
+                            val eNum = state.recommendedEpisode ?: (detail?.episodes?.firstOrNull { it.season == sNum }?.episode ?: 1)
+                            val tag = "S${sNum.toString().padStart(2, '0')}E${eNum.toString().padStart(2, '0')}"
+                            if (state.isResumeMidEpisode) "Continue $tag" else "Play $tag"
+                        }
+                        state.loadingStreams -> "Finding Best Stream…"
+                        state.isResumeMidEpisode -> "Continue"
+                        inHistory -> "Watch Again"
+                        state.matchedFiles.isNotEmpty() -> "Play"
+                        else -> "Find & Play"
+                    }
+
+                    LiquidGlassButton(
+                        onClick = { onPlayPrimary(null, false) },
+                        onLongClick = { onPlayPrimary(null, true) },
+                        backdrop = cardAmbientBackdrop,
+                        primaryWhite = true,
+                        height = 54.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
+                        Text(primaryLabel, color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    }
+
+                    // 4 Circular Liquid Glass Action Orbs matching Screenshot 3 (Download · Sources · Watched Eye · Watchlist)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LiquidGlassOrb(
+                            onClick = onDownloadClick,
+                            backdrop = cardAmbientBackdrop,
+                            size = 50.dp,
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(21.dp))
+                        }
+
+                        LiquidGlassOrb(
+                            onClick = onOpenStreams,
+                            backdrop = cardAmbientBackdrop,
+                            size = 50.dp,
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "Streams", tint = Color.White, modifier = Modifier.size(21.dp))
+                        }
+
+                        if (isWatched) {
+                            Box(
+                                modifier = Modifier
+                                    .size(50.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .clickable { onToggleWatched(item) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Visibility,
+                                    contentDescription = "Watched",
+                                    tint = Color.Black,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        } else {
+                            LiquidGlassOrb(
+                                onClick = { onToggleWatched(item) },
+                                backdrop = cardAmbientBackdrop,
+                                size = 50.dp,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Visibility,
+                                    contentDescription = "Mark Watched",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
+                        }
+
+                        LiquidGlassOrb(
+                            onClick = { onToggleWatchlist(item) },
+                            backdrop = cardAmbientBackdrop,
+                            size = 50.dp,
+                            active = inWatchlist,
+                        ) {
+                            Icon(
+                                imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
+                                contentDescription = "Watchlist",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
+                    // 5-Star Rating Strip matching Screenshot 3 (syncs locally & Trakt)
+                    val activeStars = (userRating10 + 1) / 2
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        (1..5).forEach { star ->
+                            val filled = star <= activeStars
+                            Icon(
+                                imageVector = if (filled) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = "Rate $star stars",
+                                tint = if (filled) palette.starGold else Color.White.copy(alpha = 0.42f),
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onSubmitRating(item, if (activeStars == star) 0 else star)
+                                    },
+                            )
+                        }
+                    }
+
+                    val sourceStatus = if (state.matchedFiles.isNotEmpty()) {
+                        "Tap Play for best stream · Hold Play to pick (${state.matchedFiles.size} sources)"
+                    } else {
+                        "Tap Play for best stream · Hold Play for all sources"
+                    }
+                    Text(
+                        text = sourceStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+
+            // 3. Year · Runtime · Certification · IMDb + Director/Writer + Synopsis (matches Screenshot 1 & 2)
+            item(key = "detail_meta_synopsis") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        item.year?.let {
+                            Text(it, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        detail?.runtime?.let {
+                            Text(it, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        detail?.ageRating?.let { age ->
+                            Box(
+                                modifier = Modifier
+                                    .border(1.dp, Color.White.copy(alpha = 0.42f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(age, style = MaterialTheme.typography.labelSmall, color = Color.White)
+                            }
+                        }
+                        item.rating?.let { r ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFFF5C518).copy(alpha = 0.16f))
+                                    .border(0.7.dp, Color(0xFFF5C518).copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Text("IMDb", style = MaterialTheme.typography.labelSmall, color = Color(0xFFF5C518), fontWeight = FontWeight.ExtraBold)
+                                Text(r, style = MaterialTheme.typography.labelLarge, color = Color(0xFFF5C518), fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    detail?.let { d ->
+                        if (d.directors.isNotEmpty()) {
+                            MetaCreditRow("Director", d.directors.joinToString(", "))
+                        }
+                        if (d.writers.isNotEmpty()) {
+                            MetaCreditRow("Writer", d.writers.take(3).joinToString(", "))
+                        }
+                        d.synopsis?.takeIf { it.isNotBlank() }?.let { syn ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .animateContentSize(spring(dampingRatio = 0.8f, stiffness = 360f))
+                                    .clickable { synopsisExpanded = !synopsisExpanded }
+                                    .padding(top = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = syn,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.90f),
+                                    maxLines = if (synopsisExpanded) Int.MAX_VALUE else 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (synopsisExpanded) "Show Less ▴" else "Show More ▾",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.loading) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(color = Color.White)
+                    }
+                }
+            } else if (state.error != null && detail == null) {
+                item {
+                    ErrorStateBox(message = state.error, backdrop = cardAmbientBackdrop, onRetry = onRetry)
+                }
+            }
+
+            // 4. Seasons & Episodes (Tap = Auto-Play · Hold = Open Streams Picker)
+            val episodes = detail?.episodes.orEmpty()
+            if (episodes.isNotEmpty()) {
+                val seasons = episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+                val visibleEpisodes = episodes.filter { it.season == state.selectedSeason || (seasons.isEmpty() && it.season >= 0) }
+
+                item(key = "detail_episodes_header") {
+                    SectionHeader(title = "Episodes", subtitle = "${visibleEpisodes.size} in S${state.selectedSeason}")
+                    if (seasons.size > 1) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(seasons) { s ->
+                                LiquidGlassChip(
+                                    label = "Season $s",
+                                    selected = s == state.selectedSeason,
+                                    onClick = { onSelectSeason(s) },
+                                    backdrop = cardAmbientBackdrop,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                items(visibleEpisodes, key = { it.id }, contentType = { "episode_row" }) { ep ->
+                    val epKey = TraktClient.formatEpisodeKey(ep.season, ep.episode)
+                    val epWatched = watchedEpisodes.contains(epKey)
+                    val isCurrentTarget = ep.season == state.recommendedSeason && ep.episode == state.recommendedEpisode
+                    EpisodeGlassRow(
+                        episode = ep,
+                        backdrop = cardAmbientBackdrop,
+                        orbBackdrop = cardAmbientBackdrop,
+                        isWatched = epWatched,
+                        isCurrentTarget = isCurrentTarget,
+                        resumeProgress = if (isCurrentTarget && state.isResumeMidEpisode) state.resumeProgressPct else 0f,
+                        onToggleWatched = { onToggleEpisodeWatched(item, ep) },
+                        onPlay = { onPlayPrimary(ep, false) },
+                        onDownload = { onDownloadEpisode(ep) },
+                        onLongPressStreams = { onPlayPrimary(ep, true) },
+                    )
+                }
+            }
+
+            // 5. Cast Portrait Carousel (matches Screenshot 2)
+            val castMembers = detail?.castMembers.orEmpty()
+            if (castMembers.isNotEmpty()) {
+                item(key = "detail_cast") {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    SectionHeader(title = "Cast")
+                    Spacer(modifier = Modifier.height(12.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        items(castMembers.take(18)) { member ->
+                            CastPortraitItem(
+                                member = member,
+                                onClick = { onCastClick(member) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 6. Trailers Horizontal Carousel (matches Screenshot 3)
+            val trailers = detail?.trailers.orEmpty()
+            if (trailers.isNotEmpty()) {
+                item(key = "detail_trailers") {
+                    Spacer(modifier = Modifier.height(22.dp))
+                    SectionHeader(title = "Trailers", subtitle = "${trailers.size}")
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(trailers.take(8), key = { it.ytId }) { tr ->
+                            TrailerGlassCard(
+                                trailer = tr,
+                                year = item.year,
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tr.watchUrl)))
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 7. Movie / Series Details Table (matches Screenshot 3 & 4)
+            if (detail != null) {
+                val detailRows = buildList {
+                    detail.status?.let { add("Status" to it) }
+                    (detail.releaseInfo ?: item.year)?.let { add("Release Info" to it) }
+                    detail.runtime?.let { add("Runtime" to it) }
+                    detail.ageRating?.let { add("Certification" to it) }
+                    detail.country?.let { add("Origin Country" to it) }
+                    detail.language?.let { add("Original Language" to it) }
+                    detail.awards?.let { add("Awards" to it) }
+                }
+                if (detailRows.isNotEmpty()) {
+                    item(key = "detail_info_table") {
+                        Spacer(modifier = Modifier.height(24.dp))
+                        SectionHeader(title = if (item.kind == MediaKind.SERIES) "Series Details" else "Movie Details")
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp),
+                        ) {
+                            detailRows.forEachIndexed { idx, (label, value) ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 13.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
+                                    Spacer(modifier = Modifier.width(16.dp))
+                                    Text(
+                                        text = value,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White,
+                                        textAlign = TextAlign.End,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                }
+                                if (idx < detailRows.lastIndex) {
+                                    HorizontalDivider(thickness = 0.6.dp, color = Color.White.copy(alpha = 0.10f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 8. More Like This Carousel (matches Screenshot 4)
+            val similar = detail?.similar.orEmpty()
+            if (similar.isNotEmpty()) {
+                item(key = "detail_similar") {
+                    Spacer(modifier = Modifier.height(22.dp))
+                    PosterCarouselRow(
+                        title = "More Like This",
+                        subtitle = "${similar.size} titles",
+                        items = similar,
+                        onItemClick = onOpenSimilarItem,
+                    )
+                }
+            }
+        }
+
+        // Top Floating Header: Always has crisp Back Orb, fades in sticky Title + Add Orb when scrolled
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.Black.copy(alpha = 0.85f * stickyHeaderAlpha),
+                            Color.Black.copy(alpha = 0.45f * stickyHeaderAlpha),
+                            Color.Transparent,
+                        ),
+                    ),
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            LiquidGlassOrb(
+                onClick = onBack,
+                backdrop = cardAmbientBackdrop,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+            }
+
+            if (stickyHeaderAlpha > 0.05f) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Color.White.copy(alpha = stickyHeaderAlpha),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 60.dp),
+                )
+                LiquidGlassOrb(
+                    onClick = { onToggleWatchlist(item) },
+                    backdrop = cardAmbientBackdrop,
+                    active = inWatchlist,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .graphicsLayer { alpha = stickyHeaderAlpha },
+                ) {
+                    Icon(
+                        imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
+                        contentDescription = "Watchlist",
+                        tint = Color.White,
+                    )
+                }
+            }
+        }
+
+        // 9. Full-Screen Nuvio-Style Streams Browser Overlay (opened on Hold Play / Sources / Episode Hold)
+        AnimatedVisibility(
+            visible = state.streamSheetOpen,
+            enter = fadeIn(tween(220)) + slideInVertically(spring(dampingRatio = 0.88f, stiffness = 360f)) { it / 6 },
+            exit = fadeOut(tween(180)) + slideOutVertically { it / 6 },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            StreamsBrowserOverlay(
+                state = state,
+                item = item,
+                backdrop = cardAmbientBackdrop,
+                onRefresh = onRefreshStreams,
+                onPlayFile = onPlayFile,
+                onLongPressDownload = onLongPressDownloadFile,
+                onSelectOption = { idx -> onSelectOption(item, state.resolvedOptions, idx) },
+                onDismiss = onDismissSheet,
+            )
+        }
+
+        // 10. Download Source Chooser + Floating Mini Video Preview Player
+        AnimatedVisibility(
+            visible = state.downloadSheetOpen,
+            enter = fadeIn(tween(220)) + slideInVertically(spring(dampingRatio = 0.88f, stiffness = 360f)) { it / 6 },
+            exit = fadeOut(tween(180)) + slideOutVertically { it / 6 },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            DownloadSourcesOverlay(
+                state = state,
+                item = item,
+                config = downloadConfig,
+                backdrop = cardAmbientBackdrop,
+                onRefresh = onRefreshStreams,
+                onPreviewFile = onPreviewDownloadFile,
+                onDismissPreview = onDismissDownloadPreview,
+                onStartDownload = onStartDownloadFile,
+                onDismiss = onDismissDownloadSheet,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StreamsBrowserOverlay(
+    state: DetailUiState,
+    item: MediaItem,
+    backdrop: Backdrop,
+    onRefresh: () -> Unit,
+    onPlayFile: (FileLink, Boolean) -> Unit,
+    onLongPressDownload: (FileLink) -> Unit,
+    onSelectOption: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    var selectedProvider by remember(item.id) { mutableStateOf("All") }
+    var sortOrder by remember(item.id) { mutableStateOf(StreamSortOrder.BEST_MATCH) }
+    var instantOnly by remember(item.id) { mutableStateOf(false) }
+
+    val providers = remember(state.matchedFiles) {
+        val names = state.matchedFiles.map { it.sourceLabel.ifBlank { it.host }.ifBlank { "Source" } }.distinct()
+        listOf("All") + names
+    }
+
+    val filteredFiles = remember(state.matchedFiles, selectedProvider, sortOrder, instantOnly) {
+        val base = state.matchedFiles.filter { f ->
+            val pName = f.sourceLabel.ifBlank { f.host }.ifBlank { "Source" }
+            val matchesProvider = selectedProvider == "All" || pName == selectedProvider
+            val matchesInstant = !instantOnly || f.directUrl != null || !f.isTorrent
+            matchesProvider && matchesInstant
+        }
+        when (sortOrder) {
+            StreamSortOrder.BEST_MATCH -> base
+            StreamSortOrder.FASTEST_SEEDS -> base.sortedByDescending { it.seeders ?: -1 }
+            StreamSortOrder.QUALITY -> base.sortedBy { Util.qualityRank(it.quality, decodes4kMain10 = true) }
+            StreamSortOrder.INSTANT_FIRST -> base.sortedBy { if (it.directUrl != null) 0 else if (!it.isTorrent) 1 else 2 }
+            StreamSortOrder.SIZE -> base.sortedByDescending { parseSizeMb(it.size) }
+        }
+    }
+
+    val maxSeeders = remember(filteredFiles) {
+        filteredFiles.mapNotNull { it.seeders }.maxOrNull() ?: 0
+    }
+
+    val headerBackdrop = rememberLayerBackdrop()
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF161820), Color(0xFF0A0B0F), Color.Black),
+                ),
+            ),
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Header: Back Orb + Centered Title / Episode Subtitle
+            item(key = "streams_header") {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    LiquidGlassOrb(
+                        onClick = onDismiss,
+                        backdrop = headerBackdrop,
+                        size = 42.dp,
+                        modifier = Modifier.align(Alignment.CenterStart),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    }
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 56.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = state.activeEpisodeLabel?.let { "$it · Hold source to download" } ?: "Tap to play · Hold source to download",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Provider Filter Chips Row (matches Screenshot 5: Refresh + All + providers)
+            item(key = "streams_providers") {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    item {
+                        LiquidGlassOrb(onClick = onRefresh, backdrop = headerBackdrop, size = 38.dp) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh streams", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    items(providers) { p ->
+                        LiquidGlassChip(
+                            label = p,
+                            selected = selectedProvider == p,
+                            onClick = { selectedProvider = p },
+                            backdrop = headerBackdrop,
+                        )
+                    }
+                }
+            }
+
+            // Sort + Instant Filter Chips Row (matches Screenshot 5)
+            item(key = "streams_filters") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LiquidGlassChip(
+                        label = "↕ ${sortOrder.label}",
+                        selected = sortOrder != StreamSortOrder.BEST_MATCH,
+                        onClick = {
+                            val entries = StreamSortOrder.entries
+                            sortOrder = entries[(sortOrder.ordinal + 1) % entries.size]
+                        },
+                        backdrop = headerBackdrop,
+                    )
+                    LiquidGlassChip(
+                        label = if (instantOnly) "Instant only ×" else "Instant only",
+                        selected = instantOnly,
+                        onClick = { instantOnly = !instantOnly },
+                        backdrop = headerBackdrop,
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (selectedProvider != "All" || sortOrder != StreamSortOrder.BEST_MATCH || instantOnly) {
+                        Text(
+                            text = "Clear all",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textMuted,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    selectedProvider = "All"
+                                    sortOrder = StreamSortOrder.BEST_MATCH
+                                    instantOnly = false
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            // Live 3-stage / Debrid Resolution & Server Picker Card (when resolving a selected link)
+            if (state.resolvingFile != null || state.resolvedOptions.isNotEmpty() || state.resolveLogs.isNotEmpty() || state.resolveError != null) {
+                item(key = "streams_resolution") {
+                    LiquidGlassCard(backdrop = backdrop, cornerRadius = 20.dp, lightweight = true) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (state.loadingStreams || (state.resolvingFile != null && state.resolvedOptions.isEmpty() && state.resolveError == null)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = when {
+                                            state.loadingStreams && state.matchedFiles.isEmpty() -> "Querying addons, plugins & indexers…"
+                                            state.loadingStreams -> "Finding more sources… (${state.matchedFiles.size} ready)"
+                                            else -> "Unlocking CDN stream…"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = Color.White,
+                                    )
+                                }
+                            }
+                            if (state.resolveLogs.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.Black.copy(alpha = 0.45f))
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    state.resolveLogs.takeLast(5).forEach { line ->
+                                        Text(
+                                            text = "› $line",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = Color(0xFFD0D4E0),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            state.resolveError?.let { err ->
+                                Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                                val pendingFile = state.resolvingFile
+                                if (pendingFile != null && (pendingFile.isTorrent || !pendingFile.externalUrl.isNullOrBlank())) {
+                                    val actionUrl = pendingFile.externalUrl ?: pendingFile.url
+                                    val buttonText = if (pendingFile.isTorrent) "Open Magnet in Torrent App" else "Open External Link"
+                                    LiquidGlassButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(actionUrl)))
+                                            }
+                                        },
+                                        backdrop = headerBackdrop,
+                                        primaryWhite = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(buttonText, color = Color.Black, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            if (state.resolvedOptions.isNotEmpty()) {
+                                Text("CDN Servers Ready", style = MaterialTheme.typography.labelLarge, color = Color(0xFF6EE7B7))
+                                state.resolvedOptions.forEachIndexed { idx, opt ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Color.White.copy(alpha = 0.12f))
+                                            .border(0.8.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                                            .clickable { onSelectOption(idx) }
+                                            .padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(opt.label, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                                            Text(
+                                                text = if (opt.prefersMpv) "libmpv recommended · ${opt.url}" else opt.url,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filteredFiles.isEmpty() && !state.loadingStreams) {
+                item {
+                    Text(
+                        text = if (state.matchedFiles.isEmpty()) {
+                            "No streams returned yet. Tap Refresh or enable stream addons in Settings."
+                        } else {
+                            "No streams match the active filter."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = filteredFiles,
+                    key = { idx, f -> f.infoHash?.let { "ih:$it:${f.fileIdx ?: -1}" } ?: "${f.url}|${f.sourceLabel}|$idx" },
+                    contentType = { _, _ -> "stream_card" },
+                ) { _, file ->
+                    val isFastest = maxSeeders >= 10 && file.seeders == maxSeeders
+                    FileReleaseGlassCard(
+                        file = file,
+                        backdrop = backdrop,
+                        isFastest = isFastest,
+                        onPlay = { onPlayFile(file, false) },
+                        onLongPressDownload = { onLongPressDownload(file) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun parseSizeMb(size: String?): Double {
+    if (size.isNullOrBlank()) return 0.0
+    val num = Regex("([0-9]+(?:\\.[0-9]+)?)").find(size)?.groupValues?.get(1)?.toDoubleOrNull() ?: return 0.0
+    return if (size.contains("GB", ignoreCase = true)) num * 1024.0 else num
+}
+
+@Composable
+private fun MetaCreditRow(label: String, value: String) {
+    val palette = LocalFluxPalette.current
+    Row {
+        Text(
+            text = "$label:  ",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.textMuted,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun CastPortraitItem(
+    member: CastMember,
+    onClick: () -> Unit = {},
+) {
+    val palette = LocalFluxPalette.current
+    val initials = remember(member.name) {
+        val parts = member.name.trim().split(" ").filter { it.isNotBlank() }
+        when {
+            parts.size >= 2 -> "${parts.first().first().uppercaseChar()}${parts.last().first().uppercaseChar()}"
+            parts.size == 1 -> parts.first().take(2).uppercase()
+            else -> "?"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .width(86.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(76.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.08f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (!member.photo.isNullOrBlank()) {
+                AsyncImage(
+                    model = member.photo,
+                    contentDescription = member.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    text = initials,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        Text(
+            text = member.name,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        member.role?.let { role ->
+            Text(
+                text = role,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textMuted,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrailerGlassCard(
+    trailer: TrailerItem,
+    year: String?,
+    onClick: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    Column(
+        modifier = Modifier
+            .width(226.dp)
+            .clickable(onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(128.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.surfaceCard)
+                .border(0.8.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = trailer.thumbnailUrl,
+                contentDescription = trailer.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.24f)),
+            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.45f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.PlayArrow, contentDescription = "Play Trailer", tint = Color.White, modifier = Modifier.size(22.dp))
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = trailer.title,
+            style = MaterialTheme.typography.titleMedium,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        year?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EpisodeGlassRow(
+    episode: EpisodeItem,
+    backdrop: Backdrop,
+    orbBackdrop: Backdrop,
+    isWatched: Boolean = false,
+    isCurrentTarget: Boolean = false,
+    resumeProgress: Float = 0f,
+    onToggleWatched: () -> Unit = {},
+    onPlay: () -> Unit,
+    onDownload: () -> Unit = {},
+    onLongPressStreams: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val haptics = LocalHapticFeedback.current
+    val rowShape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 5.dp)
+            .clip(rowShape)
+            .background(if (isCurrentTarget) Color(0xFF1D202A) else Color(0xFF13141A))
+            .border(
+                width = if (isCurrentTarget) 1.1.dp else 0.75.dp,
+                color = if (isCurrentTarget) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.12f),
+                shape = rowShape,
+            )
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPressStreams()
+                },
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(126.dp)
+                    .height(74.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceCard),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!episode.thumbnail.isNullOrBlank()) {
+                    AsyncImage(
+                        model = episode.thumbnail,
+                        contentDescription = episode.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(Icons.Rounded.Movie, contentDescription = null, tint = palette.textMuted)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.40f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                if (resumeProgress > 0.02f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.5.dp)
+                            .background(Color.White.copy(alpha = 0.25f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(resumeProgress.coerceIn(0.04f, 0.98f))
+                                .height(3.5.dp)
+                                .background(Color.White),
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${episode.episode}. ${episode.title}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subLine = when {
+                    isCurrentTarget && resumeProgress > 0.02f -> "Continue · ${(resumeProgress * 100).toInt()}%"
+                    isCurrentTarget -> "Up Next"
+                    else -> episode.released
+                }
+                subLine?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isCurrentTarget) palette.accentVariant else palette.textMuted,
+                    )
+                }
+                episode.overview?.let { ov ->
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = ov,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(4.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                LiquidGlassOrb(onClick = onPlay, backdrop = orbBackdrop, size = 34.dp) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Play episode", tint = Color.White, modifier = Modifier.size(17.dp))
+                }
+                LiquidGlassOrb(onClick = onDownload, backdrop = orbBackdrop, size = 34.dp) {
+                    Icon(Icons.Rounded.Download, contentDescription = "Download episode", tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+                LiquidGlassOrb(
+                    onClick = onToggleWatched,
+                    backdrop = orbBackdrop,
+                    size = 34.dp,
+                    active = isWatched,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = if (isWatched) "Watched" else "Mark Watched",
+                        tint = if (isWatched) Color(0xFF6EE7B7) else Color.White,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Suppress("UNUSED_PARAMETER")
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FileReleaseGlassCard(
+    file: FileLink,
+    backdrop: Backdrop,
+    isFastest: Boolean = false,
+    onPlay: () -> Unit,
+    onLongPressDownload: () -> Unit = {},
+) {
+    val palette = LocalFluxPalette.current
+    val haptics = LocalHapticFeedback.current
+    val compat = remember(file.label, file.quality) {
+        DeviceCapabilities.checkStreamCompatibility(file.label, file.quality)
+    }
+    val needsMpvHint = remember(file.likelyHevc10Bit) {
+        file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10
+    }
+    val shape = RoundedCornerShape(18.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xFF14151B))
+            .border(0.75.dp, Color.White.copy(alpha = 0.13f), shape)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPressDownload()
+                },
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(0.7.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = file.sourceLabel.ifBlank { file.host },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        file.trackerSource?.let { tr ->
+                            SmallBadge(tr, Color.White.copy(alpha = 0.10f), palette.textMuted)
+                        }
+                    }
+                    Text(
+                        text = file.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.85f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clipToBounds(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isFastest) {
+                    SmallBadge("⚡ Fastest", Color(0xFF0E4429), Color(0xFF6EE7B7))
+                }
+                file.quality?.let {
+                    SmallBadge(it, Color.White.copy(alpha = 0.92f), Color.Black)
+                }
+                file.seeders?.let { seeds ->
+                    val (bg, fg) = when {
+                        seeds >= 20 -> Color(0xFF1F4D36) to Color(0xFF6EE7B7)
+                        seeds >= 5 -> Color(0xFF452E10) to Color(0xFFFCD34D)
+                        else -> Color(0xFF4A1822) to Color(0xFFFF8FA3)
+                    }
+                    val peerPart = file.leechers?.let { " · $it L" }.orEmpty()
+                    SmallBadge("$seeds S$peerPart", bg, fg)
+                }
+                if (file.isTorrent && file.directUrl == null) {
+                    SmallBadge("P2P", Color(0xFF2B2048).copy(alpha = 0.88f), Color(0xFFD6BCFA))
+                } else if (file.directUrl != null) {
+                    SmallBadge("Instant", Color(0xFF1F4D36).copy(alpha = 0.88f), Color(0xFF6EE7B7))
+                }
+                file.size?.let {
+                    SmallBadge(it, Color.White.copy(alpha = 0.12f), Color.White)
+                }
+                compat.warningBadge?.let { warn ->
+                    SmallBadge(
+                        text = warn,
+                        background = if (compat.compatible) Color(0xFF452414).copy(alpha = 0.85f) else Color(0xFF5A151B).copy(alpha = 0.90f),
+                        contentColor = if (compat.compatible) Color(0xFFFFB86C) else Color(0xFFFF9B9B),
+                    )
+                } ?: if (needsMpvHint) {
+                    SmallBadge("libmpv", Color(0xFF452414).copy(alpha = 0.85f), Color(0xFFFFB86C))
+                } else {
+                    Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadSourcesOverlay(
+    state: DetailUiState,
+    item: MediaItem,
+    config: DownloadConfig,
+    backdrop: Backdrop,
+    onRefresh: () -> Unit,
+    onPreviewFile: (FileLink) -> Unit,
+    onDismissPreview: () -> Unit,
+    onStartDownload: (FileLink) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val overlayBackdrop = rememberLayerBackdrop()
+    var previewedFile by remember(item.id) { mutableStateOf<FileLink?>(null) }
+
+    val matchingFiles = remember(state.matchedFiles, config) {
+        state.matchedFiles.sortedWith(
+            compareBy<FileLink> { file ->
+                val matchesRes = config.preferredResolution == "Auto" ||
+                    file.quality.orEmpty().contains(config.preferredResolution, ignoreCase = true) ||
+                    (config.preferredResolution == "2160p" && file.quality.equals("4K", ignoreCase = true))
+                if (matchesRes) 0 else 1
+            }.thenBy { file ->
+                val maxMb = if (config.maxSizeGb > 0f) config.maxSizeGb * 1024.0 else Double.MAX_VALUE
+                if (parseSizeMb(file.size) <= maxMb) 0 else 1
+            },
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        AmbientAuroraWallpaper(
+            artworkUrl = item.backdrop ?: item.poster,
+            modifier = Modifier.layerBackdrop(overlayBackdrop),
+        )
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    LiquidGlassOrb(onClick = onDismiss, backdrop = overlayBackdrop, size = 40.dp) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Download Source", style = MaterialTheme.typography.titleLarge, color = Color.White, fontWeight = FontWeight.Bold)
+                        val prefTxt = buildString {
+                            append(config.directoryLabel.ifBlank { "Downloads" })
+                            append(" · ")
+                            append(config.preferredResolution)
+                            if (config.maxSizeGb > 0f) append(" · ≤${config.maxSizeGb.toInt()}GB")
+                        }
+                        Text(prefTxt, style = MaterialTheme.typography.labelSmall, color = Color(0xFF6EE7B7), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    LiquidGlassOrb(onClick = onRefresh, backdrop = overlayBackdrop, size = 38.dp) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            if (state.loadingStreams) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = if (matchingFiles.isEmpty()) "Discovering download sources…" else "Loading more sources… (${matchingFiles.size} ready)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                    }
+                }
+            }
+
+            if (matchingFiles.isEmpty() && !state.loadingStreams) {
+                item {
+                    Text(
+                        text = "No downloadable streams found yet. Tap Refresh or enable more addons/plugins.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(vertical = 24.dp),
+                    )
+                }
+            } else {
+                items(matchingFiles, key = { "dl_${it.sourceLabel}_${it.url}" }) { file ->
+                    val sizeMb = parseSizeMb(file.size)
+                    val overLimit = config.maxSizeGb > 0f && sizeMb > config.maxSizeGb * 1024.0
+                    val resMatch = config.preferredResolution == "Auto" ||
+                        file.quality.orEmpty().contains(config.preferredResolution, ignoreCase = true) ||
+                        (config.preferredResolution == "2160p" && file.quality.equals("4K", ignoreCase = true))
+
+                    LiquidGlassCard(backdrop = overlayBackdrop, cornerRadius = 18.dp, lightweight = true) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = file.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SmallBadge(file.sourceLabel.ifBlank { file.host }, Color.White.copy(alpha = 0.12f), Color.White)
+                                file.quality?.let { q ->
+                                    SmallBadge(q, if (resMatch) Color.White else Color.White.copy(alpha = 0.16f), if (resMatch) Color.Black else Color.White)
+                                }
+                                file.size?.let { sz ->
+                                    SmallBadge(
+                                        text = if (overLimit) "$sz (> limit)" else sz,
+                                        background = if (overLimit) Color(0xFF4A1822) else Color.White.copy(alpha = 0.12f),
+                                        contentColor = if (overLimit) Color(0xFFFF8FA3) else Color.White,
+                                    )
+                                }
+                                file.seeders?.let { s ->
+                                    SmallBadge("${s}S / ${file.leechers ?: 0}L", Color(0xFF1F4D36), Color(0xFF6EE7B7))
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(
+                                    onClick = {
+                                        previewedFile = file
+                                        onPreviewFile(file)
+                                    },
+                                    backdrop = overlayBackdrop,
+                                    height = 40.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Text("Test / Play", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                }
+                                LiquidGlassButton(
+                                    onClick = { onStartDownload(file) },
+                                    backdrop = overlayBackdrop,
+                                    primaryWhite = true,
+                                    height = 40.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                                    Text("Download", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Mini Video Preview Player over Download list so user can test source before downloading
+        AnimatedVisibility(
+            visible = state.previewBusy || state.previewOption != null || state.previewError != null,
+            enter = fadeIn() + slideInVertically { it / 4 },
+            exit = fadeOut() + slideOutVertically { it / 4 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            LiquidGlassCard(
+                backdrop = overlayBackdrop,
+                cornerRadius = 22.dp,
+                frosted = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Preview Test · ${previewedFile?.sourceLabel ?: item.title}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        LiquidGlassOrb(
+                            onClick = {
+                                previewedFile = null
+                                onDismissPreview()
+                            },
+                            backdrop = overlayBackdrop,
+                            size = 32.dp,
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close preview", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    when {
+                        state.previewBusy -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
+                                    Text("Buffering video preview…", style = MaterialTheme.typography.labelMedium, color = palette.textMuted)
+                                }
+                            }
+                        }
+                        state.previewError != null -> {
+                            Text(state.previewError, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                        }
+                        state.previewOption != null -> {
+                            MiniPreviewVideoBox(
+                                option = state.previewOption,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black),
+                            )
+                            previewedFile?.let { pf ->
+                                LiquidGlassButton(
+                                    onClick = { onStartDownload(pf) },
+                                    backdrop = overlayBackdrop,
+                                    primaryWhite = true,
+                                    height = 42.dp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                                    Text("Preview Looks Good · Download", color = Color.Black, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun MiniPreviewVideoBox(
+    option: StreamOption,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val dataSourceFactory = remember {
+        OkHttpDataSource.Factory(Http.playerClient).setUserAgent(Http.UA)
+    }
+    val player = remember(option.url) {
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+    }
+    var playing by remember { mutableStateOf(true) }
+
+    LaunchedEffect(option.url) {
+        dataSourceFactory.setDefaultRequestProperties(
+            buildMap {
+                put("User-Agent", Http.UA)
+                putAll(option.headers)
+            },
+        )
+        val b = Media3Item.Builder().setUri(option.url)
+        if (option.isHls) b.setMimeType(MimeTypes.APPLICATION_M3U8)
+        player.setMediaItem(b.build())
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    DisposableEffect(player) {
+        val l = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+            }
+        }
+        player.addListener(l)
+        onDispose {
+            player.removeListener(l)
+            player.release()
+        }
+    }
+
+    Box(modifier = modifier) {
+        AndroidView(
+            factory = { ctx ->
+                (LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as PlayerView).apply {
+                    useController = false
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    this.player = player
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.65f))
+                .clickable {
+                    if (player.isPlaying) player.pause() else player.play()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = "Play/Pause preview",
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}

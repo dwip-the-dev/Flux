@@ -1,0 +1,3158 @@
+package com.dwip.flux.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.dwip.flux.FluxApp
+import com.dwip.flux.data.CastMember
+import com.dwip.flux.data.CinemetaSource
+import com.dwip.flux.data.CloudStreamClient
+import com.dwip.flux.data.CloudStreamPluginConfig
+import com.dwip.flux.data.ContentAdvisory
+import com.dwip.flux.data.CustomListConfig
+import com.dwip.flux.data.CustomListProvider
+import com.dwip.flux.data.CustomListRow
+import com.dwip.flux.data.DebridCloudFile
+import com.dwip.flux.data.DebridResolver
+import com.dwip.flux.data.DeviceCapabilities
+import com.dwip.flux.data.DownloadConfig
+import com.dwip.flux.data.DownloadService
+import com.dwip.flux.data.DownloadTask
+import com.dwip.flux.data.EpisodeItem
+import com.dwip.flux.data.FileLink
+import com.dwip.flux.data.FluxThemePreset
+import com.dwip.flux.data.FourKhdhubSource
+import com.dwip.flux.data.Hdhub4uSource
+import com.dwip.flux.data.HistoryEntry
+import com.dwip.flux.data.HouseholdProfile
+import com.dwip.flux.data.IntroSkipClient
+import com.dwip.flux.data.IntroSkipData
+import com.dwip.flux.data.MediaDetail
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.NuvioPluginClient
+import com.dwip.flux.data.NuvioPluginConfig
+import com.dwip.flux.data.PlaybackEngineMode
+import com.dwip.flux.data.ResolveResult
+import com.dwip.flux.data.SimklAndListsClient
+import com.dwip.flux.data.SimklPinCode
+import com.dwip.flux.data.SourceId
+import com.dwip.flux.data.Sources
+import com.dwip.flux.data.StreamOption
+import com.dwip.flux.data.StremioAddonClient
+import com.dwip.flux.data.StremioAddonConfig
+import com.dwip.flux.data.SubtitleStyleConfig
+import com.dwip.flux.data.SubtitleTrack
+import com.dwip.flux.data.TmdbPersonClient
+import com.dwip.flux.data.TorrentStreamEngine
+import com.dwip.flux.data.TraktClient
+import com.dwip.flux.data.TraktDeviceCode
+import com.dwip.flux.data.TraktRefreshedTokens
+import com.dwip.flux.data.TraktTokenPoll
+import com.dwip.flux.data.Util
+import com.dwip.flux.data.WatchedMediaRecord
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+enum class HomeFilter(val label: String) {
+    ALL("For You"),
+    MOVIES("Movies"),
+    SERIES("Series"),
+    ANIME("Anime"),
+    STREAMING("Streaming"),
+}
+
+data class CatalogRow(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val items: List<MediaItem>,
+    val category: HomeFilter = HomeFilter.ALL,
+)
+
+data class HomeUiState(
+    val heroItems: List<MediaItem> = emptyList(),
+    val rows: List<CatalogRow> = emptyList(),
+    val filter: HomeFilter = HomeFilter.ALL,
+    val loading: Boolean = false,
+    val error: String? = null,
+) {
+    val visibleRows: List<CatalogRow>
+        get() = when (filter) {
+            HomeFilter.ALL -> rows
+            else -> rows.filter { it.category == filter || (filter == HomeFilter.MOVIES && it.id.contains("movie", true)) }
+        }
+}
+
+enum class SearchMode(val label: String) {
+    CATALOG("All Addons"),
+    HDHUB4U("HDHub4u"),
+    FOURKHDHUB("4KHDHub"),
+}
+
+data class SearchUiState(
+    val query: String = "",
+    val mode: SearchMode = SearchMode.CATALOG,
+    val items: List<MediaItem> = emptyList(),
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val visibleLimit: Int = 18,
+    val nextSkip: Int = 20,
+    val canLoadMore: Boolean = false,
+    val searched: Boolean = false,
+    val error: String? = null,
+)
+
+data class DetailUiState(
+    val item: MediaItem? = null,
+    val detail: MediaDetail? = null,
+    val loading: Boolean = false,
+    val error: String? = null,
+    val selectedSeason: Int = 1,
+    val recommendedSeason: Int? = null,
+    val recommendedEpisode: Int? = null,
+    val isResumeMidEpisode: Boolean = false,
+    val resumeProgressPct: Float = 0f,
+    val matchedFiles: List<FileLink> = emptyList(),
+    val loadingStreams: Boolean = false,
+    val streamSheetOpen: Boolean = false,
+    val activeEpisodeLabel: String? = null,
+    val resolvingFile: FileLink? = null,
+    val resolveLogs: List<String> = emptyList(),
+    val resolvedOptions: List<StreamOption> = emptyList(),
+    val resolveError: String? = null,
+    val downloadSheetOpen: Boolean = false,
+    val previewOption: StreamOption? = null,
+    val previewBusy: Boolean = false,
+    val previewError: String? = null,
+)
+
+data class PlayerSession(
+    val item: MediaItem,
+    val options: List<StreamOption>,
+    val activeIndex: Int = 0,
+    val resumePositionMs: Long = 0L,
+    val episodeLabel: String? = null,
+    val engineMode: PlaybackEngineMode = PlaybackEngineMode.AUTO,
+    val advisories: List<ContentAdvisory> = emptyList(),
+    val synopsis: String? = null,
+    val sourceFiles: List<FileLink> = emptyList(),
+    val externalSubtitles: List<SubtitleTrack> = emptyList(),
+    val activeSeason: Int? = null,
+    val activeEpisode: Int? = null,
+    val switchingSource: Boolean = false,
+    val introSkipData: IntroSkipData = IntroSkipData(),
+    val failoverBanner: String? = null,
+    val nextEpisodeLabel: String? = null,
+    val nextEpisodePrefetched: Boolean = false,
+    val isPipDocked: Boolean = false,
+)
+
+data class PrefetchedEpisodeStream(
+    val key: String,
+    val item: MediaItem,
+    val season: Int,
+    val episode: Int,
+    val episodeLabel: String,
+    val options: List<StreamOption>,
+    val sourceFiles: List<FileLink>,
+    val introSkipData: IntroSkipData,
+)
+
+data class DiagnosticState(
+    val running: Boolean = false,
+    val lines: List<String> = emptyList(),
+)
+
+data class AddonInstallState(
+    val busy: Boolean = false,
+    val message: String? = null,
+    val isError: Boolean = false,
+)
+
+class FluxViewModel : ViewModel() {
+    private val prefs = FluxApp.instance.prefs
+    private val resolver = FluxApp.instance.resolver
+    private val detailCache = mutableMapOf<String, MediaDetail>()
+    private var streamFetchJob: Job? = null
+    private var subtitleFetchJob: Job? = null
+    private var introFetchJob: Job? = null
+    private var playerSourceJob: Job? = null
+    private var traktPollJob: Job? = null
+    private var simklPollJob: Job? = null
+    private var previewJob: Job? = null
+    private var bingePrefetchJob: Job? = null
+    private var searchDebounceJob: Job? = null
+    private var searchExecJob: Job? = null
+    private var searchPaginationJob: Job? = null
+    private var manualStreamJob: Job? = null
+    private val syncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private var prefetchedNextEpisode: PrefetchedEpisodeStream? = null
+    private var lastPrefetchRequestedKey: String? = null
+    private val failedFailoverKeys = mutableSetOf<String>()
+
+    val downloadsFlow = DownloadService.downloadsFlow
+
+    var watchedIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    var watchedEpisodes by mutableStateOf<Map<String, Set<String>>>(emptyMap())
+        private set
+
+    var userRatings by mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+
+    var cloudStreamPlugins by mutableStateOf<List<CloudStreamPluginConfig>>(emptyList())
+        private set
+
+    var cloudStreamEnabled by mutableStateOf(true)
+        private set
+
+    var traktClientId by mutableStateOf("")
+        private set
+
+    var traktClientSecret by mutableStateOf("")
+        private set
+
+    var traktUsername by mutableStateOf("")
+        private set
+
+    var traktConnected by mutableStateOf(false)
+        private set
+
+    var traktDeviceCode by mutableStateOf<TraktDeviceCode?>(null)
+        private set
+
+    var traktSyncBusy by mutableStateOf(false)
+        private set
+
+    var traktStatusMessage by mutableStateOf<String?>(null)
+        private set
+
+    var simklClientId by mutableStateOf("")
+        private set
+
+    var simklConnected by mutableStateOf(false)
+        private set
+
+    var simklPinCode by mutableStateOf<SimklPinCode?>(null)
+        private set
+
+    var simklSyncBusy by mutableStateOf(false)
+        private set
+
+    var simklStatusMessage by mutableStateOf<String?>(null)
+        private set
+
+    var customLists by mutableStateOf<List<CustomListConfig>>(emptyList())
+        private set
+
+    var customListRows by mutableStateOf<List<CustomListRow>>(emptyList())
+        private set
+
+    var debridCloudFiles by mutableStateOf<List<DebridCloudFile>>(emptyList())
+        private set
+
+    var debridCloudLoading by mutableStateOf(false)
+        private set
+
+    var debridCloudError by mutableStateOf<String?>(null)
+        private set
+
+    val hasDebridCloudBrowser: Boolean
+        get() = realDebridKey.isNotBlank() || torBoxKey.isNotBlank() || allDebridKey.isNotBlank()
+
+    var downloadConfig by mutableStateOf(DownloadConfig())
+        private set
+
+    var profiles by mutableStateOf<List<HouseholdProfile>>(emptyList())
+        private set
+
+    var activeProfile by mutableStateOf(HouseholdProfile(id = "main", name = "Main"))
+        private set
+
+    var profileSwitcherOpen by mutableStateOf(false)
+        private set
+
+    var personState by mutableStateOf(PersonUiState())
+        private set
+
+    var tmdbApiKey by mutableStateOf("")
+        private set
+
+    var auddApiToken by mutableStateOf("")
+        private set
+
+    var watchedRecords by mutableStateOf<List<WatchedMediaRecord>>(emptyList())
+        private set
+
+    var hasCompletedOnboarding by mutableStateOf(true)
+        private set
+
+    var traktWebAuthOpen by mutableStateOf(false)
+        private set
+
+    var requestedLibraryTab by mutableStateOf<Int?>(null)
+        private set
+
+    var homeState by mutableStateOf(HomeUiState())
+        private set
+
+    var searchState by mutableStateOf(SearchUiState())
+        private set
+
+    var detailState by mutableStateOf(DetailUiState())
+        private set
+
+    var playerSession by mutableStateOf<PlayerSession?>(null)
+        private set
+
+    var watchlist by mutableStateOf<List<MediaItem>>(emptyList())
+        private set
+
+    var history by mutableStateOf<List<HistoryEntry>>(emptyList())
+        private set
+
+    var addons by mutableStateOf<List<StremioAddonConfig>>(emptyList())
+        private set
+
+    var nuvioPlugins by mutableStateOf<List<NuvioPluginConfig>>(emptyList())
+        private set
+
+    var nuvioPluginsEnabled by mutableStateOf(true)
+        private set
+
+    var nuvioGroupByRepo by mutableStateOf(false)
+        private set
+
+    var addonInstallState by mutableStateOf(AddonInstallState())
+        private set
+
+    var torrServeUrl by mutableStateOf("")
+        private set
+
+    var realDebridKey by mutableStateOf("")
+        private set
+
+    var torBoxKey by mutableStateOf("")
+        private set
+
+    var allDebridKey by mutableStateOf("")
+        private set
+
+    var hdhubOverride by mutableStateOf("")
+        private set
+
+    var fourKOverride by mutableStateOf("")
+        private set
+
+    var autoPlayBest by mutableStateOf(true)
+        private set
+
+    var engineMode by mutableStateOf(PlaybackEngineMode.AUTO)
+        private set
+
+    var themePreset by mutableStateOf(FluxThemePreset.ARCTIC_BLUE)
+        private set
+
+    var subtitleStyle by mutableStateOf(SubtitleStyleConfig())
+        private set
+
+    var diagnosticState by mutableStateOf(DiagnosticState())
+        private set
+
+    var deepLinkBanner by mutableStateOf<String?>(null)
+        private set
+
+    var requestedSettingsDest by mutableStateOf<SettingsDestination?>(null)
+        private set
+
+    var requestSwitchToSettings by mutableStateOf(false)
+        private set
+
+    init {
+        watchlist = prefs.getWatchlist()
+        history = prefs.getHistory()
+        addons = prefs.getAddons()
+        nuvioPlugins = prefs.getNuvioPlugins()
+        nuvioPluginsEnabled = prefs.nuvioPluginsEnabled
+        nuvioGroupByRepo = prefs.nuvioGroupByRepo
+        torrServeUrl = prefs.torrServeUrl
+        realDebridKey = prefs.realDebridKey
+        torBoxKey = prefs.torBoxKey
+        allDebridKey = prefs.allDebridKey
+        hdhubOverride = prefs.hdhubBaseUrl
+        fourKOverride = prefs.fourKBaseUrl
+        autoPlayBest = prefs.autoPlayBest
+        engineMode = prefs.engineMode
+        themePreset = prefs.themePreset
+        subtitleStyle = prefs.subtitleStyle
+        watchedIds = prefs.getWatchedIds()
+        watchedEpisodes = prefs.getWatchedEpisodes()
+        watchedRecords = prefs.getWatchedRecords()
+        migrateLocalHistoryToWatchedRecords()
+        userRatings = prefs.getUserRatings()
+        cloudStreamPlugins = prefs.getCloudStreamPlugins()
+        cloudStreamEnabled = prefs.cloudStreamEnabled
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        traktUsername = prefs.traktUsername
+        traktConnected = prefs.isTraktConnected
+        simklClientId = prefs.simklClientId
+        simklConnected = prefs.isSimklConnected
+        customLists = prefs.getCustomLists()
+        profiles = prefs.getProfiles().map { p ->
+            if (p.pinCode.isNotBlank() || p.biometricEnabled || p.isKids || p.blockUnrated) {
+                p.copy(pinCode = "", biometricEnabled = false, isKids = false, blockUnrated = false, maxCertification = "")
+            } else p
+        }
+        prefs.saveProfiles(profiles)
+        activeProfile = profiles.firstOrNull { it.id == prefs.activeProfile.id } ?: prefs.activeProfile.copy(
+            pinCode = "",
+            biometricEnabled = false,
+            isKids = false,
+            blockUnrated = false,
+            maxCertification = "",
+        )
+        watchedRecords = prefs.getWatchedRecords()
+        hasCompletedOnboarding = prefs.hasCompletedOnboarding
+        tmdbApiKey = prefs.tmdbApiKey
+        auddApiToken = prefs.auddApiToken
+        downloadConfig = prefs.downloadConfig
+        if (prefs.isTraktConnected) {
+            syncTraktFull(silent = true)
+        } else if (prefs.isSimklConnected) {
+            syncSimklFull(silent = true)
+        }
+        if (customLists.isNotEmpty()) {
+            refreshCustomLists()
+        }
+
+        val cached = prefs.getHomeCache()
+        if (cached != null) {
+            homeState = HomeUiState(
+                heroItems = cached.hero,
+                rows = cached.rows.map { r ->
+                    CatalogRow(
+                        id = r.id,
+                        title = r.title,
+                        subtitle = r.subtitle,
+                        items = r.items,
+                        category = runCatching { HomeFilter.valueOf(r.category) }.getOrDefault(HomeFilter.ALL),
+                    )
+                },
+                loading = false,
+            )
+            loadHome(silent = true)
+        } else {
+            loadHome(silent = false)
+        }
+    }
+
+    fun setHomeFilter(filter: HomeFilter) {
+        homeState = homeState.copy(filter = filter)
+    }
+
+    fun loadHome(silent: Boolean = false) {
+        viewModelScope.launch {
+            homeState = homeState.copy(
+                loading = true,
+                error = if (silent && homeState.rows.isNotEmpty()) null else homeState.error,
+            )
+            try {
+                val curProfile = activeProfile
+                val blockedSet = curProfile.blockedAddonIds.toSet()
+                val enabledAddons = addons.filter { it.enabled && it.id !in blockedSet }
+                val addonTasks = enabledAddons.flatMap { addon ->
+                    addon.catalogs
+                        .filterNot { it.id.contains("search", true) || it.id == "kitsu-anime-list" }
+                        .take(3)
+                        .map { cat ->
+                            async {
+                                val rawList = runCatching { StremioAddonClient.fetchCatalog(addon, cat) }.getOrDefault(emptyList())
+                                val list = rawList.filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                                if (list.isEmpty()) null
+                                else {
+                                    val filter = when {
+                                        cat.type.equals("anime", true) || addon.id.contains("kitsu", true) -> HomeFilter.ANIME
+                                        addon.id.contains("streaming", true) || addon.id.contains("netflix", true) -> HomeFilter.STREAMING
+                                        cat.type.equals("series", true) -> HomeFilter.SERIES
+                                        else -> HomeFilter.MOVIES
+                                    }
+                                    CatalogRow(
+                                        id = "${addon.id}:${cat.type}:${cat.id}",
+                                        title = cat.name,
+                                        subtitle = addon.name,
+                                        items = list.take(25),
+                                        category = filter,
+                                    )
+                                }
+                            }
+                        }
+                }
+                val hdhubDeferred = async {
+                    if (curProfile.isKids && "idx_hdhub" in blockedSet) emptyList()
+                    else runCatching { Hdhub4uSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+                val fourkDeferred = async {
+                    if (curProfile.isKids && "idx_4khd" in blockedSet) emptyList()
+                    else runCatching { FourKhdhubSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+
+                val addonRows = addonTasks.awaitAll().filterNotNull()
+                val hdhub = hdhubDeferred.await()
+                val fourk = fourkDeferred.await()
+
+                val allRows = buildList {
+                    addAll(addonRows)
+                    if (hdhub.isNotEmpty()) {
+                        add(CatalogRow("idx_hdhub", "HDHub4u Latest", "Direct Scraper", hdhub.take(25), HomeFilter.MOVIES))
+                    }
+                    if (fourk.isNotEmpty()) {
+                        add(CatalogRow("idx_4khd", "4KHDHub Latest", "Direct Scraper", fourk.take(25), HomeFilter.MOVIES))
+                    }
+                }
+
+                if (allRows.isNotEmpty()) {
+                    val heroCandidates = allRows
+                        .filter { it.category != HomeFilter.ANIME }
+                        .flatMap { it.items.take(2) }
+                        .ifEmpty { allRows.flatMap { it.items.take(3) } }
+                        .distinctBy { it.imdbId ?: it.id }
+                        .take(8)
+
+                    prefs.saveHomeCache(
+                        hero = heroCandidates,
+                        rows = allRows.map {
+                            com.dwip.flux.data.Prefs.CachedRow(
+                                id = it.id,
+                                title = it.title,
+                                subtitle = it.subtitle,
+                                category = it.category.name,
+                                items = it.items,
+                            )
+                        },
+                    )
+
+                    homeState = homeState.copy(
+                        heroItems = heroCandidates,
+                        rows = allRows,
+                        loading = false,
+                        error = null,
+                    )
+                } else {
+                    homeState = homeState.copy(
+                        loading = false,
+                        error = if (homeState.rows.isEmpty()) "Could not reach Stremio addons or indexers. Check network." else null,
+                    )
+                }
+            } catch (e: Exception) {
+                homeState = homeState.copy(
+                    loading = false,
+                    error = if (homeState.rows.isEmpty()) (e.message ?: "Failed to load catalog") else null,
+                )
+            }
+        }
+    }
+
+    fun updateSearchQuery(q: String) {
+        searchDebounceJob?.cancel()
+        val trimmed = q.trim()
+        if (trimmed.isEmpty()) {
+            searchExecJob?.cancel()
+            searchPaginationJob?.cancel()
+            searchState = SearchUiState(query = q, mode = searchState.mode)
+            return
+        }
+        searchState = searchState.copy(query = q)
+        if (trimmed.length >= 2) {
+            searchDebounceJob = viewModelScope.launch {
+                delay(360L)
+                runSearch(explicitQuery = q)
+            }
+        }
+    }
+
+    fun setSearchMode(mode: SearchMode) {
+        searchState = searchState.copy(mode = mode)
+        if (searchState.query.trim().length >= 2) {
+            searchDebounceJob?.cancel()
+            runSearch()
+        }
+    }
+
+    fun runSearch(explicitQuery: String? = null) {
+        val q = (explicitQuery ?: searchState.query).trim()
+        if (q.isBlank()) return
+        searchDebounceJob?.cancel()
+        searchExecJob?.cancel()
+        searchPaginationJob?.cancel()
+        searchState = searchState.copy(
+            query = q,
+            items = emptyList(),
+            loading = true,
+            loadingMore = true,
+            visibleLimit = 18,
+            nextSkip = 20,
+            canLoadMore = false,
+            searched = true,
+            error = null,
+        )
+        searchExecJob = viewModelScope.launch {
+            try {
+                val curProfile = activeProfile
+                val blockedSet = curProfile.blockedAddonIds.toSet()
+                when (searchState.mode) {
+                    SearchMode.CATALOG -> coroutineScope {
+                        val searchMutex = Mutex()
+                        val accumulated = linkedMapOf<String, MediaItem>()
+
+                        suspend fun mergeBatch(batch: List<MediaItem>) {
+                            if (batch.isEmpty()) return
+                            val snapshot = searchMutex.withLock {
+                                for (item in batch) {
+                                    if (Util.isAllowedForProfile(item, curProfile, blockedSet)) {
+                                        val key = "${item.imdbId ?: item.id}:${item.kind.name}"
+                                        accumulated.putIfAbsent(key, item)
+                                    }
+                                }
+                                accumulated.values.toList()
+                            }
+                            searchState = searchState.copy(
+                                items = snapshot,
+                                loading = false,
+                                error = null,
+                            )
+                        }
+
+                        val tasks = buildList {
+                            add(async {
+                                mergeBatch(runCatching { CinemetaSource.search(q) }.getOrDefault(emptyList()))
+                            })
+                            addons
+                                .filter { it.enabled && it.id != "com.linvo.cinemeta" && it.id !in blockedSet }
+                                .flatMap { addon ->
+                                    addon.catalogs.filter { it.supportsSearch }.take(2).map { cat ->
+                                        async {
+                                            val res = runCatching {
+                                                StremioAddonClient.fetchCatalog(addon, cat, searchQuery = q)
+                                            }.getOrDefault(emptyList())
+                                            mergeBatch(res)
+                                        }
+                                    }
+                                }
+                                .let(::addAll)
+                        }
+                        tasks.awaitAll()
+                        searchState = searchState.copy(
+                            loading = false,
+                            loadingMore = false,
+                            canLoadMore = accumulated.isNotEmpty(),
+                            error = null,
+                        )
+                    }
+                    SearchMode.HDHUB4U -> {
+                        val res = Hdhub4uSource.search(q).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                        searchState = searchState.copy(items = res, loading = false, loadingMore = false, canLoadMore = false, error = null)
+                    }
+                    SearchMode.FOURKHDHUB -> {
+                        val res = FourKhdhubSource.search(q).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                        searchState = searchState.copy(items = res, loading = false, loadingMore = false, canLoadMore = false, error = null)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                searchState = searchState.copy(loading = false, loadingMore = false, error = e.message ?: "Search failed")
+            }
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val current = searchState
+        if (current.visibleLimit < current.items.size) {
+            searchState = current.copy(visibleLimit = (current.visibleLimit + 18).coerceAtMost(current.items.size))
+            return
+        }
+        if (current.loadingMore || !current.canLoadMore || current.mode != SearchMode.CATALOG) return
+        val q = current.query.trim()
+        if (q.length < 2) return
+        val skip = current.nextSkip
+        searchPaginationJob?.cancel()
+        searchState = current.copy(loadingMore = true)
+        searchPaginationJob = viewModelScope.launch {
+            try {
+                val curProfile = activeProfile
+                val blockedSet = curProfile.blockedAddonIds.toSet()
+                val existingKeys = current.items.mapTo(HashSet()) { "${it.imdbId ?: it.id}:${it.kind.name}" }
+                val more = coroutineScope {
+                    addons
+                        .filter { it.enabled && it.id !in blockedSet }
+                        .flatMap { addon ->
+                            addon.catalogs.filter { it.supportsSearch }.take(2).map { cat ->
+                                async {
+                                    runCatching {
+                                        StremioAddonClient.fetchCatalog(addon, cat, searchQuery = q, skip = skip)
+                                    }.getOrDefault(emptyList())
+                                }
+                            }
+                        }
+                        .awaitAll()
+                        .flatten()
+                        .filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                        .distinctBy { "${it.imdbId ?: it.id}:${it.kind.name}" }
+                        .filter { "${it.imdbId ?: it.id}:${it.kind.name}" !in existingKeys }
+                }
+                searchState = searchState.copy(
+                    items = searchState.items + more,
+                    visibleLimit = searchState.visibleLimit + more.size.coerceAtLeast(18),
+                    nextSkip = skip + 20,
+                    canLoadMore = more.isNotEmpty(),
+                    loadingMore = false,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                searchState = searchState.copy(loadingMore = false, canLoadMore = false)
+            }
+        }
+    }
+
+    private data class TargetEpisodePlan(
+        val season: Int,
+        val episode: Int,
+        val isResumeMid: Boolean,
+        val progressPct: Float,
+    )
+
+    private fun resolveTargetEpisodePlan(item: MediaItem, detail: MediaDetail?): TargetEpisodePlan? {
+        if (item.kind != MediaKind.SERIES) return null
+        val key = item.imdbId ?: item.id
+        val eps = detail?.episodes.orEmpty().sortedWith(compareBy({ it.season }, { it.episode }))
+        val histEntry = history.firstOrNull { (it.item.imdbId ?: it.item.id) == key || it.item.id == item.id }
+        if (histEntry != null && histEntry.season != null && histEntry.episode != null) {
+            if (!histEntry.isNextUp && histEntry.positionMs > 5_000L && histEntry.progress < 0.88f) {
+                return TargetEpisodePlan(
+                    season = histEntry.season,
+                    episode = histEntry.episode,
+                    isResumeMid = true,
+                    progressPct = histEntry.progress,
+                )
+            }
+            if (histEntry.isNextUp) {
+                val existsInEps = eps.isEmpty() || eps.any { it.season == histEntry.season && it.episode == histEntry.episode }
+                if (existsInEps) {
+                    return TargetEpisodePlan(
+                        season = histEntry.season,
+                        episode = histEntry.episode,
+                        isResumeMid = false,
+                        progressPct = 0f,
+                    )
+                }
+            }
+        }
+
+        val watchedSet = watchedEpisodes[key] ?: watchedEpisodes[item.id] ?: emptySet()
+        if (watchedSet.isNotEmpty()) {
+            if (eps.isNotEmpty()) {
+                var maxIdx = -1
+                eps.forEachIndexed { idx, ep ->
+                    if (TraktClient.formatEpisodeKey(ep.season, ep.episode) in watchedSet) {
+                        maxIdx = idx
+                    }
+                }
+                val nextEp = if (maxIdx >= 0 && maxIdx + 1 < eps.size) eps[maxIdx + 1] else eps.firstOrNull { TraktClient.formatEpisodeKey(it.season, it.episode) !in watchedSet }
+                if (nextEp != null) {
+                    return TargetEpisodePlan(nextEp.season, nextEp.episode, isResumeMid = false, progressPct = 0f)
+                }
+            } else {
+                val maxPair = watchedSet.mapNotNull { epStr ->
+                    val m = Regex("S(\\d+)E(\\d+)", RegexOption.IGNORE_CASE).find(epStr)
+                    val s = m?.groupValues?.get(1)?.toIntOrNull()
+                    val e = m?.groupValues?.get(2)?.toIntOrNull()
+                    if (s != null && e != null) s to e else null
+                }.maxWithOrNull(compareBy({ it.first }, { it.second }))
+                if (maxPair != null) {
+                    return TargetEpisodePlan(maxPair.first, maxPair.second + 1, isResumeMid = false, progressPct = 0f)
+                }
+            }
+        }
+
+        val firstEp = eps.firstOrNull()
+        return if (firstEp != null) {
+            TargetEpisodePlan(firstEp.season.coerceAtLeast(1), firstEp.episode.coerceAtLeast(1), isResumeMid = false, progressPct = 0f)
+        } else {
+            TargetEpisodePlan(1, 1, isResumeMid = false, progressPct = 0f)
+        }
+    }
+
+    fun openDetail(item: MediaItem) {
+        val cacheKey = "${item.source.key}:${item.id}"
+        val cachedDetail = detailCache[cacheKey]
+        val movieHist = if (item.kind != MediaKind.SERIES) {
+            history.firstOrNull { (it.item.imdbId ?: it.item.id) == (item.imdbId ?: item.id) && !it.isNextUp && it.positionMs > 5_000L && it.progress < 0.88f }
+        } else null
+        if (cachedDetail != null) {
+            val seasons = cachedDetail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+            val plan = resolveTargetEpisodePlan(cachedDetail.item, cachedDetail)
+            detailState = DetailUiState(
+                item = cachedDetail.item,
+                detail = cachedDetail,
+                selectedSeason = plan?.season ?: (seasons.firstOrNull() ?: 1),
+                recommendedSeason = plan?.season,
+                recommendedEpisode = plan?.episode,
+                isResumeMidEpisode = plan?.isResumeMid ?: (movieHist != null),
+                resumeProgressPct = plan?.progressPct ?: (movieHist?.progress ?: 0f),
+                matchedFiles = cachedDetail.files.filter { Util.isPlayableVideoSource(it) },
+                loading = false,
+            )
+            if (cachedDetail.item.kind == MediaKind.MOVIE && cachedDetail.files.isEmpty()) {
+                fetchStreamsForDetail(cachedDetail.item, season = null, episode = null, openSheet = false, autoPlay = false)
+            }
+            return
+        }
+
+        val initPlan = resolveTargetEpisodePlan(item, null)
+        detailState = DetailUiState(
+            item = item,
+            selectedSeason = initPlan?.season ?: 1,
+            recommendedSeason = initPlan?.season,
+            recommendedEpisode = initPlan?.episode,
+            isResumeMidEpisode = initPlan?.isResumeMid ?: (movieHist != null),
+            resumeProgressPct = initPlan?.progressPct ?: (movieHist?.progress ?: 0f),
+            loading = true,
+        )
+        viewModelScope.launch {
+            try {
+                if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
+                    val fetched = StremioAddonClient.fetchDetail(item)
+                    val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
+                        TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
+                    } else emptyList()
+                    val detail = fetched.copy(
+                        castMembers = tmdbCast.ifEmpty { fetched.castMembers },
+                        similar = buildSimilar(fetched.item),
+                    )
+                    detailCache[cacheKey] = detail
+                    val seasons = detail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+                    val plan = resolveTargetEpisodePlan(detail.item, detail)
+                    detailState = detailState.copy(
+                        item = detail.item,
+                        detail = detail,
+                        selectedSeason = plan?.season ?: (seasons.firstOrNull() ?: 1),
+                        recommendedSeason = plan?.season,
+                        recommendedEpisode = plan?.episode,
+                        isResumeMidEpisode = plan?.isResumeMid ?: (movieHist != null),
+                        resumeProgressPct = plan?.progressPct ?: (movieHist?.progress ?: 0f),
+                        loading = false,
+                    )
+                    if (detail.item.kind == MediaKind.MOVIE) {
+                        fetchStreamsForDetail(detail.item, season = null, episode = null, openSheet = false, autoPlay = false)
+                    }
+                } else {
+                    val fetched = Sources.by(item.source).detail(item)
+                    val detail = fetched.copy(similar = buildSimilar(fetched.item))
+                    detailCache[cacheKey] = detail
+                    detailState = detailState.copy(
+                        item = detail.item,
+                        detail = detail,
+                        matchedFiles = detail.files.filter { Util.isPlayableVideoSource(it) },
+                        loading = false,
+                    )
+                }
+            } catch (e: Exception) {
+                detailState = detailState.copy(loading = false, error = e.message ?: "Failed to load details")
+            }
+        }
+    }
+
+    /**
+     * Long-press shortcut from Home / Search: skips straight to Detail's manual stream selection page.
+     */
+    fun openManualStreamsDirect(
+        item: MediaItem,
+        season: Int? = null,
+        episode: Int? = null,
+        episodeLabel: String? = null,
+    ) {
+        manualStreamJob?.cancel()
+        streamFetchJob?.cancel()
+        val cacheKey = "${item.source.key}:${item.id}"
+        val cachedDetail = detailCache[cacheKey]
+        if (cachedDetail != null) {
+            val resolvedItem = cachedDetail.item
+            val seasons = cachedDetail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+            val targetSeason = season ?: if (resolvedItem.kind == MediaKind.SERIES) (seasons.firstOrNull() ?: 1) else null
+            val targetEpObj = if (resolvedItem.kind == MediaKind.SERIES) {
+                cachedDetail.episodes.firstOrNull { it.season == (targetSeason ?: 1) && (episode == null || it.episode == episode) }
+                    ?: cachedDetail.episodes.firstOrNull()
+            } else null
+            val targetEp = episode ?: targetEpObj?.episode
+            val label = episodeLabel ?: targetEpObj?.let {
+                "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}"
+            }
+            detailState = DetailUiState(
+                item = resolvedItem,
+                detail = cachedDetail,
+                selectedSeason = targetSeason ?: 1,
+                matchedFiles = if (episode == null) cachedDetail.files.filter { Util.isPlayableVideoSource(it) } else emptyList(),
+                loading = false,
+                streamSheetOpen = true,
+                activeEpisodeLabel = label,
+            )
+            if (resolvedItem.source == SourceId.CINEMETA || resolvedItem.source == SourceId.ADDON) {
+                fetchStreamsForDetail(
+                    item = resolvedItem,
+                    season = targetSeason,
+                    episode = targetEp,
+                    episodeLabel = label,
+                    openSheet = true,
+                    autoPlay = false,
+                )
+            } else if (detailState.matchedFiles.isEmpty()) {
+                detailState = detailState.copy(resolveError = "No links found for ${resolvedItem.title}.")
+            }
+            return
+        }
+
+        val targetId = item.id
+        detailState = DetailUiState(
+            item = item,
+            selectedSeason = season ?: 1,
+            loading = true,
+            loadingStreams = true,
+            streamSheetOpen = true,
+            activeEpisodeLabel = episodeLabel,
+        )
+        manualStreamJob = viewModelScope.launch {
+            try {
+                if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
+                    val fetched = StremioAddonClient.fetchDetail(item)
+                    val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
+                        TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
+                    } else emptyList()
+                    val detail = fetched.copy(
+                        castMembers = tmdbCast.ifEmpty { fetched.castMembers },
+                        similar = buildSimilar(fetched.item),
+                    )
+                    detailCache[cacheKey] = detail
+                    if (detailState.item?.id != targetId) return@launch
+                    val keepSheetOpen = detailState.streamSheetOpen
+                    val seasons = detail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+                    val targetSeason = season ?: if (detail.item.kind == MediaKind.SERIES) (seasons.firstOrNull() ?: 1) else null
+                    val targetEpObj = if (detail.item.kind == MediaKind.SERIES) {
+                        detail.episodes.firstOrNull { it.season == (targetSeason ?: 1) && (episode == null || it.episode == episode) }
+                            ?: detail.episodes.firstOrNull()
+                    } else null
+                    val targetEp = episode ?: targetEpObj?.episode
+                    val label = episodeLabel ?: targetEpObj?.let {
+                        "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}"
+                    }
+                    detailState = detailState.copy(
+                        item = detail.item,
+                        detail = detail,
+                        selectedSeason = targetSeason ?: 1,
+                        loading = false,
+                        loadingStreams = keepSheetOpen || detail.item.kind == MediaKind.MOVIE,
+                        streamSheetOpen = keepSheetOpen,
+                        activeEpisodeLabel = label,
+                    )
+                    if (keepSheetOpen || detail.item.kind == MediaKind.MOVIE) {
+                        fetchStreamsForDetail(
+                            item = detail.item,
+                            season = targetSeason,
+                            episode = targetEp,
+                            episodeLabel = label,
+                            openSheet = keepSheetOpen,
+                            autoPlay = false,
+                        )
+                    }
+                } else {
+                    val fetched = Sources.by(item.source).detail(item)
+                    val detail = fetched.copy(similar = buildSimilar(fetched.item))
+                    detailCache[cacheKey] = detail
+                    if (detailState.item?.id != targetId) return@launch
+                    val cleanFiles = detail.files.filter { Util.isPlayableVideoSource(it) }
+                    detailState = detailState.copy(
+                        item = detail.item,
+                        detail = detail,
+                        matchedFiles = cleanFiles,
+                        loading = false,
+                        loadingStreams = false,
+                        streamSheetOpen = detailState.streamSheetOpen,
+                        resolveError = if (cleanFiles.isEmpty() && detailState.streamSheetOpen) "No links found on this page." else null,
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (detailState.item?.id == targetId) {
+                    detailState = detailState.copy(
+                        loading = false,
+                        loadingStreams = false,
+                        resolveError = e.message ?: "Failed to load streams",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildSimilar(current: MediaItem): List<MediaItem> {
+        val pool = homeState.rows.flatMap { it.items }
+            .filter { it.id != current.id && it.imdbId != current.imdbId && !it.title.equals(current.title, true) }
+            .distinctBy { it.imdbId ?: it.id }
+        val sameKind = pool.filter { it.kind == current.kind }.ifEmpty { pool }
+        val genreSet = current.genres.map { it.lowercase() }.toSet()
+        return if (genreSet.isEmpty()) {
+            sameKind.take(12)
+        } else {
+            sameKind.sortedByDescending { candidate ->
+                candidate.genres.count { it.lowercase() in genreSet }
+            }.take(12)
+        }
+    }
+
+    fun selectSeason(season: Int) {
+        detailState = detailState.copy(selectedSeason = season)
+    }
+
+    fun closeDetail() {
+        manualStreamJob?.cancel()
+        streamFetchJob?.cancel()
+        detailState = DetailUiState()
+    }
+
+    fun playPrimaryOrEpisode(episode: EpisodeItem? = null, openSheetOnly: Boolean = false) {
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        val effectiveForCheck = item.copy(certification = detailState.detail?.ageRating ?: item.certification)
+        if (!Util.isAllowedForProfile(effectiveForCheck, activeProfile, activeProfile.blockedAddonIds.toSet())) {
+            detailState = detailState.copy(
+                streamSheetOpen = true,
+                resolveError = "Blocked by ${activeProfile.name} parental filter (${effectiveForCheck.certification ?: "Unrated"}).",
+            )
+            return
+        }
+        val epLabel = episode?.let { "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}" }
+
+        if (item.source == SourceId.HDHUB4U || item.source == SourceId.FOURKHDHUB) {
+            val files = detailState.matchedFiles.ifEmpty { detailState.detail?.files.orEmpty() }
+            if (openSheetOnly) {
+                detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = epLabel)
+            } else {
+                val top = files.firstOrNull()
+                if (top != null) resolveAndPlay(top, forceChooser = false, episodeLabel = epLabel)
+                else detailState = detailState.copy(streamSheetOpen = true, resolveError = "No links found on this page.")
+            }
+            return
+        }
+
+        val targetSeason = episode?.season ?: if (item.kind == MediaKind.SERIES) (detailState.recommendedSeason ?: detailState.selectedSeason) else null
+        val targetEpisode = episode?.episode ?: if (item.kind == MediaKind.SERIES) {
+            detailState.recommendedEpisode
+                ?: detailState.detail?.episodes?.firstOrNull { it.season == (targetSeason ?: detailState.selectedSeason) }?.episode
+                ?: 1
+        } else null
+        val resolvedEpObj = if (episode == null && targetSeason != null && targetEpisode != null) {
+            detailState.detail?.episodes?.firstOrNull { it.season == targetSeason && it.episode == targetEpisode }
+        } else episode
+        val effectiveLabel = epLabel ?: resolvedEpObj?.let {
+            "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}"
+        } ?: if (targetSeason != null && targetEpisode != null) {
+            "S${targetSeason.toString().padStart(2, '0')}E${targetEpisode.toString().padStart(2, '0')}"
+        } else null
+
+        if (episode == null && item.kind == MediaKind.MOVIE && detailState.matchedFiles.isNotEmpty()) {
+            if (openSheetOnly) {
+                detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = null)
+            } else {
+                resolveAndPlay(detailState.matchedFiles.first(), forceChooser = false, episodeLabel = null)
+            }
+            return
+        }
+
+        fetchStreamsForDetail(
+            item = item,
+            season = targetSeason,
+            episode = targetEpisode,
+            episodeLabel = effectiveLabel,
+            openSheet = true,
+            autoPlay = !openSheetOnly,
+        )
+    }
+
+    private fun fetchStreamsForDetail(
+        item: MediaItem,
+        season: Int?,
+        episode: Int?,
+        episodeLabel: String? = null,
+        openSheet: Boolean,
+        autoPlay: Boolean,
+    ) {
+        streamFetchJob?.cancel()
+        detailState = detailState.copy(
+            loadingStreams = true,
+            matchedFiles = if (episode != null) emptyList() else detailState.matchedFiles,
+            streamSheetOpen = openSheet || detailState.streamSheetOpen,
+            activeEpisodeLabel = episodeLabel,
+            resolveError = null,
+            resolvedOptions = emptyList(),
+            resolvingFile = null,
+            resolveLogs = if (openSheet) listOf("Searching Stremio addons, Nuvio plugins & scrapers…") else emptyList(),
+        )
+        val moviedbId = detailState.detail?.moviedbId
+        val comparator = Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10)
+        val mergeMutex = Mutex()
+        val accumulated = mutableListOf<FileLink>()
+        var didAutoPlay = false
+        var lastPublishAtMs = 0L
+
+        suspend fun publishBatch(chunk: List<FileLink>) {
+            val playableChunk = chunk.filter { Util.isPlayableVideoSource(it) }
+            if (playableChunk.isEmpty()) return
+            var shouldPublish = false
+            var snapshot: List<FileLink> = emptyList()
+            mergeMutex.withLock {
+                val wasEmpty = accumulated.isEmpty()
+                accumulated.addAll(playableChunk)
+                val now = System.currentTimeMillis()
+                if (wasEmpty || now - lastPublishAtMs >= 240L) {
+                    val sorted = Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                    accumulated.clear()
+                    accumulated.addAll(sorted)
+                    snapshot = sorted
+                    lastPublishAtMs = now
+                    shouldPublish = true
+                }
+            }
+            if (!shouldPublish) return
+            detailState = detailState.copy(matchedFiles = snapshot)
+            playerSession?.let { cur ->
+                if (cur.item.id == item.id) {
+                    playerSession = cur.copy(sourceFiles = snapshot)
+                }
+            }
+            if (autoPlay && !didAutoPlay && snapshot.isNotEmpty()) {
+                if (snapshot.first().directUrl != null || !snapshot.first().isTorrent) {
+                    didAutoPlay = true
+                    resolveAndPlay(snapshot.first(), forceChooser = false, episodeLabel = episodeLabel)
+                }
+            }
+        }
+
+        streamFetchJob = viewModelScope.launch {
+            val isSeries = item.kind == MediaKind.SERIES || season != null
+            coroutineScope {
+                val aJob = async {
+                    runCatching {
+                        StremioAddonClient.fetchAddonStreamsStreaming(addons, item, moviedbId, season, episode) { batch ->
+                            publishBatch(batch)
+                        }
+                    }
+                }
+                val nJob = async {
+                    if (nuvioPluginsEnabled) {
+                        runCatching {
+                            NuvioPluginClient.fetchPluginStreamsStreaming(nuvioPlugins, moviedbId, item.kind, season, episode) { batch ->
+                                val filtered = if (nuvioGroupByRepo) batch.distinctBy { it.sourceLabel } else batch
+                                publishBatch(filtered)
+                            }
+                        }
+                    }
+                }
+                val csJob = async {
+                    if (cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
+                        runCatching {
+                            CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, season, episode) { batch ->
+                                publishBatch(batch)
+                            }
+                        }
+                    }
+                }
+                val hJob = async {
+                    val res = runCatching {
+                        Hdhub4uSource.findForMeta(item.imdbId, item.title, item.year, season, episode)
+                    }.getOrDefault(emptyList())
+                    publishBatch(res)
+                }
+                val kJob = async {
+                    val res = runCatching {
+                        FourKhdhubSource.findForMeta(item.title, item.year, isSeries, season, episode)
+                    }.getOrDefault(emptyList())
+                    publishBatch(res)
+                }
+                aJob.await()
+                nJob.await()
+                csJob.await()
+                hJob.await()
+                kJob.await()
+            }
+
+            val finalFiles = mergeMutex.withLock {
+                val sorted = Util.deduplicateStreams(accumulated).sortedWith(comparator)
+                accumulated.clear()
+                accumulated.addAll(sorted)
+                sorted
+            }
+            detailState = detailState.copy(
+                matchedFiles = finalFiles,
+                loadingStreams = false,
+                resolveError = if (finalFiles.isEmpty() && openSheet) {
+                    "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, or 4KHDHub."
+                } else null,
+            )
+            playerSession?.let { cur ->
+                if (cur.item.id == item.id) {
+                    playerSession = cur.copy(sourceFiles = finalFiles)
+                }
+            }
+
+            if (autoPlay && !didAutoPlay && finalFiles.isNotEmpty()) {
+                didAutoPlay = true
+                resolveAndPlay(finalFiles.first(), forceChooser = false, episodeLabel = episodeLabel)
+            }
+        }
+    }
+
+    fun resolveAndPlay(file: FileLink, forceChooser: Boolean = false, episodeLabel: String? = detailState.activeEpisodeLabel) {
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        if (file.directUrl != null) {
+            val opt = StreamOption(
+                label = file.label,
+                url = file.directUrl,
+                isHls = file.directIsHls,
+                headers = file.directHeaders,
+                prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                subtitles = file.subtitles,
+            )
+            detailState = detailState.copy(
+                resolvedOptions = listOf(opt),
+                resolveError = null,
+            )
+            launchPlayer(item, listOf(opt), 0, episodeLabel)
+            return
+        }
+
+        if (file.isTorrent) {
+            detailState = detailState.copy(
+                streamSheetOpen = true,
+                resolvingFile = file,
+                activeEpisodeLabel = episodeLabel,
+                resolveLogs = listOf("torrent · ${file.sourceLabel} · hash ${file.infoHash?.take(10)}…"),
+                resolvedOptions = emptyList(),
+                resolveError = null,
+            )
+            viewModelScope.launch {
+                when (
+                    val res = DebridResolver.resolveTorrent(
+                        file = file,
+                        config = prefs.debridConfig(),
+                        onLog = { line ->
+                            detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                        },
+                    )
+                ) {
+                    is ResolveResult.Success -> {
+                        detailState = detailState.copy(resolvedOptions = res.options, resolveError = null)
+                        if (autoPlayBest && !forceChooser && res.options.isNotEmpty()) {
+                            launchPlayer(item, res.options, 0, episodeLabel)
+                        }
+                    }
+                    is ResolveResult.Failure -> {
+                        val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
+                        detailState = detailState.copy(matchedFiles = cleaned, resolveError = res.message)
+                    }
+                }
+            }
+            return
+        }
+
+        if (file.isExternalOnly || !Util.isPlayableVideoSource(file)) {
+            val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
+            detailState = detailState.copy(
+                matchedFiles = cleaned,
+                streamSheetOpen = true,
+                resolvingFile = file,
+                activeEpisodeLabel = episodeLabel,
+                resolveLogs = listOf("skipped · ${file.url}"),
+                resolvedOptions = emptyList(),
+                resolveError = "Removed non-video source.",
+            )
+            return
+        }
+
+        detailState = detailState.copy(
+            streamSheetOpen = true,
+            resolvingFile = file,
+            activeEpisodeLabel = episodeLabel,
+            resolveLogs = listOf("start · ${file.sourceLabel.ifBlank { file.host }} · ${file.label}"),
+            resolvedOptions = emptyList(),
+            resolveError = null,
+        )
+        viewModelScope.launch {
+            val result = resolver.resolve(
+                fileUrl = file.url,
+                referer = item.id.takeIf { it.startsWith("http") },
+                hintPrefersMpv = file.likelyHevc10Bit,
+                onLog = { line: String ->
+                    detailState = detailState.copy(resolveLogs = detailState.resolveLogs + line)
+                },
+            )
+            when (result) {
+                is ResolveResult.Success -> {
+                    detailState = detailState.copy(
+                        resolvedOptions = result.options,
+                        resolveError = null,
+                    )
+                    if (autoPlayBest && !forceChooser && result.options.isNotEmpty()) {
+                        launchPlayer(item, result.options, 0, episodeLabel)
+                    }
+                }
+                is ResolveResult.Failure -> {
+                    val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
+                    detailState = detailState.copy(matchedFiles = cleaned, resolveError = result.message)
+                }
+            }
+        }
+    }
+
+    fun openStreamSheet() {
+        detailState = detailState.copy(streamSheetOpen = true)
+        if (detailState.matchedFiles.isEmpty() && !detailState.loadingStreams) {
+            playPrimaryOrEpisode(openSheetOnly = true)
+        }
+    }
+
+    fun refreshStreamsForCurrent() {
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        val season = if (item.kind == MediaKind.SERIES) detailState.selectedSeason else null
+        val ep = if (item.kind == MediaKind.SERIES) {
+            detailState.detail?.episodes?.firstOrNull { it.season == detailState.selectedSeason }?.episode ?: 1
+        } else null
+        fetchStreamsForDetail(
+            item = item,
+            season = season,
+            episode = ep,
+            episodeLabel = detailState.activeEpisodeLabel,
+            openSheet = true,
+            autoPlay = false,
+        )
+    }
+
+    fun consumeDeepLinkNavigation() {
+        requestSwitchToSettings = false
+    }
+
+    fun openSettingsSection(dest: SettingsDestination) {
+        requestedSettingsDest = dest
+    }
+
+    fun consumeSettingsDestination() {
+        requestedSettingsDest = null
+    }
+
+    fun dismissDeepLinkBanner() {
+        deepLinkBanner = null
+    }
+
+    fun handleInstallDeepLink(rawUri: String?) {
+        val installUrl = StremioAddonClient.extractInstallUrlFromIntent(rawUri) ?: return
+        val isLikelyNuvio = rawUri?.startsWith("nuvio://", true) == true ||
+            installUrl.contains("nuvio", true) ||
+            installUrl.contains("providers", true)
+        requestedSettingsDest = if (isLikelyNuvio) SettingsDestination.PLUGINS else SettingsDestination.ADDONS
+        requestSwitchToSettings = true
+        deepLinkBanner = "Installing from link…"
+        installAddon(installUrl, navigateOnSuccess = true)
+    }
+
+    fun dismissStreamSheet() {
+        if (playerSession == null) {
+            TorrentStreamEngine.stop()
+        }
+        detailState = detailState.copy(
+            streamSheetOpen = false,
+            resolvingFile = null,
+            resolveLogs = emptyList(),
+            resolvedOptions = emptyList(),
+            resolveError = null,
+        )
+    }
+
+    fun launchPlayer(
+        item: MediaItem,
+        options: List<StreamOption>,
+        index: Int,
+        episodeLabel: String? = detailState.activeEpisodeLabel,
+    ) {
+        failedFailoverKeys.clear()
+        val resumeMs = history.firstOrNull { it.item.id == item.id && (episodeLabel == null || it.episodeLabel == episodeLabel) && !it.isNextUp }?.positionMs ?: 0L
+        val detail = detailState.detail
+        val isSeries = item.kind == MediaKind.SERIES
+        val epSeason = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: if (isSeries) detailState.selectedSeason else null
+        val epNum = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)").find(it)?.groupValues?.get(2)?.toIntOrNull() }
+            ?: if (isSeries) detail?.episodes?.firstOrNull { it.season == detailState.selectedSeason }?.episode else null
+
+        val upcomingEp = if (epSeason != null && epNum != null) findAdjacentEpisode(epSeason, epNum, +1) else null
+        val upcomingLabel = upcomingEp?.let { "S${it.season} E${it.episode}" }
+        val prefetchKey = upcomingEp?.let { "${item.id}|S${it.season}E${it.episode}" }
+
+        playerSession = PlayerSession(
+            item = item,
+            options = options,
+            activeIndex = index.coerceIn(0, (options.size - 1).coerceAtLeast(0)),
+            resumePositionMs = resumeMs,
+            episodeLabel = episodeLabel,
+            engineMode = engineMode,
+            advisories = detail?.advisories.orEmpty(),
+            synopsis = detail?.synopsis ?: item.overview,
+            sourceFiles = detailState.matchedFiles,
+            activeSeason = epSeason,
+            activeEpisode = epNum,
+            nextEpisodeLabel = upcomingLabel,
+            nextEpisodePrefetched = prefetchKey != null && prefetchedNextEpisode?.key == prefetchKey,
+        )
+
+        val imdb = item.imdbId ?: item.id.takeIf { it.startsWith("tt") }
+        introFetchJob?.cancel()
+        introFetchJob = viewModelScope.launch {
+            val segments = runCatching {
+                IntroSkipClient.fetchSegments(imdb, epSeason, epNum)
+            }.getOrDefault(IntroSkipData())
+            if (segments.all.isNotEmpty()) {
+                playerSession?.let { cur ->
+                    if (cur.item.id == item.id && cur.activeSeason == epSeason && cur.activeEpisode == epNum) {
+                        playerSession = cur.copy(introSkipData = segments)
+                    }
+                }
+            }
+        }
+
+        subtitleFetchJob?.cancel()
+        subtitleFetchJob = viewModelScope.launch {
+            val externalSubs = runCatching {
+                StremioAddonClient.fetchAddonSubtitles(addons, item, epSeason, epNum)
+            }.getOrDefault(emptyList())
+            if (externalSubs.isNotEmpty()) {
+                playerSession?.let { cur ->
+                    if (cur.item.id == item.id) {
+                        playerSession = cur.copy(externalSubtitles = externalSubs)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findAdjacentEpisode(season: Int, episode: Int, delta: Int): EpisodeItem? {
+        val eps = detailState.detail?.episodes.orEmpty().sortedWith(compareBy({ it.season }, { it.episode }))
+        if (eps.isEmpty()) return null
+        val idx = eps.indexOfFirst { it.season == season && it.episode == episode }
+        return if (idx >= 0) eps.getOrNull(idx + delta) else null
+    }
+
+    /**
+     * Auto failover: when the current stream fails to open or errors out during playback,
+     * step through remaining StreamOptions first, then resolve the next unused FileLink in
+     * [PlayerSession.sourceFiles] until one actually plays (up to 6 fallback attempts).
+     */
+    fun tryAutoFailover(failedReason: String, resumeAtMs: Long) {
+        val session = playerSession ?: return
+        val curOpt = session.options.getOrNull(session.activeIndex)
+        if (curOpt != null) failedFailoverKeys += curOpt.url
+
+        if (session.activeIndex + 1 < session.options.size) {
+            val nextOpt = session.options[session.activeIndex + 1]
+            playerSession = session.copy(
+                activeIndex = session.activeIndex + 1,
+                resumePositionMs = resumeAtMs,
+                failoverBanner = "Auto-failover: ${nextOpt.label}",
+            )
+            return
+        }
+
+        val candidates = session.sourceFiles.filter { f ->
+            val key = f.directUrl ?: f.url
+            key !in failedFailoverKeys && Util.isPlayableVideoSource(f)
+        }.take(6)
+
+        if (candidates.isEmpty() || session.switchingSource) {
+            playerSession = session.copy(failoverBanner = failedReason)
+            return
+        }
+
+        playerSourceJob?.cancel()
+        playerSourceJob = viewModelScope.launch {
+            for ((idx, file) in candidates.withIndex()) {
+                val fileKey = file.directUrl ?: file.url
+                failedFailoverKeys += fileKey
+                val latestBefore = playerSession ?: return@launch
+                playerSession = latestBefore.copy(
+                    switchingSource = true,
+                    failoverBanner = "Source failed · trying backup ${idx + 1}/${candidates.size} (${file.sourceLabel.ifBlank { file.host }})…",
+                )
+                val resolved: List<StreamOption> = when {
+                    file.directUrl != null -> listOf(
+                        StreamOption(
+                            label = file.label,
+                            url = file.directUrl,
+                            isHls = file.directIsHls,
+                            headers = file.directHeaders,
+                            prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                            subtitles = file.subtitles,
+                        ),
+                    )
+                    file.isTorrent -> {
+                        TorrentStreamEngine.stop()
+                        when (val res = DebridResolver.resolveTorrent(file, prefs.debridConfig()) {}) {
+                            is ResolveResult.Success -> res.options
+                            is ResolveResult.Failure -> emptyList()
+                        }
+                    }
+                    else -> {
+                        when (val res = resolver.resolve(file.url, latestBefore.item.id.takeIf { it.startsWith("http") }, file.likelyHevc10Bit) {}) {
+                            is ResolveResult.Success -> res.options
+                            is ResolveResult.Failure -> emptyList()
+                        }
+                    }
+                }.filter { it.url !in failedFailoverKeys }
+
+                val latestAfter = playerSession ?: return@launch
+                if (resolved.isNotEmpty()) {
+                    playerSession = latestAfter.copy(
+                        options = resolved,
+                        activeIndex = 0,
+                        resumePositionMs = resumeAtMs,
+                        switchingSource = false,
+                        failoverBanner = "Playing backup: ${file.sourceLabel.ifBlank { file.host }} · ${file.quality ?: "Stream"}",
+                    )
+                    return@launch
+                }
+            }
+            playerSession = playerSession?.copy(
+                switchingSource = false,
+                failoverBanner = "All backup sources failed ($failedReason)",
+            )
+        }
+    }
+
+    /**
+     * Switches directly to the next episode inside the player. If Binge Mode already prefetched
+     * it at >= 85% completion, playback starts in < 1 second without returning to the details sheet.
+     */
+    fun playNextEpisodeInPlayer() {
+        val session = playerSession ?: return
+        val s = session.activeSeason ?: return
+        val e = session.activeEpisode ?: return
+        val nextEp = findAdjacentEpisode(s, e, +1) ?: return
+        val epLabel = "S${nextEp.season} E${nextEp.episode}"
+        val key = "${session.item.id}|S${nextEp.season}E${nextEp.episode}"
+        val cached = prefetchedNextEpisode?.takeIf { it.key == key && it.options.isNotEmpty() }
+        if (cached != null) {
+            failedFailoverKeys.clear()
+            prefetchedNextEpisode = null
+            val upcomingAfter = findAdjacentEpisode(nextEp.season, nextEp.episode, +1)
+            playerSession = PlayerSession(
+                item = session.item,
+                options = cached.options,
+                activeIndex = 0,
+                resumePositionMs = 0L,
+                episodeLabel = epLabel,
+                engineMode = engineMode,
+                advisories = session.advisories,
+                synopsis = nextEp.overview ?: session.synopsis,
+                sourceFiles = cached.sourceFiles,
+                activeSeason = nextEp.season,
+                activeEpisode = nextEp.episode,
+                introSkipData = cached.introSkipData,
+                nextEpisodeLabel = upcomingAfter?.let { "S${it.season} E${it.episode}" },
+                nextEpisodePrefetched = false,
+            )
+            detailState = detailState.copy(activeEpisodeLabel = epLabel, selectedSeason = nextEp.season, matchedFiles = cached.sourceFiles)
+            subtitleFetchJob?.cancel()
+            subtitleFetchJob = viewModelScope.launch {
+                val externalSubs = runCatching {
+                    StremioAddonClient.fetchAddonSubtitles(addons, session.item, nextEp.season, nextEp.episode)
+                }.getOrDefault(emptyList())
+                if (externalSubs.isNotEmpty()) {
+                    playerSession?.let { cur ->
+                        if (cur.item.id == session.item.id && cur.activeEpisode == nextEp.episode) {
+                            playerSession = cur.copy(externalSubtitles = externalSubs)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        closePlayer()
+        playPrimaryOrEpisode(nextEp, openSheetOnly = false)
+    }
+
+    private fun prefetchNextEpisodeIfNeeded(item: MediaItem, season: Int, episode: Int) {
+        val nextEp = findAdjacentEpisode(season, episode, +1) ?: return
+        val key = "${item.id}|S${nextEp.season}E${nextEp.episode}"
+        if (lastPrefetchRequestedKey == key) return
+        lastPrefetchRequestedKey = key
+
+        bingePrefetchJob?.cancel()
+        bingePrefetchJob = viewModelScope.launch {
+            runCatching {
+                val moviedbId = detailState.detail?.moviedbId
+                val aRes = StremioAddonClient.fetchAddonStreams(addons, item, moviedbId, nextEp.season, nextEp.episode)
+                val nRes = if (nuvioPluginsEnabled) {
+                    NuvioPluginClient.fetchPluginStreams(nuvioPlugins, moviedbId, item.kind, nextEp.season, nextEp.episode)
+                } else emptyList()
+                val csRes = mutableListOf<FileLink>()
+                if (cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
+                    CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, nextEp.season, nextEp.episode) { batch ->
+                        csRes += batch
+                    }
+                }
+
+                val merged = Util.deduplicateStreams(aRes + nRes + csRes)
+                    .sortedWith(Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10))
+                if (merged.isEmpty()) return@runCatching
+
+                var resolvedOpts: List<StreamOption> = emptyList()
+                for (cand in merged.take(4)) {
+                    resolvedOpts = when {
+                        cand.directUrl != null -> listOf(
+                            StreamOption(
+                                label = cand.label,
+                                url = cand.directUrl,
+                                isHls = cand.directIsHls,
+                                headers = cand.directHeaders,
+                                prefersMpv = cand.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                                subtitles = cand.subtitles,
+                            ),
+                        )
+                        cand.isTorrent && prefs.debridConfig().hasCloudBrowser -> {
+                            when (val r = DebridResolver.resolveTorrent(cand, prefs.debridConfig()) {}) {
+                                is ResolveResult.Success -> r.options
+                                is ResolveResult.Failure -> emptyList()
+                            }
+                        }
+                        !cand.isTorrent && !cand.isExternalOnly -> {
+                            when (val r = resolver.resolve(cand.url, item.id.takeIf { it.startsWith("http") }, cand.likelyHevc10Bit) {}) {
+                                is ResolveResult.Success -> r.options
+                                is ResolveResult.Failure -> emptyList()
+                            }
+                        }
+                        else -> emptyList()
+                    }
+                    if (resolvedOpts.isNotEmpty()) break
+                }
+
+                if (resolvedOpts.isNotEmpty()) {
+                    val imdb = item.imdbId ?: item.id.takeIf { it.startsWith("tt") }
+                    val intro = IntroSkipClient.fetchSegments(imdb, nextEp.season, nextEp.episode)
+                    prefetchedNextEpisode = PrefetchedEpisodeStream(
+                        key = key,
+                        item = item,
+                        season = nextEp.season,
+                        episode = nextEp.episode,
+                        episodeLabel = "S${nextEp.season} E${nextEp.episode}",
+                        options = resolvedOpts,
+                        sourceFiles = merged,
+                        introSkipData = intro,
+                    )
+                    playerSession?.let { cur ->
+                        if (cur.item.id == item.id && cur.activeSeason == season && cur.activeEpisode == episode) {
+                            playerSession = cur.copy(
+                                nextEpisodeLabel = "S${nextEp.season} E${nextEp.episode}",
+                                nextEpisodePrefetched = true,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun switchPlayerOption(index: Int) {
+        val session = playerSession ?: return
+        if (index !in session.options.indices) return
+        playerSession = session.copy(activeIndex = index)
+    }
+
+    fun switchPlayerSourceFile(file: FileLink, resumeAtMs: Long) {
+        val session = playerSession ?: return
+        playerSourceJob?.cancel()
+        playerSourceJob = viewModelScope.launch {
+            playerSession = playerSession?.copy(switchingSource = true)
+            val resolved: List<StreamOption> = when {
+                file.directUrl != null -> listOf(
+                    StreamOption(
+                        label = file.label,
+                        url = file.directUrl,
+                        isHls = file.directIsHls,
+                        headers = file.directHeaders,
+                        prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                        subtitles = file.subtitles,
+                    ),
+                )
+                file.isTorrent -> {
+                    TorrentStreamEngine.stop()
+                    when (val res = DebridResolver.resolveTorrent(file, prefs.debridConfig()) {}) {
+                        is ResolveResult.Success -> res.options
+                        is ResolveResult.Failure -> emptyList()
+                    }
+                }
+                else -> {
+                    when (val res = resolver.resolve(file.url, session.item.id.takeIf { it.startsWith("http") }, file.likelyHevc10Bit) {}) {
+                        is ResolveResult.Success -> res.options
+                        is ResolveResult.Failure -> emptyList()
+                    }
+                }
+            }
+            val latest = playerSession ?: return@launch
+            val cleanedSources = latest.sourceFiles.filter { (it.directUrl ?: it.url) !in failedFailoverKeys || it.directUrl != null && resolved.any { r -> r.url == it.directUrl } }
+            detailState = detailState.copy(
+                matchedFiles = detailState.matchedFiles.filter { (it.directUrl ?: it.url) !in failedFailoverKeys || resolved.any { r -> r.url == it.directUrl } },
+            )
+            playerSession = if (resolved.isNotEmpty()) {
+                latest.copy(
+                    options = resolved,
+                    activeIndex = 0,
+                    resumePositionMs = resumeAtMs,
+                    sourceFiles = cleanedSources,
+                    switchingSource = false,
+                )
+            } else {
+                latest.copy(sourceFiles = cleanedSources, switchingSource = false)
+            }
+        }
+    }
+
+    fun refreshPlayerSources() {
+        val session = playerSession ?: return
+        fetchStreamsForDetail(
+            item = session.item,
+            season = session.activeSeason,
+            episode = session.activeEpisode,
+            episodeLabel = session.episodeLabel,
+            openSheet = false,
+            autoPlay = false,
+        )
+    }
+
+    fun savePlaybackProgress(item: MediaItem, positionMs: Long, durationMs: Long, episodeLabel: String? = null) {
+        val ratio = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()) else 0f
+        val parsedSeason = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toIntOrNull() }
+        val parsedEp = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(2)?.toIntOrNull() }
+        val itemKey = item.imdbId ?: item.id
+
+        if (item.kind == MediaKind.SERIES && parsedSeason != null && parsedEp != null && durationMs > 60_000L && ratio >= 0.85f) {
+            prefetchNextEpisodeIfNeeded(item, parsedSeason, parsedEp)
+        }
+
+        if (durationMs > 60_000L && ratio >= 0.80f) {
+            if (item.kind == MediaKind.SERIES && parsedSeason != null && parsedEp != null) {
+                val epKey = TraktClient.formatEpisodeKey(parsedSeason, parsedEp)
+                val wasWatched = isEpisodeWatched(itemKey, parsedSeason, parsedEp)
+                if (!wasWatched) {
+                    watchedEpisodes = prefs.setEpisodeWatched(itemKey, epKey, true)
+                    val epCount = watchedEpisodes[itemKey]?.size ?: 1
+                    val totalEps = detailState.detail?.episodes?.size ?: 0
+                    watchedRecords = prefs.upsertWatchedRecord(
+                        WatchedMediaRecord(
+                            item = item,
+                            plays = epCount,
+                            watchedEpisodesCount = epCount,
+                            totalEpisodesCount = totalEps,
+                            runtimeMinutes = epCount * 42,
+                            lastWatchedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                viewModelScope.launch {
+                    if (!wasWatched && prefs.isTraktConnected) {
+                        TraktClient.scrobble(
+                            clientId = prefs.traktClientId,
+                            accessToken = prefs.traktAccessToken,
+                            item = item,
+                            progressPct = 95f,
+                            action = "stop",
+                            season = parsedSeason,
+                            episode = parsedEp,
+                            clientSecret = prefs.traktClientSecret,
+                            refreshToken = prefs.traktRefreshToken,
+                            onTokenRefreshed = ::onTraktTokenRefreshed,
+                        )
+                    }
+                    if (!wasWatched && prefs.isSimklConnected) {
+                        SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop", parsedSeason, parsedEp)
+                    }
+                    advanceNextUpAfterEpisode(item, parsedSeason, parsedEp)
+                }
+                return
+            } else {
+                if (!isItemWatched(item)) {
+                    watchedIds = prefs.setWatchedId(itemKey, true)
+                    watchedRecords = prefs.upsertWatchedRecord(
+                        WatchedMediaRecord(
+                            item = item,
+                            plays = 1,
+                            watchedEpisodesCount = 1,
+                            totalEpisodesCount = 1,
+                            runtimeMinutes = (durationMs / 60_000L).toInt().coerceAtLeast(90),
+                            lastWatchedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    viewModelScope.launch {
+                        if (prefs.isTraktConnected) {
+                            TraktClient.scrobble(
+                                clientId = prefs.traktClientId,
+                                accessToken = prefs.traktAccessToken,
+                                item = item,
+                                progressPct = 95f,
+                                action = "stop",
+                                clientSecret = prefs.traktClientSecret,
+                                refreshToken = prefs.traktRefreshToken,
+                                onTokenRefreshed = ::onTraktTokenRefreshed,
+                            )
+                        }
+                        if (prefs.isSimklConnected) {
+                            SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop")
+                        }
+                    }
+                }
+            }
+        } else if (durationMs > 60_000L && ratio in 0.02f..0.79f) {
+            val pct = (ratio * 100f).coerceIn(2f, 79f)
+            viewModelScope.launch {
+                if (prefs.isTraktConnected) {
+                    TraktClient.scrobble(
+                        clientId = prefs.traktClientId,
+                        accessToken = prefs.traktAccessToken,
+                        item = item,
+                        progressPct = pct,
+                        action = "pause",
+                        season = parsedSeason,
+                        episode = parsedEp,
+                        clientSecret = prefs.traktClientSecret,
+                        refreshToken = prefs.traktRefreshToken,
+                        onTokenRefreshed = ::onTraktTokenRefreshed,
+                    )
+                }
+                if (prefs.isSimklConnected) {
+                    SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, pct, "pause", parsedSeason, parsedEp)
+                }
+            }
+        }
+
+        val currentEntry = HistoryEntry(
+            item = item,
+            positionMs = positionMs.coerceAtLeast(0L),
+            durationMs = durationMs.coerceAtLeast(0L),
+            updatedAt = System.currentTimeMillis(),
+            episodeLabel = episodeLabel,
+            isNextUp = false,
+            season = parsedSeason,
+            episode = parsedEp,
+        )
+        val existingHistoryUpdated = if (positionMs < 5_000L && durationMs <= 0L) history else prefs.saveHistoryEntry(currentEntry)
+        history = existingHistoryUpdated
+        if (detailState.item?.id == item.id) {
+            detailState = detailState.copy(
+                recommendedSeason = parsedSeason ?: detailState.recommendedSeason,
+                recommendedEpisode = parsedEp ?: detailState.recommendedEpisode,
+                isResumeMidEpisode = positionMs > 5_000L && ratio < 0.88f,
+                resumeProgressPct = ratio.coerceIn(0f, 1f),
+            )
+        }
+    }
+
+    private suspend fun advanceNextUpAfterEpisode(item: MediaItem, season: Int, episode: Int) {
+        val cacheKey = "${item.source.key}:${item.id}"
+        val detail = detailCache[cacheKey] ?: runCatching { StremioAddonClient.fetchDetail(item) }.getOrNull()?.also {
+            detailCache[cacheKey] = it
+        }
+        val eps = detail?.episodes.orEmpty().sortedWith(compareBy({ it.season }, { it.episode }))
+        val curIdx = eps.indexOfFirst { it.season == season && it.episode == episode }
+        val nextEp = if (curIdx >= 0 && curIdx + 1 < eps.size) {
+            eps[curIdx + 1]
+        } else {
+            eps.firstOrNull { (it.season > season) || (it.season == season && it.episode > episode) }
+        }
+        if (nextEp == null && eps.isNotEmpty()) {
+            // Finished the entire series! Remove from Continue Watching so completed show doesn't clutter Home
+            history = prefs.removeHistory(item.id)
+            return
+        }
+        val targetSeason = nextEp?.season ?: season
+        val targetEp = nextEp?.episode ?: (episode + 1)
+
+        history = prefs.saveHistoryEntry(
+            HistoryEntry(
+                item = item,
+                positionMs = 0L,
+                durationMs = 0L,
+                updatedAt = System.currentTimeMillis(),
+                episodeLabel = "S$targetSeason E$targetEp",
+                isNextUp = true,
+                season = targetSeason,
+                episode = targetEp,
+                episodeTitle = nextEp?.title,
+                episodeThumb = nextEp?.thumbnail,
+            ),
+        )
+        if (detailState.item?.id == item.id) {
+            detailState = detailState.copy(
+                selectedSeason = targetSeason,
+                recommendedSeason = targetSeason,
+                recommendedEpisode = targetEp,
+                isResumeMidEpisode = false,
+                resumeProgressPct = 0f,
+            )
+        }
+    }
+
+    fun openHistoryOrNextUp(entry: HistoryEntry) {
+        openDetail(entry.item)
+        if (entry.season != null && entry.episode != null) {
+            detailState = detailState.copy(
+                selectedSeason = entry.season,
+                recommendedSeason = entry.season,
+                recommendedEpisode = entry.episode,
+                isResumeMidEpisode = !entry.isNextUp && entry.positionMs > 5_000L && entry.progress < 0.88f,
+                resumeProgressPct = if (entry.isNextUp) 0f else entry.progress,
+                activeEpisodeLabel = "S${entry.season.toString().padStart(2, '0')}E${entry.episode.toString().padStart(2, '0')} · ${entry.episodeTitle.orEmpty()}",
+            )
+        }
+    }
+
+    fun closePlayer() {
+        subtitleFetchJob?.cancel()
+        introFetchJob?.cancel()
+        playerSourceJob?.cancel()
+        playerSession = null
+        TorrentStreamEngine.stop()
+    }
+
+    // -------------------------------------------------------------------------
+    // Picture-in-Picture (Live TV / Sports Floating Mini-Player)
+    // -------------------------------------------------------------------------
+
+    fun dockPlayerInPip(posMs: Long) {
+        val session = playerSession ?: return
+        playerSession = session.copy(resumePositionMs = posMs.coerceAtLeast(0L), isPipDocked = true)
+    }
+
+    fun expandPipToFull(posMs: Long) {
+        val session = playerSession ?: return
+        playerSession = session.copy(resumePositionMs = posMs.coerceAtLeast(0L), isPipDocked = false)
+    }
+
+    fun closePip(posMs: Long) {
+        val session = playerSession
+        if (session != null && posMs > 5_000L) {
+            savePlaybackProgress(session.item, posMs, 0L, session.episodeLabel)
+        }
+        closePlayer()
+    }
+
+    // -------------------------------------------------------------------------
+    // Netflix-Style Household Profiles + Parental Controls
+    // -------------------------------------------------------------------------
+
+    fun openProfileSwitcher(open: Boolean) {
+        profileSwitcherOpen = open
+    }
+
+    fun switchProfile(profileId: String) {
+        syncGeneration.incrementAndGet()
+        val switched = prefs.switchProfile(profileId)
+        activeProfile = switched
+        profiles = prefs.getProfiles()
+        watchedIds = prefs.getWatchedIds()
+        watchedEpisodes = prefs.getWatchedEpisodes()
+        watchedRecords = prefs.getWatchedRecords()
+        migrateLocalHistoryToWatchedRecords()
+        userRatings = prefs.getUserRatings()
+        watchlist = prefs.getWatchlist()
+        history = prefs.getHistory()
+        customLists = prefs.getCustomLists()
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        traktUsername = prefs.traktUsername
+        traktConnected = prefs.isTraktConnected
+        simklClientId = prefs.simklClientId
+        simklConnected = prefs.isSimklConnected
+        profileSwitcherOpen = false
+        if (prefs.isTraktConnected) syncTraktFull(silent = true)
+        else if (prefs.isSimklConnected) syncSimklFull(silent = true)
+        refreshCustomLists()
+        loadHome(silent = false)
+    }
+
+    fun createProfile(name: String, isKids: Boolean) {
+        val clean = name.trim().take(24).ifBlank { return }
+        val colors = listOf(0xFF2563EBL, 0xFF10B981L, 0xFFF59E0BL, 0xFFEC4899L, 0xFF8B5CF6L)
+        val newProfile = HouseholdProfile(
+            id = clean.lowercase().replace(Regex("[^a-z0-9]"), "_") + "_" + (System.currentTimeMillis() % 10_000),
+            name = clean,
+            avatarColorHex = if (isKids) 0xFF10B981L else colors[profiles.size % colors.size],
+            isKids = isKids,
+            maxCertification = if (isKids) "PG" else "",
+            blockUnrated = isKids,
+        )
+        val updated = profiles + newProfile
+        profiles = updated
+        prefs.saveProfiles(updated)
+    }
+
+    fun updateProfile(updatedProfile: HouseholdProfile) {
+        val updated = profiles.map { if (it.id == updatedProfile.id) updatedProfile else it }
+        profiles = updated
+        prefs.saveProfiles(updated)
+        if (activeProfile.id == updatedProfile.id) {
+            activeProfile = updatedProfile
+            loadHome(silent = true)
+        }
+    }
+
+    fun deleteProfile(profileId: String) {
+        if (profileId == "main" || profiles.size <= 1) return
+        val updated = profiles.filterNot { it.id == profileId }
+        profiles = updated
+        prefs.saveProfiles(updated)
+        if (activeProfile.id == profileId) {
+            switchProfile("main")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TMDB Person Credits / Actor Page & Metadata/Song Keys
+    // -------------------------------------------------------------------------
+
+    fun openPersonDetail(member: CastMember) {
+        val roleHint = member.role?.takeIf { it.isNotBlank() }
+        personState = PersonUiState(
+            loading = true,
+            queryName = member.name,
+            fallbackPhoto = member.photo,
+        )
+        viewModelScope.launch {
+            runCatching {
+                TmdbPersonClient.fetchPersonDetail(
+                    name = member.name,
+                    fallbackPhoto = member.photo,
+                    knownForHint = roleHint,
+                    tmdbApiKey = prefs.tmdbApiKey,
+                    addons = addons,
+                )
+            }.onSuccess { detail ->
+                personState = personState.copy(loading = false, person = detail, error = null)
+            }.onFailure { err ->
+                personState = personState.copy(loading = false, error = err.message ?: "Failed to load actor info")
+            }
+        }
+    }
+
+    fun closePersonDetail() {
+        personState = PersonUiState()
+    }
+
+    fun saveTmdbAndAuddKeys(tmdbKey: String, auddToken: String) {
+        prefs.tmdbApiKey = tmdbKey
+        prefs.auddApiToken = auddToken
+        tmdbApiKey = prefs.tmdbApiKey
+        auddApiToken = prefs.auddApiToken
+    }
+
+    fun toggleWatchlist(item: MediaItem) {
+        val wasIn = isInWatchlist(item.id)
+        watchlist = prefs.toggleWatchlist(item)
+        if (prefs.isTraktConnected || prefs.isSimklConnected) {
+            viewModelScope.launch {
+                if (prefs.isTraktConnected) {
+                    TraktClient.syncWatchlist(
+                        prefs.traktClientId,
+                        prefs.traktAccessToken,
+                        item,
+                        add = !wasIn,
+                        clientSecret = prefs.traktClientSecret,
+                        refreshToken = prefs.traktRefreshToken,
+                        onTokenRefreshed = ::onTraktTokenRefreshed,
+                    )
+                }
+                if (prefs.isSimklConnected) {
+                    SimklAndListsClient.setWatchlist(prefs.simklClientId, prefs.simklAccessToken, item, inWatchlist = !wasIn)
+                }
+            }
+        }
+    }
+
+    fun isInWatchlist(id: String): Boolean = watchlist.any { it.id == id }
+
+    fun isItemWatched(item: MediaItem): Boolean {
+        val key = item.imdbId ?: item.id
+        if (item.kind == MediaKind.SERIES) {
+            if (item.id in watchedIds || key in watchedIds) return true
+            val rec = watchedRecords.firstOrNull { it.item.id == item.id || it.item.imdbId == key }
+            if (rec != null && rec.isCompleted) return true
+            val eps = detailState.detail?.takeIf { it.item.id == item.id || it.item.imdbId == key }?.episodes.orEmpty()
+            return eps.isNotEmpty() && eps.all { ep -> isEpisodeWatched(key, ep.season, ep.episode) }
+        }
+        return item.id in watchedIds || key in watchedIds
+    }
+
+    private fun migrateLocalHistoryToWatchedRecords() {
+        val existingKeys = watchedRecords.map { it.item.imdbId ?: it.item.id }.toSet()
+        val added = mutableListOf<WatchedMediaRecord>()
+        val knownItems = (history.map { it.item } + watchlist).associateBy { it.imdbId ?: it.id }
+
+        watchedEpisodes.forEach { (seriesKey, epSet) ->
+            if (epSet.isNotEmpty() && seriesKey !in existingKeys) {
+                val baseItem = knownItems[seriesKey] ?: MediaItem(
+                    id = seriesKey,
+                    title = history.firstOrNull { (it.item.imdbId ?: it.item.id) == seriesKey }?.item?.title ?: seriesKey,
+                    poster = if (seriesKey.startsWith("tt")) "https://images.metahub.space/poster/medium/$seriesKey/img" else null,
+                    source = SourceId.CINEMETA,
+                    kind = MediaKind.SERIES,
+                    imdbId = seriesKey.takeIf { it.startsWith("tt") },
+                )
+                added += WatchedMediaRecord(
+                    item = baseItem,
+                    plays = epSet.size,
+                    watchedEpisodesCount = epSet.size,
+                    totalEpisodesCount = 0,
+                    runtimeMinutes = epSet.size * 42,
+                    lastWatchedAtMs = System.currentTimeMillis(),
+                )
+            }
+        }
+        watchedIds.forEach { mKey ->
+            if (mKey !in existingKeys && added.none { (it.item.imdbId ?: it.item.id) == mKey }) {
+                val baseItem = knownItems[mKey] ?: MediaItem(
+                    id = mKey,
+                    title = mKey,
+                    poster = if (mKey.startsWith("tt")) "https://images.metahub.space/poster/medium/$mKey/img" else null,
+                    source = SourceId.CINEMETA,
+                    kind = MediaKind.MOVIE,
+                    imdbId = mKey.takeIf { it.startsWith("tt") },
+                )
+                added += WatchedMediaRecord(
+                    item = baseItem,
+                    plays = 1,
+                    watchedEpisodesCount = 1,
+                    totalEpisodesCount = 1,
+                    runtimeMinutes = 105,
+                    lastWatchedAtMs = System.currentTimeMillis(),
+                )
+            }
+        }
+        if (added.isNotEmpty()) {
+            watchedRecords = prefs.saveWatchedRecords(watchedRecords + added)
+        }
+        // Ensure local ongoing series (watched episodes > 0 & not completed) always appear in Home Continue Watching
+        val currentHistKeys = history.map { it.item.imdbId ?: it.item.id }.toMutableSet()
+        for (rec in watchedRecords) {
+            if (rec.item.kind != MediaKind.SERIES || rec.isCompleted) continue
+            val rKey = rec.item.imdbId ?: rec.item.id
+            if (rKey in currentHistKeys) continue
+            val epSet = watchedEpisodes[rKey] ?: watchedEpisodes[rec.item.id] ?: emptySet()
+            if (epSet.isEmpty()) continue
+            val maxPair = epSet.mapNotNull { epStr ->
+                val m = Regex("S(\\d+)E(\\d+)", RegexOption.IGNORE_CASE).find(epStr)
+                val s = m?.groupValues?.get(1)?.toIntOrNull()
+                val e = m?.groupValues?.get(2)?.toIntOrNull()
+                if (s != null && e != null) s to e else null
+            }.maxWithOrNull(compareBy({ it.first }, { it.second })) ?: continue
+            currentHistKeys += rKey
+            history = prefs.saveHistoryEntry(
+                HistoryEntry(
+                    item = rec.item,
+                    positionMs = 0L,
+                    durationMs = 0L,
+                    updatedAt = rec.lastWatchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    episodeLabel = "S${maxPair.first} E${maxPair.second + 1}",
+                    isNextUp = true,
+                    season = maxPair.first,
+                    episode = maxPair.second + 1,
+                ),
+            )
+        }
+    }
+
+    fun isEpisodeWatched(seriesId: String, season: Int, episode: Int): Boolean {
+        val epKey = TraktClient.formatEpisodeKey(season, episode)
+        return watchedEpisodes[seriesId]?.contains(epKey) == true
+    }
+
+    fun toggleWatched(item: MediaItem) {
+        val key = item.imdbId ?: item.id
+        val nextWatched = key !in watchedIds && item.id !in watchedIds
+        watchedIds = prefs.setWatchedId(key, nextWatched)
+        if (item.id != key && !nextWatched) {
+            watchedIds = prefs.setWatchedId(item.id, false)
+        }
+        watchedRecords = if (nextWatched) {
+            prefs.upsertWatchedRecord(
+                WatchedMediaRecord(
+                    item = item,
+                    plays = 1,
+                    watchedEpisodesCount = 1,
+                    totalEpisodesCount = detailState.detail?.episodes?.size ?: 1,
+                    runtimeMinutes = item.runtime?.let { Regex("(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 105,
+                    lastWatchedAtMs = System.currentTimeMillis(),
+                ),
+            )
+        } else {
+            prefs.removeWatchedRecord(key)
+        }
+        if (prefs.isTraktConnected || prefs.isSimklConnected) {
+            viewModelScope.launch {
+                if (prefs.isTraktConnected) {
+                    TraktClient.syncWatched(
+                        prefs.traktClientId,
+                        prefs.traktAccessToken,
+                        item,
+                        watched = nextWatched,
+                        clientSecret = prefs.traktClientSecret,
+                        refreshToken = prefs.traktRefreshToken,
+                        onTokenRefreshed = ::onTraktTokenRefreshed,
+                    )
+                }
+                if (prefs.isSimklConnected) {
+                    SimklAndListsClient.markWatched(prefs.simklClientId, prefs.simklAccessToken, item, watched = nextWatched)
+                }
+            }
+        }
+    }
+
+    fun toggleEpisodeWatched(item: MediaItem, episode: EpisodeItem) {
+        val seriesKey = item.imdbId ?: item.id
+        val epKey = TraktClient.formatEpisodeKey(episode.season, episode.episode)
+        val nextWatched = !isEpisodeWatched(seriesKey, episode.season, episode.episode)
+        watchedEpisodes = prefs.setEpisodeWatched(seriesKey, epKey, nextWatched)
+        val epCount = watchedEpisodes[seriesKey]?.size ?: 0
+        val totalEps = detailState.detail?.episodes?.size ?: 0
+        watchedRecords = if (epCount > 0) {
+            prefs.upsertWatchedRecord(
+                WatchedMediaRecord(
+                    item = item,
+                    plays = epCount,
+                    watchedEpisodesCount = epCount,
+                    totalEpisodesCount = totalEps,
+                    runtimeMinutes = epCount * 42,
+                    lastWatchedAtMs = System.currentTimeMillis(),
+                ),
+            )
+        } else {
+            prefs.removeWatchedRecord(seriesKey)
+        }
+        val planAfter = resolveTargetEpisodePlan(item, detailState.detail)
+        if (detailState.item?.id == item.id && planAfter != null) {
+            detailState = detailState.copy(
+                recommendedSeason = planAfter.season,
+                recommendedEpisode = planAfter.episode,
+                isResumeMidEpisode = planAfter.isResumeMid,
+                resumeProgressPct = planAfter.progressPct,
+            )
+        }
+        viewModelScope.launch {
+            if (prefs.isTraktConnected) {
+                TraktClient.syncWatched(
+                    prefs.traktClientId,
+                    prefs.traktAccessToken,
+                    item,
+                    nextWatched,
+                    episode.season,
+                    episode.episode,
+                    clientSecret = prefs.traktClientSecret,
+                    refreshToken = prefs.traktRefreshToken,
+                    onTokenRefreshed = ::onTraktTokenRefreshed,
+                )
+            }
+            if (prefs.isSimklConnected) {
+                SimklAndListsClient.markWatched(prefs.simklClientId, prefs.simklAccessToken, item, episode.season, episode.episode, watched = nextWatched)
+            }
+            if (nextWatched) {
+                advanceNextUpAfterEpisode(item, episode.season, episode.episode)
+            }
+        }
+    }
+
+    fun getUserRating(item: MediaItem): Int {
+        val key = item.imdbId ?: item.id
+        return userRatings[key] ?: userRatings[item.id] ?: 0
+    }
+
+    fun submitUserRating(item: MediaItem, stars: Int) {
+        val key = item.imdbId ?: item.id
+        val rating10 = if (stars <= 0) 0 else (stars * 2).coerceIn(2, 10)
+        userRatings = prefs.setUserRating(key, rating10)
+        if (prefs.isTraktConnected || prefs.isSimklConnected) {
+            viewModelScope.launch {
+                if (prefs.isTraktConnected) {
+                    TraktClient.syncRating(
+                        prefs.traktClientId,
+                        prefs.traktAccessToken,
+                        item,
+                        rating10,
+                        clientSecret = prefs.traktClientSecret,
+                        refreshToken = prefs.traktRefreshToken,
+                        onTokenRefreshed = ::onTraktTokenRefreshed,
+                    )
+                }
+                if (prefs.isSimklConnected && rating10 > 0) {
+                    SimklAndListsClient.rateItem(prefs.simklClientId, prefs.simklAccessToken, item, rating10)
+                }
+            }
+        }
+    }
+
+    fun removeHistoryItem(id: String) {
+        history = prefs.removeHistory(id)
+    }
+
+    fun clearHistory() {
+        history = prefs.clearHistory()
+    }
+
+    fun clearWatchlist() {
+        watchlist = prefs.clearWatchlist()
+    }
+
+    fun installAddon(rawUrl: String, navigateOnSuccess: Boolean = false) {
+        if (rawUrl.isBlank() || addonInstallState.busy) return
+        addonInstallState = AddonInstallState(busy = true)
+        viewModelScope.launch {
+            StremioAddonClient.installAnyFromUrl(rawUrl)
+                .onSuccess { result ->
+                    when (result) {
+                        is StremioAddonClient.InstallResult.StremioAddon -> {
+                            val newAddon = result.config
+                            val updated = addons.filterNot { it.id == newAddon.id } + newAddon
+                            addons = updated
+                            prefs.saveAddons(updated)
+                            val capSummary = buildList {
+                                if (newAddon.supportsStreams) add("Streams")
+                                if (newAddon.catalogs.isNotEmpty()) add("${newAddon.catalogs.size} catalogs")
+                            }.joinToString(" · ").ifBlank { "Meta" }
+                            val msg = "Installed ${newAddon.name} ($capSummary)"
+                            addonInstallState = AddonInstallState(busy = false, message = msg, isError = false)
+                            if (navigateOnSuccess) {
+                                requestedSettingsDest = SettingsDestination.ADDONS
+                                deepLinkBanner = msg
+                            }
+                            if (newAddon.catalogs.isNotEmpty()) loadHome()
+                        }
+                        is StremioAddonClient.InstallResult.NuvioRepo -> {
+                            val newIds = result.plugins.map { it.id }.toSet()
+                            val updated = nuvioPlugins.filterNot { it.id in newIds } + result.plugins
+                            nuvioPlugins = updated
+                            prefs.saveNuvioPlugins(updated)
+                            val activeCount = result.plugins.count { it.enabled }
+                            val msg = "Installed ${result.plugins.size} Nuvio plugins from ${result.repoName} ($activeCount active)"
+                            addonInstallState = AddonInstallState(busy = false, message = msg, isError = false)
+                            if (navigateOnSuccess) {
+                                requestedSettingsDest = SettingsDestination.PLUGINS
+                                deepLinkBanner = msg
+                            }
+                        }
+                        is StremioAddonClient.InstallResult.CloudStreamRepo -> {
+                            val newIds = result.plugins.map { it.id }.toSet()
+                            val updated = cloudStreamPlugins.filterNot { it.id in newIds } + result.plugins
+                            cloudStreamPlugins = updated
+                            prefs.saveCloudStreamPlugins(updated)
+                            val activeCount = result.plugins.count { it.enabled }
+                            val msg = "Installed ${result.plugins.size} CloudStream plugins from ${result.repoName} ($activeCount active)"
+                            addonInstallState = AddonInstallState(busy = false, message = msg, isError = false)
+                            if (navigateOnSuccess) {
+                                requestedSettingsDest = SettingsDestination.PLUGINS
+                                deepLinkBanner = msg
+                            }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to install addon"
+                    addonInstallState = AddonInstallState(busy = false, message = msg, isError = true)
+                    if (navigateOnSuccess) {
+                        deepLinkBanner = "Install failed: $msg"
+                    }
+                }
+        }
+    }
+
+    fun toggleAddon(id: String, enabled: Boolean) {
+        val updated = addons.map { if (it.id == id) it.copy(enabled = enabled) else it }
+        addons = updated
+        prefs.saveAddons(updated)
+        loadHome()
+    }
+
+    fun removeAddon(id: String) {
+        val updated = addons.filterNot { it.id == id && !it.builtIn }
+        addons = updated
+        prefs.saveAddons(updated)
+        loadHome()
+    }
+
+    fun toggleNuvioPlugin(id: String, enabled: Boolean) {
+        val updated = nuvioPlugins.map { if (it.id == id) it.copy(enabled = enabled) else it }
+        nuvioPlugins = updated
+        prefs.saveNuvioPlugins(updated)
+    }
+
+    fun removeNuvioPlugin(id: String) {
+        val removed = nuvioPlugins.filter { it.id == id }
+        NuvioPluginClient.clearCacheFor(removed)
+        val updated = nuvioPlugins.filterNot { it.id == id }
+        nuvioPlugins = updated
+        prefs.saveNuvioPlugins(updated)
+    }
+
+    fun updateNuvioPluginsEnabled(enabled: Boolean) {
+        prefs.nuvioPluginsEnabled = enabled
+        nuvioPluginsEnabled = enabled
+    }
+
+    fun updateNuvioGroupByRepo(grouped: Boolean) {
+        prefs.nuvioGroupByRepo = grouped
+        nuvioGroupByRepo = grouped
+    }
+
+    fun refreshAddon(id: String) {
+        val target = addons.firstOrNull { it.id == id } ?: return
+        installAddon(target.manifestUrl)
+    }
+
+    fun refreshNuvioRepo(repoUrl: String) {
+        val repoPlugins = nuvioPlugins.filter { it.repoUrl.equals(repoUrl, ignoreCase = true) }
+        NuvioPluginClient.clearCacheFor(repoPlugins)
+        installAddon(repoUrl)
+    }
+
+    fun removeNuvioRepo(repoUrl: String) {
+        val removed = nuvioPlugins.filter { it.repoUrl.equals(repoUrl, ignoreCase = true) }
+        NuvioPluginClient.clearCacheFor(removed)
+        val updated = nuvioPlugins.filterNot { it.repoUrl.equals(repoUrl, ignoreCase = true) }
+        nuvioPlugins = updated
+        prefs.saveNuvioPlugins(updated)
+    }
+
+    fun moveAddonDown(id: String) {
+        val idx = addons.indexOfFirst { it.id == id }
+        if (idx < 0 || idx >= addons.lastIndex) return
+        val mutable = addons.toMutableList()
+        val moved = mutable.removeAt(idx)
+        mutable.add(idx + 1, moved)
+        addons = mutable
+        prefs.saveAddons(mutable)
+    }
+
+    fun saveDebridConfig(torrServe: String, rdKey: String, tbKey: String, adKey: String) {
+        prefs.torrServeUrl = torrServe
+        prefs.realDebridKey = rdKey
+        prefs.torBoxKey = tbKey
+        prefs.allDebridKey = adKey
+        torrServeUrl = prefs.torrServeUrl
+        realDebridKey = prefs.realDebridKey
+        torBoxKey = prefs.torBoxKey
+        allDebridKey = prefs.allDebridKey
+    }
+
+    fun resetAddons() {
+        val defaults = StremioAddonClient.defaultAddons()
+        addons = defaults
+        prefs.saveAddons(defaults)
+        addonInstallState = AddonInstallState(message = "Restored default Stremio addons")
+        loadHome()
+    }
+
+    fun saveBaseUrls(hdhub: String, fourk: String) {
+        prefs.hdhubBaseUrl = hdhub
+        prefs.fourKBaseUrl = fourk
+        hdhubOverride = prefs.hdhubBaseUrl
+        fourKOverride = prefs.fourKBaseUrl
+        Hdhub4uSource.clearCache()
+        FourKhdhubSource.clearCache()
+        loadHome()
+    }
+
+    fun resetBaseUrls() = saveBaseUrls("", "")
+
+    fun setAutoPlay(enabled: Boolean) {
+        prefs.autoPlayBest = enabled
+        autoPlayBest = enabled
+    }
+
+    fun setEngine(mode: PlaybackEngineMode) {
+        prefs.engineMode = mode
+        engineMode = mode
+    }
+
+    fun setTheme(preset: FluxThemePreset) {
+        prefs.themePreset = preset
+        themePreset = preset
+    }
+
+    fun updateSubtitleStyle(style: SubtitleStyleConfig) {
+        prefs.subtitleStyle = style
+        subtitleStyle = style
+    }
+
+    fun resetSubtitleStyle() {
+        val defaults = SubtitleStyleConfig()
+        prefs.subtitleStyle = defaults
+        subtitleStyle = defaults
+    }
+
+    fun toggleCloudStreamPlugin(id: String, enabled: Boolean) {
+        val updated = cloudStreamPlugins.map { if (it.id == id) it.copy(enabled = enabled) else it }
+        cloudStreamPlugins = updated
+        prefs.saveCloudStreamPlugins(updated)
+    }
+
+    fun removeCloudStreamRepo(repoUrl: String) {
+        val updated = cloudStreamPlugins.filterNot { it.repoUrl.equals(repoUrl, ignoreCase = true) }
+        cloudStreamPlugins = updated
+        prefs.saveCloudStreamPlugins(updated)
+    }
+
+    fun updateCloudStreamEnabled(enabled: Boolean) {
+        prefs.cloudStreamEnabled = enabled
+        cloudStreamEnabled = enabled
+    }
+
+    fun updateDownloadConfig(config: DownloadConfig) {
+        prefs.downloadConfig = config
+        downloadConfig = config
+    }
+
+    fun onDownloadClicked(): Boolean {
+        if (!downloadConfig.isConfigured) {
+            closeDetail()
+            requestedSettingsDest = SettingsDestination.DOWNLOADS
+            requestSwitchToSettings = true
+            deepLinkBanner = "Choose a download folder and preferences first."
+            return false
+        }
+        detailState = detailState.copy(downloadSheetOpen = true, previewOption = null, previewError = null)
+        if (detailState.matchedFiles.isEmpty() && !detailState.loadingStreams) {
+            val item = detailState.detail?.item ?: detailState.item ?: return true
+            val season = if (item.kind == MediaKind.SERIES) detailState.selectedSeason else null
+            val ep = if (item.kind == MediaKind.SERIES) {
+                detailState.detail?.episodes?.firstOrNull { it.season == detailState.selectedSeason }?.episode ?: 1
+            } else null
+            fetchStreamsForDetail(item, season, ep, detailState.activeEpisodeLabel, openSheet = false, autoPlay = false)
+        }
+        return true
+    }
+
+    fun downloadEpisode(ep: EpisodeItem) {
+        if (!downloadConfig.isConfigured) {
+            closeDetail()
+            requestedSettingsDest = SettingsDestination.DOWNLOADS
+            requestSwitchToSettings = true
+            deepLinkBanner = "Choose a download folder first to download episodes."
+            return
+        }
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        val epLabel = "S${ep.season.toString().padStart(2, '0')}E${ep.episode.toString().padStart(2, '0')} · ${ep.title}"
+        detailState = detailState.copy(
+            selectedSeason = ep.season,
+            activeEpisodeLabel = epLabel,
+            downloadSheetOpen = true,
+            previewOption = null,
+            previewError = null,
+        )
+        fetchStreamsForDetail(
+            item = item,
+            season = ep.season,
+            episode = ep.episode,
+            episodeLabel = epLabel,
+            openSheet = false,
+            autoPlay = false,
+        )
+    }
+
+    fun downloadSourceDirect(file: FileLink) {
+        if (!downloadConfig.isConfigured) {
+            closeDetail()
+            requestedSettingsDest = SettingsDestination.DOWNLOADS
+            requestSwitchToSettings = true
+            deepLinkBanner = "Choose a download folder first, then hold any source to download."
+            return
+        }
+        detailState = detailState.copy(streamSheetOpen = false)
+        enqueueDownload(file)
+    }
+
+    fun dismissDownloadSheet() {
+        previewJob?.cancel()
+        detailState = detailState.copy(downloadSheetOpen = false, previewOption = null, previewBusy = false, previewError = null)
+    }
+
+    fun previewFileForDownload(file: FileLink) {
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        previewJob?.cancel()
+        if (file.directUrl != null) {
+            detailState = detailState.copy(
+                previewOption = StreamOption(
+                    label = file.label,
+                    url = file.directUrl,
+                    isHls = file.directIsHls,
+                    headers = file.directHeaders,
+                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                ),
+                previewBusy = false,
+                previewError = null,
+            )
+            return
+        }
+        detailState = detailState.copy(previewBusy = true, previewError = null, previewOption = null)
+        previewJob = viewModelScope.launch {
+            val res = if (file.isTorrent) {
+                DebridResolver.resolveTorrent(file, prefs.debridConfig()) {}
+            } else {
+                resolver.resolve(file.url, item.id.takeIf { it.startsWith("http") }, file.likelyHevc10Bit) {}
+            }
+            when (res) {
+                is ResolveResult.Success -> {
+                    detailState = detailState.copy(previewOption = res.options.firstOrNull(), previewBusy = false)
+                }
+                is ResolveResult.Failure -> {
+                    detailState = detailState.copy(previewBusy = false, previewError = res.message)
+                }
+            }
+        }
+    }
+
+    fun dismissDownloadPreview() {
+        previewJob?.cancel()
+        detailState = detailState.copy(previewOption = null, previewBusy = false, previewError = null)
+    }
+
+    fun enqueueDownload(file: FileLink) {
+        val item = detailState.detail?.item ?: detailState.item ?: return
+        viewModelScope.launch {
+            var direct = file.directUrl
+            var headers = file.directHeaders
+            var isTorrent = file.isTorrent
+            if (direct == null && !isTorrent) {
+                when (val res = resolver.resolve(file.url, item.id.takeIf { it.startsWith("http") }, file.likelyHevc10Bit) {}) {
+                    is ResolveResult.Success -> {
+                        val opt = res.options.firstOrNull()
+                        if (opt != null) {
+                            direct = opt.url
+                            headers = opt.headers
+                            isTorrent = false
+                        }
+                    }
+                    is ResolveResult.Failure -> {
+                        deepLinkBanner = "Could not resolve download URL: ${res.message}"
+                        return@launch
+                    }
+                }
+            }
+            val task = DownloadTask(
+                id = "${item.id}_${file.url.hashCode()}",
+                item = item,
+                fileLabel = file.label,
+                sourceLabel = file.sourceLabel.ifBlank { file.host },
+                quality = file.quality,
+                sizeLabel = file.size,
+                url = direct ?: file.url,
+                isTorrent = isTorrent,
+                headers = headers,
+            )
+            DownloadService.enqueue(FluxApp.instance, task)
+            detailState = detailState.copy(downloadSheetOpen = false, previewOption = null)
+            deepLinkBanner = "Downloading ${item.title} in background…"
+        }
+    }
+
+    fun playOfflineDownload(task: DownloadTask) {
+        val uri = task.localUri ?: return
+        val opt = StreamOption(
+            label = "Offline · ${task.fileLabel}",
+            url = uri,
+            isHls = false,
+            prefersMpv = false,
+        )
+        playerSession = PlayerSession(
+            item = task.item,
+            options = listOf(opt),
+            activeIndex = 0,
+            resumePositionMs = 0L,
+            engineMode = engineMode,
+        )
+    }
+
+    fun pauseDownload(id: String) = DownloadService.pause(FluxApp.instance, id)
+    fun resumeDownload(id: String) = DownloadService.resume(FluxApp.instance, id)
+    fun removeDownload(id: String) = DownloadService.removeOrCancel(FluxApp.instance, id)
+
+    fun startTraktDeviceAuth(clientId: String, clientSecret: String) {
+        traktPollJob?.cancel()
+        prefs.traktClientId = clientId
+        prefs.traktClientSecret = clientSecret
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        traktSyncBusy = true
+        traktStatusMessage = "Requesting Trakt activation code…"
+        traktPollJob = viewModelScope.launch {
+            TraktClient.requestDeviceCode(traktClientId)
+                .onSuccess { code ->
+                    traktDeviceCode = code
+                    traktSyncBusy = false
+                    traktStatusMessage = "Enter ${code.userCode} at ${code.verificationUrl}"
+                    val deadline = System.currentTimeMillis() + (code.expiresInSec * 1000L)
+                    while (System.currentTimeMillis() < deadline && traktDeviceCode != null) {
+                        delay(code.intervalSec * 1000L)
+                        when (val poll = TraktClient.pollDeviceToken(traktClientId, traktClientSecret, code.deviceCode)) {
+                            is TraktTokenPoll.Success -> {
+                                prefs.traktAccessToken = poll.accessToken
+                                prefs.traktRefreshToken = poll.refreshToken
+                                prefs.traktUsername = poll.username.orEmpty()
+                                traktUsername = prefs.traktUsername
+                                traktConnected = true
+                                traktDeviceCode = null
+                                syncTraktFull(silent = false)
+                                break
+                            }
+                            TraktTokenPoll.Pending -> Unit
+                            is TraktTokenPoll.Failed -> {
+                                traktDeviceCode = null
+                                traktStatusMessage = poll.reason
+                                break
+                            }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    traktSyncBusy = false
+                    traktStatusMessage = err.message ?: "Failed to request Trakt code"
+                }
+        }
+    }
+
+    fun connectTraktWithToken(clientId: String, clientSecret: String, accessToken: String) {
+        traktPollJob?.cancel()
+        prefs.traktClientId = clientId
+        prefs.traktClientSecret = clientSecret
+        prefs.traktAccessToken = accessToken
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        traktConnected = prefs.isTraktConnected
+        if (traktConnected) {
+            syncTraktFull(silent = false)
+        } else {
+            traktStatusMessage = "Provide both Trakt Client ID and Access Token."
+        }
+    }
+
+    private fun onTraktTokenRefreshed(tok: TraktRefreshedTokens) {
+        prefs.traktAccessToken = tok.accessToken
+        prefs.traktRefreshToken = tok.refreshToken
+    }
+
+    fun syncTraktFull(silent: Boolean = false, force: Boolean = !silent) {
+        if (!prefs.isTraktConnected) return
+        val gen = syncGeneration.get()
+        viewModelScope.launch {
+            if (!silent) {
+                traktSyncBusy = true
+                traktStatusMessage = "Syncing Trakt library & progress…"
+            }
+            // NuvioTV last_activities fast-path: skip full paged sync during silent startup if nothing changed on Trakt
+            val hasIncompleteSeriesCache = watchedRecords.any { it.item.kind == MediaKind.SERIES && it.watchedEpisodesCount == 0 && it.plays > 0 }
+            val hasMissingOngoingSeeds = watchedRecords.any { it.item.kind == MediaKind.SERIES && !it.isCompleted } && history.none { it.isNextUp }
+            if (!force && !hasIncompleteSeriesCache && !hasMissingOngoingSeeds) {
+                val remoteSig = TraktClient.fetchLastActivitiesSignature(
+                    clientId = prefs.traktClientId,
+                    accessToken = prefs.traktAccessToken,
+                    clientSecret = prefs.traktClientSecret,
+                    refreshToken = prefs.traktRefreshToken,
+                    onTokenRefreshed = ::onTraktTokenRefreshed,
+                )
+                val cachedSig = prefs.traktLastActivitiesSig
+                if (!remoteSig.isNullOrBlank() && remoteSig == cachedSig && (watchedRecords.isNotEmpty() || history.isNotEmpty())) {
+                    return@launch
+                }
+            }
+            TraktClient.fetchFullSync(
+                clientId = prefs.traktClientId,
+                accessToken = prefs.traktAccessToken,
+                clientSecret = prefs.traktClientSecret,
+                refreshToken = prefs.traktRefreshToken,
+                onTokenRefreshed = ::onTraktTokenRefreshed,
+            )
+                .onSuccess { snap ->
+                    if (gen != syncGeneration.get()) return@onSuccess
+                    prefs.traktUsername = snap.username.orEmpty()
+                    if (snap.activitiesSig.isNotBlank()) {
+                        prefs.traktLastActivitiesSig = snap.activitiesSig
+                    }
+                    traktUsername = prefs.traktUsername
+                    traktConnected = true
+                    watchedIds = prefs.replaceWatchedIds(snap.watchedIds)
+                    watchedEpisodes = snap.watchedEpisodes.also { prefs.saveWatchedEpisodes(it) }
+                    watchedRecords = prefs.saveWatchedRecords(snap.watchedRecords)
+                    userRatings = snap.ratings.also { prefs.saveUserRatings(it) }
+                    watchlist = prefs.replaceWatchlist(snap.watchlist)
+                    history = prefs.replaceHistory(snap.history)
+                    traktSyncBusy = false
+                    if (!silent) {
+                        traktStatusMessage = "Synced @${traktUsername.ifBlank { "Trakt" }}: ${snap.watchedIds.size} movies, ${snap.watchedEpisodes.size} shows, ${snap.watchlist.size} watchlist"
+                    }
+                }
+                .onFailure { err ->
+                    if (gen != syncGeneration.get()) return@onFailure
+                    traktSyncBusy = false
+                    if (!silent) traktStatusMessage = err.message ?: "Trakt sync failed"
+                }
+        }
+    }
+
+    fun openTraktWebAuth() {
+        traktWebAuthOpen = true
+    }
+
+    fun closeTraktWebAuth() {
+        traktWebAuthOpen = false
+    }
+
+    fun connectTraktFromWeb(
+        clientId: String,
+        clientSecret: String,
+        accessToken: String,
+        refreshToken: String,
+        username: String?,
+    ) {
+        traktPollJob?.cancel()
+        prefs.traktClientId = clientId
+        prefs.traktClientSecret = clientSecret
+        prefs.traktAccessToken = accessToken
+        prefs.traktRefreshToken = refreshToken
+        prefs.traktUsername = username.orEmpty()
+        traktClientId = prefs.traktClientId
+        traktClientSecret = prefs.traktClientSecret
+        traktUsername = prefs.traktUsername
+        traktConnected = prefs.isTraktConnected
+        traktWebAuthOpen = false
+        if (traktConnected) {
+            syncTraktFull(silent = false)
+        }
+    }
+
+    fun completeFirstLaunchOnboarding(
+        name: String,
+        avatarId: String,
+        customUrl: String,
+    ) {
+        val preset = FLUX_AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: FLUX_AVATAR_PRESETS.first()
+        val updatedMain = activeProfile.copy(
+            name = name,
+            avatarId = avatarId,
+            avatarColorHex = preset.bgColor,
+            customAvatarUrl = customUrl,
+            isKids = false,
+            blockUnrated = false,
+            maxCertification = "",
+            pinCode = "",
+            biometricEnabled = false,
+        )
+        updateProfile(updatedMain)
+        prefs.hasCompletedOnboarding = true
+        hasCompletedOnboarding = true
+    }
+
+    fun requestLibraryTab(tabIdx: Int) {
+        requestedLibraryTab = tabIdx
+    }
+
+    fun consumeLibraryTab() {
+        requestedLibraryTab = null
+    }
+
+    fun disconnectTrakt() {
+        syncGeneration.incrementAndGet()
+        traktPollJob?.cancel()
+        prefs.traktAccessToken = ""
+        prefs.traktRefreshToken = ""
+        prefs.traktUsername = ""
+        prefs.traktLastActivitiesSig = ""
+        traktConnected = false
+        traktUsername = ""
+        traktDeviceCode = null
+        traktStatusMessage = "Disconnected from Trakt (local device tracking active)"
+    }
+
+    // -------------------------------------------------------------------------
+    // Simkl Two-Way Sync + Custom Lists (Trakt, Simkl, Letterboxd) -> Home Rows
+    // -------------------------------------------------------------------------
+
+    fun startSimklDeviceAuth(clientId: String) {
+        simklPollJob?.cancel()
+        prefs.simklClientId = clientId
+        simklClientId = prefs.simklClientId
+        simklSyncBusy = true
+        simklStatusMessage = "Requesting Simkl PIN…"
+        simklPollJob = viewModelScope.launch {
+            SimklAndListsClient.requestPinCode(simklClientId)
+                .onSuccess { pin ->
+                    simklPinCode = pin
+                    simklSyncBusy = false
+                    simklStatusMessage = "Enter ${pin.userCode} at ${pin.verificationUrl}"
+                    val deadline = System.currentTimeMillis() + (pin.expiresInSec * 1000L)
+                    while (System.currentTimeMillis() < deadline && simklPinCode != null) {
+                        delay((pin.intervalSec.coerceAtLeast(3)) * 1000L)
+                        val tok = SimklAndListsClient.pollPinToken(simklClientId, pin.userCode)
+                        if (!tok.isNullOrBlank()) {
+                            prefs.simklAccessToken = tok
+                            simklConnected = true
+                            simklPinCode = null
+                            syncSimklFull(silent = false)
+                            break
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    simklSyncBusy = false
+                    simklStatusMessage = err.message ?: "Failed to request Simkl PIN"
+                }
+        }
+    }
+
+    fun connectSimklToken(clientId: String, accessToken: String) {
+        simklPollJob?.cancel()
+        prefs.simklClientId = clientId
+        prefs.simklAccessToken = accessToken
+        simklClientId = prefs.simklClientId
+        simklConnected = prefs.isSimklConnected
+        if (simklConnected) {
+            syncSimklFull(silent = false)
+        } else {
+            simklStatusMessage = "Provide both Simkl Client ID and Access Token."
+        }
+    }
+
+    fun syncSimklFull(silent: Boolean = false) {
+        if (!prefs.isSimklConnected) return
+        viewModelScope.launch {
+            if (!silent) {
+                simklSyncBusy = true
+                simklStatusMessage = "Syncing Simkl library…"
+            }
+            SimklAndListsClient.fetchLibrarySnapshot(prefs.simklClientId, prefs.simklAccessToken)
+                .onSuccess { snap ->
+                    watchedIds = prefs.replaceWatchedIds(snap.watchedIds)
+                    watchedEpisodes = snap.watchedEpisodes.also { prefs.saveWatchedEpisodes(it) }
+                    userRatings = snap.ratings.also { prefs.saveUserRatings(it) }
+                    watchlist = prefs.replaceWatchlist(snap.watchlist)
+                    history = prefs.replaceHistory(snap.history)
+                    simklConnected = true
+                    simklSyncBusy = false
+                    if (!silent) {
+                        simklStatusMessage = "Synced Simkl: ${snap.watchedIds.size} movies, ${snap.watchedEpisodes.size} shows, ${snap.watchlist.size} watchlist"
+                    }
+                }
+                .onFailure { err ->
+                    simklSyncBusy = false
+                    if (!silent) simklStatusMessage = err.message ?: "Simkl sync failed"
+                }
+        }
+    }
+
+    fun disconnectSimkl() {
+        simklPollJob?.cancel()
+        prefs.simklAccessToken = ""
+        simklConnected = false
+        simklPinCode = null
+        simklStatusMessage = "Disconnected from Simkl"
+    }
+
+    fun addCustomList(title: String, provider: CustomListProvider, urlOrSlug: String) {
+        val cleanUrl = urlOrSlug.trim()
+        if (cleanUrl.isBlank()) return
+        val cfg = CustomListConfig(
+            id = "${provider.key}:${cleanUrl.hashCode()}:${System.currentTimeMillis()}",
+            title = title.trim().ifBlank { "${provider.label} List" },
+            urlOrSlug = cleanUrl,
+            provider = provider,
+            enabled = true,
+        )
+        val updated = customLists + cfg
+        customLists = updated
+        prefs.saveCustomLists(updated)
+        refreshCustomLists()
+    }
+
+    fun removeCustomList(id: String) {
+        val updated = customLists.filterNot { it.id == id }
+        customLists = updated
+        prefs.saveCustomLists(updated)
+        customListRows = customListRows.filterNot { it.config.id == id }
+    }
+
+    fun refreshCustomLists() {
+        val active = customLists.filter { it.enabled }
+        if (active.isEmpty()) {
+            customListRows = emptyList()
+            return
+        }
+        customListRows = active.map { CustomListRow(it, loading = true) }
+        viewModelScope.launch {
+            val loaded = active.map { cfg ->
+                async {
+                    val res = SimklAndListsClient.fetchCustomListItems(
+                        config = cfg,
+                        traktClientId = prefs.traktClientId,
+                        traktToken = prefs.traktAccessToken,
+                        simklClientId = prefs.simklClientId,
+                        simklToken = prefs.simklAccessToken,
+                    )
+                    res.fold(
+                        onSuccess = { items -> CustomListRow(cfg, items = items, loading = false) },
+                        onFailure = { err -> CustomListRow(cfg, items = emptyList(), loading = false, error = err.message) },
+                    )
+                }
+            }.map { it.await() }
+            customListRows = loaded
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Real-Time Debrid Cloud Browser
+    // -------------------------------------------------------------------------
+
+    fun refreshDebridCloud() {
+        val cfg = prefs.debridConfig()
+        if (!cfg.hasCloudBrowser) {
+            debridCloudFiles = emptyList()
+            debridCloudError = "Add a Real-Debrid, TorBox, or AllDebrid API key in Settings -> Debrid."
+            return
+        }
+        viewModelScope.launch {
+            debridCloudLoading = true
+            debridCloudError = null
+            runCatching {
+                DebridResolver.fetchAllCloudFiles(cfg)
+            }.onSuccess { files ->
+                debridCloudFiles = files
+                debridCloudLoading = false
+                if (files.isEmpty()) {
+                    debridCloudError = "No torrents or downloads found in your Debrid cloud."
+                }
+            }.onFailure { err ->
+                debridCloudLoading = false
+                debridCloudError = err.message ?: "Failed to load Debrid cloud."
+            }
+        }
+    }
+
+    fun streamDebridCloudFile(file: DebridCloudFile) {
+        viewModelScope.launch {
+            debridCloudError = null
+            DebridResolver.unrestrictCloudFile(file, prefs.debridConfig())
+                .onSuccess { opt ->
+                    val pseudoItem = MediaItem(
+                        id = "debrid:${file.provider.key}:${file.id}",
+                        title = file.name,
+                        poster = null,
+                        source = SourceId.CINEMETA,
+                        kind = MediaKind.MOVIE,
+                        overview = "${file.provider.label} Cloud • ${file.sizeLabel}",
+                    )
+                    launchPlayer(pseudoItem, listOf(opt), 0, episodeLabel = null)
+                }
+                .onFailure { err ->
+                    debridCloudError = err.message ?: "Could not unrestrict file."
+                }
+        }
+    }
+
+    fun deleteDebridCloudFile(file: DebridCloudFile) {
+        viewModelScope.launch {
+            val ok = DebridResolver.deleteCloudFile(file, prefs.debridConfig())
+            if (ok) {
+                debridCloudFiles = debridCloudFiles.filterNot { it.id == file.id && it.provider == file.provider && it.kind == file.kind }
+            } else {
+                debridCloudError = "Delete failed for ${file.name}."
+            }
+        }
+    }
+
+    fun runDiagnostics() {
+        if (diagnosticState.running) return
+        diagnosticState = DiagnosticState(running = true, lines = listOf("Starting live addon & scraper check…"))
+        viewModelScope.launch {
+            val log = mutableListOf<String>()
+            fun push(s: String) {
+                log += s
+                diagnosticState = diagnosticState.copy(lines = log.toList())
+            }
+            try {
+                val cm = CinemetaSource.trendingMovies()
+                push("Cinemeta trending -> ${cm.size} items")
+
+                addons.filter { it.enabled && it.id != "com.linvo.cinemeta" }.forEach { addon ->
+                    addon.catalogs.firstOrNull()?.let { cat ->
+                        val items = runCatching { StremioAddonClient.fetchCatalog(addon, cat) }.getOrDefault(emptyList())
+                        push("${addon.name} (${cat.name}) -> ${items.size} items")
+                    }
+                    if (addon.supportsStreams) {
+                        val inception = MediaItem("tt1375666", "Inception", null, SourceId.CINEMETA, kind = MediaKind.MOVIE, imdbId = "tt1375666")
+                        val streams = runCatching { StremioAddonClient.fetchAddonStreams(listOf(addon), inception, "27205") }.getOrDefault(emptyList())
+                        push("${addon.name} (Streams test tt1375666) -> ${streams.size} streams")
+                    }
+                }
+                if (nuvioPlugins.any { it.enabled }) {
+                    val npStreams = runCatching { NuvioPluginClient.fetchPluginStreams(nuvioPlugins, "27205", MediaKind.MOVIE) }.getOrDefault(emptyList())
+                    push("Nuvio JS Plugins (${nuvioPlugins.count { it.enabled }} active) -> ${npStreams.size} streams")
+                }
+
+                Hdhub4uSource.clearCache()
+                val hBase = Hdhub4uSource.base()
+                push("HDHub4u base -> $hBase")
+                val hHome = Hdhub4uSource.home()
+                push("HDHub4u home -> ${hHome.size} items")
+                hHome.firstOrNull()?.let { sampleH ->
+                    val detail = Hdhub4uSource.detail(sampleH)
+                    push("HDHub4u detail -> ${detail.files.size} links")
+                    detail.files.firstOrNull()?.let { f ->
+                        when (val res = resolver.resolve(f.url, detail.item.id)) {
+                            is ResolveResult.Success -> push("HDHub4u resolve -> OK (${res.options.first().label})")
+                            is ResolveResult.Failure -> push("HDHub4u resolve -> FAIL (${res.message})")
+                        }
+                    }
+                }
+
+                FourKhdhubSource.clearCache()
+                val kBase = FourKhdhubSource.base()
+                push("4KHDHub base -> $kBase")
+                val kHome = FourKhdhubSource.home()
+                push("4KHDHub home -> ${kHome.size} items")
+                kHome.firstOrNull()?.let { sampleK ->
+                    val detail = FourKhdhubSource.detail(sampleK)
+                    push("4KHDHub detail -> ${detail.files.size} links")
+                    detail.files.firstOrNull()?.let { f ->
+                        when (val res = resolver.resolve(f.url, detail.item.id)) {
+                            is ResolveResult.Success -> push("4KHDHub resolve -> OK (${res.options.first().label})")
+                            is ResolveResult.Failure -> push("4KHDHub resolve -> FAIL (${res.message})")
+                        }
+                    }
+                }
+                push("Done.")
+            } catch (e: Exception) {
+                push("Error: ${e.message}")
+            } finally {
+                diagnosticState = diagnosticState.copy(running = false)
+            }
+        }
+    }
+}

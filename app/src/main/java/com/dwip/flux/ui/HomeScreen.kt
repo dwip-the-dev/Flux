@@ -1,0 +1,567 @@
+package com.dwip.flux.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
+import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import com.dwip.flux.data.HistoryEntry
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.ui.glass.LiquidGlassButton
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassChip
+import com.dwip.flux.ui.glass.LiquidGlassOrb
+import com.kashif_e.backdrop.Backdrop
+import com.kashif_e.backdrop.backdrops.layerBackdrop
+import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+import kotlinx.coroutines.delay
+import kotlin.math.absoluteValue
+
+@Composable
+fun HomeScreen(
+    state: HomeUiState,
+    history: List<HistoryEntry>,
+    watchlistIds: Set<String>,
+    watchedIds: Set<String> = emptySet(),
+    customListRows: List<com.dwip.flux.data.CustomListRow> = emptyList(),
+    activeProfile: com.dwip.flux.data.HouseholdProfile? = null,
+    onOpenProfiles: () -> Unit = {},
+    ambientBackdrop: Backdrop,
+    onHeroArtworkChanged: (String?) -> Unit,
+    onSelectFilter: (HomeFilter) -> Unit,
+    onRefresh: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenAddons: () -> Unit,
+    onItemClick: (MediaItem) -> Unit,
+    onItemLongClick: (MediaItem) -> Unit = onItemClick,
+    onHistoryClick: (HistoryEntry) -> Unit = { onItemClick(it.item) },
+    onHistoryLongClick: (HistoryEntry) -> Unit = { onItemLongClick(it.item) },
+    onToggleWatchlist: (MediaItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val listState = rememberLazyListState()
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        when {
+            state.loading && state.rows.isEmpty() -> {
+                val spinTransition = rememberInfiniteTransition(label = "initSpin")
+                val angle by spinTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(950, easing = LinearEasing), RepeatMode.Restart),
+                    label = "angle",
+                )
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    LiquidGlassCard(backdrop = ambientBackdrop, frosted = true) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 32.dp, vertical = 26.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .graphicsLayer { rotationZ = angle },
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                "Loading Stremio & Nuvio catalogs…",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+
+            state.error != null && state.rows.isEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    ErrorStateBox(message = state.error, backdrop = ambientBackdrop, onRetry = onRefresh)
+                }
+            }
+
+            else -> {
+                val visibleRows = state.visibleRows
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(bottom = 114.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black),
+                ) {
+                    if (state.heroItems.isNotEmpty()) {
+                        item(key = "hero") {
+                            GlassHeroSection(
+                                items = state.heroItems,
+                                listState = listState,
+                                onHeroArtworkChanged = onHeroArtworkChanged,
+                                onOpenItem = onItemClick,
+                                onLongPressItem = onItemLongClick,
+                            )
+                        }
+                    } else {
+                        item { Spacer(modifier = Modifier.statusBarsPadding().height(68.dp)) }
+                    }
+
+                    // Filter chips attached seamlessly to the bottom of Hero with zero gap
+                    item(key = "filters") {
+                        LazyRow(
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(HomeFilter.entries, key = { it.name }) { filter ->
+                                LiquidGlassChip(
+                                    label = filter.label,
+                                    selected = state.filter == filter,
+                                    onClick = { onSelectFilter(filter) },
+                                )
+                            }
+                        }
+                    }
+
+                    if (history.isNotEmpty() && state.filter == HomeFilter.ALL) {
+                        item(key = "continue") {
+                            ContinueWatchingRow(
+                                entries = history,
+                                onItemClick = onItemClick,
+                                onEntryClick = onHistoryClick,
+                                onEntryLongClick = onHistoryLongClick,
+                            )
+                        }
+                    }
+
+                    items(visibleRows, key = { "${state.filter.name}_${it.id}" }) { row ->
+                        Spacer(modifier = Modifier.height(22.dp))
+                        PosterCarouselRow(
+                            title = row.title,
+                            subtitle = row.subtitle,
+                            items = row.items,
+                            watchedIds = watchedIds,
+                            onItemClick = onItemClick,
+                            onItemLongClick = onItemLongClick,
+                        )
+                    }
+
+                    if (state.filter == HomeFilter.ALL && customListRows.isNotEmpty()) {
+                        items(customListRows, key = { "clist_${it.config.id}" }) { clRow ->
+                            if (clRow.items.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(22.dp))
+                                PosterCarouselRow(
+                                    title = clRow.config.title,
+                                    subtitle = "${clRow.config.provider.label} List",
+                                    items = clRow.items,
+                                    watchedIds = watchedIds,
+                                    onItemClick = onItemClick,
+                                    onItemLongClick = onItemLongClick,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smooth top status-bar gradient (no shader cost)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(104.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Black.copy(alpha = 0.54f),
+                            0.5f to Color.Black.copy(alpha = 0.18f),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+                ),
+        )
+
+        // Floating top crystal bending Liquid Glass chrome over live feedBackdrop
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LiquidGlassCard(
+                backdrop = ambientBackdrop,
+                cornerRadius = 100.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Flux",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            LiquidGlassOrb(onClick = onOpenSearch, backdrop = ambientBackdrop) {
+                Icon(Icons.Rounded.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassHeroSection(
+    items: List<MediaItem>,
+    listState: LazyListState,
+    onHeroArtworkChanged: (String?) -> Unit,
+    onOpenItem: (MediaItem) -> Unit,
+    onLongPressItem: (MediaItem) -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    val haptics = LocalHapticFeedback.current
+    val pagerState = rememberPagerState(pageCount = { items.size })
+    var autoScrolling by remember { mutableStateOf(false) }
+    var lastPagerSettledAt by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(pagerState.currentPage, items) {
+        val current = items.getOrNull(pagerState.currentPage)
+        onHeroArtworkChanged(current?.backdrop ?: current?.poster)
+    }
+
+    LaunchedEffect(pagerState.isScrollInProgress) {
+        if (!pagerState.isScrollInProgress) {
+            lastPagerSettledAt = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(items.size) {
+        if (items.size > 1) {
+            while (true) {
+                delay(6500L)
+                if (!pagerState.isScrollInProgress && listState.firstVisibleItemIndex == 0) {
+                    val next = (pagerState.currentPage + 1) % items.size
+                    autoScrolling = true
+                    try {
+                        pagerState.animateScrollToPage(
+                            next,
+                            animationSpec = tween(durationMillis = 820, easing = FastOutSlowInEasing),
+                        )
+                    } finally {
+                        autoScrolling = false
+                        lastPagerSettledAt = System.currentTimeMillis()
+                    }
+                }
+            }
+        }
+    }
+
+    val activeIndex by remember(items.size) {
+        derivedStateOf { pagerState.currentPage.coerceIn(0, (items.size - 1).coerceAtLeast(0)) }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(540.dp)
+            .background(Color.Black),
+    ) {
+        // Rehauled Hero Carousel: intentional tap -> Details, hold -> Manual Stream Selection
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            val item = items[page]
+            var logoFailed by remember(item.id) { mutableStateOf(false) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .graphicsLayer {
+                        val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
+                        val s = lerp(0.94f, 1f, 1f - pageOffset)
+                        scaleX = s
+                        scaleY = s
+                        alpha = lerp(0.45f, 1f, 1f - pageOffset)
+                    }
+                    .pointerInput(item.id, page) {
+                        detectTapGestures(
+                            onTap = { offset ->
+                                val now = System.currentTimeMillis()
+                                val inSafeZone = offset.y > 76.dp.toPx()
+                                if (inSafeZone && !pagerState.isScrollInProgress && !autoScrolling && pagerState.currentPage == page && (now - lastPagerSettledAt) > 260L) {
+                                    onOpenItem(item)
+                                }
+                            },
+                            onLongPress = { offset ->
+                                val now = System.currentTimeMillis()
+                                val inSafeZone = offset.y > 76.dp.toPx()
+                                if (inSafeZone && !pagerState.isScrollInProgress && !autoScrolling && pagerState.currentPage == page && (now - lastPagerSettledAt) > 260L) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onLongPressItem(item)
+                                }
+                            },
+                        )
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds(),
+                ) {
+                    AsyncImage(
+                        model = item.backdrop ?: item.poster,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                                translationY = off * 0.36f
+                                scaleX = 1.06f
+                                scaleY = 1.06f
+                            },
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.00f to Color.Black.copy(alpha = 0.44f),
+                                    0.22f to Color.Transparent,
+                                    0.45f to Color.Black.copy(alpha = 0.14f),
+                                    0.66f to Color.Black.copy(alpha = 0.60f),
+                                    0.84f to Color.Black.copy(alpha = 0.90f),
+                                    0.95f to Color.Black.copy(alpha = 0.98f),
+                                    1.00f to Color.Black,
+                                ),
+                            ),
+                        ),
+                )
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp)
+                        .padding(bottom = 36.dp)
+                        .graphicsLayer {
+                            val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                            translationY = off * 0.12f
+                            alpha = (1f - (off / 900f)).coerceIn(0f, 1f)
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (!item.logo.isNullOrBlank() && !logoFailed) {
+                        SubcomposeAsyncImage(
+                            model = item.logo,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth(0.76f)
+                                .height(82.dp),
+                            error = {
+                                LaunchedEffect(Unit) { logoFailed = true }
+                            },
+                        )
+                    } else {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.displaySmall,
+                            color = Color.White,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val metaLine = buildList {
+                        add(if (item.kind == com.dwip.flux.data.MediaKind.SERIES) "Series" else "Movie")
+                        item.genres.firstOrNull()?.let { add(it) }
+                        item.runtime?.let { add(it) }
+                        item.year?.let { add(it) }
+                    }.joinToString("  •  ")
+                    if (metaLine.isNotBlank()) {
+                        Text(
+                            text = metaLine,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val certLabel = item.certification?.let { "$it | RELEASED" } ?: "RELEASED"
+                        Box(
+                            modifier = Modifier
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                                .border(0.9.dp, Color.White.copy(alpha = 0.42f), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(certLabel, style = MaterialTheme.typography.labelMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        item.rating?.let { rating ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                                    .background(Color(0xFFF5C518))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text("IMDb", style = MaterialTheme.typography.labelSmall, color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                            }
+                            Text(rating, style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        Text(
+                            text = "•  ${item.addonName ?: "EN"}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    item.overview?.takeIf { it.isNotBlank() }?.let { ov ->
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = ov,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.72f),
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (items.size > 1) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp)
+                    .graphicsLayer {
+                        val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                        translationY = off * 0.12f
+                        alpha = (1f - (off / 900f)).coerceIn(0f, 1f)
+                    },
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(items.size) { i ->
+                    val active = i == activeIndex
+                    val w by animateDpAsState(if (active) 24.dp else 6.dp, spring(stiffness = 450f), label = "dotW")
+                    val c by animateColorAsState(
+                        if (active) Color.White else Color.White.copy(alpha = 0.34f),
+                        label = "dotC",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 3.dp)
+                            .height(6.dp)
+                            .width(w)
+                            .clip(CircleShape)
+                            .background(c),
+                    )
+                }
+            }
+        }
+    }
+}
