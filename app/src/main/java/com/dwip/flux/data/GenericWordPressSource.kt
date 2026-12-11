@@ -348,21 +348,14 @@ object WpSiteParser {
  * is left to the caller. The base URL is normalized once (trimmed, no
  * trailing slash) so home/search/detail joins are consistent.
  */
-class GenericWordPressSource private constructor(
-    val baseUrl: String,
-    val config: WpSiteConfig,
-    override val id: SourceId,
+class GenericWordPressSource(
+    baseUrl: String,
+    val config: WpSiteConfig = WpSiteConfig(),
+    override val id: SourceId = SourceId.GENERIC_WP,
 ) : Source {
 
-    // Public constructor: normalizes the base URL once (trimmed, no trailing
-    // slash) so home/search/detail joins are consistent. Delegating to the
-    // private primary constructor avoids same-name parameter/property
-    // shadowing in a property initializer.
-    constructor(
-        baseUrl: String,
-        config: WpSiteConfig = WpSiteConfig(),
-        id: SourceId = SourceId.GENERIC_WP,
-    ) : this(baseUrl.trim().trimEnd('/'), config, id)
+    // Normalized once (trimmed, no trailing slash) so home/search/detail joins are consistent.
+    val baseUrl: String = baseUrl.trim().trimEnd('/')
 
     override suspend fun home(): List<MediaItem> {
         val page = Http.get(baseUrl, referer = "$baseUrl/")

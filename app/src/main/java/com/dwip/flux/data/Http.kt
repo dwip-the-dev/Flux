@@ -30,7 +30,7 @@ object Http {
                 // Key by the cookie's own domain (Domain attribute, or host for
                 // host-only cookies), not the request host, so a Domain cookie
                 // set from a subdomain is also sent to sibling subdomains.
-                val domain = cookie.domain().lowercase().removePrefix(".")
+                val domain = cookie.domain.lowercase().removePrefix(".")
                 if (domain.isBlank()) continue
                 val list = cookieStore.getOrPut(domain) { mutableListOf() }
                 synchronized(list) {

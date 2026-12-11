@@ -53,8 +53,8 @@ object SimklAndListsClient {
         SimklPinCode(
             userCode = userCode,
             verificationUrl = obj.optString("verification_url", "https://simkl.com/pin"),
-            expiresInSec = obj.optInt("expires_in", 900),
-            intervalSec = obj.optInt("interval", 5),
+            expiresInSec = obj.optTolerantInt("expires_in", 900),
+            intervalSec = obj.optTolerantInt("interval", 5),
         )
     }
 
@@ -354,7 +354,7 @@ object SimklAndListsClient {
             val m = obj.optJSONObject(if (isShow) "show" else "movie") ?: return@mapNotNull null
             val imdb = m.optJSONObject("ids")?.optString("imdb")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val title = m.optString("title").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val year = m.optInt("year", 0).takeIf { it > 1900 }?.toString()
+            val year = m.optTolerantInt("year", 0).takeIf { it > 1900 }?.toString()
             MediaItem(
                 id = imdb,
                 title = title,
@@ -497,11 +497,11 @@ object SimklAndListsClient {
                 val eps = map.getOrPut(showImdb) { mutableSetOf() }
                 for (sIdx in 0 until seasons.length()) {
                     val sObj = seasons.optJSONObject(sIdx) ?: continue
-                    val sNum = sObj.optInt("number", -1)
+                    val sNum = sObj.optTolerantInt("number", -1)
                     if (sNum <= 0) continue
                     val eArr = sObj.optJSONArray("episodes") ?: continue
                     for (eIdx in 0 until eArr.length()) {
-                        val eNum = eArr.optJSONObject(eIdx)?.optInt("number", -1) ?: -1
+                        val eNum = eArr.optJSONObject(eIdx)?.optTolerantInt("number", -1) ?: -1
                         if (eNum > 0) eps += TraktClient.formatEpisodeKey(sNum, eNum)
                     }
                 }
@@ -517,7 +517,7 @@ object SimklAndListsClient {
             val arr = JSONObject(raw).optJSONArray(arrayKey) ?: return@runCatching
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val rating = obj.optInt("user_rating", 0)
+                val rating = obj.optTolerantInt("user_rating", 0)
                 if (rating !in 1..10) continue
                 val imdb = obj.optJSONObject(mediaKey)?.optJSONObject("ids")?.optString("imdb")?.takeIf { it.isNotBlank() } ?: continue
                 map[imdb] = rating
@@ -535,7 +535,7 @@ object SimklAndListsClient {
                 val m = arr.optJSONObject(i)?.optJSONObject(mediaKey) ?: continue
                 val imdb = m.optJSONObject("ids")?.optString("imdb")?.takeIf { it.isNotBlank() } ?: continue
                 val title = m.optString("title").takeIf { it.isNotBlank() } ?: continue
-                val year = m.optInt("year", 0).takeIf { it > 1900 }?.toString()
+                val year = m.optTolerantInt("year", 0).takeIf { it > 1900 }?.toString()
                 out += MediaItem(
                     id = imdb,
                     title = title,
@@ -559,15 +559,15 @@ object SimklAndListsClient {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val type = obj.optString("type")
-                val progressPct = obj.optDouble("progress", 0.0).toFloat()
+                val progressPct = obj.optTolerantDouble("progress", 0.0).toFloat()
                 val isEp = type == "episode"
                 val mediaObj = obj.optJSONObject(if (isEp) "show" else "movie") ?: continue
                 val imdb = mediaObj.optJSONObject("ids")?.optString("imdb")?.takeIf { it.isNotBlank() } ?: continue
                 val title = mediaObj.optString("title").takeIf { it.isNotBlank() } ?: continue
-                val year = mediaObj.optInt("year", 0).takeIf { it > 1900 }?.toString()
+                val year = mediaObj.optTolerantInt("year", 0).takeIf { it > 1900 }?.toString()
                 val epObj = if (isEp) obj.optJSONObject("episode") else null
-                val sNum = epObj?.optInt("season", 0)?.takeIf { it > 0 }
-                val eNum = epObj?.optInt("number", 0)?.takeIf { it > 0 }
+                val sNum = epObj?.optTolerantInt("season", 0)?.takeIf { it > 0 }
+                val eNum = epObj?.optTolerantInt("number", 0)?.takeIf { it > 0 }
                 val epLabel = if (sNum != null && eNum != null) "S${sNum} E${eNum}" else null
                 val durMs = if (isEp) 45 * 60_000L else 110 * 60_000L
                 val posMs = ((progressPct / 100f) * durMs).toLong().coerceAtLeast(10_000L)

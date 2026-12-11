@@ -104,6 +104,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.dwip.flux.data.BackupRestore
 import com.dwip.flux.data.CloudStreamPluginConfig
 import com.dwip.flux.data.CustomListConfig
 import com.dwip.flux.data.CustomListProvider
@@ -115,6 +116,7 @@ import com.dwip.flux.data.Http
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.NuvioPluginConfig
 import com.dwip.flux.data.PlaybackEngineMode
+import com.dwip.flux.data.Prefs
 import com.dwip.flux.data.SimklAndListsClient
 import com.dwip.flux.data.SimklPinCode
 import com.dwip.flux.data.StremioAddonClient
@@ -130,6 +132,9 @@ import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.dwip.flux.ui.glass.LiquidGlassSearchField
 import com.dwip.flux.ui.glass.LiquidGlassToggle
 import com.kashif_e.backdrop.Backdrop
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 enum class SettingsDestination {
@@ -144,6 +149,24 @@ enum class SettingsDestination {
     SUBTITLES,
     MIRRORS,
 }
+
+/**
+ * Auth-status color heuristic (V9/UB3 leftover fix): the VM exposes only
+ * `String?` messages (no isError flag), so a message is styled as an error
+ * when it contains fail/error/invalid/expired/rejected (case-insensitive)
+ * and as success (green) otherwise. "rejected" additionally covers the
+ * Debrid VM's "$label key rejected (HTTP …)" wording. Trade-off: guidance /
+ * progress copy ("Paste … first.", "Checking …", "Disconnected …") also
+ * renders green until the VM exposes a typed status.
+ */
+private fun authStatusColor(message: String): Color =
+    if (listOf("fail", "error", "invalid", "expired", "rejected")
+            .any { message.contains(it, ignoreCase = true) }
+    ) {
+        Color(0xFFFF7A7A)
+    } else {
+        Color(0xFF6EE7B7)
+    }
 
 @Composable
 fun SettingsScreen(
@@ -226,6 +249,10 @@ fun SettingsScreen(
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
+    stremioCoreMessage: String? = null,
+    anilistMessage: String? = null,
+    debridVerifyMessage: String? = null,
+    debridVerifyBusy: Boolean = false,
     sourceToggles: Map<String, Boolean> = emptyMap(),
     onToggleSource: (String, Boolean) -> Unit = { _, _ -> },
     genericSites: List<Pair<String, String>> = emptyList(),
@@ -397,6 +424,8 @@ fun SettingsScreen(
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
                 onLoginStremioCore = onLoginStremioCore,
                 onLoginAniListToken = onLoginAniListToken,
+                stremioCoreMessage = stremioCoreMessage,
+                anilistMessage = anilistMessage,
                 sourceToggles = sourceToggles,
                 onToggleSource = onToggleSource,
                 genericSites = genericSites,
@@ -420,6 +449,8 @@ fun SettingsScreen(
                 onBack = { activePanel = SettingsDestination.HUB },
                 onSave = onSaveDebridConfig,
                 onVerifyServiceKey = onVerifyServiceKey,
+                debridVerifyMessage = debridVerifyMessage,
+                debridVerifyBusy = debridVerifyBusy,
             )
 
             SettingsDestination.PLAYBACK -> PlaybackPanel(
@@ -601,6 +632,170 @@ private fun SettingsHubPanel(
                     subtitle = "HDHub4u, 4KHDHub overrides & live addon probe",
                     badge = "Inspect",
                     onClick = { onOpen(SettingsDestination.MIRRORS) },
+                )
+            }
+        }
+
+        item {
+            BackupRestoreSection(backdrop = backdrop)
+        }
+    }
+}
+
+/**
+ * Backup & Restore hub section. Self-contained: reads [LocalContext] and owns
+ * its status/confirmation state. Restore is two-step: picking a valid backup
+ * file arms [confirmRestore]; only a second tap on the restore button imports
+ * it (overwriting all prefs) and restarts.
+ */
+@Composable
+private fun BackupRestoreSection(backdrop: Backdrop) {
+    val context = LocalContext.current
+    val palette = LocalFluxPalette.current
+
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+    var confirmRestore by remember { mutableStateOf(false) }
+    var pendingRestore by remember { mutableStateOf<BackupRestore.BackupData?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) {
+            // A new export pick supersedes any armed restore confirmation.
+            confirmRestore = false
+            pendingRestore = null
+            runCatching {
+                val entries = Prefs(context).exportAllEntries()
+                val json = BackupRestore.buildBackupJson(entries, System.currentTimeMillis())
+                val stream = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Could not open the selected file for writing")
+                stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                entries.size
+            }.fold(
+                onSuccess = { count ->
+                    statusText = "Backup saved ($count entries)"
+                    statusIsError = false
+                },
+                onFailure = { e ->
+                    statusText = "Backup failed: ${e.message ?: "unknown error"}"
+                    statusIsError = true
+                },
+            )
+        }
+    }
+
+    val restoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) {
+            confirmRestore = false
+            pendingRestore = null
+            statusText = null
+            statusIsError = false
+        } else {
+            val text = runCatching {
+                context.contentResolver.openInputStream(uri)
+                    ?.bufferedReader(Charsets.UTF_8)
+                    ?.use { it.readText() }
+            }.getOrNull()
+            val data = BackupRestore.parseBackupJson(text)
+            if (data == null) {
+                confirmRestore = false
+                pendingRestore = null
+                statusText = "Not a valid Flux backup file."
+                statusIsError = true
+            } else {
+                pendingRestore = data
+                confirmRestore = true
+                statusIsError = false
+                statusText = "Tap Restore again to overwrite ALL current settings " +
+                    "(${BackupRestore.entryCount(data)} entries, ${BackupRestore.sensitiveKeys(data).size} sensitive keys). " +
+                    "This cannot be undone."
+            }
+        }
+    }
+
+    SettingsGroupSection(title = "Backup & Restore", backdrop = backdrop) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Exports ALL settings, accounts, add-ons, plugins, watchlist & history to one JSON file. Contains tokens — keep it private.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textMuted,
+            )
+            LiquidGlassButton(
+                onClick = {
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    exportLauncher.launch("flux-backup-$stamp.json")
+                },
+                backdrop = backdrop,
+                primaryWhite = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Export backup",
+                    color = Color.Black,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            LiquidGlassButton(
+                onClick = {
+                    val pending = pendingRestore
+                    if (confirmRestore && pending != null) {
+                        runCatching { Prefs(context).importAllEntries(pending.entries) }.fold(
+                            onSuccess = {
+                                confirmRestore = false
+                                pendingRestore = null
+                                statusIsError = false
+                                statusText = "Restored — restarting…"
+                                runCatching {
+                                    val intent = context.packageManager
+                                        .getLaunchIntentForPackage(context.packageName)
+                                        ?.apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                                        }
+                                    if (intent != null) {
+                                        context.startActivity(intent)
+                                        Runtime.getRuntime().exit(0)
+                                    }
+                                }
+                                // Reached only when the restart above did not terminate the process.
+                                statusText = "Restored — please restart Flux manually."
+                            },
+                            onFailure = { e ->
+                                confirmRestore = false
+                                pendingRestore = null
+                                statusIsError = true
+                                statusText = "Restore failed: ${e.message ?: "unknown error"}"
+                            },
+                        )
+                    } else {
+                        confirmRestore = false
+                        pendingRestore = null
+                        restoreLauncher.launch(arrayOf("*/*"))
+                    }
+                },
+                backdrop = backdrop,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (confirmRestore) "Tap again to overwrite & restore" else "Restore from backup",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            statusText?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when {
+                        confirmRestore -> Color(0xFFFFB86C)
+                        statusIsError -> Color(0xFFFF7A7A)
+                        else -> Color(0xFF6EE7B7)
+                    },
                 )
             }
         }
@@ -1245,6 +1440,8 @@ private fun TraktPanel(
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
+    stremioCoreMessage: String? = null,
+    anilistMessage: String? = null,
     sourceToggles: Map<String, Boolean> = emptyMap(),
     onToggleSource: (String, Boolean) -> Unit = { _, _ -> },
     genericSites: List<Pair<String, String>> = emptyList(),
@@ -1409,7 +1606,7 @@ private fun TraktPanel(
                             }
 
                             statusMessage?.let { msg ->
-                                Text(msg, style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7))
+                                Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
                             }
                         }
                     }
@@ -1489,7 +1686,7 @@ private fun TraktPanel(
                                     }
                                 }
                             }
-                            simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7)) }
+                            simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = authStatusColor(it)) }
                         }
                     }
                 }
@@ -1527,6 +1724,9 @@ private fun TraktPanel(
                     LiquidGlassButton(onClick = { onLoginStremioCore(stremioEmailText, stremioPasswordText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                         Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold)
                     }
+                    stremioCoreMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
+                    }
                 }
             }
         }
@@ -1546,6 +1746,9 @@ private fun TraktPanel(
                     OutlinedTextField(value = anilistTokenText, onValueChange = { anilistTokenText = it }, label = { Text("AniList Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                     LiquidGlassButton(onClick = { onLoginAniListToken(anilistTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                         Text("Save AniList token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                    anilistMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
                     }
                 }
             }
@@ -2133,6 +2336,8 @@ private fun DebridPanel(
     onBack: () -> Unit,
     onSave: (String, String, String, String) -> Unit,
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
+    debridVerifyMessage: String? = null,
+    debridVerifyBusy: Boolean = false,
 ) {
     val palette = LocalFluxPalette.current
     var tsText by remember(torrServeUrl) { mutableStateOf(torrServeUrl) }
@@ -2191,8 +2396,8 @@ private fun DebridPanel(
                             colors = fieldColors,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { onVerifyServiceKey("realdebrid", rdText) }) {
-                            Text("Verify")
+                        TextButton(onClick = { onVerifyServiceKey("realdebrid", rdText) }, enabled = !debridVerifyBusy) {
+                            Text(if (debridVerifyBusy) "Verifying…" else "Verify")
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2205,8 +2410,8 @@ private fun DebridPanel(
                             colors = fieldColors,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { onVerifyServiceKey("torbox", tbText) }) {
-                            Text("Verify")
+                        TextButton(onClick = { onVerifyServiceKey("torbox", tbText) }, enabled = !debridVerifyBusy) {
+                            Text(if (debridVerifyBusy) "Verifying…" else "Verify")
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2219,9 +2424,12 @@ private fun DebridPanel(
                             colors = fieldColors,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { onVerifyServiceKey("alldebrid", adText) }) {
-                            Text("Verify")
+                        TextButton(onClick = { onVerifyServiceKey("alldebrid", adText) }, enabled = !debridVerifyBusy) {
+                            Text(if (debridVerifyBusy) "Verifying…" else "Verify")
                         }
+                    }
+                    debridVerifyMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
                     }
                     if (savedMsg) {
                         Text("Saved Debrid & TorrServe settings.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7))

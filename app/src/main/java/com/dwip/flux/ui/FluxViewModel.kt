@@ -32,6 +32,9 @@ import com.dwip.flux.data.HouseholdProfile
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.IntroSkipClient
 import com.dwip.flux.data.IntroSkipData
+import com.dwip.flux.data.LocalTorrentEntry
+import com.dwip.flux.data.LocalTorrentIndex
+import com.dwip.flux.data.MagnetParser
 import com.dwip.flux.data.MediaDetail
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.MediaKind
@@ -52,6 +55,7 @@ import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TmdbPersonClient
 import com.dwip.flux.data.TmdbSource
+import com.dwip.flux.data.TorrentFileMeta
 import com.dwip.flux.data.TorrentStreamEngine
 import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
@@ -371,6 +375,15 @@ class FluxViewModel : ViewModel() {
     var genericSites by mutableStateOf<List<Pair<String, String>>>(parseGenericSitesJson(prefs.genericSitesJson))
         private set
 
+    // Local torrent index (user-added magnets / .torrent files). Prefs has no
+    // local-torrents slot and must not be edited here, so this persists in its
+    // own SharedPreferences file ("flux_local_torrents", key "entries_v1") via
+    // LocalTorrentIndex.serialize/deserialize. Backup note: that separate file
+    // is not covered by the main prefs backup exclusions; acceptable because
+    // entries hold only magnets/hashes/names, no secrets.
+    var localTorrents by mutableStateOf<List<LocalTorrentEntry>>(emptyList())
+        private set
+
     var auddApiToken by mutableStateOf("")
         private set
 
@@ -492,6 +505,7 @@ class FluxViewModel : ViewModel() {
         simklClientId = prefs.simklClientId
         simklConnected = prefs.isSimklConnected
         customLists = prefs.getCustomLists()
+        localTorrents = loadLocalTorrents()
         profiles = prefs.getProfiles().map { p ->
             if (p.pinCode.isNotBlank() || p.biometricEnabled || p.isKids || p.blockUnrated) {
                 p.copy(pinCode = "", biometricEnabled = false, isKids = false, blockUnrated = false, maxCertification = "")
@@ -602,12 +616,30 @@ class FluxViewModel : ViewModel() {
                     if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
                     else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                 }
+                // One row per user-configured generic WP site; a failing or
+                // empty site contributes no row. genericSiteSources() derives
+                // from genericSites in order, so zip keeps the display name.
+                val genericDeferreds = genericSites.zip(genericSiteSources()).map { (site, source) ->
+                    async {
+                        val items = runCatching { source.home() }.getOrDefault(emptyList())
+                            .filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                        if (items.isEmpty()) null
+                        else CatalogRow(
+                            id = "idx_generic:${source.baseUrl}",
+                            title = site.first,
+                            subtitle = site.second,
+                            items = items.take(25),
+                            category = HomeFilter.ALL,
+                        )
+                    }
+                }
 
                 val addonRows = addonTasks.awaitAll().filterNotNull()
                 val hdhub = hdhubDeferred.await()
                 val fourk = fourkDeferred.await()
                 val archive = archiveDeferred.await()
                 val tmdb = tmdbDeferred.await()
+                val genericRows = genericDeferreds.awaitAll().filterNotNull()
 
                 val allRows = buildList {
                     addAll(addonRows)
@@ -623,6 +655,7 @@ class FluxViewModel : ViewModel() {
                     if (tmdb.isNotEmpty()) {
                         add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdb.take(25), HomeFilter.ALL))
                     }
+                    addAll(genericRows)
                 }
 
                 if (allRows.isNotEmpty()) {
@@ -762,6 +795,12 @@ class FluxViewModel : ViewModel() {
                             }
                             if (prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank()) {
                                 addAll(runCatching { TmdbSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            // Generic WP sites (cap 3): all results share
+                            // SourceId.GENERIC_WP, but ids are page URLs, so the
+                            // source.key+id distinctBy below still dedupes them.
+                            genericSiteSources().take(3).forEach { source ->
+                                addAll(runCatching { source.search(q) }.getOrDefault(emptyList()))
                             }
                         }.filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                         val dedupedResults = (accumulated.values.toList() + extraResults)
@@ -975,7 +1014,7 @@ class FluxViewModel : ViewModel() {
                         fetchStreamsForDetail(detail.item, season = null, episode = null, openSheet = false, autoPlay = false)
                     }
                 } else {
-                    val fetched = Sources.by(item.source).detail(item)
+                    val fetched = sourceFor(item).detail(item)
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (detailState.item?.id != targetId) return@launch
@@ -1098,7 +1137,7 @@ class FluxViewModel : ViewModel() {
                         )
                     }
                 } else {
-                    val fetched = Sources.by(item.source).detail(item)
+                    val fetched = sourceFor(item).detail(item)
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (detailState.item?.id != targetId) return@launch
@@ -2282,21 +2321,30 @@ class FluxViewModel : ViewModel() {
     fun genericSiteSources(): List<GenericWordPressSource> =
         genericSites.map { (name, base) -> GenericWordPressSource(baseUrl = base) }
 
+    /** Detail routing: generic WP items go to their matching site instance (or a one-off instance for the item URL). */
+    private fun sourceFor(item: MediaItem): Source =
+        if (item.source == SourceId.GENERIC_WP) {
+            genericSiteSources().firstOrNull { item.id.startsWith(it.baseUrl) }
+                ?: GenericWordPressSource(baseUrl = item.id)
+        } else {
+            Sources.by(item.source)
+        }
+
     private fun parseGenericSitesJson(raw: String): List<Pair<String, String>> {
         if (raw.isBlank()) return emptyList()
         return runCatching {
             val arr = org.json.JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val base = obj.optString("base").trim().trimEnd('/')
-                    if (base.isBlank()) continue
-                    if (!(base.startsWith("http://", ignoreCase = true) || base.startsWith("https://", ignoreCase = true))) continue
-                    if (any { it.second == base }) continue
-                    val name = obj.optString("name").trim().ifBlank { base }
-                    add(name to base)
-                }
+            val result = mutableListOf<Pair<String, String>>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val base = obj.optString("base").trim().trimEnd('/')
+                if (base.isBlank()) continue
+                if (!(base.startsWith("http://", ignoreCase = true) || base.startsWith("https://", ignoreCase = true))) continue
+                if (result.any { entry -> entry.second == base }) continue
+                val name = obj.optString("name").trim().ifBlank { base }
+                result.add(name to base)
             }
+            result
         }.getOrDefault(emptyList())
     }
 
@@ -2312,6 +2360,61 @@ class FluxViewModel : ViewModel() {
         }
         prefs.genericSitesJson = arr.toString()
     }
+
+    private fun localTorrentPrefs() = FluxApp.instance.applicationContext.getSharedPreferences(
+        "flux_local_torrents",
+        android.content.Context.MODE_PRIVATE,
+    )
+
+    private fun loadLocalTorrents(): List<LocalTorrentEntry> = runCatching {
+        LocalTorrentIndex.deserialize(localTorrentPrefs().getString("entries_v1", null))
+    }.getOrDefault(emptyList())
+
+    private fun persistLocalTorrents() {
+        runCatching {
+            localTorrentPrefs().edit()
+                .putString("entries_v1", LocalTorrentIndex.serialize(localTorrents))
+                .apply()
+        }
+    }
+
+    /**
+     * Adds [magnetUri] to the local index. Returns true when the magnet parses
+     * and its infoHash is present afterwards (a duplicate returns true without
+     * changing the list); false for an unparseable magnet.
+     */
+    fun addLocalMagnet(magnetUri: String): Boolean {
+        val parsed = MagnetParser.parseMagnet(magnetUri) ?: return false
+        val updated = LocalTorrentIndex.addMagnet(localTorrents, magnetUri, System.currentTimeMillis())
+        if (updated.none { it.infoHash.equals(parsed.infoHash, ignoreCase = true) }) return false
+        localTorrents = updated
+        persistLocalTorrents()
+        return true
+    }
+
+    /**
+     * Adds a parsed .torrent file ([meta] + its infoHash hex) to the local
+     * index. Returns true when the hash is valid and present afterwards
+     * (a duplicate returns true without changing the list); false otherwise.
+     */
+    fun addLocalTorrentFile(meta: TorrentFileMeta, infoHashHex: String): Boolean {
+        val normalized = MagnetParser.normalizeInfoHash(infoHashHex) ?: return false
+        val updated = LocalTorrentIndex.addTorrentFile(localTorrents, meta, infoHashHex, System.currentTimeMillis())
+        if (updated.none { it.infoHash.equals(normalized, ignoreCase = true) }) return false
+        localTorrents = updated
+        persistLocalTorrents()
+        return true
+    }
+
+    fun removeLocalTorrent(infoHash: String) {
+        val updated = localTorrents.filterNot { it.infoHash.equals(infoHash.trim(), ignoreCase = true) }
+        if (updated.size == localTorrents.size) return
+        localTorrents = updated
+        persistLocalTorrents()
+    }
+
+    fun searchLocalTorrents(query: String): List<LocalTorrentEntry> =
+        LocalTorrentIndex.search(localTorrents, query)
 
     fun toggleWatchlist(item: MediaItem) {
         val wasIn = isInWatchlist(item.id)

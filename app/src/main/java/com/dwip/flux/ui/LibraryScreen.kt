@@ -20,7 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +53,7 @@ import com.dwip.flux.data.DebridCloudFile
 import com.dwip.flux.data.DownloadStatus
 import com.dwip.flux.data.DownloadTask
 import com.dwip.flux.data.HistoryEntry
+import com.dwip.flux.data.LocalTorrentEntry
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
@@ -77,6 +78,13 @@ fun LibraryScreen(
     onRefreshDebridCloud: () -> Unit = {},
     onStreamDebridFile: (DebridCloudFile) -> Unit = {},
     onDeleteDebridFile: (DebridCloudFile) -> Unit = {},
+    // Local torrent index (Downloads tab section). No existing callback fits:
+    // onPlayDownload takes a DownloadTask and onStreamDebridFile a
+    // DebridCloudFile, neither a magnet/LocalTorrentEntry. Defaults keep
+    // existing call sites compiling; MainActivity wiring lands at integration.
+    localTorrents: List<LocalTorrentEntry> = emptyList(),
+    onPlayLocalTorrent: (LocalTorrentEntry) -> Unit = {},
+    onRemoveLocalTorrent: (String) -> Unit = {},
     backdrop: Backdrop,
     onItemClick: (MediaItem) -> Unit,
     onHistoryClick: (HistoryEntry) -> Unit = { onItemClick(it.item) },
@@ -195,7 +203,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        itemsIndexed(watchlist, key = { index, it -> "${it.id}_$index" }, contentType = { "poster" }) { _, item ->
+                        gridItemsIndexed(watchlist, key = { index, it -> "${it.id}_$index" }, contentType = { "poster" }) { _, item ->
                             val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                             NuvioPosterCard(
                                 item = item,
@@ -221,7 +229,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        itemsIndexed(ongoingRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "ongoing_poster" }) { _, rec ->
+                        gridItemsIndexed(ongoingRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "ongoing_poster" }) { _, rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -258,7 +266,7 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        itemsIndexed(completedRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "watched_poster" }) { _, rec ->
+                        gridItemsIndexed(completedRecords, key = { index, it -> "${it.item.imdbId ?: it.item.id}_$index" }, contentType = { "watched_poster" }) { _, rec ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NuvioPosterCard(
                                     item = rec.item,
@@ -385,16 +393,101 @@ fun LibraryScreen(
             }
 
             4 -> {
-                if (downloads.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Downloaded movies & episodes appear here for offline playback.", color = palette.textMuted)
+                // Downloads tab: local-torrent section on top, then downloads.
+                // (Own tab would shift the conditional Debrid Cloud index 5.)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    item(key = "local_torrents_header") {
+                        Text(
+                            text = "Local Torrents (${localTorrents.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
+                    if (localTorrents.isEmpty()) {
+                        item(key = "local_torrents_empty") {
+                            Text(
+                                text = "No local torrents yet",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted,
+                            )
+                        }
+                    } else {
+                        itemsIndexed(localTorrents, key = { index, it -> "${it.infoHash}_$index" }, contentType = { "local_torrent_row" }) { _, entry ->
+                            LiquidGlassCard(
+                                backdrop = backdrop,
+                                cornerRadius = 18.dp,
+                                lightweight = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onPlayLocalTorrent(entry) },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(palette.surfaceCard),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(22.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = entry.displayName?.takeIf { it.isNotBlank() }
+                                                ?: entry.infoHash.takeIf { it.isNotBlank() }
+                                                ?: entry.magnetUri,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = listOfNotNull(
+                                                Util.formatBytes(entry.sizeBytes ?: 0L),
+                                                entry.infoHash.take(12).takeIf { it.isNotBlank() },
+                                                formatLocalTorrentDate(entry.addedAtMs).takeIf { it.isNotBlank() },
+                                            ).joinToString(" · "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    LiquidGlassOrb(onClick = { onPlayLocalTorrent(entry) }, backdrop = backdrop, size = 36.dp, active = true) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Play torrent", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    LiquidGlassOrb(onClick = { onRemoveLocalTorrent(entry.infoHash) }, backdrop = backdrop, size = 36.dp) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove local torrent", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (downloads.isEmpty()) {
+                        item(key = "downloads_empty") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("Downloaded movies & episodes appear here for offline playback.", color = palette.textMuted)
+                            }
+                        }
+                    } else {
                         itemsIndexed(downloads, key = { index, it -> "${it.id}_$index" }) { _, dl ->
                             // No Role.Button on the container: every row contains
                             // play/pause/resume + delete LiquidGlassOrb buttons.
@@ -608,6 +701,13 @@ fun LibraryScreen(
             }
         }
     }
+}
+
+private fun formatLocalTorrentDate(ms: Long): String {
+    if (ms <= 0L) return ""
+    return runCatching {
+        java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.US).format(java.util.Date(ms))
+    }.getOrDefault("")
 }
 
 private fun formatMs(ms: Long): String {
