@@ -31,6 +31,7 @@ object KnabenSource : Source {
     private const val CATEGORY_MOVIES = 3000000
 
     private val seasonEpisodeRegex = Regex("(?i)\\bS\\d{1,2}E\\d{1,2}\\b")
+    private val btihRegex = Regex("(?i)(xt=urn:btih:)([a-z0-9]{32,40})")
     private val sizeRegex = Regex("(?i)\\d+(?:\\.\\d+)?\\s*(?:TB|GB|MB|KB)(?![A-Za-z])")
 
     @Volatile
@@ -104,13 +105,22 @@ object KnabenSource : Source {
     }
 
     /**
+     * Canonicalizes a magnet's info-hash to lowercase (Knaben serves
+     * mixed-case hashes depending on the origin tracker; hex btih is
+     * case-insensitive, but one canonical form keeps ids/dedupe stable).
+     * Trackers and other parameters are preserved untouched.
+     */
+    internal fun normalizeMagnet(magnet: String): String =
+        btihRegex.replace(magnet) { m -> m.groupValues[1] + m.groupValues[2].lowercase() }
+
+    /**
      * The magnet [detail] would use for [item]: its id when it already
      * is a magnet URI, else a magnet built from a bare info-hash id,
      * else null (nothing playable to offer).
      */
     internal fun magnetForItem(item: MediaItem): String? {
         val ref = item.id.trim()
-        if (ref.startsWith("magnet:", ignoreCase = true)) return ref
+        if (ref.startsWith("magnet:", ignoreCase = true)) return normalizeMagnet(ref)
         val hash = Util.extractInfoHash(ref) ?: return null
         if (ref.length != hash.length) return null
         return Util.buildMagnetUri(hash, item.title)
@@ -119,7 +129,7 @@ object KnabenSource : Source {
     private fun toMediaItem(hit: JSONObject): MediaItem? {
         val title = scalarField(hit, "title") ?: scalarField(hit, "hash")
             ?: scalarField(hit, "id") ?: return null
-        val magnet = scalarField(hit, "magnetUrl")
+        val magnet = scalarField(hit, "magnetUrl")?.let { normalizeMagnet(it) }
         val hash = scalarField(hit, "hash")?.lowercase()
         val ref = magnet ?: hash ?: scalarField(hit, "id") ?: return null
 
