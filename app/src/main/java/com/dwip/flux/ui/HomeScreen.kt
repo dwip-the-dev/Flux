@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -184,7 +185,7 @@ fun HomeScreen(
                             )
                         }
                     } else {
-                        item { Spacer(modifier = Modifier.statusBarsPadding().height(68.dp)) }
+                        item(key = "heroSpacer") { Spacer(modifier = Modifier.statusBarsPadding().height(68.dp)) }
                     }
 
                     // Filter chips attached seamlessly to the bottom of Hero with zero gap
@@ -215,15 +216,17 @@ fun HomeScreen(
                     }
 
                     itemsIndexed(visibleRows, key = { index, it -> "${state.filter.name}_${it.id}_$index" }) { _, row ->
-                        Spacer(modifier = Modifier.height(22.dp))
-                        PosterCarouselRow(
-                            title = row.title,
-                            subtitle = row.subtitle,
-                            items = row.items,
-                            watchedIds = watchedIds,
-                            onItemClick = onItemClick,
-                            onItemLongClick = onItemLongClick,
-                        )
+                        if (row.items.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(22.dp))
+                            PosterCarouselRow(
+                                title = row.title,
+                                subtitle = row.subtitle,
+                                items = row.items,
+                                watchedIds = watchedIds,
+                                onItemClick = onItemClick,
+                                onItemLongClick = onItemLongClick,
+                            )
+                        }
                     }
 
                     if (state.filter == HomeFilter.ALL && customListRows.isNotEmpty()) {
@@ -358,7 +361,7 @@ private fun GlassHeroSection(
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val item = items.getOrNull(page) ?: return@HorizontalPager
-            var logoFailed by remember(item.id) { mutableStateOf(false) }
+            var logoFailed by remember(item.id, item.logo) { mutableStateOf(false) }
 
             Box(
                 modifier = Modifier
@@ -371,12 +374,27 @@ private fun GlassHeroSection(
                         scaleY = s
                         alpha = lerp(0.45f, 1f, 1f - pageOffset)
                     }
-                    .semantics(mergeDescendants = true) {
-                        onClick(label = "Open details") {
-                            onOpenItem(item)
-                            true
-                        }
-                    }
+                    // Only the current pager page exposes the merged "Open details"
+                    // action to TalkBack; adjacent partially off-screen pages are
+                    // cleared from the semantics tree so they can't be focused.
+                    .then(
+                        if (page == pagerState.currentPage) {
+                            Modifier.semantics(mergeDescendants = true) {
+                                onClick(label = "Open details") {
+                                    // Guard against activation racing a page change
+                                    // after this semantics node was composed.
+                                    if (page == pagerState.currentPage) {
+                                        onOpenItem(item)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier.clearAndSetSemantics {}
+                        },
+                    )
                     .pointerInput(item.id, page) {
                         detectTapGestures(
                             onTap = { offset ->

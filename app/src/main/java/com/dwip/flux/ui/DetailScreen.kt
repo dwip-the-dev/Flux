@@ -184,10 +184,29 @@ fun DetailScreen(
     val detail = state.detail
     var logoFailed by remember(item.id) { mutableStateOf(false) }
     var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
-    var trailerDialog by remember { mutableStateOf<TrailerItem?>(null) }
+    var trailerDialog by remember(item.id) { mutableStateOf<TrailerItem?>(null) }
 
     val listState = rememberLazyListState()
     val cardAmbientBackdrop = rememberLayerBackdrop()
+
+    // Hoist season coercion so the CTA, season chips and VM state agree. A stale
+    // VM selectedSeason (episodes shrank after a refresh) is coerced to an existing
+    // season here; sync it back so VM paths keyed on selectedSeason stay correct.
+    val allEpisodes = detail?.episodes.orEmpty()
+    val seasonList = allEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+    val effectiveSeason = if (seasonList.isEmpty() || state.selectedSeason in seasonList) {
+        state.selectedSeason
+    } else {
+        seasonList.first()
+    }
+    LaunchedEffect(effectiveSeason) {
+        if (effectiveSeason != state.selectedSeason) onSelectSeason(effectiveSeason)
+    }
+    // DetailScreen stays in the same composition slot when a similar title is
+    // tapped, so reset scroll instead of landing mid-page on the new title.
+    LaunchedEffect(item.id) {
+        listState.requestScrollToItem(0)
+    }
 
     val showStickyHeader by remember {
         derivedStateOf {
@@ -221,7 +240,7 @@ fun DetailScreen(
                 ) {
                     AsyncImage(
                         model = detail?.backdrop ?: item.backdrop ?: item.poster,
-                        contentDescription = item.title,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
@@ -304,12 +323,32 @@ fun DetailScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    // CTA follows the season actually shown in the grid: the recommended
+                    // episode when browsing its season, else that season's first episode.
+                    // Passing the episode explicitly keeps label and VM target in sync
+                    // (the VM would otherwise prefer recommendedSeason over selectedSeason).
+                    val ctaEpisode = if (item.kind == MediaKind.SERIES) {
+                        val inSeason = allEpisodes.filter { it.season == effectiveSeason }
+                        val recommendedInSeason = if (effectiveSeason == state.recommendedSeason && state.recommendedEpisode != null) {
+                            allEpisodes.firstOrNull {
+                                it.season == state.recommendedSeason && it.episode == state.recommendedEpisode
+                            }
+                        } else {
+                            null
+                        }
+                        recommendedInSeason
+                            ?: inSeason.minByOrNull { it.episode }
+                            ?: allEpisodes.minByOrNull { compareBy<EpisodeItem>({ it.season }, { it.episode }) }
+                    } else {
+                        null
+                    }
+                    val resumeCta = state.isResumeMidEpisode && effectiveSeason == state.recommendedSeason
                     val primaryLabel = when {
                         item.kind == MediaKind.SERIES -> {
-                            val sNum = state.recommendedSeason ?: state.selectedSeason
-                            val eNum = state.recommendedEpisode ?: (detail?.episodes?.firstOrNull { it.season == sNum }?.episode ?: 1)
+                            val sNum = ctaEpisode?.season ?: state.recommendedSeason ?: effectiveSeason
+                            val eNum = ctaEpisode?.episode ?: state.recommendedEpisode ?: 1
                             val tag = "S${sNum.toString().padStart(2, '0')}E${eNum.toString().padStart(2, '0')}"
-                            if (state.isResumeMidEpisode) "Continue $tag" else "Play $tag"
+                            if (resumeCta) "Continue $tag" else "Play $tag"
                         }
                         state.loadingStreams -> "Finding Best Stream…"
                         state.isResumeMidEpisode -> "Continue"
@@ -319,8 +358,8 @@ fun DetailScreen(
                     }
 
                     LiquidGlassButton(
-                        onClick = { onPlayPrimary(null, false) },
-                        onLongClick = { onPlayPrimary(null, true) },
+                        onClick = { onPlayPrimary(ctaEpisode, false) },
+                        onLongClick = { onPlayPrimary(ctaEpisode, true) },
                         backdrop = cardAmbientBackdrop,
                         primaryWhite = true,
                         height = 54.dp,
@@ -407,7 +446,7 @@ fun DetailScreen(
                             val filled = star <= activeStars
                             Icon(
                                 imageVector = if (filled) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                contentDescription = "Rate $star stars",
+                                contentDescription = if (star == 1) "Rate 1 star" else "Rate $star stars",
                                 tint = if (filled) palette.starGold else Color.White.copy(alpha = 0.42f),
                                 modifier = Modifier
                                     .size(28.dp)
@@ -489,7 +528,7 @@ fun DetailScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .animateContentSize(spring(dampingRatio = 0.8f, stiffness = 360f))
-                                    .clickable { synopsisExpanded = !synopsisExpanded }
+                                    .clickable(onClickLabel = if (synopsisExpanded) "Show less" else "Show more") { synopsisExpanded = !synopsisExpanded }
                                     .padding(top = 4.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -529,26 +568,18 @@ fun DetailScreen(
             }
 
             // 4. Seasons & Episodes (Tap = Auto-Play · Hold = Open Streams Picker)
-            val episodes = detail?.episodes.orEmpty()
-            if (episodes.isNotEmpty()) {
-                val seasons = episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
-                // Coerce a stale selectedSeason (episodes shrank after refresh) to an existing season.
-                val effectiveSeason = if (seasons.isEmpty() || state.selectedSeason in seasons) {
-                    state.selectedSeason
-                } else {
-                    seasons.firstOrNull() ?: state.selectedSeason
-                }
-                val visibleEpisodes = episodes.filter { it.season == effectiveSeason || (seasons.isEmpty() && it.season >= 0) }
+            if (allEpisodes.isNotEmpty()) {
+                val visibleEpisodes = allEpisodes.filter { it.season == effectiveSeason || (seasonList.isEmpty() && it.season >= 0) }
 
                 item(key = "detail_episodes_header") {
                     SectionHeader(title = "Episodes", subtitle = "${visibleEpisodes.size} in S$effectiveSeason")
-                    if (seasons.size > 1) {
+                    if (seasonList.size > 1) {
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(seasons) { s ->
+                            items(seasonList) { s ->
                                 LiquidGlassChip(
                                     label = "Season $s",
                                     selected = s == effectiveSeason,
@@ -913,11 +944,14 @@ private fun StreamsBrowserOverlay(
     LaunchedEffect(providers) {
         if (selectedProvider !in providers) selectedProvider = "All"
     }
+    // Synchronous fallback so a mid-filter provider-list change never renders an
+    // empty "no match" frame (or an unselected chip row) before the effect above runs.
+    val effectiveProvider = if (selectedProvider in providers) selectedProvider else "All"
 
-    val filteredFiles = remember(state.matchedFiles, selectedProvider, sortOrder, instantOnly) {
+    val filteredFiles = remember(state.matchedFiles, effectiveProvider, sortOrder, instantOnly) {
         val base = state.matchedFiles.filter { f ->
             val pName = f.sourceLabel.ifBlank { f.host }.ifBlank { "Source" }
-            val matchesProvider = selectedProvider == "All" || pName == selectedProvider
+            val matchesProvider = effectiveProvider == "All" || pName == effectiveProvider
             val matchesInstant = !instantOnly || f.directUrl != null || !f.isTorrent
             matchesProvider && matchesInstant
         }
@@ -1001,7 +1035,7 @@ private fun StreamsBrowserOverlay(
                     items(providers) { p ->
                         LiquidGlassChip(
                             label = p,
-                            selected = selectedProvider == p,
+                            selected = effectiveProvider == p,
                             onClick = { selectedProvider = p },
                             backdrop = headerBackdrop,
                         )
@@ -1032,14 +1066,14 @@ private fun StreamsBrowserOverlay(
                         backdrop = headerBackdrop,
                     )
                     Spacer(modifier = Modifier.weight(1f))
-                    if (selectedProvider != "All" || sortOrder != StreamSortOrder.BEST_MATCH || instantOnly) {
+                    if (effectiveProvider != "All" || sortOrder != StreamSortOrder.BEST_MATCH || instantOnly) {
                         Text(
                             text = "Clear all",
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.textMuted,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .clickable {
+                                .clickable(onClickLabel = "Clear all filters") {
                                     selectedProvider = "All"
                                     sortOrder = StreamSortOrder.BEST_MATCH
                                     instantOnly = false
@@ -1124,7 +1158,7 @@ private fun StreamsBrowserOverlay(
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(Color.White.copy(alpha = 0.12f))
                                             .border(0.8.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
-                                            .clickable { onSelectOption(idx) }
+                                            .clickable(onClickLabel = "Play ${opt.label}") { onSelectOption(idx) }
                                             .padding(12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
@@ -1231,7 +1265,7 @@ private fun CastPortraitItem(
         modifier = Modifier
             .width(86.dp)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = "View ${member.name} profile", onClick = onClick)
             .padding(vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1247,7 +1281,7 @@ private fun CastPortraitItem(
             if (!member.photo.isNullOrBlank()) {
                 AsyncImage(
                     model = member.photo,
-                    contentDescription = member.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -1293,7 +1327,7 @@ private fun TrailerGlassCard(
     Column(
         modifier = Modifier
             .width(226.dp)
-            .clickable(onClick = onClick),
+            .clickable(onClickLabel = "Play trailer ${trailer.title}", onClick = onClick),
     ) {
         Box(
             modifier = Modifier
@@ -1306,7 +1340,7 @@ private fun TrailerGlassCard(
         ) {
             AsyncImage(
                 model = trailer.thumbnailUrl,
-                contentDescription = trailer.title,
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1393,7 +1427,7 @@ private fun EpisodeGlassRow(
                 if (!episode.thumbnail.isNullOrBlank()) {
                     AsyncImage(
                         model = episode.thumbnail,
-                        contentDescription = episode.title,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1492,7 +1526,7 @@ private fun EpisodeGlassRow(
 }
 
 @Suppress("UNUSED_PARAMETER")
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun FileReleaseGlassCard(
     file: FileLink,
@@ -1569,12 +1603,12 @@ private fun FileReleaseGlassCard(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clipToBounds(),
+            // FlowRow: badge sets (fastest+quality+seeds+P2P+size+warning) exceed
+            // card width on narrow screens; a single Row silently clipped them.
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (isFastest) {
                     SmallBadge("⚡ Fastest", Color(0xFF0E4429), Color(0xFF6EE7B7))
@@ -1882,14 +1916,14 @@ private fun MiniPreviewVideoBox(
     val dataSourceFactory = remember {
         OkHttpDataSource.Factory(Http.playerClient).setUserAgent(Http.UA)
     }
-    val player = remember(option.url) {
+    val player = remember(option) {
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
     }
-    var playing by remember { mutableStateOf(true) }
+    var playing by remember(player) { mutableStateOf(true) }
 
-    LaunchedEffect(option.url) {
+    LaunchedEffect(option) {
         dataSourceFactory.setDefaultRequestProperties(
             buildMap {
                 put("User-Agent", Http.UA)
@@ -1925,6 +1959,7 @@ private fun MiniPreviewVideoBox(
                     this.player = player
                 }
             },
+            onRelease = { view -> view.player = null },
             modifier = Modifier.fillMaxSize(),
         )
         Box(
