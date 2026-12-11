@@ -82,6 +82,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class HomeFilter(val label: String) {
     ALL("For You"),
@@ -1353,6 +1354,13 @@ class FluxViewModel : ViewModel() {
         )
         val moviedbId = detailState.detail?.moviedbId
         val comparator = Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10)
+        // Bound each source so one slow addon/indexer on mobile data cannot
+        // stall the whole sheet until the 60s HTTP call timeout. Partial
+        // batches already published stay published when a job times out.
+        val metered = Util.isMeteredConnection(FluxApp.instance)
+        val addonTimeoutMs = if (metered) 15_000L else 25_000L
+        val pluginTimeoutMs = if (metered) 12_000L else 20_000L
+        val indexerTimeoutMs = if (metered) 10_000L else 15_000L
         val mergeMutex = Mutex()
         val accumulated = mutableListOf<FileLink>()
         var didAutoPlay = false
@@ -1387,9 +1395,12 @@ class FluxViewModel : ViewModel() {
                 }
             }
             if (autoPlay && !didAutoPlay && snapshot.isNotEmpty()) {
-                if (snapshot.first().directUrl != null || !snapshot.first().isTorrent) {
+                // Play the first instant (direct CDN) result as soon as one
+                // arrives instead of waiting for every slow source to finish.
+                val instant = snapshot.firstOrNull { it.directUrl != null }
+                if (instant != null) {
                     didAutoPlay = true
-                    resolveAndPlay(snapshot.first(), forceChooser = false, episodeLabel = episodeLabel)
+                    resolveAndPlay(instant, forceChooser = false, episodeLabel = episodeLabel)
                 }
             }
         }
@@ -1398,63 +1409,77 @@ class FluxViewModel : ViewModel() {
             val isSeries = item.kind == MediaKind.SERIES || season != null
             coroutineScope {
                 val aJob = async {
-                    runCatching {
-                        StremioAddonClient.fetchAddonStreamsStreaming(addons, item, moviedbId, season, episode) { batch ->
-                            publishBatch(batch)
+                    withTimeoutOrNull(addonTimeoutMs) {
+                        runCatching {
+                            StremioAddonClient.fetchAddonStreamsStreaming(addons, item, moviedbId, season, episode) { batch ->
+                                publishBatch(batch)
+                            }
                         }
                     }
                 }
                 val nJob = async {
                     if (nuvioPluginsEnabled) {
-                        runCatching {
-                            NuvioPluginClient.fetchPluginStreamsStreaming(nuvioPlugins, moviedbId, item.kind, season, episode) { batch ->
-                                val filtered = if (nuvioGroupByRepo) batch.distinctBy { it.sourceLabel } else batch
-                                publishBatch(filtered)
+                        withTimeoutOrNull(pluginTimeoutMs) {
+                            runCatching {
+                                NuvioPluginClient.fetchPluginStreamsStreaming(nuvioPlugins, moviedbId, item.kind, season, episode) { batch ->
+                                    val filtered = if (nuvioGroupByRepo) batch.distinctBy { it.sourceLabel } else batch
+                                    publishBatch(filtered)
+                                }
                             }
                         }
                     }
                 }
                 val csJob = async {
                     if (cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
-                        runCatching {
-                            CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, season, episode) { batch ->
-                                publishBatch(batch)
+                        withTimeoutOrNull(pluginTimeoutMs) {
+                            runCatching {
+                                CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, season, episode) { batch ->
+                                    publishBatch(batch)
+                                }
                             }
                         }
                     }
                 }
                 val hJob = async {
-                    val res = runCatching {
-                        Hdhub4uSource.findForMeta(item.imdbId, item.title, item.year, season, episode)
-                    }.getOrDefault(emptyList())
+                    val res = withTimeoutOrNull(indexerTimeoutMs) {
+                        runCatching {
+                            Hdhub4uSource.findForMeta(item.imdbId, item.title, item.year, season, episode)
+                        }.getOrDefault(emptyList())
+                    } ?: emptyList()
                     publishBatch(res)
                 }
                 val kJob = async {
-                    val res = runCatching {
-                        FourKhdhubSource.findForMeta(item.title, item.year, isSeries, season, episode)
-                    }.getOrDefault(emptyList())
+                    val res = withTimeoutOrNull(indexerTimeoutMs) {
+                        runCatching {
+                            FourKhdhubSource.findForMeta(item.title, item.year, isSeries, season, episode)
+                        }.getOrDefault(emptyList())
+                    } ?: emptyList()
                     publishBatch(res)
                 }
                 val yJob = async {
                     if (prefs.ytsSourceEnabled) {
-                        val res = runCatching {
-                            val q = listOfNotNull(item.title, item.year).joinToString(" ")
-                            val matches = YtsSource.search(q)
-                            val match = matches.firstOrNull { m ->
-                                (item.imdbId != null && m.imdbId == item.imdbId) ||
-                                    (m.title.equals(item.title, ignoreCase = true) &&
-                                        (item.year == null || m.year == item.year))
-                            } ?: matches.firstOrNull()
-                            if (match != null) YtsSource.detail(match).files else emptyList()
-                        }.getOrDefault(emptyList())
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                val q = listOfNotNull(item.title, item.year).joinToString(" ")
+                                val matches = YtsSource.search(q)
+                                val match = matches.firstOrNull { m ->
+                                    (item.imdbId != null && m.imdbId == item.imdbId) ||
+                                        (m.title.equals(item.title, ignoreCase = true) &&
+                                            (item.year == null || m.year == item.year))
+                                } ?: matches.firstOrNull()
+                                if (match != null) YtsSource.detail(match).files else emptyList()
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
                         publishBatch(res)
                     }
                 }
                 val knJob = async {
                     if (prefs.knabenSourceEnabled) {
                         val q = listOfNotNull(item.title, item.year).joinToString(" ")
-                        val res = runCatching { KnabenSource.searchTorrentFiles(q) }
-                            .getOrDefault(emptyList())
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching { KnabenSource.searchTorrentFiles(q) }
+                                .getOrDefault(emptyList())
+                        } ?: emptyList()
                         publishBatch(res)
                     }
                 }
@@ -1925,6 +1950,9 @@ class FluxViewModel : ViewModel() {
     }
 
     private fun prefetchNextEpisodeIfNeeded(item: MediaItem, season: Int, episode: Int) {
+        // Background prefetch burns mobile data for a maybe-next episode;
+        // skip it entirely on metered connections.
+        if (Util.isMeteredConnection(FluxApp.instance)) return
         val nextEp = findAdjacentEpisode(season, episode, +1) ?: return
         val key = "${item.id}|S${nextEp.season}E${nextEp.episode}"
         if (lastPrefetchRequestedKey == key) return

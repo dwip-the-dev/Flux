@@ -1,5 +1,8 @@
 package com.dwip.flux.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
@@ -28,6 +31,19 @@ fun JSONObject.optTolerantDouble(key: String, default: Double = 0.0): Double = w
 }
 
 object Util {
+
+    /**
+     * True when the active network is metered (cellular / metered Wi-Fi):
+     * no NET_CAPABILITY_NOT_METERED capability. Used to tighten stream-fetch
+     * timeouts and skip background prefetching on mobile data.
+     */
+    fun isMeteredConnection(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
     private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:\\d{2,3}(?:fps?)?)?(?![a-z0-9])")
     private val yearRegex = Regex("(?<![0-9])((?:19|20)\\d{2})(?![0-9])")
     private val sizeRegex = Regex("(?i)(\\d+(?:\\.\\d+)?\\s?[GM]B)")
