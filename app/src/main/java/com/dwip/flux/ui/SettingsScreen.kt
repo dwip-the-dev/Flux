@@ -1935,6 +1935,66 @@ private fun SourcesSection(
 
             SettingsHairline()
 
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("1337x", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Torrent index listings & magnets (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["1337x"] ?: false,
+                    onCheckedChange = { onToggleSource("1337x", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("YTS", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Movie torrents via the YTS API (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["yts"] ?: false,
+                    onCheckedChange = { onToggleSource("yts", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Knaben", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Meta torrent search API — many trackers in one (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["knaben"] ?: false,
+                    onCheckedChange = { onToggleSource("knaben", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("UIndex", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Torrent listings scraper (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["uindex"] ?: false,
+                    onCheckedChange = { onToggleSource("uindex", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
             Text(
                 text = "Custom sites (WordPress): add any movie site URL with default layout detection.",
                 style = MaterialTheme.typography.bodySmall,

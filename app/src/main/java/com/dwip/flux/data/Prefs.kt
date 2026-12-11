@@ -21,6 +21,34 @@ class Prefs(context: Context) {
             FourKhdhubSource.setOverrideBase(normalizeBase(value))
         }
 
+    var x1337xBaseUrl: String
+        get() = prefs.getString(KEY_X1337X_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_X1337X_BASE, normalizeBase(value)).apply()
+            X1337xSource.setOverrideBase(normalizeBase(value))
+        }
+
+    var ytsBaseUrl: String
+        get() = prefs.getString(KEY_YTS_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_YTS_BASE, normalizeBase(value)).apply()
+            YtsSource.setOverrideBase(normalizeBase(value))
+        }
+
+    var knabenBaseUrl: String
+        get() = prefs.getString(KEY_KNABEN_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_KNABEN_BASE, normalizeBase(value)).apply()
+            KnabenSource.setOverrideBase(normalizeBase(value))
+        }
+
+    var uindexBaseUrl: String
+        get() = prefs.getString(KEY_UINDEX_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_UINDEX_BASE, normalizeBase(value)).apply()
+            UIndexSource.setOverrideBase(normalizeBase(value))
+        }
+
     var autoPlayBest: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
@@ -129,6 +157,22 @@ class Prefs(context: Context) {
         get() = prefs.getBoolean(KEY_TMDB_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_TMDB_SOURCE_ENABLED, value).apply()
 
+    var x1337xSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_X1337X_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_X1337X_SOURCE_ENABLED, value).apply()
+
+    var ytsSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_YTS_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_YTS_SOURCE_ENABLED, value).apply()
+
+    var knabenSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_KNABEN_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_KNABEN_SOURCE_ENABLED, value).apply()
+
+    var uindexSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_UINDEX_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_UINDEX_SOURCE_ENABLED, value).apply()
+
     var genericSitesJson: String
         get() = prefs.getString(KEY_GENERIC_SITES_JSON, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_GENERIC_SITES_JSON, value).apply()
@@ -140,6 +184,10 @@ class Prefs(context: Context) {
     fun syncSources() {
         Hdhub4uSource.setOverrideBase(hdhubBaseUrl)
         FourKhdhubSource.setOverrideBase(fourKBaseUrl)
+        X1337xSource.setOverrideBase(x1337xBaseUrl)
+        YtsSource.setOverrideBase(ytsBaseUrl)
+        KnabenSource.setOverrideBase(knabenBaseUrl)
+        UIndexSource.setOverrideBase(uindexBaseUrl)
     }
 
     fun getWatchlist(): List<MediaItem> =
@@ -601,6 +649,10 @@ class Prefs(context: Context) {
     companion object {
         private const val KEY_HDHUB_BASE = "hdhub_base_url"
         private const val KEY_FOURK_BASE = "fourk_base_url"
+        private const val KEY_X1337X_BASE = "x1337x_base_url"
+        private const val KEY_YTS_BASE = "yts_base_url"
+        private const val KEY_KNABEN_BASE = "knaben_base_url"
+        private const val KEY_UINDEX_BASE = "uindex_base_url"
         private const val KEY_AUTO_PLAY = "auto_play_best"
         private const val KEY_ENGINE_MODE = "engine_mode"
         private const val KEY_THEME_PRESET = "theme_preset"
@@ -652,6 +704,10 @@ class Prefs(context: Context) {
         private const val KEY_TMDB_API_KEY = "tmdb_api_key_v1"
         private const val KEY_ARCHIVE_SOURCE_ENABLED = "archive_source_enabled"
         private const val KEY_TMDB_SOURCE_ENABLED = "tmdb_source_enabled"
+        private const val KEY_X1337X_SOURCE_ENABLED = "x1337x_source_enabled"
+        private const val KEY_YTS_SOURCE_ENABLED = "yts_source_enabled"
+        private const val KEY_KNABEN_SOURCE_ENABLED = "knaben_source_enabled"
+        private const val KEY_UINDEX_SOURCE_ENABLED = "uindex_source_enabled"
         private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"
     }
