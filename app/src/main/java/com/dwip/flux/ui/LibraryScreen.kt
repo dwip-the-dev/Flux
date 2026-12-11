@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -441,6 +442,7 @@ fun LibraryScreen(
                             // Long-press mirrors the orb: both open the action dialog.
                             val thumbUrl = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster
                             val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
+                            val rowInteraction = remember { MutableInteractionSource() }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -450,9 +452,12 @@ fun LibraryScreen(
                                         placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
                                         fadeInSpec = tween(220),
                                     )
+                                    .pressScale(rowInteraction)
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
                                     .combinedClickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null,
                                         onClick = { onHistoryClick(entry) },
                                         onLongClick = { historyActionEntry = entry },
                                     ),
@@ -674,6 +679,7 @@ fun LibraryScreen(
                             // play/pause/resume + delete LiquidGlassOrb buttons.
                             val thumbUrl = dl.item.backdrop ?: dl.item.poster
                             val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
+                            val rowInteraction = remember { MutableInteractionSource() }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -683,9 +689,14 @@ fun LibraryScreen(
                                         placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
                                         fadeInSpec = tween(220),
                                     )
+                                    .pressScale(rowInteraction)
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable(enabled = dl.status == DownloadStatus.COMPLETED) {
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null,
+                                        enabled = dl.status == DownloadStatus.COMPLETED,
+                                    ) {
                                         if (dl.status == DownloadStatus.COMPLETED) onPlayDownload(dl)
                                     },
                             ) {

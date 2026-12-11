@@ -445,44 +445,44 @@ fun SearchScreen(
             }
 
             else -> {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalEdgeFade(topFade = 20.dp, bottomFade = 14.dp),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 116.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    items(visibleItems, key = { "${it.source.key}_${it.id}" }, contentType = { "poster" }) { item ->
-                        val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
-                        NuvioPosterCard(
-                            item = item,
-                            onClick = { onItemClick(item) },
-                            onLongClick = if (onItemLongClick != null) { { onItemLongClick(item) } } else null,
-                            compact = true,
-                            isWatched = isW,
-                            modifier = Modifier.animateItem(
-                                placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
-                                fadeInSpec = tween(220),
-                            ),
-                        )
-                    }
+                VerticalEdgeFadeBox(modifier = Modifier.fillMaxSize()) {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 116.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        items(visibleItems, key = { "${it.source.key}_${it.id}" }, contentType = { "poster" }) { item ->
+                            val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
+                            NuvioPosterCard(
+                                item = item,
+                                onClick = { onItemClick(item) },
+                                onLongClick = if (onItemLongClick != null) { { onItemLongClick(item) } } else null,
+                                compact = true,
+                                isWatched = isW,
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
+                                    fadeInSpec = tween(220),
+                                ),
+                            )
+                        }
 
-                    if (state.loadingMore || state.visibleLimit < state.items.size) {
-                        item(span = { GridItemSpan(3) }) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    color = palette.accentVariant,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(22.dp),
-                                )
+                        if (state.loadingMore || state.visibleLimit < state.items.size) {
+                            item(span = { GridItemSpan(3) }) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = palette.accentVariant,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
                         }
                     }

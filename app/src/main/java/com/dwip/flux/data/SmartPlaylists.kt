@@ -281,7 +281,7 @@ object SmartPlaylists {
         fun offer(item: MediaItem) {
             val keys = itemKeys(item)
             if (keys.isEmpty()) return
-            if (seenKeySets.any { it.intersects(keys) }) return
+            if (seenKeySets.any { it.intersect(keys).isNotEmpty() }) return
             seenKeySets.add(keys)
             result.add(item)
         }
@@ -341,9 +341,9 @@ object SmartPlaylists {
         fun contextFor(item: MediaItem): ItemContext {
             val itemKeySet = itemKeys(item)
             // Latest matching history entry / record by key intersection.
-            val hist = history.filter { itemKeys(it.item).intersects(itemKeySet) }
+            val hist = history.filter { itemKeys(it.item).intersect(itemKeySet).isNotEmpty() }
                 .maxByOrNull { it.updatedAt }
-            val rec = records.filter { itemKeys(it.item).intersects(itemKeySet) }
+            val rec = records.filter { itemKeys(it.item).intersect(itemKeySet).isNotEmpty() }
                 .maxByOrNull { it.lastWatchedAtMs }
             val resume = hist != null && hasResume(hist)
             // Explicit watched marks may be stored under the record/history

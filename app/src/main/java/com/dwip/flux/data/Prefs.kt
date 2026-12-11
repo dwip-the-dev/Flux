@@ -556,6 +556,41 @@ class Prefs(context: Context) {
             )
             .apply()
 
+    /** User-defined smart playlists (Kodi-style rule groups), profile-scoped like the watchlist. */
+    fun getSmartPlaylists(): List<SmartPlaylist> =
+        SmartPlaylist.listFromJson(prefs.getString(pKey(KEY_SMART_PLAYLISTS), null))
+
+    fun saveSmartPlaylists(list: List<SmartPlaylist>): List<SmartPlaylist> {
+        prefs.edit().putString(pKey(KEY_SMART_PLAYLISTS), SmartPlaylist.listToJson(list)).apply()
+        return list
+    }
+
+    /**
+     * Per-series shuffle-play flags (stable series keys, see
+     * CollectionsAndShuffle), stored as a JSON string array and
+     * profile-scoped like watchlist/history. Mirrors the
+     * [subscribedSeriesKeys] property shape (trimmed, blanks dropped);
+     * JSON storage keeps the value a plain ordered string in
+     * prefs/backup exports rather than a StringSet.
+     */
+    var shuffleSeriesKeys: Set<String>
+        get() {
+            val raw = prefs.getString(pKey(KEY_SHUFFLE_SERIES), null) ?: return emptySet()
+            return runCatching {
+                val arr = org.json.JSONArray(raw)
+                (0 until arr.length())
+                    .map { arr.optString(it).trim() }
+                    .filter { it.isNotBlank() }
+                    .toSet()
+            }.getOrDefault(emptySet())
+        }
+        set(value) {
+            val clean = value.map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted()
+            val arr = org.json.JSONArray()
+            clean.forEach { arr.put(it) }
+            prefs.edit().putString(pKey(KEY_SHUFFLE_SERIES), arr.toString()).apply()
+        }
+
     fun getWatchedIds(): Set<String> =
         prefs.getStringSet(pKey(KEY_WATCHED_IDS), emptySet())?.toSet() ?: emptySet()
 
@@ -1071,6 +1106,8 @@ class Prefs(context: Context) {
         private const val KEY_STREAM_EXCLUDE_TEXT = "stream_exclude_text_v1"
         private const val KEY_SAFE_MODE_ENABLED = "safe_mode_enabled_v1"
         private const val KEY_SUBSCRIBED_SERIES = "subscribed_series_keys_v1"
+        private const val KEY_SMART_PLAYLISTS = "smart_playlists_v1"
+        private const val KEY_SHUFFLE_SERIES = "shuffle_series_keys_v1"
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"

@@ -2,7 +2,6 @@ package com.dwip.flux.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -66,6 +65,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
+import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -115,14 +116,18 @@ fun HomeScreen(
     onHistoryClick: (HistoryEntry) -> Unit = { onItemClick(it.item) },
     onHistoryLongClick: (HistoryEntry) -> Unit = { onItemLongClick(it.item) },
     onToggleWatchlist: (MediaItem) -> Unit,
+    ambientTint: ArtworkTintRoles? = null,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
 
+    // No opaque background here (audit Q1): MainActivity's root black
+    // fallback + AmbientAuroraWallpaper show through, so the ambient hero
+    // art (and the glass refracting it via ambientBackdrop) stays visible
+    // behind the rows instead of being painted over.
     Box(
         modifier = modifier
-            .fillMaxSize()
-            .background(Color.Black),
+            .fillMaxSize(),
     ) {
         when {
             state.loading && state.rows.isEmpty() -> {
@@ -176,15 +181,14 @@ fun HomeScreen(
                     cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.0f, behindFraction = 0.2f),
                     contentPadding = PaddingValues(bottom = 114.dp),
                     verticalArrangement = Arrangement.spacedBy(0.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black),
+                    modifier = Modifier.fillMaxSize(),
                 ) {
                     if (state.heroItems.isNotEmpty()) {
                         item(key = "hero") {
                             GlassHeroSection(
                                 items = state.heroItems,
                                 listState = listState,
+                                ambientTint = ambientTint,
                                 onHeroArtworkChanged = onHeroArtworkChanged,
                                 onOpenItem = onItemClick,
                                 onLongPressItem = onItemLongClick,
@@ -217,6 +221,7 @@ fun HomeScreen(
                                 onItemClick = onItemClick,
                                 onEntryClick = onHistoryClick,
                                 onEntryLongClick = onHistoryLongClick,
+                                rightEdgeFade = true,
                             )
                         }
                     }
@@ -231,6 +236,7 @@ fun HomeScreen(
                                 watchedIds = watchedIds,
                                 onItemClick = onItemClick,
                                 onItemLongClick = onItemLongClick,
+                                rightEdgeFade = true,
                                 modifier = Modifier.animateItem(
                                     placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
                                     fadeInSpec = tween(220),
@@ -250,6 +256,7 @@ fun HomeScreen(
                                     watchedIds = watchedIds,
                                     onItemClick = onItemClick,
                                     onItemLongClick = onItemLongClick,
+                                    rightEdgeFade = true,
                                     modifier = Modifier.animateItem(
                                         placementSpec = spring(stiffness = 600f, dampingRatio = 0.9f),
                                         fadeInSpec = tween(220),
@@ -285,6 +292,10 @@ fun HomeScreen(
                 }
             }
         }
+
+        // Edge fades over the main list (audit Q4): non-interactive overlay
+        // Boxes (top 20dp / bottom 14dp) over the fillMaxSize LazyColumn.
+        VerticalEdgeFades()
 
         // Smooth top status-bar gradient (no shader cost)
         Box(
@@ -344,6 +355,7 @@ private fun GlassHeroSection(
     onHeroArtworkChanged: (String?) -> Unit,
     onOpenItem: (MediaItem) -> Unit,
     onLongPressItem: (MediaItem) -> Unit,
+    ambientTint: ArtworkTintRoles? = null,
 ) {
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
@@ -352,9 +364,15 @@ private fun GlassHeroSection(
     var autoScrolling by remember { mutableStateOf(false) }
     var lastPagerSettledAt by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(pagerState.currentPage, items) {
-        val current = items.getOrNull(pagerState.currentPage)
-        onHeroArtworkChanged(current?.backdrop ?: current?.poster)
+    // Fire the ambient artwork callback on the *settled* page (audit D5),
+    // not mid-swipe: currentPage flips as soon as a swipe passes halfway,
+    // which crossfaded the ambient wash to the incoming page while the
+    // hero was still showing the outgoing one.
+    LaunchedEffect(pagerState, items) {
+        snapshotFlow { pagerState.settledPage }.collect { settled ->
+            val current = items.getOrNull(settled)
+            onHeroArtworkChanged(current?.backdrop ?: current?.poster)
+        }
     }
 
     LaunchedEffect(pagerState.isScrollInProgress) {
@@ -373,7 +391,7 @@ private fun GlassHeroSection(
                     try {
                         pagerState.animateScrollToPage(
                             next,
-                            animationSpec = tween(durationMillis = 820, easing = FastOutSlowInEasing),
+                            animationSpec = FluxMotion.heroSpec,
                         )
                     } finally {
                         autoScrolling = false
@@ -392,7 +410,7 @@ private fun GlassHeroSection(
         modifier = Modifier
             .fillMaxWidth()
             .height(540.dp)
-            .background(Color.Black),
+            .background(palette.background),
     ) {
         // Rehauled Hero Carousel: intentional tap -> Details, hold -> Manual Stream Selection
         HorizontalPager(
@@ -476,22 +494,13 @@ private fun GlassHeroSection(
                     )
                 }
 
+                // Artwork-tint wash over the hero image, under the scrim.
+                HeroTintGlow(roles = ambientTint, modifier = Modifier.fillMaxSize())
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.00f to Color.Black.copy(alpha = 0.44f),
-                                    0.22f to Color.Transparent,
-                                    0.45f to Color.Black.copy(alpha = 0.14f),
-                                    0.66f to Color.Black.copy(alpha = 0.60f),
-                                    0.84f to Color.Black.copy(alpha = 0.90f),
-                                    0.95f to Color.Black.copy(alpha = 0.98f),
-                                    1.00f to Color.Black,
-                                ),
-                            ),
-                        ),
+                        .background(HeroScrimBrush(palette.background)),
                 )
 
                 Column(
@@ -502,8 +511,11 @@ private fun GlassHeroSection(
                         .padding(bottom = 36.dp)
                         .graphicsLayer {
                             val off = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else 1100f
+                            // Fade the text out with the page swipe (audit D5)
+                            // while the page Box keeps the image as a ghost.
+                            val pageOff = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
                             translationY = off * 0.12f
-                            alpha = (1f - (off / 900f)).coerceIn(0f, 1f)
+                            alpha = (1f - (off / 900f)).coerceIn(0f, 1f) * (1f - pageOff)
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {

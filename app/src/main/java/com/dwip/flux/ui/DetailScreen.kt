@@ -118,6 +118,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.dwip.flux.R
+import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.data.DownloadConfig
@@ -191,6 +192,7 @@ fun DetailScreen(
     onCastClick: (CastMember) -> Unit = {},
     onOpenSimilarItem: (MediaItem) -> Unit,
     onDismissSheet: () -> Unit,
+    ambientTint: ArtworkTintRoles? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
@@ -253,6 +255,7 @@ fun DetailScreen(
         AmbientAuroraWallpaper(
             artworkUrl = heroArtworkUrl,
             modifier = Modifier.layerBackdrop(cardAmbientBackdrop),
+            ambientTint = ambientTint,
         )
 
         LazyColumn(
@@ -283,21 +286,13 @@ fun DetailScreen(
                             },
                     )
 
+                    // Artwork-tint wash over the hero image, under the scrim.
+                    HeroTintGlow(roles = ambientTint, modifier = Modifier.fillMaxSize())
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colorStops = arrayOf(
-                                        0.00f to Color.Black.copy(alpha = 0.45f),
-                                        0.20f to Color.Transparent,
-                                        0.48f to Color.Black.copy(alpha = 0.14f),
-                                        0.70f to Color.Black.copy(alpha = 0.60f),
-                                        0.87f to Color.Black.copy(alpha = 0.92f),
-                                        1.00f to Color.Black,
-                                    ),
-                                ),
-                            ),
+                            .background(HeroScrimBrush(palette.background)),
                     )
 
                     Column(
@@ -790,6 +785,9 @@ fun DetailScreen(
             }
         }
 
+        // Edge fades over the main scroll (audit Q4), under the sticky header.
+        VerticalEdgeFades()
+
         // Top Floating Header: Always has crisp Back Orb, fades in sticky Title + Add Orb when scrolled
         Box(
             modifier = Modifier
@@ -1075,15 +1073,20 @@ private fun StreamsBrowserOverlay(
     }
     val effectiveSkeletonAlpha = if (animationsDisabled) 0.6f else skeletonAlpha
 
+    // Same ambient treatment as DownloadSourcesOverlay (audit Q5): the
+    // item's own artwork wash behind the list instead of an off-palette
+    // navy gradient. The wallpaper feeds headerBackdrop, so the header
+    // glass refracts the ambient art just like the download overlay's.
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xFF161820), Color(0xFF0A0B0F), Color.Black),
-                ),
-            ),
+            .background(palette.background),
     ) {
+        AmbientAuroraWallpaper(
+            artworkUrl = item.backdrop ?: item.poster,
+            modifier = Modifier.layerBackdrop(headerBackdrop),
+        )
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
