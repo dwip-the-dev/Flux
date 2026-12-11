@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.dwip.flux"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.dwip.flux"
