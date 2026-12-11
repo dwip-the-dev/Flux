@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/dwip-the-dev/Flux/blob/main/README.md
+    about: Build instructions, features, and architecture.
+  - name: Legal & disclaimer
+    url: https://github.com/dwip-the-dev/Flux/blob/main/DISCLAIMER.md
+    about: What Flux is/isn't, your responsibilities, and rights-holder/takedown handling.
