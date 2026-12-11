@@ -300,7 +300,7 @@ fun PlayerScreen(
     }
     var isBuffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
-    var playerError by remember { mutableStateOf<String?>(null) }
+    var playerError by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var positionMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
@@ -624,6 +624,7 @@ fun PlayerScreen(
                 .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragStart = { startOffset ->
+                            controlsInteractionTick++
                             dragLeftSide = startOffset.x < size.width / 2f
                             gestureHudIsBrightness = dragLeftSide
                             if (dragLeftSide) {
@@ -917,7 +918,10 @@ fun PlayerScreen(
                 }
                 if (showNextEpisodePill && session.nextEpisodeLabel != null) {
                     LiquidGlassButton(
-                        onClick = onPlayNextEpisode,
+                        onClick = {
+                            controlsInteractionTick++
+                            onPlayNextEpisode()
+                        },
                         backdrop = glassBackdrop,
                         primaryWhite = true,
                     ) {
@@ -1195,6 +1199,8 @@ fun PlayerScreen(
                             playerError = null
                             isBuffering = true
                             activeEngine = if (activeEngine == ActiveEngine.EXO) ActiveEngine.MPV else ActiveEngine.EXO
+                            showControls = true
+                            controlsInteractionTick++
                         },
                         backdrop = glassBackdrop,
                         size = 40.dp,
@@ -1227,6 +1233,7 @@ fun PlayerScreen(
                     LiquidGlassOrb(
                         onClick = {
                             if (!songIdBusy) {
+                                controlsInteractionTick++
                                 songIdBusy = true
                                 songIdStatus = "Listening to scene audio…"
                                 playerScope.launch {
@@ -1261,7 +1268,10 @@ fun PlayerScreen(
                     }
 
                     LiquidGlassOrb(
-                        onClick = { onDockPip(positionMs) },
+                        onClick = {
+                            controlsInteractionTick++
+                            onDockPip(positionMs)
+                        },
                         backdrop = glassBackdrop,
                         size = 40.dp,
                     ) {
@@ -1270,6 +1280,7 @@ fun PlayerScreen(
 
                     LiquidGlassOrb(
                         onClick = {
+                            controlsInteractionTick++
                             val vlcIntent = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(Uri.parse(currentOption.url), "video/*")
                                 setPackage(ExternalPlayerIntents.VLC_PACKAGE)
@@ -1294,7 +1305,10 @@ fun PlayerScreen(
                     }
 
                     LiquidGlassOrb(
-                        onClick = { landscape = !landscape },
+                        onClick = {
+                            landscape = !landscape
+                            controlsInteractionTick++
+                        },
                         backdrop = glassBackdrop,
                         size = 40.dp,
                     ) {
@@ -1324,6 +1338,8 @@ fun PlayerScreen(
                                         playerError = null
                                         isBuffering = true
                                         activeEngine = if (activeEngine == ActiveEngine.EXO) ActiveEngine.MPV else ActiveEngine.EXO
+                                        showControls = true
+                                        controlsInteractionTick++
                                     },
                                     backdrop = glassBackdrop,
                                     primaryWhite = true,
@@ -1340,6 +1356,9 @@ fun PlayerScreen(
                                             val optionCount = session.options.size
                                             if (optionCount > 0) {
                                                 playerError = null
+                                                isBuffering = true
+                                                showControls = true
+                                                controlsInteractionTick++
                                                 onSwitchOption((session.activeIndex + 1).coerceAtLeast(0) % optionCount)
                                             }
                                         },
@@ -1737,12 +1756,20 @@ fun PlayerScreen(
             val langGroups = remember(mergedSubEntries) {
                 mergedSubEntries.groupBy { it.langKey }
             }
-            var selectedLang by remember(langGroups) {
+            var selectedLangTouched by remember { mutableStateOf(false) }
+            var selectedLang by remember {
                 mutableStateOf(
                     mergedSubEntries.firstOrNull { it.selected }?.langKey
                         ?: langGroups.keys.firstOrNull()
                         ?: "None",
                 )
+            }
+            LaunchedEffect(langGroups) {
+                if (!selectedLangTouched) {
+                    selectedLang = mergedSubEntries.firstOrNull { it.selected }?.langKey
+                        ?: langGroups.keys.firstOrNull()
+                        ?: "None"
+                }
             }
 
             Box(
@@ -1837,6 +1864,7 @@ fun PlayerScreen(
                                                     .clip(RoundedCornerShape(14.dp))
                                                     .background(if (noneSel) Color.White else Color.Transparent)
                                                     .clickable {
+                                                        selectedLangTouched = true
                                                         selectedLang = "None"
                                                         activeExternalSub = null
                                                         selectTrackFn(null, false)
@@ -1859,7 +1887,10 @@ fun PlayerScreen(
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(14.dp))
                                                     .background(if (sel) Color.White else Color.Transparent)
-                                                    .clickable { selectedLang = langName }
+                                                    .clickable {
+                                                        selectedLangTouched = true
+                                                        selectedLang = langName
+                                                    }
                                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1993,6 +2024,7 @@ fun PlayerScreen(
                                             if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
                                                 activeEngine = ActiveEngine.MPV
                                             }
+                                            controlsInteractionTick++
                                         }
                                         Box(
                                             modifier = Modifier
@@ -2015,6 +2047,7 @@ fun PlayerScreen(
                                             if (activeEngine == ActiveEngine.EXO && abs(updated) > 0.001) {
                                                 activeEngine = ActiveEngine.MPV
                                             }
+                                            controlsInteractionTick++
                                         }
                                     }
 
@@ -2023,7 +2056,10 @@ fun PlayerScreen(
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(Color.White.copy(alpha = 0.10f))
                                             .border(0.7.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
-                                            .clickable { subDelaySec = 0.0 }
+                                            .clickable {
+                                                subDelaySec = 0.0
+                                                controlsInteractionTick++
+                                            }
                                             .padding(horizontal = 16.dp, vertical = 8.dp),
                                     ) {
                                         Text("Reset", style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -2104,7 +2140,7 @@ fun PlayerScreen(
                                                             activeExternalSub = syncedTrack
                                                             selectExternalSubFn(syncedTrack)
                                                         } else {
-                                                            subDelaySec = sync.offsetSec
+                                                            subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
                                                             if (activeExternalSub == null) {
                                                                 activeExternalSub = chosenSub
                                                                 selectExternalSubFn(chosenSub)
@@ -2375,7 +2411,9 @@ private fun ExoEngineView(
     LaunchedEffect(player) {
         latestOnBindControls(
             {
-                runCatching { if (player.isPlaying) player.pause() else player.play() }
+                runCatching {
+                    if (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)) player.pause() else player.play()
+                }
             },
             { pos ->
                 runCatching { player.seekTo(pos.coerceAtLeast(0L)) }
@@ -2983,9 +3021,21 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
                     val title = mpv.getPropertyString("track-list/$i/title")?.takeIf { it.isNotBlank() }
                     val lang = mpv.getPropertyString("track-list/$i/lang")?.takeIf { it.isNotBlank() }?.uppercase()
                     val selected = mpv.getPropertyBoolean("track-list/$i/selected") == true
+                    val externalFilename = mpv.getPropertyString("track-list/$i/external-filename")?.takeIf { it.isNotBlank() }
                     val label = listOfNotNull(title, lang).distinct().joinToString(" · ")
                         .ifBlank { if (type == "audio") "Audio #$id" else "Subtitle #$id" }
-                    add(PlayerTrackInfo(id = id, label = label, selected = selected, isAudio = type == "audio", langHint = lang ?: title))
+                    add(
+                        PlayerTrackInfo(
+                            id = id,
+                            label = label,
+                            selected = selected,
+                            isAudio = type == "audio",
+                            langHint = lang ?: title,
+                            externalSub = externalFilename?.let {
+                                SubtitleTrack(url = it, lang = (lang ?: "und").lowercase(Locale.US), source = "External")
+                            },
+                        ),
+                    )
                 }
             }
         }.getOrDefault(emptyList())
@@ -3017,7 +3067,7 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun addExternalSubtitle(sub: SubtitleTrack, onUpdated: (List<PlayerTrackInfo>) -> Unit = {}) = exec {
-        if (sub.url.isNotBlank()) {
+        if (sub.url.isNotBlank() && readTracks().none { it.externalSub?.url == sub.url }) {
             mpv.command("sub-add", sub.url, "select", "${sub.lang.uppercase()} · ${sub.source}", sub.lang)
         }
         onUpdated(readTracks())

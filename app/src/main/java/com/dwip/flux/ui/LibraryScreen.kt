@@ -45,7 +45,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -103,6 +102,14 @@ fun LibraryScreen(
         if (requestedTab != null) {
             tab = requestedTab.coerceIn(0, if (hasDebridCloud) 5 else 4)
             onTabConsumed()
+        }
+    }
+
+    LaunchedEffect(hasDebridCloud, tab) {
+        // Tabs shrink from 6 to 5 when Debrid Cloud goes away; don't leave the
+        // stale index 5 selected (no chip would match it).
+        if (!hasDebridCloud && tab > 4) {
+            tab = 4
         }
     }
 
@@ -287,6 +294,8 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         itemsIndexed(history, key = { index, it -> "${it.item.id}_${it.season ?: 0}_${it.episode ?: 0}_$index" }, contentType = { "history_row" }) { _, entry ->
+                            // No Role.Button on the container: it always contains the
+                            // delete LiquidGlassOrb button, so the orb is the row's button.
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -294,7 +303,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable(role = Role.Button) { onHistoryClick(entry) },
+                                    .clickable { onHistoryClick(entry) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -387,6 +396,8 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         itemsIndexed(downloads, key = { index, it -> "${it.id}_$index" }) { _, dl ->
+                            // No Role.Button on the container: every row contains
+                            // play/pause/resume + delete LiquidGlassOrb buttons.
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -394,7 +405,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable(enabled = dl.status == DownloadStatus.COMPLETED, role = Role.Button) {
+                                    .clickable(enabled = dl.status == DownloadStatus.COMPLETED) {
                                         if (dl.status == DownloadStatus.COMPLETED) onPlayDownload(dl)
                                     },
                             ) {

@@ -1,6 +1,5 @@
 package com.dwip.flux.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,13 +26,13 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,6 +74,18 @@ fun SearchScreen(
     var history by remember { mutableStateOf(store.history()) }
     val gridState = rememberLazyGridState()
     val visibleItems = state.items.take(state.visibleLimit)
+
+    // A fresh search replaces items but gridState is retained, so without this the
+    // new results would open at the old scroll index. Bump an epoch whenever a
+    // search starts loading, then request top (safe while the grid is detached
+    // during loading; the request is applied when results attach).
+    var searchEpoch by remember { mutableIntStateOf(0) }
+    LaunchedEffect(state.loading) {
+        if (state.loading && state.searched) searchEpoch++
+    }
+    LaunchedEffect(searchEpoch) {
+        if (searchEpoch > 0) gridState.requestScrollToItem(0)
+    }
 
     LaunchedEffect(gridState, state.items.size, state.visibleLimit, state.loadingMore, state.canLoadMore) {
         snapshotFlow {
@@ -145,17 +156,8 @@ fun SearchScreen(
             }
         }
 
-        AnimatedVisibility(visible = state.loadingMore && visibleItems.isNotEmpty()) {
-            LinearProgressIndicator(
-                color = palette.accentVariant,
-                trackColor = Color.White.copy(alpha = 0.08f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                    .height(2.dp),
-            )
-        }
-
+        // loadingMore is signalled by the footer spinner in the grid below; a second
+        // top indicator here duplicated it and shifted the grid down when it appeared.
         Spacer(modifier = Modifier.height(4.dp))
 
         when {
@@ -248,6 +250,8 @@ fun SearchScreen(
                                         selected = false,
                                         onClick = {
                                             keyboard?.hide()
+                                            store.record(tag)
+                                            history = store.history()
                                             onSearch(tag)
                                         },
                                         backdrop = backdrop,

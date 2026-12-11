@@ -313,9 +313,9 @@ fun ProfileScreen(
     var simklExpanded by remember { mutableStateOf(false) }
     var idTxt by remember(traktClientId) { mutableStateOf(traktClientId) }
     var secTxt by remember(traktClientSecret) { mutableStateOf(traktClientSecret) }
-    var tokTxt by remember { mutableStateOf("") }
+    var tokTxt by remember(activeProfile.id) { mutableStateOf("") }
     var sId by remember(simklClientId) { mutableStateOf(simklClientId) }
-    var sTok by remember { mutableStateOf("") }
+    var sTok by remember(activeProfile.id) { mutableStateOf("") }
 
     // Accurate stats aggregated cleanly across Trakt records + local watched episodes/ids + active history
     val watchingCount = remember(history) { history.count { !it.isNextUp } }
@@ -819,7 +819,7 @@ fun ProfileScreen(
                             }
                         }
 
-                        AnimatedVisibility(visible = traktAdvancedOpen && !traktConnected) {
+                        AnimatedVisibility(visible = traktCardExpanded && traktAdvancedOpen && !traktConnected) {
                             val fieldColors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = Color.White,
                                 unfocusedBorderColor = Color.White.copy(alpha = 0.5f),
@@ -834,7 +834,7 @@ fun ProfileScreen(
                                         .fillMaxWidth()
                                         .clip(CircleShape)
                                         .background(Color.Black.copy(alpha = 0.35f))
-                                        .clickable { onStartTraktDeviceAuth(idTxt, secTxt) }
+                                        .clickable { if (idTxt.isNotBlank() && secTxt.isNotBlank()) onStartTraktDeviceAuth(idTxt, secTxt) }
                                         .padding(vertical = 10.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -846,7 +846,7 @@ fun ProfileScreen(
                                         .fillMaxWidth()
                                         .clip(CircleShape)
                                         .background(Color.Black.copy(alpha = 0.35f))
-                                        .clickable { onConnectTraktToken(idTxt, secTxt, tokTxt) }
+                                        .clickable { if (idTxt.isNotBlank() && tokTxt.isNotBlank()) onConnectTraktToken(idTxt, secTxt, tokTxt) }
                                         .padding(vertical = 10.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -895,11 +895,11 @@ fun ProfileScreen(
                             } else {
                                 val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
                                 OutlinedTextField(value = sId, onValueChange = { sId = it }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = { onStartSimklAuth(sId) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(onClick = { if (sId.isNotBlank()) onStartSimklAuth(sId) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                     Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Connect Simkl (PIN)", color = Color.Black, fontWeight = FontWeight.Bold)
                                 }
                                 OutlinedTextField(value = sTok, onValueChange = { sTok = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = { onConnectSimklToken(sId, sTok) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(onClick = { if (sId.isNotBlank() && sTok.isNotBlank()) onConnectSimklToken(sId, sTok) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                     Text("Connect with Token", color = Color.White)
                                 }
                             }
@@ -1013,11 +1013,6 @@ private fun EditProfileFullOverlay(
                                         avatarColorHex = selectedPreset.bgColor,
                                         customAvatarUrl = customUrl.trim(),
                                         usePrimaryAddons = usePrimaryAddons,
-                                        isKids = false,
-                                        blockUnrated = false,
-                                        maxCertification = "",
-                                        pinCode = "",
-                                        biometricEnabled = false,
                                     ),
                                 )
                             },

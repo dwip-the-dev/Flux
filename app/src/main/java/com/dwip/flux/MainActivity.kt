@@ -149,15 +149,26 @@ private fun FluxRoot(
         var heroArtworkUrl by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(incomingDeepLink) {
-            if (!incomingDeepLink.isNullOrBlank()) {
-                vm.handleInstallDeepLink(incomingDeepLink)
+            val link = incomingDeepLink
+            if (!link.isNullOrBlank()) {
+                vm.handleInstallDeepLink(link)
+            }
+            // Consume blank links too: leaving "" in state/Intent would re-deliver a
+            // no-op blank on every recreation and never clear the retained Intent.
+            if (link != null) {
                 onDeepLinkConsumed()
             }
         }
 
         LaunchedEffect(vm.requestSwitchToSettings) {
             if (vm.requestSwitchToSettings) {
-                vm.closePlayer()
+                // Never kill a docked mini-player on the way to Settings (e.g. the
+                // download-config paths fire from DETAIL while a mini is docked over
+                // it): the deep-link guard in the VM already avoids switching when
+                // any session exists, and the download paths close DETAIL themselves.
+                if (vm.playerSession?.isPipDocked != true) {
+                    vm.closePlayer()
+                }
                 vm.closeDetail()
                 activeTab = 3
                 vm.consumeDeepLinkNavigation()
@@ -179,8 +190,27 @@ private fun FluxRoot(
             else -> RootLayer.TABS
         }
 
-        LaunchedEffect(activeLayer) {
+        // Synchronous (SideEffect, applied with the composition) rather than a
+        // LaunchedEffect: onUserLeaveHint right after the first PLAYER frame must
+        // already see activeFullscreenPlayer == true for system PiP to engage.
+        SideEffect {
             onFullscreenPlayerChanged(activeLayer == RootLayer.PLAYER)
+        }
+
+        // Entering fullscreen playback dismisses the detail sheets that launched it
+        // (same item only). launchPlayer doesn't reset streamSheetOpen /
+        // downloadSheetOpen, so otherwise the flags survive underneath PLAYER: the
+        // outgoing DETAIL layer's sheet BackHandler outranks PLAYER's during the
+        // exit transition, and closing/docking the player resurrects the stale
+        // sheet over DETAIL instead of landing on the clean detail page.
+        LaunchedEffect(activeLayer, playerSession?.item?.id) {
+            val session = vm.playerSession ?: return@LaunchedEffect
+            if (activeLayer == RootLayer.PLAYER && vm.detailState.item?.id == session.item.id) {
+                if (vm.detailState.streamSheetOpen) vm.dismissStreamSheet()
+                if (vm.detailState.downloadSheetOpen || vm.detailState.previewOption != null || vm.detailState.previewBusy) {
+                    vm.dismissDownloadSheet()
+                }
+            }
         }
 
         // M2 (PiP double-playback): AnimatedContent keeps the outgoing PLAYER

@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -95,7 +96,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -376,6 +379,7 @@ fun SettingsScreen(
                 customLists = customLists,
                 tmdbApiKey = tmdbApiKey,
                 auddApiToken = auddApiToken,
+                activeProfileId = activeProfile.id,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onStartAuth = onStartTraktAuth,
@@ -687,7 +691,7 @@ private fun AddonsPanel(
                         backdrop = backdrop,
                         placeholder = "Addon URL (manifest.json or stremio://)",
                         onSubmit = {
-                            if (addonUrlText.isNotBlank()) {
+                            if (addonUrlText.isNotBlank() && !addonInstallState.busy) {
                                 onInstallAddon(addonUrlText)
                                 addonUrlText = ""
                             }
@@ -1065,7 +1069,7 @@ private fun PluginsPanel(
                         backdrop = backdrop,
                         placeholder = "Plugin manifest URL",
                         onSubmit = {
-                            if (repoUrlText.isNotBlank()) {
+                            if (repoUrlText.isNotBlank() && !addonInstallState.busy) {
                                 onInstallRepo(repoUrlText)
                                 repoUrlText = ""
                             }
@@ -1223,6 +1227,7 @@ private fun TraktPanel(
     customLists: List<CustomListConfig>,
     tmdbApiKey: String,
     auddApiToken: String,
+    activeProfileId: String,
     backdrop: Backdrop,
     onBack: () -> Unit,
     onStartAuth: (String, String) -> Unit,
@@ -1250,9 +1255,9 @@ private fun TraktPanel(
     val palette = LocalFluxPalette.current
     var idText by remember(clientId) { mutableStateOf(clientId) }
     var secretText by remember(clientSecret) { mutableStateOf(clientSecret) }
-    var tokenText by remember { mutableStateOf("") }
+    var tokenText by remember(activeProfileId) { mutableStateOf("") }
     var simklIdText by remember(simklClientId) { mutableStateOf(simklClientId) }
-    var simklTokenText by remember { mutableStateOf("") }
+    var simklTokenText by remember(activeProfileId) { mutableStateOf("") }
     var newListProvider by remember { mutableStateOf(CustomListProvider.LETTERBOXD) }
     var newListTitle by remember { mutableStateOf("") }
     var newListUrl by remember { mutableStateOf("") }
@@ -1263,12 +1268,13 @@ private fun TraktPanel(
     var traktManualOpen by remember { mutableStateOf(false) }
     var simklCardOpen by remember { mutableStateOf(false) }
     var simklManualOpen by remember { mutableStateOf(false) }
-    var simklSecretText by remember { mutableStateOf("") }
+    var simklSecretText by remember(activeProfileId) { mutableStateOf("") }
     var simklWebAuthOpen by remember { mutableStateOf(false) }
-    var simklWebAuthError by remember { mutableStateOf<String?>(null) }
-    var stremioEmailText by remember { mutableStateOf("") }
-    var stremioPasswordText by remember { mutableStateOf("") }
-    var anilistTokenText by remember { mutableStateOf("") }
+    var simklWebAuthError by remember(activeProfileId) { mutableStateOf<String?>(null) }
+    var stremioEmailText by remember(activeProfileId) { mutableStateOf("") }
+    var stremioPasswordText by remember(activeProfileId) { mutableStateOf("") }
+    var stremioPasswordVisible by remember(activeProfileId) { mutableStateOf(false) }
+    var anilistTokenText by remember(activeProfileId) { mutableStateOf("") }
     var listsCardOpen by remember { mutableStateOf(false) }
     var keysCardOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -1387,7 +1393,7 @@ private fun TraktPanel(
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(value = idText, onValueChange = { idText = it }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                                         OutlinedTextField(value = secretText, onValueChange = { secretText = it }, label = { Text("Trakt Client Secret") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { onStartAuth(idText, secretText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                             if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                                             Text("Pair via trakt.tv/activate", color = Color.Black, fontWeight = FontWeight.Bold)
                                         }
@@ -1395,7 +1401,7 @@ private fun TraktPanel(
                                             Text("Code: ${deviceCode.userCode} (${deviceCode.verificationUrl})", style = MaterialTheme.typography.labelLarge, color = Color.White)
                                         }
                                         OutlinedTextField(value = tokenText, onValueChange = { tokenText = it }, label = { Text("Or Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { onConnectToken(idText, secretText, tokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && tokenText.isNotBlank()) onConnectToken(idText, secretText, tokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                             Text("Connect with Token", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
@@ -1453,7 +1459,14 @@ private fun TraktPanel(
                             } else {
                                 val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
                                 OutlinedTextField(value = simklIdText, onValueChange = { simklIdText = it }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = { simklWebAuthError = null; simklWebAuthOpen = true }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(onClick = {
+                                    if (simklIdText.isNotBlank()) {
+                                        simklWebAuthError = null
+                                        simklWebAuthOpen = true
+                                    } else {
+                                        simklWebAuthError = "Enter your Simkl Client ID first."
+                                    }
+                                }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                     if (simklBusy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                                     Text("Sign in with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
                                 }
@@ -1466,11 +1479,11 @@ private fun TraktPanel(
                                 AnimatedVisibility(visible = simklManualOpen) {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(value = simklSecretText, onValueChange = { simklSecretText = it }, label = { Text("Simkl Client Secret (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { onStartSimklAuth(simklIdText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                             Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.Black, fontWeight = FontWeight.Bold)
                                         }
                                         OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                             Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
@@ -1495,8 +1508,22 @@ private fun TraktPanel(
                     Text("Stremio Account", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                     Text("Syncs watchlist/progress (optional)", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                     val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                    OutlinedTextField(value = stremioEmailText, onValueChange = { stremioEmailText = it }, label = { Text("Stremio Email") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = stremioPasswordText, onValueChange = { stremioPasswordText = it }, label = { Text("Stremio Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = stremioEmailText, onValueChange = { stremioEmailText = it }, label = { Text("Stremio Email") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = stremioPasswordText,
+                        onValueChange = { stremioPasswordText = it },
+                        label = { Text("Stremio Password") },
+                        singleLine = true,
+                        visualTransformation = if (stremioPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            TextButton(onClick = { stremioPasswordVisible = !stremioPasswordVisible }) {
+                                Text(if (stremioPasswordVisible) "Hide" else "Show", color = Color.White)
+                            }
+                        },
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     LiquidGlassButton(onClick = { onLoginStremioCore(stremioEmailText, stremioPasswordText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                         Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold)
                     }
@@ -1656,9 +1683,9 @@ private fun SourcesSection(
     backdrop: Backdrop,
 ) {
     val palette = LocalFluxPalette.current
-    var siteNameText by remember { mutableStateOf("") }
-    var siteBaseUrlText by remember { mutableStateOf("") }
-    var siteUrlError by remember { mutableStateOf<String?>(null) }
+    var siteNameText by rememberSaveable { mutableStateOf("") }
+    var siteBaseUrlText by rememberSaveable { mutableStateOf("") }
+    var siteUrlError by rememberSaveable { mutableStateOf<String?>(null) }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
         unfocusedBorderColor = palette.border,
@@ -1821,6 +1848,8 @@ private fun DownloadsSettingsPanel(
             if (event == Lifecycle.Event.ON_RESUME) {
                 ignoringBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
                     powerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true
+                notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)

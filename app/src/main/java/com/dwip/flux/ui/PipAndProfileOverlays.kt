@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -134,6 +135,16 @@ fun InAppPipMiniPlayer(
                     prepare()
                 }
         }
+    }
+
+    // With no ExoPlayer behind the mini (MPV-refused, or playbackReady deferred
+    // while the fullscreen layer exits), currentPosMs is what expand resumes
+    // from, so keep it on the LIVE session instead of the value captured by
+    // remember(option.url) at first composition (resume tracking can advance
+    // session.resumePositionMs after that, e.g. the exiting fullscreen player's
+    // dispose-save). With an ExoPlayer the poll below owns it.
+    SideEffect {
+        if (exo == null) currentPosMs = session.resumePositionMs
     }
 
     DisposableEffect(exo) {
@@ -285,25 +296,40 @@ fun InAppPipMiniPlayer(
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                // 48dp touch target around the 26dp visual button.
                                 Box(
                                     modifier = Modifier
-                                        .size(26.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.55f))
                                         .clickable { onExpand(player.currentPosition) },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(Icons.Rounded.OpenInFull, contentDescription = "Expand", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.55f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInFull, contentDescription = "Expand", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .size(26.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.55f))
                                         .clickable { onClose(player.currentPosition) },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.55f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    }
                                 }
                             }
                         }
@@ -324,33 +350,43 @@ fun InAppPipMiniPlayer(
                                 modifier = Modifier.weight(1f),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
+                            // 48dp touch target around the 30dp visual button.
                             Box(
                                 modifier = Modifier
-                                    .size(30.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.90f))
                                     .clickable {
                                         if (player.isPlaying) player.pause() else player.play()
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = "Toggle Play",
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.90f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = "Toggle Play",
+                                        tint = Color.Black,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
                 if (playerError != null) {
+                    // maxOf: after a fatal error ExoPlayer can report a reset (0)
+                    // position; currentPosMs still holds the last polled position.
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(Color.Black.copy(alpha = 0.72f))
-                            .clickable { onExpand(player.currentPosition) },
+                            .clickable { onExpand(maxOf(player.currentPosition, currentPosMs)) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(

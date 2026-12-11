@@ -7,7 +7,7 @@ package com.dwip.flux.data
  * JVM-testable.
  *
  * Callers build the real intent from a [Spec], e.g.:
- * `Intent(ACTION_VIEW).setDataAndType(uri, "video/*").setPackage(spec.packageName)`
+ * `Intent(ACTION_VIEW).setDataAndType(uri, videoMimeType).setPackage(spec.packageName)`
  * and then `putExtra(key, value)` for each entry of [Spec.extras].
  *
  * VLC ([vlcSpec]) and MX Player ([mxSpec]) are tried explicitly first by
