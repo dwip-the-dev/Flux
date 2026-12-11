@@ -13,8 +13,8 @@ android {
         applicationId = "com.dwip.flux"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "0.1.0-beta.1"
     }
 
     signingConfigs {
