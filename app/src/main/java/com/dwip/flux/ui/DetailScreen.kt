@@ -173,6 +173,10 @@ fun DetailScreen(
     onSubmitRating: (MediaItem, Int) -> Unit = { _, _ -> },
     onSelectSeason: (Int) -> Unit,
     onPlayPrimary: (EpisodeItem?, Boolean) -> Unit,
+    // Integrator wires this to play the primary CTA with resume position 0
+    // (the VM's playPrimaryOrEpisode ignores resume state). Default no-op
+    // keeps existing call sites compiling; the chip still renders on resume.
+    onPlayFromBeginning: () -> Unit = {},
     onOpenStreams: () -> Unit,
     onRefreshStreams: () -> Unit,
     onDownloadClick: () -> Unit = {},
@@ -388,6 +392,20 @@ fun DetailScreen(
                         Text(primaryLabel, color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
 
+                    // Long-press Play already opens the streams sheet, so restart
+                    // gets its own chip; only shown while the CTA target is a
+                    // mid-episode resume (series: resumeCta pins the CTA season).
+                    val showPlayFromBeginning = (if (item.kind == MediaKind.SERIES) resumeCta else state.isResumeMidEpisode) &&
+                        state.resumeProgressPct > 0.02f
+                    if (showPlayFromBeginning) {
+                        LiquidGlassChip(
+                            label = "Play from beginning",
+                            selected = false,
+                            onClick = onPlayFromBeginning,
+                            backdrop = cardAmbientBackdrop,
+                        )
+                    }
+
                     // 4 Circular Liquid Glass Action Orbs matching Screenshot 3 (Download · Sources · Watched Eye · Watchlist)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
@@ -551,6 +569,16 @@ fun DetailScreen(
                                 Text(r, style = MaterialTheme.typography.labelLarge, color = Color(0xFFF5C518), fontWeight = FontWeight.Bold)
                             }
                         }
+                    }
+
+                    // Best-stream flags for the header; resolution is deduped against
+                    // the item quality badge so the poster badge and strip never repeat it.
+                    val bestFile = state.matchedFiles.firstOrNull() ?: detail?.files?.firstOrNull()
+                    val headerFlags = remember(bestFile?.label, bestFile?.quality) {
+                        MediaFlags.parse(bestFile?.label, bestFile?.quality)
+                    }
+                    if (!headerFlags.isEmpty) {
+                        MediaFlagsStrip(flags = headerFlags, existingBadgeText = item.quality)
                     }
 
                     detail?.let { d ->
@@ -1740,6 +1768,9 @@ private fun FileReleaseGlassCard(
     val needsMpvHint = remember(file.likelyHevc10Bit) {
         file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10
     }
+    val mediaFlags = remember(file.label, file.quality) {
+        MediaFlags.parse(file.label, file.quality)
+    }
     val shape = RoundedCornerShape(18.dp)
 
     Box(
@@ -1812,6 +1843,11 @@ private fun FileReleaseGlassCard(
                 }
                 file.quality?.let {
                     SmallBadge(it, Color.White.copy(alpha = 0.92f), Color.Black)
+                }
+                // Parsed release flags; resolution dedupes against the quality
+                // badge above, leaving codec/HDR/audio/source tags.
+                mediaFlags.badgesExcluding(file.quality).forEach { flag ->
+                    MediaFlagBadge(flag)
                 }
                 file.seeders?.let { seeds ->
                     val (bg, fg) = when {
@@ -1968,6 +2004,12 @@ private fun DownloadSourcesOverlay(
                                 SmallBadge(file.sourceLabel.ifBlank { file.host }, Color.White.copy(alpha = 0.12f), Color.White)
                                 file.quality?.let { q ->
                                     SmallBadge(q, if (resMatch) Color.White else Color.White.copy(alpha = 0.16f), if (resMatch) Color.Black else Color.White)
+                                }
+                                val downloadFlags = remember(file.label, file.quality) {
+                                    MediaFlags.parse(file.label, file.quality)
+                                }
+                                downloadFlags.badgesExcluding(file.quality).forEach { flag ->
+                                    MediaFlagBadge(flag)
                                 }
                                 file.size?.let { sz ->
                                     SmallBadge(

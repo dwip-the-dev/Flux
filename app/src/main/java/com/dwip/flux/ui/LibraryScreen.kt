@@ -1,7 +1,9 @@
 package com.dwip.flux.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -37,10 +40,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import coil.compose.SubcomposeAsyncImage
 import com.dwip.flux.data.AiringRef
 import com.dwip.flux.data.DebridCloudFile
@@ -75,6 +81,16 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// Watchlist MediaItems carry no added-at timestamp, so Date added is not
+// offered there; Original order preserves the prefs order by default.
+private val WATCHLIST_SORT_FIELDS = setOf(
+    ListSortField.ORIGINAL_ORDER,
+    ListSortField.TITLE,
+    ListSortField.YEAR,
+    ListSortField.RATING,
+)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     watchlist: List<MediaItem>,
@@ -121,10 +137,18 @@ fun LibraryScreen(
     onRemoveHistory: (String) -> Unit,
     onClearHistory: () -> Unit,
     onClearWatchlist: () -> Unit,
+    // History-row actions (integrator wires VM side): removing from Continue
+    // Watching must keep the history entry; hiding deletes it. Defaults are
+    // no-ops until wired — Hide additionally falls back to onRemoveHistory.
+    onRemoveFromContinueWatching: (MediaItem) -> Unit = {},
+    onHideHistoryItem: (MediaItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
     var tab by remember { mutableIntStateOf(0) }
+    var watchlistOptions by remember { mutableStateOf(ListOptions()) }
+    var listOptionsSheetOpen by remember { mutableStateOf(false) }
+    var historyActionEntry by remember { mutableStateOf<HistoryEntry?>(null) }
     val ongoingRecords = remember(watchedRecords) {
         watchedRecords.filter { it.item.kind == com.dwip.flux.data.MediaKind.SERIES && !it.isCompleted }
     }
@@ -181,11 +205,26 @@ fun LibraryScreen(
                         backdrop = backdrop,
                     )
                 }
-                (tab == 0 && watchlist.isNotEmpty()) || (tab == 3 && history.isNotEmpty()) -> {
+                tab == 0 && watchlist.isNotEmpty() -> {
+                    LiquidGlassChip(
+                        label = "Options",
+                        selected = !watchlistOptions.isDefault,
+                        onClick = { listOptionsSheetOpen = true },
+                        backdrop = backdrop,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
                     LiquidGlassChip(
                         label = "Clear",
                         selected = false,
-                        onClick = { if (tab == 0) onClearWatchlist() else onClearHistory() },
+                        onClick = onClearWatchlist,
+                        backdrop = backdrop,
+                    )
+                }
+                tab == 3 && history.isNotEmpty() -> {
+                    LiquidGlassChip(
+                        label = "Clear",
+                        selected = false,
+                        onClick = onClearHistory,
                         backdrop = backdrop,
                     )
                 }
@@ -223,13 +262,41 @@ fun LibraryScreen(
 
         when (tab) {
             0 -> {
+                // Options-sheet sorting/filtering over the watchlist. Watched
+                // comes from watchedIds; in-progress from resumable history rows.
+                val visibleWatchlist = remember(watchlist, watchlistOptions, watchedIds, history) {
+                    ListOptionsLogic.apply(
+                        items = watchlist,
+                        options = watchlistOptions,
+                        title = { it.title },
+                        year = { parseMediaYear(it.year) },
+                        rating = { parseMediaRating(it.rating) },
+                        watchedState = { item ->
+                            val inWatched = watchedIds.contains(item.id) ||
+                                (item.imdbId != null && watchedIds.contains(item.imdbId))
+                            val inProgress = !inWatched && history.any { h ->
+                                !h.isNextUp && h.progress > 0.02f && h.progress < 0.88f &&
+                                    (h.item.id == item.id || (item.imdbId != null && (h.item.imdbId == item.imdbId || h.item.id == item.imdbId)))
+                            }
+                            when {
+                                inWatched -> ListWatchedState.WATCHED
+                                inProgress -> ListWatchedState.IN_PROGRESS
+                                else -> ListWatchedState.UNWATCHED
+                            }
+                        },
+                    )
+                }
                 if (watchlist.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                         Text("Bookmark movies or series to build your glass shelf.", color = palette.textMuted, textAlign = TextAlign.Center)
                     }
+                } else if (visibleWatchlist.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("No titles match the selected filter.", color = palette.textMuted, textAlign = TextAlign.Center)
+                    }
                 } else {
-                    val keyedWatchlist = remember(watchlist) {
-                        watchlist.mapIndexed { index, item -> "${item.id}_$index" to item }
+                    val keyedWatchlist = remember(visibleWatchlist) {
+                        visibleWatchlist.mapIndexed { index, item -> "${item.id}_$index" to item }
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
@@ -349,7 +416,8 @@ fun LibraryScreen(
                     ) {
                         items(keyedHistory, key = { it.first }, contentType = { "history_row" }) { (_, entry) ->
                             // No Role.Button on the container: it always contains the
-                            // delete LiquidGlassOrb button, so the orb is the row's button.
+                            // MoreVert LiquidGlassOrb button, so the orb is the row's button.
+                            // Long-press mirrors the orb: both open the action dialog.
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -357,7 +425,10 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
-                                    .clickable { onHistoryClick(entry) },
+                                    .combinedClickable(
+                                        onClick = { onHistoryClick(entry) },
+                                        onLongClick = { historyActionEntry = entry },
+                                    ),
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -420,13 +491,13 @@ fun LibraryScreen(
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     LiquidGlassOrb(
-                                        onClick = { onRemoveHistory(entry.item.id) },
+                                        onClick = { historyActionEntry = entry },
                                         backdrop = backdrop,
                                         size = 36.dp,
                                     ) {
                                         Icon(
-                                            Icons.Rounded.DeleteOutline,
-                                            contentDescription = "Remove",
+                                            Icons.Rounded.MoreVert,
+                                            contentDescription = "More actions for ${entry.item.title}",
                                             tint = palette.textMuted,
                                             modifier = Modifier.size(18.dp),
                                         )
@@ -821,6 +892,88 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (listOptionsSheetOpen) {
+        ListOptionsSheet(
+            options = watchlistOptions,
+            onOptionsChange = { watchlistOptions = it },
+            onDismiss = { listOptionsSheetOpen = false },
+            availableSortFields = WATCHLIST_SORT_FIELDS,
+        )
+    }
+
+    historyActionEntry?.let { entry ->
+        Dialog(onDismissRequest = { historyActionEntry = null }) {
+            LiquidGlassCard(
+                backdrop = backdrop,
+                cornerRadius = 20.dp,
+                lightweight = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = entry.item.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Remove from Continue Watching keeps your history and watched episodes; Hide from history deletes the entry.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                    )
+                    HistoryActionRow(
+                        title = "Remove from Continue Watching",
+                        subtitle = "History and watched episodes stay untouched.",
+                        onClick = {
+                            onRemoveFromContinueWatching(entry.item)
+                            historyActionEntry = null
+                        },
+                    )
+                    HistoryActionRow(
+                        title = "Hide from history",
+                        subtitle = "Deletes this entry from History.",
+                        onClick = {
+                            // Both delete the entry; calling both is idempotent
+                            // and keeps Hide working via onRemoveHistory until
+                            // the integrator wires onHideHistoryItem in the VM.
+                            onHideHistoryItem(entry.item)
+                            onRemoveHistory(entry.item.id)
+                            historyActionEntry = null
+                        },
+                    )
+                    TextButton(onClick = { historyActionEntry = null }) {
+                        Text("Cancel", color = palette.textMuted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryActionRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClickLabel = title, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(text = title, style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.SemiBold)
+        Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
     }
 }
 

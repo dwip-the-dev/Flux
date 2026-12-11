@@ -310,9 +310,15 @@ internal fun VlcEngineView(
                 // container reports no duration (length stays 0), so don't
                 // gate the one-shot track report on dur alone.
                 if (!tracksSent && (dur > 0L || mediaPlayer.isPlaying)) {
-                    tracksSent = true
-                    latestOnTracksChanged(readTracks())
-                    latestOnChaptersChanged(emptyList())
+                    // Only latch once tracks are actually populated: a
+                    // one-shot empty report at load would leave the picker
+                    // empty for the whole session (tracksSent never reset).
+                    val reportedTracks = readTracks()
+                    if (reportedTracks.isNotEmpty()) {
+                        tracksSent = true
+                        latestOnTracksChanged(reportedTracks)
+                        latestOnChaptersChanged(emptyList())
+                    }
                 }
             }
         }

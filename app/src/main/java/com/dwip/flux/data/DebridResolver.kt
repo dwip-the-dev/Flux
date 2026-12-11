@@ -343,15 +343,27 @@ object DebridResolver {
             ?.takeIf { it > 0L }
             ?: return ResolveResult.Failure("AllDebrid upload failed.", log)
 
-        val statusRes = Http.request(
-            url = "https://api.alldebrid.com/v4/magnet/status?agent=Flux&id=$magnetId",
-            headers = auth,
-        )
-        val linksArr = JSONObject(statusRes.body)
-            .optJSONObject("data")
-            ?.optJSONObject("magnets")
-            ?.optJSONArray("links")
-            ?: JSONArray()
+        // Poll the status a few times like the TorBox/Real-Debrid paths: right
+        // after upload the magnet is usually still being processed server-side,
+        // so a single status read returned no links and failed resolvable
+        // magnets straight into the Premiumize/P2P fallthrough.
+        var linksArr = JSONArray()
+        for (attempt in 0 until 4) {
+            val statusRes = Http.request(
+                url = "https://api.alldebrid.com/v4/magnet/status?agent=Flux&id=$magnetId",
+                headers = auth,
+            )
+            linksArr = JSONObject(statusRes.body)
+                .optJSONObject("data")
+                ?.optJSONObject("magnets")
+                ?.optJSONArray("links")
+                ?: JSONArray()
+            val hasLink = (0 until linksArr.length()).any { idx ->
+                linksArr.optJSONObject(idx)?.optString("link")?.startsWith("http") == true
+            }
+            if (hasLink) break
+            if (attempt < 3) delay(1500L)
+        }
         val chosenIdx = (file.fileIdx ?: 0).coerceIn(0, (linksArr.length() - 1).coerceAtLeast(0))
         val lockedLink = linksArr.optJSONObject(chosenIdx)?.optString("link")?.takeIf { it.startsWith("http") }
             // Same http filter on the fallback: a blank/non-http first link used

@@ -77,6 +77,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MusicNote
@@ -88,6 +89,7 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.ZoomOutMap
@@ -160,15 +162,21 @@ import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.SongIdClient
 import com.dwip.flux.data.SubtitleEdgeStyle
+import com.dwip.flux.data.AutoSubtitlePolicy
 import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.EscalatingSkipPolicy
+import com.dwip.flux.data.EscalatingSkipTracker
 import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlaybackIntentPolicy
 import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PlayerDefaults
+import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.SeekbarTimeMode
 import com.dwip.flux.data.SeekbarTimePolicy
 import com.dwip.flux.data.SelectedVideoFormat
+import com.dwip.flux.data.SleepTimerPolicy
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.StreamInfoPolicy
 import com.dwip.flux.data.SubtitlePreferenceAction
@@ -259,6 +267,14 @@ fun PlayerScreen(
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
+    // Saved global player defaults ("set as default for all"); null = none
+    // saved yet. The integrator loads these from Prefs/VM (keys in
+    // PlayerDefaultsKeys) and persists via onSetPlayerDefaults below.
+    // Precedence: a manual per-episode pick made this session wins (the
+    // seeded hint is overwritten by picking); otherwise the saved default
+    // wins over the engine/stream automatic hint at load.
+    playerDefaults: PlayerDefaults? = null,
+    onSetPlayerDefaults: (audioLangHint: String?, subLangHint: String?, subDelaySec: Double, audioDelayMs: Int) -> Unit = {},
     onSwitchOption: (Int) -> Unit,
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
     onTryAutoFailover: (String, Long) -> Unit = { _, _ -> },
@@ -334,6 +350,7 @@ fun PlayerScreen(
     var showTrackPicker by remember { mutableStateOf(false) }
     var showChapters by remember { mutableStateOf(false) }
     var showStreamInfo by remember { mutableStateOf(false) }
+    var showSleepTimerPicker by remember { mutableStateOf(false) }
     var syncByEarOpen by remember { mutableStateOf(false) }
     // Player lock (Nuvio-style): while true, the transport overlay is hidden,
     // a tap-anywhere blocker (near the end of the root Box) absorbs touches,
@@ -360,7 +377,7 @@ fun PlayerScreen(
     // press only unlocks; a second back press (now unlocked, handler disabled)
     // exits the player via MainActivity's handler.
     BackHandler(
-        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showTrackPicker || showServerPicker,
+        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showSleepTimerPicker || showTrackPicker || showServerPicker,
     ) {
         when {
             controlsLocked -> {
@@ -371,6 +388,7 @@ fun PlayerScreen(
             syncByEarOpen -> syncByEarOpen = false
             showStreamInfo -> showStreamInfo = false
             showChapters -> showChapters = false
+            showSleepTimerPicker -> showSleepTimerPicker = false
             showTrackPicker -> showTrackPicker = false
             else -> showServerPicker = false
         }
@@ -386,17 +404,37 @@ fun PlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember(currentOption.url) { mutableStateOf(false) }
     var scrubFraction by remember(currentOption.url) { mutableFloatStateOf(0f) }
-    var preferredAudioHint by remember(currentOption.url) { mutableStateOf<String?>(null) }
+    // Audio hint kept per episode (was per-url, which lost a manual pick on
+    // source failover within the same episode) and seeded from the saved
+    // player default at episode start; a manual pick overwrites the seed.
+    var preferredAudioHint by remember(session.item.id, session.episodeLabel) {
+        mutableStateOf(PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null))
+    }
+    // Handle of the last (engine,url,audioHint) auto-apply, mirroring the
+    // subtitle handled-key below so the audio default/manual hint is applied
+    // once per fresh engine instead of fighting later track reports.
+    var audioPrefHandledKey by remember(session.item.id, session.episodeLabel) { mutableStateOf<String?>(null) }
     // Built-in subtitle choice + subs-off, kept per episode (not per url) so
     // failover to another source of the same episode keeps the choice; the
     // label/lang keys in the hint are portable across files and engines.
-    var preferredSubHint by remember(session.item.id, session.episodeLabel) { mutableStateOf<PreferredSubtitleHint?>(null) }
+    // Seeded from the saved player default (preferred over the engine's
+    // automatic hint at load); picking a track or "None" overwrites it and
+    // sets subPickedManuallyThisEpisode so a late-arriving default cannot
+    // re-seed over the manual choice.
+    var preferredSubHint by remember(session.item.id, session.episodeLabel) {
+        mutableStateOf(PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint))
+    }
     var subsOff by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    var subPickedManuallyThisEpisode by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
     // Handle of the last (engine,url,hint) combination already auto-applied,
     // so later track reports (e.g. from the user's own manual pick) don't
     // fight a fresh selection. Keyed per episode like the hint itself.
     var subPrefHandledKey by remember(session.item.id, session.episodeLabel) { mutableStateOf<String?>(null) }
-    var subDelaySec by remember(currentOption.url) { mutableStateOf(0.0) }
+    // Subtitle delay resets per source (as before), now seeded from the
+    // saved player default instead of always 0.
+    var subDelaySec by remember(currentOption.url) {
+        mutableStateOf(PlayerDefaultsPolicy.clampedSubDelaySec(playerDefaults?.subDelaySec ?: 0.0))
+    }
     var stillWatchingAccumMs by remember(currentOption.url) { mutableLongStateOf(0L) }
     var stillWatchingPrompted by remember(currentOption.url) { mutableStateOf(false) }
     var showStillWatching by remember(currentOption.url) { mutableStateOf(false) }
@@ -410,6 +448,19 @@ fun PlayerScreen(
     var tracks by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerTrackInfo>>(emptyList()) }
     var chapters by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerChapter>>(emptyList()) }
     var seekPulseLabel by remember { mutableStateOf<String?>(null) }
+    // Bumped on every skip so back-to-back identical pulses (e.g. capped
+    // 180s taps) restart the pulse timeout instead of expiring mid-streak.
+    var seekPulseTick by remember { mutableIntStateOf(0) }
+    // Sleep timer (Kodi-style): counts playing time only (see
+    // SleepTimerPolicy); survives engine/source switches within this
+    // player session, dies with the screen. Manual pause/seek does not
+    // cancel it — the countdown simply suspends while not playing.
+    var sleepTimerMinutes by remember { mutableIntStateOf(0) }
+    var sleepTimerAccumMs by remember { mutableLongStateOf(0L) }
+    var showSleepEndedChip by remember { mutableStateOf(false) }
+    // Shared by the double-tap seek zones and the +/-10s transport orbs so a
+    // streak can continue across either surface.
+    val escalatingSkipTracker = remember { EscalatingSkipTracker() }
     var lastProgressAtMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var firedStallKey by remember { mutableStateOf<String?>(null) }
     var firedStallPosMs by remember { mutableLongStateOf(-1L) }
@@ -444,6 +495,7 @@ fun PlayerScreen(
     fun applyPausedIntent(paused: Boolean) {
         val shouldApply = PlaybackIntentPolicy.shouldApplyPaused(playIntent, paused)
         playIntent = !paused
+        if (!paused) showSleepEndedChip = false
         if (shouldApply) setPausedFn(paused)
     }
 
@@ -482,6 +534,7 @@ fun PlayerScreen(
             showTrackPicker = false
             showChapters = false
             showStreamInfo = false
+            showSleepTimerPicker = false
             syncByEarOpen = false
             showStillWatching = false
             showPauseCurtain = false
@@ -533,6 +586,91 @@ fun PlayerScreen(
 
     val allSubtitles = remember(currentOption.subtitles, session.externalSubtitles) {
         (currentOption.subtitles + session.externalSubtitles).distinctBy { it.url }
+    }
+
+    // Updated-state holders so helpers captured by the long-lived
+    // pointerInput(Unit) gesture detectors never read stale plain values.
+    val latestAllSubtitles by rememberUpdatedState(allSubtitles)
+    val latestPreferredSubtitleLanguage by rememberUpdatedState(preferredSubtitleLanguage)
+    val latestPlayerDefaults by rememberUpdatedState(playerDefaults)
+
+    // If the saved default arrives after first composition (async VM/Prefs
+    // load), seed the per-episode hints from it — unless the user already
+    // picked subtitles manually this episode or turned them off.
+    LaunchedEffect(playerDefaults?.subLangHint, session.item.id, session.episodeLabel) {
+        if (!subPickedManuallyThisEpisode && !subsOff && activeExternalSub == null && preferredSubHint == null) {
+            preferredSubHint = PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint)
+        }
+    }
+    LaunchedEffect(playerDefaults?.audioLangHint, session.item.id, session.episodeLabel) {
+        if (preferredAudioHint == null) {
+            preferredAudioHint = PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null)
+        }
+    }
+
+    // Auto-subtitle triggers (Apple TV-style, conservative): enable subs on
+    // a skip-back >=10s, or when the device is muted at volume-gesture /
+    // play-resume time. Never against an explicit "None" (subsOff), never
+    // when a sub is already showing, never when no sub track exists — the
+    // pure gate lives in AutoSubtitlePolicy. Enabling only ever selects a
+    // track; it is not auto-disabled afterwards (user picks None to undo).
+    fun maybeAutoEnableSubtitles(backSeekDeltaMs: Long, mutedTrigger: Boolean) {
+        val builtInSubs = tracks.filter { !it.isAudio }
+        val subAlreadySelected = activeExternalSub != null || builtInSubs.any { it.selected }
+        val hasSubTrack = builtInSubs.isNotEmpty() || latestAllSubtitles.isNotEmpty()
+        val shouldEnable = AutoSubtitlePolicy.shouldAutoEnable(
+            backSeekDeltaMs = backSeekDeltaMs,
+            streamVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
+            mutedTrigger = mutedTrigger,
+            hasSubTrack = hasSubTrack,
+            subsOff = subsOff,
+            subAlreadySelected = subAlreadySelected,
+        )
+        if (!shouldEnable) return
+        val candidates = builtInSubs.map { SubtitleTrackCandidate(id = it.id, label = it.label, langHint = it.langHint) }
+        val effectiveHint = preferredSubHint
+            ?: PlayerDefaultsPolicy.subHintFromLangHint(latestPlayerDefaults?.subLangHint)
+        val preferredMatchId = SubtitlePreferencePolicy.findMatch(effectiveHint, candidates)?.id
+        val target = builtInSubs.firstOrNull { it.id == preferredMatchId }
+            ?: builtInSubs.firstOrNull {
+                SubtitleLanguagePreference.matches(it.langHint ?: it.label, latestPreferredSubtitleLanguage)
+            }
+            ?: builtInSubs.firstOrNull()
+        if (target != null) {
+            preferredSubHint = PreferredSubtitleHint(
+                trackId = target.id,
+                label = target.label,
+                langHint = target.langHint,
+            )
+            selectTrackFn(target, false)
+            return
+        }
+        val external = latestAllSubtitles.firstOrNull {
+            SubtitleLanguagePreference.matches(it.lang, latestPreferredSubtitleLanguage)
+        } ?: latestAllSubtitles.firstOrNull() ?: return
+        activeExternalSub = external
+        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
+        selectExternalSubFn(external)
+    }
+
+    // Escalating skip shared by the double-tap zones and the -10s/+10s orbs:
+    // rapid same-direction taps escalate 10s -> 30s -> 60s -> 180s, and the
+    // pulse label shows the step actually used. A back-skip also feeds the
+    // auto-subtitle trigger above.
+    fun performEscalatingSkip(direction: Int) {
+        val stepMs = escalatingSkipTracker.record(direction, SystemClock.elapsedRealtime())
+        val signedStepMs = EscalatingSkipPolicy.signedStepMs(stepMs, direction)
+        val target = (positionMs + signedStepMs).coerceIn(
+            0L,
+            durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
+        )
+        seekToFn(target)
+        controlsInteractionTick++
+        seekPulseLabel = EscalatingSkipPolicy.formatLabel(signedStepMs)
+        seekPulseTick++
+        if (signedStepMs < 0L) {
+            maybeAutoEnableSubtitles(backSeekDeltaMs = signedStepMs, mutedTrigger = false)
+        }
     }
 
     val glassBackdrop = rememberLayerBackdrop()
@@ -686,6 +824,36 @@ fun PlayerScreen(
         }
     }
 
+    // Sleep timer: counts playing time only (paused/buffering suspends the
+    // countdown without cancelling; picking a new timer resets it). On
+    // expiry playback pauses intent-first and a dismissible chip shows —
+    // the next 5s pause curtain does not cancel the timer interpretation,
+    // and resuming playback clears the chip (see applyPausedIntent).
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            val minutes = sleepTimerMinutes
+            if (minutes > 0 && SleepTimerPolicy.shouldCount(isPlaying, isBuffering, playIntent)) {
+                sleepTimerAccumMs = SleepTimerPolicy.advanceAccumulated(
+                    sleepTimerAccumMs, 1_000L, counts = true,
+                )
+                if (SleepTimerPolicy.shouldExpire(
+                        SleepTimerPolicy.durationMsForMinutes(minutes), sleepTimerAccumMs,
+                    )
+                ) {
+                    sleepTimerMinutes = 0
+                    sleepTimerAccumMs = SleepTimerPolicy.accumulatedAfterPick()
+                    showSleepTimerPicker = false
+                    showTrackPicker = false
+                    showSleepEndedChip = true
+                    showControls = true
+                    controlsInteractionTick++
+                    latestApplyPausedIntent(true)
+                }
+            }
+        }
+    }
+
     // Re-apply the built-in subtitle choice / subs-off when tracks arrive on
     // a fresh engine (or source). External subs take precedence: MPV
     // re-adds them on FILE_LOADED and VLC passes them as a load-time option,
@@ -724,6 +892,30 @@ fun PlayerScreen(
         }
     }
 
+    // Apply the audio hint (saved default seed or manual pick) on every
+    // engine, not just libmpv's FILE_LOADED path: score-based match via
+    // SubtitlePreferencePolicy (same engine-neutral label/lang scoring),
+    // once per (engine,url,hint). A manual pick re-keys the effect and the
+    // already-selected match makes it a no-op. Unsupported-audio handoffs
+    // also flow through here after MPV's own FILE_LOADED application.
+    LaunchedEffect(tracks, activeEngine, currentOption.url, preferredAudioHint) {
+        val hint = preferredAudioHint?.trim().orEmpty()
+        if (hint.isEmpty()) return@LaunchedEffect
+        val audioTracksNow = tracks.filter { it.isAudio }
+        if (audioTracksNow.isEmpty()) return@LaunchedEffect
+        val handledKey = "${activeEngine.name}|${currentOption.url}|$hint"
+        if (audioPrefHandledKey == handledKey) return@LaunchedEffect
+        audioPrefHandledKey = handledKey
+        val candidates = audioTracksNow.map {
+            SubtitleTrackCandidate(id = it.id, label = it.label, langHint = it.langHint)
+        }
+        val matchId = SubtitlePreferencePolicy.findMatch(
+            PreferredSubtitleHint(label = hint, langHint = hint), candidates,
+        )?.id ?: return@LaunchedEffect
+        val match = audioTracksNow.firstOrNull { it.id == matchId }
+        if (match != null && !match.selected) selectTrackFn(match, true)
+    }
+
     LaunchedEffect(landscape) {
         activity?.requestedOrientation = if (landscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -732,8 +924,8 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showStillWatching, syncByEarOpen, controlsLocked) {
-        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showStillWatching && !syncByEarOpen && !controlsLocked) {
+    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showSleepTimerPicker, showStillWatching, syncByEarOpen, controlsLocked) {
+        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showSleepTimerPicker && !showStillWatching && !syncByEarOpen && !controlsLocked) {
             delay(4_500L)
             showControls = false
         }
@@ -750,8 +942,8 @@ fun PlayerScreen(
     }
 
     // Paused for 5s -> Detail Curtain overlay ("You're watching")
-    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showStillWatching, syncByEarOpen, isScrubbing, controlsLocked) {
-        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showStillWatching && !syncByEarOpen && !isScrubbing && !controlsLocked) {
+    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, showChapters, showStreamInfo, showSleepTimerPicker, showStillWatching, syncByEarOpen, isScrubbing, controlsLocked) {
+        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !showChapters && !showStreamInfo && !showSleepTimerPicker && !showStillWatching && !syncByEarOpen && !isScrubbing && !controlsLocked) {
             delay(5_000L)
             showControls = false
             showPauseCurtain = true
@@ -760,10 +952,17 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(seekPulseLabel) {
+    LaunchedEffect(seekPulseLabel, seekPulseTick) {
         if (seekPulseLabel != null) {
             delay(700L)
             seekPulseLabel = null
+        }
+    }
+
+    LaunchedEffect(showSleepEndedChip) {
+        if (showSleepEndedChip) {
+            delay(8_000L)
+            showSleepEndedChip = false
         }
     }
 
@@ -940,15 +1139,14 @@ fun PlayerScreen(
             }
         }
 
-        // Gesture layer (Tap = show/hide HUD · Double-tap L/R = -10s / +10s ·
-        // Press-and-hold = temporary 2x · Swipe L/R = Brightness / Volume).
+        // Gesture layer (Tap = show/hide HUD · Double-tap L/R = escalating
+        // -10s..-180s / +10s..+180s · Press-and-hold = temporary 2x ·
+        // Swipe L/R = Brightness / Volume).
         // While locked every handler is inert except tap-to-unlock: onTap and
         // onDoubleTap unlock (a double-tap never seeks), long-press and drag
         // do nothing. The full-screen unlock blocker near the end of this Box
         // normally intercepts locked touches first; these checks are the
         // handler-level gate for anything that still reaches this layer.
-        val latestPositionMs by rememberUpdatedState(positionMs)
-        val latestDurationMs by rememberUpdatedState(durationMs)
         val latestMaxVolume by rememberUpdatedState(maxVolume)
         val latestControlsLocked by rememberUpdatedState(controlsLocked)
         var dragLeftSide by remember { mutableStateOf(true) }
@@ -986,15 +1184,10 @@ fun PlayerScreen(
                             if (latestControlsLocked) {
                                 setControlsLocked(false)
                             } else {
-                                val isLeft = offset.x < size.width / 2f
-                                val delta = if (isLeft) -10_000L else 10_000L
-                                val target = (latestPositionMs + delta).coerceIn(
-                                    0L,
-                                    latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
-                                )
-                                seekToFn(target)
-                                controlsInteractionTick++
-                                seekPulseLabel = if (isLeft) "-10s" else "+10s"
+                                // Escalating steps (10s -> 30s -> 60s -> 180s
+                                // on rapid same-side taps) via the shared
+                                // tracker; the pulse label shows the step used.
+                                performEscalatingSkip(if (offset.x < size.width / 2f) -1 else 1)
                             }
                         },
                     )
@@ -1017,6 +1210,10 @@ fun PlayerScreen(
                                     val volFrac = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / latestMaxVolume.toFloat()
                                     volumeLevel = volFrac
                                     gestureHudValue = volFrac
+                                    // Muted at gesture start: auto-enable subs.
+                                    if (volFrac <= 0f) {
+                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                                    }
                                 }
                                 gestureHudVisible = true
                             }
@@ -1039,6 +1236,10 @@ fun PlayerScreen(
                                     gestureHudValue = next
                                     val targetInt = (next * latestMaxVolume).roundToInt().coerceIn(0, latestMaxVolume)
                                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
+                                    // Dragged to muted: auto-enable subs (Apple TV-style).
+                                    if (targetInt == 0) {
+                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                                    }
                                 }
                                 gestureHudVisible = true
                             }
@@ -1536,6 +1737,10 @@ fun PlayerScreen(
                     .clickable(interactionSource = null, indication = null) {
                         if (!controlsLocked) {
                             showPauseCurtain = false
+                            // Resuming while muted: auto-enable subs first.
+                            if (!playIntent) {
+                                maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                            }
                             togglePlayPauseIntent()
                         }
                     },
@@ -1548,6 +1753,37 @@ fun PlayerScreen(
                         .navigationBarsPadding()
                         .padding(start = 34.dp, end = 120.dp, bottom = 32.dp),
                 )
+            }
+        }
+
+        // Sleep-timer expiry chip: playback already paused by the timer loop;
+        // composed after the pause curtain so it stays visible on top of it.
+        // Tap dismisses; resuming playback also clears it; times out after 8s.
+        AnimatedVisibility(
+            visible = showSleepEndedChip && !controlsLocked,
+            enter = fadeIn() + scaleIn(initialScale = 0.92f),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp),
+        ) {
+            LiquidGlassCard(backdrop = glassBackdrop, cornerRadius = 100.dp, frosted = true) {
+                Row(
+                    modifier = Modifier
+                        .clickable { showSleepEndedChip = false }
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = "Sleep timer ended",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
 
@@ -1887,8 +2123,8 @@ fun PlayerScreen(
                     ) {
                         LiquidGlassOrb(
                             onClick = {
-                                seekToFn((positionMs - 10_000L).coerceAtLeast(0L))
-                                controlsInteractionTick++
+                                // Same escalating ladder as the double-tap zones.
+                                performEscalatingSkip(-1)
                             },
                             backdrop = glassBackdrop,
                             size = 54.dp,
@@ -1897,7 +2133,13 @@ fun PlayerScreen(
                         }
 
                         LiquidGlassOrb(
-                            onClick = { togglePlayPauseIntent() },
+                            onClick = {
+                                // Resuming while muted: auto-enable subs first.
+                                if (!playIntent) {
+                                    maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                                }
+                                togglePlayPauseIntent()
+                            },
                             backdrop = glassBackdrop,
                             size = 72.dp,
                             active = true,
@@ -1912,13 +2154,10 @@ fun PlayerScreen(
 
                         LiquidGlassOrb(
                             onClick = {
-                                // Clamp to the known duration like the double-tap
-                                // seek: an unclamped seek past the end ends
-                                // playback (ENDED) instead of landing on the
-                                // final frame.
-                                val target = (positionMs + 10_000L).coerceAtLeast(0L)
-                                seekToFn(if (durationMs > 0L) target.coerceAtMost(durationMs) else target)
-                                controlsInteractionTick++
+                                // Same escalating ladder as the double-tap zones;
+                                // performEscalatingSkip clamps to the duration
+                                // like the old fixed +10s orb did.
+                                performEscalatingSkip(1)
                             },
                             backdrop = glassBackdrop,
                             size = 54.dp,
@@ -2004,6 +2243,39 @@ fun PlayerScreen(
                                 }
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
+                        // Sleep-timer remaining-time indicator (tap reopens the picker).
+                        if (sleepTimerMinutes > 0) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .clickable {
+                                        showSleepTimerPicker = true
+                                        controlsInteractionTick++
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Text(
+                                        text = SleepTimerPolicy.formatRemainingLabel(
+                                            SleepTimerPolicy.remainingMs(
+                                                SleepTimerPolicy.durationMsForMinutes(sleepTimerMinutes),
+                                                sleepTimerAccumMs,
+                                            ),
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
                         Spacer(modifier = Modifier.weight(1f))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             LiquidGlassOrb(
@@ -2026,6 +2298,26 @@ fun PlayerScreen(
                                 active = showStreamInfo,
                             ) {
                                 Icon(Icons.Rounded.Info, contentDescription = "Stream info", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            LiquidGlassOrb(
+                                onClick = {
+                                    showSleepTimerPicker = true
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                                active = sleepTimerMinutes > 0,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Bedtime,
+                                    contentDescription = if (sleepTimerMinutes > 0) {
+                                        "Sleep timer, ${SleepTimerPolicy.formatRemainingLabel(SleepTimerPolicy.remainingMs(SleepTimerPolicy.durationMsForMinutes(sleepTimerMinutes), sleepTimerAccumMs))} left"
+                                    } else {
+                                        "Sleep timer"
+                                    },
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
                             LiquidGlassOrb(
                                 onClick = {
@@ -2354,8 +2646,28 @@ fun PlayerScreen(
             )
         }
 
+        if (showSleepTimerPicker) {
+            SleepTimerSheet(
+                backdrop = glassBackdrop,
+                selectedMinutes = sleepTimerMinutes,
+                remainingMs = SleepTimerPolicy.remainingMs(
+                    SleepTimerPolicy.durationMsForMinutes(sleepTimerMinutes),
+                    sleepTimerAccumMs,
+                ),
+                onPick = { minutes ->
+                    sleepTimerMinutes = SleepTimerPolicy.normalizeMinutes(minutes)
+                    sleepTimerAccumMs = SleepTimerPolicy.accumulatedAfterPick()
+                    showSleepTimerPicker = false
+                    showSleepEndedChip = false
+                    controlsInteractionTick++
+                },
+                onDismiss = { showSleepTimerPicker = false },
+            )
+        }
+
         if (showTrackPicker) {
             var pickerTab by remember { mutableStateOf(0) } // 0 = Subtitles, 1 = Audio
+            var defaultsSaved by remember { mutableStateOf(false) }
             val audioTracks = tracks.filter { it.isAudio }
             val containerSubs = tracks.filter { !it.isAudio }
             val mergedSubEntries = remember(containerSubs, allSubtitles) {
@@ -2502,6 +2814,7 @@ fun PlayerScreen(
                                                         activeExternalSub = null
                                                         // Persist subs-off so a fresh engine re-applies it.
                                                         subsOff = true
+                                                        subPickedManuallyThisEpisode = true
                                                         preferredSubHint = null
                                                         selectTrackFn(null, false)
                                                     }
@@ -2601,6 +2914,7 @@ fun PlayerScreen(
                                                                     langHint = pickedTrack.langHint,
                                                                 )
                                                                 subsOff = false
+                                                                subPickedManuallyThisEpisode = true
                                                                 selectTrackFn(pickedTrack, false)
                                                             } else if (pickedExternal != null && allSubtitles.any { it.url == pickedExternal.url }) {
                                                                 activeExternalSub = pickedExternal
@@ -2608,6 +2922,7 @@ fun PlayerScreen(
                                                                 // (re-applied per engine); clear the built-in hint.
                                                                 preferredSubHint = null
                                                                 subsOff = false
+                                                                subPickedManuallyThisEpisode = true
                                                                 if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                                 selectExternalSubFn(pickedExternal)
                                                             }
@@ -2948,6 +3263,70 @@ fun PlayerScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // "Set as default for all" (Kodi OSD): persist the
+                        // currently selected audio/subtitle languages and
+                        // both delays as the defaults applied at load (see
+                        // PlayerDefaults precedence). Persistence is owned
+                        // by the integrator via onSetPlayerDefaults; when
+                        // subtitles are off, no subtitle default is saved so
+                        // future episodes are not forced into subs.
+                        val defaultAudioHintForSave = audioTracks.firstOrNull { it.selected }
+                            ?.let { it.langHint ?: it.label }
+                            ?: preferredAudioHint
+                            ?: playerDefaults?.audioLangHint
+                        val defaultSubHintForSave: String? = when {
+                            subsOff -> null
+                            activeExternalSub != null -> activeExternalSub?.lang
+                            containerSubs.firstOrNull { it.selected } != null ->
+                                containerSubs.first { it.selected }.langHint
+                                    ?: containerSubs.first { it.selected }.label
+                            preferredSubHint != null ->
+                                preferredSubHint?.langHint ?: preferredSubHint?.label
+                            else -> playerDefaults?.subLangHint
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White.copy(alpha = if (defaultsSaved) 0.20f else 0.12f))
+                                .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                                .clickable {
+                                    onSetPlayerDefaults(
+                                        defaultAudioHintForSave,
+                                        defaultSubHintForSave,
+                                        PlayerDefaultsPolicy.clampedSubDelaySec(subDelaySec),
+                                        playerAudioConfig.clampedDelayMs(),
+                                    )
+                                    defaultsSaved = true
+                                    controlsInteractionTick++
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                if (defaultsSaved) Icons.Rounded.Check else Icons.Rounded.Star,
+                                contentDescription = null,
+                                tint = if (defaultsSaved) Color(0xFF6EE7B7) else Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Set as default for all",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (defaultsSaved) {
+                                Text(
+                                    text = "Saved",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color(0xFF6EE7B7),
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
                         }
                     }

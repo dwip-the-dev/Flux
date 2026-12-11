@@ -289,6 +289,16 @@ fun SettingsScreen(
     onPreferredSubtitleLanguageChange: (String) -> Unit = {},
     onStreamFilterChange: (String, String) -> Unit = { _, _ -> },
     onSafeModeChange: (Boolean) -> Unit = {},
+    hasActiveProfilePin: Boolean = false,
+    lockSettingsWithPin: Boolean = false,
+    requirePinOnLaunch: Boolean = false,
+    autoPlayNextEpisode: Boolean = false,
+    onSetProfilePin: (String) -> Unit = {},
+    onClearProfilePin: () -> Unit = {},
+    onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
+    onUpdateLockSettingsWithPin: (Boolean) -> Unit = {},
+    onLockActiveProfileNow: () -> Unit = {},
+    onAutoPlayNextEpisodeChange: (Boolean) -> Unit = {},
     onToggleSourcePreferred: (String, Boolean) -> Unit = { _, _ -> },
     onRunDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
@@ -380,6 +390,14 @@ fun SettingsScreen(
                 onDisconnectSimkl = onDisconnectSimkl,
                 onJumpLibraryTab = onJumpLibraryTab,
                 onBack = { activePanel = SettingsDestination.HUB },
+                hasActiveProfilePin = hasActiveProfilePin,
+                lockSettingsWithPin = lockSettingsWithPin,
+                requirePinOnLaunch = requirePinOnLaunch,
+                onSetProfilePin = onSetProfilePin,
+                onClearProfilePin = onClearProfilePin,
+                onUpdateRequirePinOnLaunch = onUpdateRequirePinOnLaunch,
+                onUpdateLockSettingsWithPin = onUpdateLockSettingsWithPin,
+                onLockActiveProfileNow = onLockActiveProfileNow,
             )
 
             SettingsDestination.ADDONS -> AddonsPanel(
@@ -495,10 +513,12 @@ fun SettingsScreen(
 
             SettingsDestination.PLAYBACK -> PlaybackPanel(
                 autoPlayBest = autoPlayBest,
+                autoPlayNextEpisode = autoPlayNextEpisode,
                 engineMode = engineMode,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onAutoPlayChange = onAutoPlayChange,
+                onAutoPlayNextEpisodeChange = onAutoPlayNextEpisodeChange,
                 onEngineChange = onEngineChange,
             )
 
@@ -2820,10 +2840,12 @@ private fun DebridPanel(
 @Composable
 private fun PlaybackPanel(
     autoPlayBest: Boolean,
+    autoPlayNextEpisode: Boolean = false,
     engineMode: PlaybackEngineMode,
     backdrop: Backdrop,
     onBack: () -> Unit,
     onAutoPlayChange: (Boolean) -> Unit,
+    onAutoPlayNextEpisodeChange: (Boolean) -> Unit = {},
     onEngineChange: (PlaybackEngineMode) -> Unit,
 ) {
     val palette = LocalFluxPalette.current
@@ -2882,6 +2904,25 @@ private fun PlaybackPanel(
                         LiquidGlassToggle(
                             checked = autoPlayBest,
                             onCheckedChange = onAutoPlayChange,
+                            backdrop = backdrop,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-Play Next Episode", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Text(
+                                "When on, the next episode starts automatically with the best pre-fetched stream. When off, Next opens manual stream selection.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        LiquidGlassToggle(
+                            checked = autoPlayNextEpisode,
+                            onCheckedChange = onAutoPlayNextEpisodeChange,
                             backdrop = backdrop,
                         )
                     }

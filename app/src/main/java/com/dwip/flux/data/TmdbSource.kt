@@ -137,6 +137,22 @@ object TmdbSource : Source {
         return interleave(movies, series)
     }
 
+    /**
+     * Trending movies + TV for one window/page, interleaved exactly like
+     * [home] (which pins day/page 1). Suitable for a ranked Top-N row via
+     * `trending(window, page).take(10)`; per-kind order is preserved, kinds
+     * alternate. Blank key returns empty, mirroring [home]/[search].
+     */
+    suspend fun trending(window: String = "day", page: Int = 1): List<MediaItem> {
+        val key = apiKeyProvider().trim()
+        if (key.isBlank()) return emptyList()
+        val movies = fetchPage(trendingUrl("movie", window, page, key), key)
+            ?.let { parseDiscoverJson(it, MediaKind.MOVIE) } ?: emptyList()
+        val series = fetchPage(trendingUrl("tv", window, page, key), key)
+            ?.let { parseDiscoverJson(it, MediaKind.SERIES) } ?: emptyList()
+        return interleave(movies, series)
+    }
+
     override suspend fun search(query: String): List<MediaItem> {
         val key = apiKeyProvider().trim()
         if (key.isBlank() || query.isBlank()) return emptyList()
@@ -261,7 +277,7 @@ object TmdbSource : Source {
     internal fun parseDetailsJson(rawJson: String, fallback: MediaItem): MediaDetail {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return fallbackDetail(fallback)
 
-        val idInt = obj.optInt("id", -1).takeIf { it > 0 }
+        val idInt = obj.optTolerantInt("id", -1).takeIf { it > 0 }
         val kind = effectiveDetailsKind(obj, fallback)
         val date = detailsDate(obj)
         val poster = imageUrl(obj.optCleanString("poster_path"), "w500") ?: fallback.poster
@@ -307,7 +323,7 @@ object TmdbSource : Source {
     // ------------------------------------------------------------ parse helpers
 
     private fun parseResultObject(obj: JSONObject, defaultKind: MediaKind): MediaItem? {
-        val idInt = obj.optInt("id", -1).takeIf { it > 0 } ?: return null
+        val idInt = obj.optTolerantInt("id", -1).takeIf { it > 0 } ?: return null
         val title = obj.optCleanString("title") ?: obj.optCleanString("name") ?: return null
         val kind = when (obj.optCleanString("media_type")?.lowercase(Locale.US)) {
             "movie" -> MediaKind.MOVIE
@@ -371,12 +387,12 @@ object TmdbSource : Source {
      * `runtime` when present. Formatted via [Util.formatRuntimeMinutes].
      */
     private fun runtimeString(obj: JSONObject, kind: MediaKind): String? {
-        val movieRuntime = obj.optInt("runtime", 0).takeIf { it > 0 }
+        val movieRuntime = obj.optTolerantInt("runtime", 0).takeIf { it > 0 }
         var episodeRuntime: Int? = null
         val episodeArr = obj.optJSONArray("episode_run_time")
         if (episodeArr != null) {
             for (i in 0 until episodeArr.length()) {
-                val minutes = episodeArr.optInt(i, 0)
+                val minutes = episodeArr.optTolerantInt(i, 0)
                 if (minutes > 0) {
                     episodeRuntime = minutes
                     break
@@ -429,7 +445,7 @@ object TmdbSource : Source {
 
     private fun ratingString(obj: JSONObject): String? {
         if (!obj.has("vote_average") || obj.isNull("vote_average")) return null
-        val vote = obj.optDouble("vote_average", 0.0)
+        val vote = obj.optTolerantDouble("vote_average", 0.0)
         return if (vote > 0.0) String.format(Locale.US, "%.1f", vote) else null
     }
 
@@ -440,4 +456,31 @@ object TmdbSource : Source {
 
     private fun JSONObject.optCleanString(name: String): String? =
         optString(name).takeIf { it.isNotBlank() && it != "null" }
+
+    /**
+     * Tolerant numeric reads (same rationale as DebridResolver/StremioAddonClient):
+     * Android's org.json `optInt`/`optDouble` do not coerce numeric strings, so a
+     * string-typed id/rating/runtime collapsed to the default (item dropped,
+     * rating lost) on-device while desktop tests passed. Read via `opt()` ->
+     * `toString()` -> parse; junk degrades to the default.
+     */
+    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int {
+        val raw = opt(key) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        val text = raw.toString().trim()
+        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+    }
+
+    private fun JSONObject.optTolerantDouble(key: String, defaultValue: Double = 0.0): Double {
+        val raw = opt(key) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        return raw.toString().trim().toDoubleOrNull() ?: defaultValue
+    }
+
+    private fun org.json.JSONArray.optTolerantInt(index: Int, defaultValue: Int = 0): Int {
+        val raw = opt(index) ?: return defaultValue
+        if (raw === JSONObject.NULL) return defaultValue
+        val text = raw.toString().trim()
+        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+    }
 }
