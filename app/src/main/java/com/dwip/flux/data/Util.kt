@@ -3,15 +3,20 @@ package com.dwip.flux.data
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 object Util {
-    private val qualityRegex = Regex("(?i)(?<![a-z0-9])(2160p|4k|1080p|720p|480p|360p)(?![a-z0-9])")
+    private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:60|50|30|120)?fps?(?![a-z0-9])")
     private val yearRegex = Regex("(?<![0-9])((?:19|20)\\d{2})(?![0-9])")
     private val sizeRegex = Regex("(?i)(\\d+(?:\\.\\d+)?\\s?[GM]B)")
     private val seriesRegex = Regex("(?i)(season\\s*\\d+|\\bs\\d{1,2}\\b|all episodes|complete series|web series|full series)")
-    private val hevc10BitRegex = Regex("(?i)(10bit|10-bit|hevc|x265|h\\.?265|dv|dolby\\s*vision|hdr10)")
+    // Word-bounded: bare "dv" matched "Adventure"/"DVDRip", and bare hevc/x265 is not necessarily 10-bit.
+    private val hevc10BitRegex = Regex("(?i)(\\b10-?bit\\b|\\bdv\\b|dolby[-\\s]*vision|hdr10\\+?|dovi)")
 
     fun qualityOf(text: String): String? {
-        val raw = qualityRegex.find(text)?.groupValues?.get(1) ?: return null
-        return if (raw.equals("4k", true) || raw.equals("2160p", true)) "4K" else raw.lowercase()
+        // Return the highest quality mentioned (multi-quality packs list low first), not the first match.
+        val normalized = qualityRegex.findAll(text).map { m ->
+            val core = m.groupValues[1]
+            if (core.equals("4k", true) || core.equals("2160p", true)) "4K" else core.lowercase()
+        }.toList()
+        return normalized.minByOrNull { qualityRank(it) }
     }
 
     fun isLikelyHevc10Bit(text: String): Boolean = hevc10BitRegex.containsMatchIn(text)
@@ -57,7 +62,7 @@ object Util {
             }
             .thenByDescending { it.seeders ?: 0 }
             .thenBy { if (it.label.contains("⚡")) 0 else 1 }
-            .thenByDescending { it.size ?: "" }
+            .thenByDescending { sizeToBytes(it.size) ?: -1L }
 
     private fun certRank(cert: String?): Int {
         val c = cert?.trim()?.uppercase().orEmpty()
@@ -109,12 +114,14 @@ object Util {
         return true
     }
 
-    private val btihRegex = Regex("(?i)(?:btih:|/)([a-f0-9]{40}|[a-z2-7]{32})(?:[&/?#]|$)")
+    private val btihRegex = Regex("(?i)(?:btih:|/)([a-f0-9]{40}|[a-z2-7]{32})(?=[^a-z0-9]|$)")
 
     fun extractInfoHash(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val trimmed = raw.trim()
-        if (trimmed.matches(Regex("^[a-fA-F0-9]{40}$"))) return trimmed.lowercase()
+        if (trimmed.matches(Regex("^[a-fA-F0-9]{40}$")) || trimmed.matches(Regex("^[a-zA-Z2-7]{32}$"))) {
+            return trimmed.lowercase()
+        }
         return btihRegex.find(trimmed)?.groupValues?.get(1)?.lowercase()
     }
 
@@ -294,6 +301,22 @@ object Util {
 
     fun sizeOf(text: String): String? = sizeRegex.find(text)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")
 
+    private val sizeBytesRegex = Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*([tgmk])b")
+
+    /** Parses a display size ("12 GB", "850 MB", "1.4 TB") to bytes for numeric comparison. */
+    fun sizeToBytes(size: String?): Long? {
+        if (size.isNullOrBlank()) return null
+        val m = sizeBytesRegex.find(size) ?: return null
+        val value = m.groupValues[1].toDoubleOrNull() ?: return null
+        val multiplier = when (m.groupValues[2].uppercase()) {
+            "T" -> 1024.0 * 1024 * 1024 * 1024
+            "G" -> 1024.0 * 1024 * 1024
+            "M" -> 1024.0 * 1024
+            else -> 1024.0
+        }
+        return (value * multiplier).toLong()
+    }
+
     fun looksLikeSeries(text: String): Boolean = seriesRegex.containsMatchIn(text)
 
     fun cleanTitle(raw: String): String = raw
@@ -352,14 +375,18 @@ object Util {
     }
 
     fun isDirectMedia(url: String): Boolean {
-        val lower = url.lowercase()
-        if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".webm")) return true
+        // Extension must be on the final path segment only: "page?next=film.mp4" and "film.mp4.html" are not direct media.
+        val parsed = url.toHttpUrlOrNull()
+        val lastSegment = (parsed?.pathSegments?.lastOrNull()
+            ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/')).lowercase()
+        if (lastSegment.endsWith(".m3u8") || lastSegment.endsWith(".mp4") ||
+            lastSegment.endsWith(".mkv") || lastSegment.endsWith(".webm")) return true
         val host = hostOf(url).lowercase()
         if (host.endsWith("r2.cloudflarestorage.com")) return true
         if (host.endsWith(".r2.dev")) return true
         if (host.contains("googleusercontent.com")) return true
-        if (host.endsWith("workers.dev") && (lower.contains(".mp4") || lower.contains(".m3u8") || lower.contains(".mkv"))) return true
-        if ((host == "pixeldrain.com" || host == "pixeldrain.dev") && lower.contains("/api/file/")) return true
+        if ((host == "pixeldrain.com" || host == "pixeldrain.dev") &&
+            (parsed?.encodedPath?.contains("/api/file/") == true)) return true
         return false
     }
 }

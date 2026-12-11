@@ -21,7 +21,8 @@ object CinemetaSource {
         fetchCatalog("$CATALOG_BASE/imdbRating/catalog/series/imdbRating.json", MediaKind.SERIES)
 
     suspend fun search(query: String): List<MediaItem> {
-        val q = URLEncoder.encode(query.trim(), "UTF-8")
+        // URLEncoder is form-encoding (space='+'); this is a path segment, so use %20.
+        val q = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
         val movies = runCatching {
             fetchCatalog("$META_BASE/catalog/movie/top/search=$q.json", MediaKind.MOVIE)
         }.getOrDefault(emptyList())
@@ -34,7 +35,8 @@ object CinemetaSource {
     suspend fun detail(item: MediaItem): MediaDetail {
         val imdbId = item.imdbId ?: item.id
         val type = if (item.kind == MediaKind.SERIES) "series" else "movie"
-        val page = Http.get("$META_BASE/meta/$type/$imdbId.json", acceptJson = true)
+        val encodedId = URLEncoder.encode(imdbId, "UTF-8").replace("+", "%20")
+        val page = Http.get("$META_BASE/meta/$type/$encodedId.json", acceptJson = true)
         if (page.code !in 200..299 || page.body.isBlank()) {
             return MediaDetail(item = item, synopsis = item.overview, backdrop = item.backdrop ?: item.poster, files = emptyList())
         }
@@ -87,7 +89,8 @@ object CinemetaSource {
                     rating = rating,
                     genres = genres,
                     overview = overview,
-                    imdbId = imdb,
+                    // Only genuine tt-ids are imdbIds; "tmdb:27205"/kitsu ids stay in id only.
+                    imdbId = imdb.takeIf { Regex("^tt\\d+$").matches(it) },
                 )
             }
         }
@@ -95,7 +98,13 @@ object CinemetaSource {
     }
 
     internal fun parseMetaJson(rawJson: String, fallback: MediaItem): MediaDetail {
-        val root = JSONObject(rawJson)
+        // A 200 captive-portal/truncated body must fall back, not throw JSONException.
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return MediaDetail(
+            item = fallback,
+            synopsis = fallback.overview,
+            backdrop = fallback.backdrop ?: fallback.poster,
+            files = emptyList(),
+        )
         val m = root.optJSONObject("meta") ?: return MediaDetail(
             item = fallback,
             synopsis = fallback.overview,

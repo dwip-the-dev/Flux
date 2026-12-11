@@ -282,7 +282,10 @@ object SongIdClient {
         private val totalSize: Long,
     ) : MediaDataSource() {
         private val blockSize = 256 * 1024
-        private val cache = HashMap<Long, ByteArray>()
+        // Bounded LRU like AutoSubSyncEngine's range cache (was an unbounded HashMap).
+        private val cache = object : LinkedHashMap<Long, ByteArray>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>): Boolean = size > 18
+        }
 
         override fun getSize(): Long = totalSize
 
@@ -307,7 +310,21 @@ object SongIdClient {
                         .build()
                     runCatching {
                         Http.playerClient.newCall(req).execute().use { r ->
-                            if (r.code == 206 || r.code == 200) r.body?.bytes() else null
+                            // Only a validated 206 counts as this block; a Range-ignoring
+                            // 200 would load the entire file and misalign every later block.
+                            if (r.code != 206) {
+                                null
+                            } else {
+                                val bodyBytes = r.body?.bytes()
+                                val expected = (e - s + 1).toInt()
+                                val contentRange = r.header("Content-Range")
+                                if (bodyBytes != null && bodyBytes.size == expected &&
+                                    (contentRange == null || contentRange.startsWith("bytes $s-"))) {
+                                    bodyBytes
+                                } else {
+                                    null
+                                }
+                            }
                         }
                     }.getOrNull() ?: return if (copied > 0) copied else -1
                 }

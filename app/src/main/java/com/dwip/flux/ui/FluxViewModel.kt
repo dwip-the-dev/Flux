@@ -197,6 +197,11 @@ class FluxViewModel : ViewModel() {
     private val syncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var prefetchedNextEpisode: PrefetchedEpisodeStream? = null
     private var lastPrefetchRequestedKey: String? = null
+    // Throttle for savePlaybackProgress: the player polls ~every 500ms, and an
+    // unguarded call scrobbled (2 HTTP calls) + rewrote prefs on every tick.
+    private var lastProgressPersistMs: Long = 0L
+    private var lastProgressKey: String = ""
+    private var lastAdvanceKey: String = ""
     private val failedFailoverKeys = mutableSetOf<String>()
 
     val downloadsFlow = DownloadService.downloadsFlow
@@ -1368,7 +1373,9 @@ class FluxViewModel : ViewModel() {
             installUrl.contains("nuvio", true) ||
             installUrl.contains("providers", true)
         requestedSettingsDest = if (isLikelyNuvio) SettingsDestination.PLUGINS else SettingsDestination.ADDONS
-        requestSwitchToSettings = true
+        // Don't yank the user out of playback: the switch-to-Settings effect closes the
+        // player/detail. Install in the background and let the banner guide navigation.
+        requestSwitchToSettings = playerSession == null
         deepLinkBanner = "Installing from link…"
         installAddon(installUrl, navigateOnSuccess = true)
     }
@@ -1750,7 +1757,19 @@ class FluxViewModel : ViewModel() {
         val parsedEp = episodeLabel?.let { Regex("S(\\d+)\\s*E(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(2)?.toIntOrNull() }
         val itemKey = item.imdbId ?: item.id
 
-        if (item.kind == MediaKind.SERIES && parsedSeason != null && parsedEp != null && durationMs > 60_000L && ratio >= 0.85f) {
+        // Periodic-save throttle (30s per title+episode): completion-zone handling below
+        // is idempotent and stays unthrottled; duration<=0 saves (close paths) always persist.
+        val progressKey = "$itemKey|$episodeLabel"
+        val nowMs = System.currentTimeMillis()
+        val completionZone = durationMs > 60_000L && ratio >= 0.80f
+        val throttled = !completionZone && durationMs > 0L && progressKey == lastProgressKey &&
+            nowMs - lastProgressPersistMs < 30_000L
+        if (!throttled) {
+            lastProgressKey = progressKey
+            lastProgressPersistMs = nowMs
+        }
+
+        if (!throttled && item.kind == MediaKind.SERIES && parsedSeason != null && parsedEp != null && durationMs > 60_000L && ratio >= 0.85f) {
             prefetchNextEpisodeIfNeeded(item, parsedSeason, parsedEp)
         }
 
@@ -1773,6 +1792,11 @@ class FluxViewModel : ViewModel() {
                         ),
                     )
                 }
+                // This branch runs on every 500ms poll tick past 80%: advance next-up only
+                // once per episode, not once per tick (scrobbles are wasWatched-guarded).
+                val advanceKey = "$itemKey|S${parsedSeason}E$parsedEp"
+                val shouldAdvance = lastAdvanceKey != advanceKey
+                if (shouldAdvance) lastAdvanceKey = advanceKey
                 viewModelScope.launch {
                     if (!wasWatched && prefs.isTraktConnected) {
                         TraktClient.scrobble(
@@ -1791,7 +1815,7 @@ class FluxViewModel : ViewModel() {
                     if (!wasWatched && prefs.isSimklConnected) {
                         SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop", parsedSeason, parsedEp)
                     }
-                    advanceNextUpAfterEpisode(item, parsedSeason, parsedEp)
+                    if (shouldAdvance) advanceNextUpAfterEpisode(item, parsedSeason, parsedEp)
                 }
                 return
             } else {
@@ -1826,7 +1850,7 @@ class FluxViewModel : ViewModel() {
                     }
                 }
             }
-        } else if (durationMs > 60_000L && ratio in 0.02f..0.79f) {
+        } else if (!throttled && durationMs > 60_000L && ratio in 0.02f..0.79f) {
             val pct = (ratio * 100f).coerceIn(2f, 79f)
             viewModelScope.launch {
                 if (prefs.isTraktConnected) {
@@ -1848,6 +1872,8 @@ class FluxViewModel : ViewModel() {
                 }
             }
         }
+
+        if (throttled) return
 
         val currentEntry = HistoryEntry(
             item = item,

@@ -969,8 +969,14 @@ object StremioAddonClient {
                 val direct = s.optString("url").takeIf {
                     it.startsWith("http://", true) || it.startsWith("https://", true)
                 }
-                val infoHash = s.optString("infoHash").trim().takeIf { it.length >= 32 }
-                val fileIdx = if (s.has("fileIdx") && !s.isNull("fileIdx")) s.optInt("fileIdx") else null
+                // Accept only real infoHashes: 40-char hex or 32-char base32 (length>=32 alone
+                // admitted garbage like \"zzzz…\"), normalized lowercase for dedup/resolvers.
+                val infoHash = s.optString("infoHash").trim().takeIf {
+                    it.matches(Regex("^[a-fA-F0-9]{40}$")) || it.matches(Regex("^[a-zA-Z2-7]{32}$"))
+                }?.lowercase()
+                val fileIdx = if (s.has("fileIdx") && !s.isNull("fileIdx")) {
+                    s.optInt("fileIdx").takeIf { it >= 0 }
+                } else null
                 if (direct == null && infoHash == null) continue
 
                 val behavior = s.optJSONObject("behaviorHints")

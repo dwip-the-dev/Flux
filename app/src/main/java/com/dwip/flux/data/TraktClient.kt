@@ -40,6 +40,11 @@ object TraktClient {
     // NuvioTV-style Auth Rate Limit, Circuit Breaker, Token Refresh & Write Serialization
     private val writeMutex = Mutex()
     private val tokenRefreshMutex = Mutex()
+    // Single-flight result cache: concurrent 401 handlers all present the SAME old
+    // refresh token; only the first may actually refresh (Trakt rotates refresh tokens,
+    // so reusing the old one afterwards can fail/revoke the token family).
+    private var lastRefreshAttemptToken: String? = null
+    private var lastRefreshedTokens: TraktRefreshedTokens? = null
     private val scrobbleMutex = Mutex()
     @Volatile private var lastWriteRequestAtMs = 0L
     private const val MIN_WRITE_INTERVAL_MS = 1_000L
@@ -106,6 +111,10 @@ object TraktClient {
     ): TraktRefreshedTokens? {
         if (clientId.isBlank() || refreshToken.isBlank()) return null
         return tokenRefreshMutex.withLock {
+            // Another caller already refreshed with this exact token: reuse its result.
+            if (refreshToken.trim() == lastRefreshAttemptToken) {
+                lastRefreshedTokens?.let { return@withLock it }
+            }
             val payload = JSONObject().apply {
                 put("refresh_token", refreshToken.trim())
                 put("client_id", clientId.trim())
@@ -127,7 +136,10 @@ object TraktClient {
             val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return@withLock null
             val newRefresh = obj.optString("refresh_token").ifBlank { refreshToken.trim() }
             resetCircuit()
-            TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh)
+            TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh).also {
+                lastRefreshAttemptToken = refreshToken.trim()
+                lastRefreshedTokens = it
+            }
         }
     }
 

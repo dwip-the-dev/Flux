@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -57,8 +58,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -383,6 +386,10 @@ fun LiquidGlassToggle(
     val animationScope = rememberCoroutineScope()
     var didDrag by remember { mutableStateOf(false) }
     var fraction by remember { mutableFloatStateOf(if (checked) 1f else 0f) }
+    // The remembered drag animation outlives recompositions: read latest values via
+    // updated-state delegates instead of capturing the first composition's `checked`.
+    val currentChecked by rememberUpdatedState(checked)
+    val currentOnCheckedChange by rememberUpdatedState(onCheckedChange)
 
     val drag = remember(animationScope) {
         DampedDragAnimation(
@@ -396,11 +403,11 @@ fun LiquidGlassToggle(
             onDragStopped = {
                 if (didDrag) {
                     fraction = if (targetValue >= 0.5f) 1f else 0f
-                    onCheckedChange(fraction == 1f)
+                    currentOnCheckedChange(fraction == 1f)
                     didDrag = false
                 } else {
-                    fraction = if (checked) 0f else 1f
-                    onCheckedChange(fraction == 1f)
+                    fraction = if (currentChecked) 0f else 1f
+                    currentOnCheckedChange(fraction == 1f)
                 }
             },
             onDrag = { _, dragAmount ->
@@ -445,7 +452,15 @@ fun LiquidGlassToggle(
                     val pad = 3f.dp.toPx()
                     translationX = if (isLtr) lerp(pad, pad + dragWidth, f) else lerp(-pad, -(pad + dragWidth), f)
                 }
-                .semantics { role = Role.Switch }
+                .semantics {
+                    role = Role.Switch
+                    stateDescription = if (currentChecked) "On" else "Off"
+                    onClick {
+                        fraction = if (currentChecked) 0f else 1f
+                        currentOnCheckedChange(fraction == 1f)
+                        true
+                    }
+                }
                 .then(drag.modifier)
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(

@@ -275,7 +275,14 @@ object AutoSubSyncEngine {
             }
 
             onProgress("Matching ${chunks.size} speech windows against ${cues.size} cues…")
-            findBestAlignment(chunks, cues)
+            val sync = findBestAlignment(chunks, cues)
+            // Don't apply noise-level estimates: below the engine's own weak threshold
+            // (0.12) the "best" offset/FPS ratio is likely spurious and can shift subs
+            // by minutes. Fail so the caller keeps the original track.
+            if (sync.confidence < 0.12f) {
+                error("Weak speech correlation (${chunks.size} chunks, confidence ${sync.confidence}) — sync not applied. Use Sync by Ear.")
+            }
+            sync
         }
     }
 
@@ -579,7 +586,21 @@ object AutoSubSyncEngine {
                 .build()
             val bytes = runCatching {
                 Http.playerClient.newCall(req).execute().use { res ->
-                    if (res.code == 206 || res.code == 200) res.body?.bytes() else null
+                    // Only a validated 206 is a block: a Range-ignoring 200 returns the whole
+                    // file (multi-GB allocation + misaligned later blocks). Fail the block.
+                    if (res.code != 206) {
+                        null
+                    } else {
+                        val bodyBytes = res.body?.bytes()
+                        val expected = (end - start + 1).toInt()
+                        val contentRange = res.header("Content-Range")
+                        if (bodyBytes != null && bodyBytes.size == expected &&
+                            (contentRange == null || contentRange.startsWith("bytes $start-"))) {
+                            bodyBytes
+                        } else {
+                            null
+                        }
+                    }
                 }
             }.getOrNull() ?: return null
             cache[blockIdx] = bytes

@@ -91,7 +91,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             FluxRoot(
                 incomingDeepLink = incomingDeepLink,
-                onDeepLinkConsumed = { incomingDeepLink = null },
+                // Clear the retained Intent too: otherwise activity recreation re-reads
+                // intent.dataString and re-delivers (re-installs) the consumed deep link.
+                onDeepLinkConsumed = {
+                    incomingDeepLink = null
+                    setIntent(Intent())
+                },
                 onFullscreenPlayerChanged = { activeFullscreenPlayer = it },
             )
         }

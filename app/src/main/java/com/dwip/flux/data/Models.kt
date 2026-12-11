@@ -145,7 +145,7 @@ data class MediaItem(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
@@ -298,7 +298,7 @@ data class HistoryEntry(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
@@ -401,7 +401,7 @@ data class DownloadTask(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
@@ -472,7 +472,7 @@ data class CloudStreamPluginConfig(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
@@ -566,7 +566,7 @@ data class CustomListConfig(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
@@ -686,7 +686,7 @@ data class HouseholdProfile(
             if (raw.isNullOrBlank()) return defaultProfiles()
             val parsed = runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
             return parsed.ifEmpty { defaultProfiles() }
         }
@@ -775,7 +775,7 @@ data class WatchedMediaRecord(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it)) }
+                (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx)?.let { obj -> runCatching { fromJson(obj) }.getOrNull() } }
             }.getOrDefault(emptyList())
         }
 
