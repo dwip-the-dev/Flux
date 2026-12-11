@@ -330,7 +330,6 @@ class FluxViewModel : ViewModel() {
 
     var stremioWebLoginOpen by mutableStateOf(false)
         private set
-        private set
 
     var debridVerifyBusy by mutableStateOf(false)
         private set
