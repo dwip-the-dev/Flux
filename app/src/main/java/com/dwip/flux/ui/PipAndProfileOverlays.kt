@@ -1,0 +1,476 @@
+package com.dwip.flux.ui
+
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChildCare
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import com.dwip.flux.data.HouseholdProfile
+import com.dwip.flux.data.Http
+import com.dwip.flux.ui.glass.LiquidGlassButton
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassChip
+import com.kashif_e.backdrop.Backdrop
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+/**
+ * Floating draggable Picture-in-Picture mini-player for Live TV / M3U / Sports & movies
+ * that stays docked while the user browses Home, Search, Library, or Episode guides.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun InAppPipMiniPlayer(
+    session: PlayerSession,
+    onExpand: (Long) -> Unit,
+    onClose: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val option = session.options.getOrNull(session.activeIndex) ?: return
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    var isPlaying by remember { mutableStateOf(true) }
+    var showHud by remember { mutableStateOf(true) }
+    var currentPosMs by remember(option.url) { mutableLongStateOf(session.resumePositionMs) }
+
+    val exo = remember(option.url, option.headers) {
+        val dsFactory = OkHttpDataSource.Factory(Http.playerClient)
+            .setUserAgent(option.headers["User-Agent"] ?: Http.UA)
+            .apply {
+                if (option.headers.isNotEmpty()) setDefaultRequestProperties(option.headers)
+            }
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .build()
+            .apply {
+                val m3 = Media3Item.Builder()
+                    .setUri(option.url)
+                    .apply {
+                        if (option.isHls || option.url.contains(".m3u8", true)) {
+                            setMimeType(MimeTypes.APPLICATION_M3U8)
+                        }
+                    }
+                    .build()
+                setMediaItem(m3)
+                if (session.resumePositionMs > 2_000L) seekTo(session.resumePositionMs)
+                playWhenReady = true
+                prepare()
+            }
+    }
+
+    DisposableEffect(exo) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+        }
+        exo.addListener(listener)
+        onDispose {
+            currentPosMs = exo.currentPosition
+            exo.removeListener(listener)
+            exo.release()
+        }
+    }
+
+    LaunchedEffect(exo) {
+        while (true) {
+            currentPosMs = exo.currentPosition
+            delay(500L)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .padding(end = 14.dp, bottom = 92.dp),
+        contentAlignment = Alignment.BottomEnd,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .size(width = 216.dp, height = 122.dp)
+                .shadow(18.dp, RoundedCornerShape(18.dp))
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.Black)
+                .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+                .pointerInput(Unit) {
+                    detectDragGestures { change, drag ->
+                        change.consume()
+                        offsetX += drag.x
+                        offsetY += drag.y
+                    }
+                }
+                .clickable { showHud = !showHud },
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        player = exo
+                    }
+                },
+                update = { pv -> if (pv.player !== exo) pv.player = exo },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            AnimatedVisibility(
+                visible = showHud,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Black.copy(alpha = 0.65f),
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.72f),
+                                ),
+                            ),
+                        )
+                        .padding(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0xFFE50914))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (option.isHls) "LIVE PiP" else "PiP",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .clickable { onExpand(exo.currentPosition) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.OpenInFull, contentDescription = "Expand", tint = Color.White, modifier = Modifier.size(14.dp))
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .clickable { onClose(exo.currentPosition) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomStart),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = session.episodeLabel ?: session.item.title,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.90f))
+                                .clickable {
+                                    if (exo.isPlaying) exo.pause() else exo.play()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Toggle Play",
+                                tint = Color.Black,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Netflix-style "Who's Watching Flux?" Household Profile switcher & quick creator modal.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProfileSwitcherOverlay(
+    profiles: List<HouseholdProfile>,
+    activeProfileId: String,
+    backdrop: Backdrop,
+    onSelectProfile: (String) -> Unit,
+    onCreateProfile: (name: String, isKids: Boolean) -> Unit,
+    onManageProfiles: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalFluxPalette.current
+    var showCreate by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newIsKids by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.78f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.Center,
+    ) {
+        LiquidGlassCard(
+            backdrop = backdrop,
+            cornerRadius = 26.dp,
+            frosted = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .clickable(enabled = false) {},
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "Who's Watching?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        tint = palette.textMuted,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clickable(onClick = onDismiss),
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    profiles.forEach { p ->
+                        val active = p.id == activeProfileId
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onSelectProfile(p.id) }
+                                .padding(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(p.avatarColorHex))
+                                    .border(
+                                        width = if (active) 2.5.dp else 1.dp,
+                                        color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
+                                        shape = CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (p.isKids) {
+                                    Icon(Icons.Rounded.ChildCare, contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
+                                } else {
+                                    Text(
+                                        text = p.name.firstOrNull()?.uppercase() ?: "F",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.ExtraBold,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = p.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (active) Color.White else palette.textMuted,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            )
+                            if (p.isKids) {
+                                SmallBadge("Kids · ${p.maxCertification.ifBlank { "PG" }}", Color(0xFF0E4429), Color(0xFF6EE7B7))
+                            }
+                        }
+                    }
+
+                    // + Add Profile button
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showCreate = !showCreate }
+                            .padding(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Add profile", tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                        Text("Add Profile", style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
+                    }
+                }
+
+                if (showCreate) {
+                    val fieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.White,
+                        unfocusedBorderColor = palette.border,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                    )
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("Profile Name (e.g. Partner)") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LiquidGlassChip(
+                            label = "Standard",
+                            selected = !newIsKids,
+                            onClick = { newIsKids = false },
+                            backdrop = backdrop,
+                        )
+                        LiquidGlassChip(
+                            label = "Kids Guard",
+                            selected = newIsKids,
+                            onClick = { newIsKids = true },
+                            backdrop = backdrop,
+                        )
+                    }
+                    LiquidGlassButton(
+                        onClick = {
+                            if (newName.isNotBlank()) {
+                                onCreateProfile(newName.trim(), newIsKids)
+                                newName = ""
+                                showCreate = false
+                            }
+                        },
+                        backdrop = backdrop,
+                        primaryWhite = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Create Profile", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                LiquidGlassChip(
+                    label = "Manage Profiles & Parental Filters",
+                    selected = false,
+                    onClick = onManageProfiles,
+                    backdrop = backdrop,
+                )
+            }
+        }
+    }
+}

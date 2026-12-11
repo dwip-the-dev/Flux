@@ -1,0 +1,763 @@
+package com.dwip.flux.ui.glass
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.EaseOut
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.fastCoerceAtMost
+import androidx.compose.ui.util.fastCoerceIn
+import androidx.compose.ui.util.fastRoundToInt
+import androidx.compose.ui.util.lerp
+import com.dwip.flux.ui.LocalFluxPalette
+import com.kashif_e.backdrop.Backdrop
+import com.kashif_e.backdrop.backdrops.layerBackdrop
+import com.kashif_e.backdrop.backdrops.rememberBackdrop
+import com.kashif_e.backdrop.backdrops.rememberCombinedBackdrop
+import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+import com.kashif_e.backdrop.drawBackdrop
+import com.kashif_e.backdrop.effects.lens
+import com.kashif_e.backdrop.effects.vibrancy
+import com.kashif_e.backdrop.highlight.Highlight
+import com.kashif_e.backdrop.shadow.InnerShadow
+import com.kashif_e.backdrop.shadow.Shadow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sign
+import kotlin.math.sin
+import kotlin.math.tanh
+
+/**
+ * Crystal-clear, optically bending Apple Liquid Glass pill button (no cloudy frost wash).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun LiquidGlassButton(
+    onClick: () -> Unit,
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+    height: Dp = 48.dp,
+    primaryWhite: Boolean = false,
+    tint: Color = Color.Unspecified,
+    isInteractive: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val animationScope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val interactiveHighlight = remember(animationScope) {
+        InteractiveHighlight(animationScope = animationScope)
+    }
+
+    Row(
+        modifier
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { RoundedCornerShape(100.dp) },
+                effects = {
+                    if (!primaryWhite) {
+                        vibrancy()
+                        lens(14f.dp.toPx(), 28f.dp.toPx(), chromaticAberration = false)
+                    }
+                },
+                highlight = { Highlight.Default },
+                shadow = { Shadow(radius = 12.dp, color = Color.Black.copy(alpha = 0.25f)) },
+                layerBlock = if (isInteractive) {
+                    {
+                        val width = size.width
+                        val heightPx = size.height
+                        val progress = interactiveHighlight.pressProgress
+                        val scaleVal = lerp(1f, 1f + 4f.dp.toPx() / heightPx.coerceAtLeast(1f), progress)
+
+                        val maxOffset = size.minDimension.coerceAtLeast(1f)
+                        val offset = interactiveHighlight.offset
+                        translationX = maxOffset * tanh(0.05f * offset.x / maxOffset)
+                        translationY = maxOffset * tanh(0.05f * offset.y / maxOffset)
+
+                        val maxDragScale = 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
+                        val angle = atan2(offset.y, offset.x)
+                        scaleX = scaleVal +
+                            maxDragScale * abs(cos(angle) * offset.x / size.maxDimension.coerceAtLeast(1f)) *
+                            (width / heightPx.coerceAtLeast(1f)).fastCoerceAtMost(1f)
+                        scaleY = scaleVal +
+                            maxDragScale * abs(sin(angle) * offset.y / size.maxDimension.coerceAtLeast(1f)) *
+                            (heightPx / width.coerceAtLeast(1f)).fastCoerceAtMost(1f)
+                    }
+                } else null,
+                onDrawSurface = {
+                    when {
+                        primaryWhite -> drawRect(Color.White.copy(alpha = 0.94f))
+                        tint.isSpecified -> drawRect(tint.copy(alpha = 0.14f))
+                        else -> drawRect(Color.White.copy(alpha = 0.04f))
+                    }
+                },
+            )
+            .combinedClickable(
+                interactionSource = null,
+                indication = if (isInteractive) null else LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick?.let { cb ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cb()
+                    }
+                },
+            )
+            .then(
+                if (isInteractive) {
+                    Modifier
+                        .then(interactiveHighlight.modifier)
+                        .then(interactiveHighlight.gestureModifier)
+                } else Modifier,
+            )
+            .height(height)
+            .padding(horizontal = 18.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+/**
+ * Pure transparent optical droplet orb that bends pixels behind it without heavy blur lag.
+ */
+@Composable
+fun LiquidGlassOrb(
+    onClick: () -> Unit,
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+    size: Dp = 44.dp,
+    active: Boolean = false,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val animationScope = rememberCoroutineScope()
+    val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
+
+    Box(
+        modifier = modifier
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { CircleShape },
+                effects = {
+                    vibrancy()
+                    lens(12f.dp.toPx(), 24f.dp.toPx(), chromaticAberration = false)
+                },
+                highlight = { Highlight.Default },
+                shadow = { Shadow(radius = 10.dp, color = Color.Black.copy(alpha = 0.24f)) },
+                layerBlock = {
+                    val s = lerp(1f, 1.10f, highlight.pressProgress)
+                    scaleX = s
+                    scaleY = s
+                },
+                onDrawSurface = {
+                    drawRect(Color.White.copy(alpha = if (active) 0.24f else 0.10f))
+                },
+            )
+            .size(size)
+            .clip(CircleShape)
+            .border(
+                width = 0.85.dp,
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (active) 0.58f else 0.38f),
+                        Color.White.copy(alpha = 0.10f),
+                    ),
+                ),
+                shape = CircleShape,
+            )
+            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)
+            .then(highlight.modifier)
+            .then(highlight.gestureModifier),
+        contentAlignment = Alignment.Center,
+        content = content,
+    )
+}
+
+/**
+ * High-performance transparent glass container. Uses backdrop optical lens only when [frosted] (dialogs/sheets)
+ * or top-level cards; lightweight specular glass rim inside LazyLists to guarantee 60fps scrolling.
+ */
+@Composable
+fun LiquidGlassCard(
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 24.dp,
+    frosted: Boolean = false,
+    lightweight: Boolean = false,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    if (lightweight) {
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(cornerRadius))
+                .drawBehind {
+                    drawRect(Color.White.copy(alpha = 0.055f))
+                }
+                .border(
+                    width = 0.85.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.24f),
+                            Color.White.copy(alpha = 0.05f),
+                        ),
+                    ),
+                    shape = RoundedCornerShape(cornerRadius),
+                ),
+            content = content,
+        )
+        return
+    }
+
+    Box(
+        modifier = modifier
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { RoundedCornerShape(cornerRadius) },
+                effects = {
+                    vibrancy()
+                    lens(
+                        refractionHeight = if (frosted) 18f.dp.toPx() else 12f.dp.toPx(),
+                        refractionAmount = if (frosted) 32f.dp.toPx() else 24f.dp.toPx(),
+                        depthEffect = frosted,
+                        chromaticAberration = false,
+                    )
+                },
+                highlight = { Highlight.Default },
+                shadow = { Shadow(radius = 16.dp, color = Color.Black.copy(alpha = 0.24f)) },
+                onDrawSurface = {
+                    drawRect(Color.White.copy(alpha = if (frosted) 0.10f else 0.06f))
+                },
+            )
+            .border(
+                width = 0.75.dp,
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (frosted) 0.34f else 0.28f),
+                        Color.White.copy(alpha = 0.07f),
+                    ),
+                ),
+                shape = RoundedCornerShape(cornerRadius),
+            ),
+        content = content,
+    )
+}
+
+@Composable
+fun LiquidGlassChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    backdrop: Backdrop? = null,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalFluxPalette.current
+    val animationScope = rememberCoroutineScope()
+    val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
+    val shape = RoundedCornerShape(100.dp)
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                val s = lerp(1f, 0.94f, highlight.pressProgress)
+                scaleX = s
+                scaleY = s
+            }
+            .clip(shape)
+            .then(
+                if (backdrop != null && selected) {
+                    Modifier.drawBackdrop(
+                        backdrop = backdrop,
+                        shape = { shape },
+                        effects = { lens(10f.dp.toPx(), 20f.dp.toPx()) },
+                        highlight = { Highlight.Ambient },
+                        onDrawSurface = { drawRect(Color.White.copy(alpha = 0.90f)) },
+                    )
+                } else {
+                    Modifier
+                        .drawBehind {
+                            drawRect(Color.White.copy(alpha = if (selected) 0.92f else 0.06f))
+                        }
+                        .border(
+                            width = 0.8.dp,
+                            brush = Brush.verticalGradient(
+                                listOf(
+                                    Color.White.copy(alpha = if (selected) 0.7f else 0.24f),
+                                    Color.White.copy(alpha = 0.06f),
+                                ),
+                            ),
+                            shape = shape,
+                        )
+                },
+            )
+            .clickable(interactionSource = null, indication = null, role = Role.Tab, onClick = onClick)
+            .then(highlight.modifier)
+            .then(highlight.gestureModifier)
+            .padding(horizontal = 15.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.Black else palette.textPrimary.copy(alpha = 0.90f),
+            fontSize = 13.sp,
+            style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+        )
+    }
+}
+
+@Composable
+fun LiquidGlassToggle(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+) {
+    val accentColor = Color(0xFF30D158)
+    val trackColor = Color.White.copy(alpha = 0.20f)
+
+    val density = LocalDensity.current
+    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val dragWidth = with(density) { 22f.dp.toPx() }
+    val animationScope = rememberCoroutineScope()
+    var didDrag by remember { mutableStateOf(false) }
+    var fraction by remember { mutableFloatStateOf(if (checked) 1f else 0f) }
+
+    val drag = remember(animationScope) {
+        DampedDragAnimation(
+            animationScope = animationScope,
+            initialValue = fraction,
+            valueRange = 0f..1f,
+            visibilityThreshold = 0.001f,
+            initialScale = 1f,
+            pressedScale = 1.35f,
+            onDragStarted = {},
+            onDragStopped = {
+                if (didDrag) {
+                    fraction = if (targetValue >= 0.5f) 1f else 0f
+                    onCheckedChange(fraction == 1f)
+                    didDrag = false
+                } else {
+                    fraction = if (checked) 0f else 1f
+                    onCheckedChange(fraction == 1f)
+                }
+            },
+            onDrag = { _, dragAmount ->
+                if (!didDrag) didDrag = dragAmount.x != 0f
+                val delta = dragAmount.x / dragWidth
+                fraction = if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f) else (fraction - delta).fastCoerceIn(0f, 1f)
+            },
+        )
+    }
+
+    LaunchedEffect(drag) {
+        snapshotFlow { fraction }.collectLatest { drag.updateValue(it) }
+    }
+    LaunchedEffect(checked) {
+        snapshotFlow { checked }.collectLatest { isSelected ->
+            val target = if (isSelected) 1f else 0f
+            if (target != fraction) {
+                fraction = target
+                drag.animateToValue(target)
+            }
+        }
+    }
+
+    val trackBackdrop = rememberLayerBackdrop()
+
+    Box(modifier, contentAlignment = Alignment.CenterStart) {
+        Box(
+            Modifier
+                .layerBackdrop(trackBackdrop)
+                .clip(RoundedCornerShape(100.dp))
+                .drawBehind {
+                    val f = drag.value
+                    drawRect(lerp(trackColor, accentColor, f))
+                }
+                .size(60.dp, 30.dp),
+        )
+
+        Box(
+            Modifier
+                .graphicsLayer {
+                    val f = drag.value
+                    val pad = 3f.dp.toPx()
+                    translationX = if (isLtr) lerp(pad, pad + dragWidth, f) else lerp(-pad, -(pad + dragWidth), f)
+                }
+                .semantics { role = Role.Switch }
+                .then(drag.modifier)
+                .drawBackdrop(
+                    backdrop = rememberCombinedBackdrop(
+                        backdrop,
+                        rememberBackdrop(trackBackdrop) { drawBackdrop ->
+                            val p = drag.pressProgress
+                            val sx = lerp(0.7f, 0.9f, p)
+                            val sy = lerp(0.2f, 0.9f, p)
+                            scale(sx, sy) { drawBackdrop() }
+                        },
+                    ),
+                    shape = { RoundedCornerShape(100.dp) },
+                    effects = {
+                        val p = drag.pressProgress
+                        if (p > 0.02f) {
+                            lens(6f.dp.toPx() * p, 12f.dp.toPx() * p, chromaticAberration = true)
+                        }
+                    },
+                    highlight = { Highlight.Ambient.copy(alpha = drag.pressProgress.coerceAtLeast(0.35f)) },
+                    shadow = { Shadow(radius = 4.dp, color = Color.Black.copy(alpha = 0.25f)) },
+                    innerShadow = {
+                        val p = drag.pressProgress
+                        InnerShadow(radius = 4.dp * p, alpha = p)
+                    },
+                    layerBlock = {
+                        scaleX = drag.scaleX
+                        scaleY = drag.scaleY
+                        val v = drag.velocity / 50f
+                        scaleX /= 1f - (v * 0.75f).fastCoerceIn(-0.2f, 0.2f)
+                        scaleY *= 1f - (v * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                    },
+                    onDrawSurface = {
+                        val p = drag.pressProgress
+                        drawRect(Color.White.copy(alpha = 1f - p * 0.85f))
+                    },
+                )
+                .size(34.dp, 24.dp),
+        )
+    }
+}
+
+@Composable
+fun LiquidGlassSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+    placeholder: String = "Search movies, series, anime…",
+    leadingIcon: @Composable (() -> Unit)? = null,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    onSubmit: () -> Unit = {},
+) {
+    val palette = LocalFluxPalette.current
+    Row(
+        modifier = modifier
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { RoundedCornerShape(100.dp) },
+                effects = {
+                    vibrancy()
+                    lens(14f.dp.toPx(), 28f.dp.toPx())
+                },
+                highlight = { Highlight.Default },
+                shadow = { Shadow(radius = 12.dp, color = Color.Black.copy(alpha = 0.22f)) },
+                onDrawSurface = {
+                    drawRect(Color.White.copy(alpha = 0.05f))
+                },
+            )
+            .height(50.dp)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (leadingIcon != null) leadingIcon()
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            cursorBrush = SolidColor(Color.White),
+            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+            ),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                onSearch = { onSubmit() },
+            ),
+            decorationBox = { inner ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            color = palette.textMuted,
+                            fontSize = 15.sp,
+                        )
+                    }
+                    inner()
+                }
+            },
+        )
+        if (trailingIcon != null) trailingIcon()
+    }
+}
+
+internal val LocalLiquidBottomTabScale = staticCompositionLocalOf { { 1f } }
+
+/**
+ * Pure transparent crystal-bending Apple Liquid Glass tab dock.
+ * Fixed tab selection sync: tapping ANY tab directly animates the liquid droplet spotlight smoothly to that tab.
+ */
+@Composable
+fun LiquidBottomTabs(
+    selectedTabIndex: Int,
+    onTabSelected: (index: Int) -> Unit,
+    backdrop: Backdrop,
+    tabsCount: Int,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val tabsBackdrop = rememberLayerBackdrop()
+
+    BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
+        val density = LocalDensity.current
+        val tabWidth = with(density) {
+            (constraints.maxWidth.toFloat() - 8f.dp.toPx()) / tabsCount.coerceAtLeast(1)
+        }
+
+        val offsetAnimation = remember { Animatable(0f) }
+        val panelOffset by remember(density) {
+            derivedStateOf {
+                val fraction = (offsetAnimation.value / constraints.maxWidth.coerceAtLeast(1)).fastCoerceIn(-1f, 1f)
+                with(density) {
+                    4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
+                }
+            }
+        }
+
+        val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+        val animationScope = rememberCoroutineScope()
+
+        val drag = remember(animationScope) {
+            DampedDragAnimation(
+                animationScope = animationScope,
+                initialValue = selectedTabIndex.toFloat(),
+                valueRange = 0f..(tabsCount - 1).coerceAtLeast(1).toFloat(),
+                visibilityThreshold = 0.001f,
+                initialScale = 1f,
+                pressedScale = 1.24f,
+                onDragStarted = {},
+                onDragStopped = {
+                    val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                    onTabSelected(targetIndex)
+                    animateToValue(targetIndex.toFloat())
+                    animationScope.launch {
+                        offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
+                    }
+                },
+                onDrag = { _, dragAmount ->
+                    val nextVal = (targetValue + dragAmount.x / tabWidth.coerceAtLeast(1f) * if (isLtr) 1f else -1f)
+                        .fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                    updateValue(nextVal)
+                    animationScope.launch {
+                        offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
+                    }
+                },
+            )
+        }
+
+        // Sync droplet immediately whenever selectedTabIndex changes via direct tap or programmatic navigation!
+        LaunchedEffect(selectedTabIndex) {
+            if (drag.targetValue != selectedTabIndex.toFloat()) {
+                drag.animateToValue(selectedTabIndex.toFloat())
+            }
+        }
+
+        val interactiveHighlight = remember(animationScope) {
+            InteractiveHighlight(
+                animationScope = animationScope,
+                position = { size, _ ->
+                    Offset(
+                        if (isLtr) (drag.value + 0.5f) * tabWidth + panelOffset
+                        else size.width - (drag.value + 0.5f) * tabWidth + panelOffset,
+                        size.height / 2f,
+                    )
+                },
+            )
+        }
+
+        // Layer 1: pure crystal transparent liquid glass capsule dock (no cloudy frost blur, pure bending refraction)
+        Row(
+            Modifier
+                .graphicsLayer { translationX = panelOffset }
+                .drawBackdrop(
+                    backdrop = backdrop,
+                    shape = { RoundedCornerShape(100.dp) },
+                    effects = {
+                        vibrancy()
+                        lens(16f.dp.toPx(), 30f.dp.toPx(), chromaticAberration = false)
+                    },
+                    highlight = { Highlight.Default },
+                    shadow = { Shadow(radius = 20.dp, color = Color.Black.copy(alpha = 0.34f)) },
+                    layerBlock = {
+                        val p = drag.pressProgress
+                        val s = lerp(1f, 1f + 10f.dp.toPx() / size.width.coerceAtLeast(1f), p)
+                        scaleX = s
+                        scaleY = s
+                    },
+                    onDrawSurface = {
+                        drawRect(Color.White.copy(alpha = 0.04f))
+                    },
+                )
+                .then(interactiveHighlight.modifier)
+                .height(64.dp)
+                .fillMaxWidth()
+                .padding(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
+
+        // Layer 2: invisible crisp white tab row sampled into tabsBackdrop
+        CompositionLocalProvider(
+            LocalLiquidBottomTabScale provides { lerp(1f, 1.18f, drag.pressProgress) },
+        ) {
+            Row(
+                Modifier
+                    .clearAndSetSemantics {}
+                    .alpha(0f)
+                    .layerBackdrop(tabsBackdrop)
+                    .graphicsLayer { translationX = panelOffset }
+                    .then(interactiveHighlight.modifier)
+                    .height(56.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .graphicsLayer(colorFilter = ColorFilter.tint(Color.White)),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content,
+            )
+        }
+
+        // Layer 3: pure bending optical droplet spotlight over active tab
+        Box(
+            Modifier
+                .padding(horizontal = 4.dp)
+                .graphicsLayer {
+                    translationX = if (isLtr) drag.value * tabWidth + panelOffset
+                    else size.width - (drag.value + 1f) * tabWidth + panelOffset
+                }
+                .then(interactiveHighlight.gestureModifier)
+                .then(drag.modifier)
+                .drawBackdrop(
+                    backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
+                    shape = { RoundedCornerShape(100.dp) },
+                    effects = {
+                        val p = drag.pressProgress
+                        lens(
+                            12f.dp.toPx() * (0.55f + 0.45f * p),
+                            22f.dp.toPx() * (0.55f + 0.45f * p),
+                            chromaticAberration = false,
+                        )
+                    },
+                    highlight = {
+                        val p = drag.pressProgress
+                        Highlight.Ambient.copy(alpha = 0.55f + 0.45f * p)
+                    },
+                    shadow = { Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.24f * drag.pressProgress)) },
+                    innerShadow = {
+                        val p = drag.pressProgress
+                        InnerShadow(radius = 6.dp * p, alpha = p)
+                    },
+                    layerBlock = {
+                        scaleX = drag.scaleX
+                        scaleY = drag.scaleY
+                        val v = drag.velocity / 10f
+                        scaleX /= 1f - (v * 0.75f).fastCoerceIn(-0.2f, 0.2f)
+                        scaleY *= 1f - (v * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                    },
+                    onDrawSurface = {
+                        val p = drag.pressProgress
+                        drawRect(Color.White.copy(alpha = 0.12f * (1f - p * 0.5f)))
+                    },
+                )
+                .height(56.dp)
+                .fillMaxWidth(1f / tabsCount.coerceAtLeast(1)),
+        )
+    }
+}
+
+@Composable
+fun RowScope.LiquidBottomTab(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val scale = LocalLiquidBottomTabScale.current
+    Column(
+        modifier
+            .clip(RoundedCornerShape(100.dp))
+            .clickable(
+                interactionSource = null,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .fillMaxHeight()
+            .weight(1f)
+            .graphicsLayer {
+                val s = scale()
+                scaleX = s
+                scaleY = s
+            },
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        content = content,
+    )
+}

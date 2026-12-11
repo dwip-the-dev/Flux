@@ -1,0 +1,593 @@
+package com.dwip.flux.data
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaDataSource
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import java.io.File
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToLong
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+data class SubtitleCueInterval(
+    val startMs: Long,
+    val endMs: Long,
+)
+
+data class VadAudioChunk(
+    val startMs: Long,
+    val binDurationMs: Long = 100L,
+    /** Normalized speech probability / activity [0f..1f] per bin. */
+    val bins: FloatArray,
+)
+
+/**
+ * Multi-chunk Voice Activity Detector (VAD) subtitle-audio auto-synchronizer.
+ *
+ * Instead of sampling a single 10s linear clip (which fails on silence/music or >10s intro
+ * offsets), samples 6-8 spaced 12-second audio windows via HTTP Range requests (or local file
+ * seeking), extracts speech-band (300-3400 Hz) + ZCR + adaptive-floor voice activity into
+ * 100ms binary/weighted frames, and cross-correlates against subtitle cue intervals across
+ * +/-60s and common FPS ratios (1.0, 25/23.976, 23.976/25).
+ */
+object AutoSubSyncEngine {
+
+    private const val BIN_MS = 100L
+    private const val CHUNK_DURATION_MS = 12_000L
+
+    /**
+     * Parses SRT, WebVTT, or ASS cue intervals into sorted milliseconds intervals.
+     */
+    fun parseSubtitleCues(rawText: String): List<SubtitleCueInterval> {
+        if (rawText.isBlank()) return emptyList()
+        val out = mutableListOf<SubtitleCueInterval>()
+
+        val srtVttRx = Regex(
+            """(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""",
+        )
+        for (m in srtVttRx.findAll(rawText)) {
+            val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+            val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+            if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
+        }
+
+        if (out.isEmpty()) {
+            val assRx = Regex("""Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2}),""")
+            for (m in assRx.findAll(rawText)) {
+                val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4] + "0")
+                val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8] + "0")
+                if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
+            }
+        }
+        return out.sortedBy { it.startMs }
+    }
+
+    private fun toMillis(hStr: String, mStr: String, sStr: String, msStr: String): Long {
+        val h = hStr.toLongOrNull() ?: 0L
+        val m = mStr.toLongOrNull() ?: 0L
+        val s = sStr.toLongOrNull() ?: 0L
+        val ms = when (msStr.length) {
+            1 -> (msStr.toLongOrNull() ?: 0L) * 100L
+            2 -> (msStr.toLongOrNull() ?: 0L) * 10L
+            else -> msStr.take(3).toLongOrNull() ?: 0L
+        }
+        return h * 3_600_000L + m * 60_000L + s * 1_000L + ms
+    }
+
+    /**
+     * Multi-chunk cross-correlation across [audioChunks] against [cues].
+     * Pure Kotlin & deterministic so it can be unit-tested offline.
+     */
+    fun findBestAlignment(
+        audioChunks: List<VadAudioChunk>,
+        cues: List<SubtitleCueInterval>,
+        maxOffsetSec: Double = 60.0,
+    ): VadSyncResult {
+        if (audioChunks.isEmpty() || cues.isEmpty()) {
+            return VadSyncResult(0.0, 1.0, 0f, audioChunks.size, "Not enough speech chunks or subtitle cues.")
+        }
+
+        val maxEndMs = (cues.maxOf { it.endMs } + (maxOffsetSec * 1000.0).toLong() + 60_000L)
+            .coerceAtMost(6L * 3_600_000L)
+        val totalBins = ((maxEndMs / BIN_MS) + 2).toInt().coerceAtLeast(100)
+        val cueGrid = BooleanArray(totalBins)
+        for (cue in cues) {
+            val sIdx = (cue.startMs / BIN_MS).toInt().coerceIn(0, totalBins - 1)
+            val eIdx = (cue.endMs / BIN_MS).toInt().coerceIn(sIdx, totalBins - 1)
+            for (idx in sIdx..eIdx) cueGrid[idx] = true
+        }
+        val cueMean = cueGrid.count { it }.toDouble() / cueGrid.size.toDouble().coerceAtLeast(1.0)
+
+        // Precompute non-silent chunk bin pairs to evaluate correlation fast
+        data class ChunkObs(val audioSec: Double, val centeredAudio: Double)
+        val observations = mutableListOf<ChunkObs>()
+        var rawAudioBins = 0
+        for (chunk in audioChunks) {
+            val chunkMean = chunk.bins.average().let { if (it.isNaN()) 0.0 else it }
+            for (i in chunk.bins.indices) {
+                rawAudioBins++
+                val tSec = (chunk.startMs + i * chunk.binDurationMs) / 1000.0
+                observations += ChunkObs(tSec, chunk.bins[i] - chunkMean)
+            }
+        }
+        if (observations.isEmpty()) {
+            return VadSyncResult(0.0, 1.0, 0f, audioChunks.size, "No audio speech frames detected.")
+        }
+
+        val speedCandidates = listOf(
+            1.0,
+            25.0 / 23.976, // PAL 25fps subtitle playing on 23.976fps stream
+            23.976 / 25.0, // 23.976fps subtitle playing on 25fps stream
+        )
+        val maxSteps = ((maxOffsetSec * 10.0) / 2.0).toInt() // 0.2s coarse step
+        var bestScore = Double.NEGATIVE_INFINITY
+        var bestOffsetSec = 0.0
+        var bestSpeed = 1.0
+        var secondBestScore = Double.NEGATIVE_INFINITY
+
+        val audioEnergyNorm = sqrt(observations.sumOf { it.centeredAudio * it.centeredAudio }).coerceAtLeast(1e-5)
+
+        for (speed in speedCandidates) {
+            for (step in -maxSteps..maxSteps) {
+                val offsetSec = step * 0.2
+                var dot = 0.0
+                var subSq = 0.0
+                for (obs in observations) {
+                    // t_audio = t_sub * speed + offsetSec => t_sub = (t_audio - offsetSec) / speed
+                    val subTimeMs = ((obs.audioSec - offsetSec) / speed) * 1000.0
+                    val binIdx = (subTimeMs / BIN_MS).toInt()
+                    val cueActive = if (binIdx in 0 until totalBins) cueGrid[binIdx] else false
+                    val centeredSub = (if (cueActive) 1.0 else 0.0) - cueMean
+                    dot += obs.centeredAudio * centeredSub
+                    subSq += centeredSub * centeredSub
+                }
+                val denom = audioEnergyNorm * sqrt(subSq).coerceAtLeast(1e-5)
+                // Prefer speed=1.0 gently unless drift clearly improves correlation
+                val penalty = if (abs(speed - 1.0) > 0.002) 0.015 else 0.0
+                val score = (dot / denom) - penalty
+                if (score > bestScore) {
+                    secondBestScore = bestScore
+                    bestScore = score
+                    bestOffsetSec = offsetSec
+                    bestSpeed = speed
+                } else if (score > secondBestScore) {
+                    secondBestScore = score
+                }
+            }
+        }
+
+        // Fine refinement +/-0.30s at 0.05s step around bestOffsetSec
+        val center = bestOffsetSec
+        for (deltaIdx in -6..6) {
+            val offsetSec = center + deltaIdx * 0.05
+            var dot = 0.0
+            var subSq = 0.0
+            for (obs in observations) {
+                val subTimeMs = ((obs.audioSec - offsetSec) / bestSpeed) * 1000.0
+                val binIdx = (subTimeMs / BIN_MS).toInt()
+                val cueActive = if (binIdx in 0 until totalBins) cueGrid[binIdx] else false
+                val centeredSub = (if (cueActive) 1.0 else 0.0) - cueMean
+                dot += obs.centeredAudio * centeredSub
+                subSq += centeredSub * centeredSub
+            }
+            val denom = audioEnergyNorm * sqrt(subSq).coerceAtLeast(1e-5)
+            val penalty = if (abs(bestSpeed - 1.0) > 0.002) 0.015 else 0.0
+            val score = (dot / denom) - penalty
+            if (score > bestScore) {
+                bestScore = score
+                bestOffsetSec = offsetSec
+            }
+        }
+
+        val confidence = ((bestScore * 2.5) + ((bestScore - secondBestScore) * 3.0))
+            .toFloat()
+            .coerceIn(0f, 1f)
+        val roundedOffset = (bestOffsetSec * 20.0).roundToLong() / 20.0
+        val fpsLabel = if (abs(bestSpeed - 1.0) > 0.002) {
+            String.format(Locale.US, " · FPS %.4fx", bestSpeed)
+        } else {
+            ""
+        }
+        return VadSyncResult(
+            offsetSec = roundedOffset,
+            speedRatio = bestSpeed,
+            confidence = confidence,
+            sampledChunks = audioChunks.size,
+            message = if (confidence >= 0.12f) {
+                String.format(
+                    Locale.US,
+                    "VAD synced %d chunks: %+.2fs%s",
+                    audioChunks.size,
+                    roundedOffset,
+                    fpsLabel,
+                )
+            } else {
+                "Weak speech correlation (${audioChunks.size} chunks); kept best estimate ${String.format(Locale.US, "%+.2fs", roundedOffset)}"
+            },
+        )
+    }
+
+    /**
+     * Rewrites SRT timestamps when an FPS drift speed ratio (!= 1.0) or fixed offset is needed
+     * universally across both ExoPlayer and libmpv.
+     */
+    fun rewriteSrtWithTransform(rawSrt: String, offsetSec: Double, speedRatio: Double): String {
+        val rx = Regex("""(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""")
+        return rx.replace(rawSrt) { m ->
+            val s0 = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+            val e0 = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+            val s1 = ((s0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(0L)
+            val e1 = ((e0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(s1 + 200L)
+            "${formatSrtMs(s1)} --> ${formatSrtMs(e1)}"
+        }
+    }
+
+    private fun formatSrtMs(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val h = clamped / 3_600_000L
+        val m = (clamped / 60_000L) % 60L
+        val s = (clamped / 1_000L) % 60L
+        val milli = clamped % 1_000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", h, m, s, milli)
+    }
+
+    /**
+     * Runs the full multi-chunk VAD extraction & alignment on Android for a stream URL or local URI,
+     * paired with the text body of a subtitle track (SRT/VTT/ASS).
+     */
+    suspend fun autoSyncFromMedia(
+        context: Context,
+        mediaUrl: String,
+        headers: Map<String, String>,
+        subtitleText: String,
+        durationHintMs: Long,
+        onProgress: (String) -> Unit = {},
+    ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cues = parseSubtitleCues(subtitleText)
+            if (cues.size < 6) {
+                error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")
+            }
+
+            onProgress("Probing audio stream headers…")
+            val chunks = extractAudioChunksActivity(
+                context = context,
+                mediaUrl = mediaUrl,
+                headers = headers,
+                durationHintMs = durationHintMs,
+                onProgress = onProgress,
+            )
+            if (chunks.isEmpty()) {
+                error("Could not decode range-requested audio chunks from this stream host (use Sync by Ear).")
+            }
+
+            onProgress("Matching ${chunks.size} speech windows against ${cues.size} cues…")
+            findBestAlignment(chunks, cues)
+        }
+    }
+
+    private fun extractAudioChunksActivity(
+        context: Context,
+        mediaUrl: String,
+        headers: Map<String, String>,
+        durationHintMs: Long,
+        onProgress: (String) -> Unit,
+    ): List<VadAudioChunk> {
+        val extractor = MediaExtractor()
+        var rangeSource: HttpRangeMediaDataSource? = null
+        try {
+            if (mediaUrl.startsWith("http", ignoreCase = true)) {
+                val contentLength = probeContentLength(mediaUrl, headers)
+                if (contentLength > 0L) {
+                    rangeSource = HttpRangeMediaDataSource(mediaUrl, headers, contentLength)
+                    extractor.setDataSource(rangeSource)
+                } else {
+                    extractor.setDataSource(context, Uri.parse(mediaUrl), headers)
+                }
+            } else if (mediaUrl.startsWith("content://", ignoreCase = true) || mediaUrl.startsWith("file://", ignoreCase = true)) {
+                extractor.setDataSource(context, Uri.parse(mediaUrl), null)
+            } else {
+                extractor.setDataSource(mediaUrl)
+            }
+
+            var audioTrack = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioTrack < 0 || audioFormat == null) return emptyList()
+            extractor.selectTrack(audioTrack)
+
+            val formatDurationMs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                audioFormat.getLong(MediaFormat.KEY_DURATION) / 1000L
+            } else {
+                durationHintMs
+            }.coerceAtLeast(300_000L)
+
+            // 7 spaced windows across the first ~20 minutes, skipping opening 45s & credits
+            val maxSampleEndMs = min(formatDurationMs - 45_000L, 20 * 60_000L).coerceAtLeast(120_000L)
+            val targets = listOf(60_000L, 180_000L, 330_000L, 510_000L, 720_000L, 930_000L, 1_140_000L)
+                .filter { it + CHUNK_DURATION_MS <= maxSampleEndMs }
+                .ifEmpty {
+                    val span = (maxSampleEndMs - 30_000L).coerceAtLeast(60_000L)
+                    (0 until 5).map { idx -> 25_000L + (span * idx) / 5L }
+                }
+
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return emptyList()
+            val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else 44100
+            val channels = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else 2
+
+            val chunks = mutableListOf<VadAudioChunk>()
+            val codec = MediaCodec.createDecoderByType(mime)
+            try {
+                codec.configure(audioFormat, null, null, 0)
+                codec.start()
+                var outSampleRate = sampleRate
+                var outChannels = channels
+
+                targets.forEachIndexed { idx, chunkStartMs ->
+                    onProgress("Decoding VAD sample ${idx + 1}/${targets.size}…")
+                    codec.flush()
+                    extractor.seekTo(chunkStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    val decoded = decodeChunkBins(
+                        extractor = extractor,
+                        codec = codec,
+                        targetStartMs = chunkStartMs,
+                        durationMs = CHUNK_DURATION_MS,
+                        initialSampleRate = outSampleRate,
+                        initialChannels = outChannels,
+                        onFormatChanged = { sr, ch ->
+                            outSampleRate = sr
+                            outChannels = ch
+                        },
+                    )
+                    if (decoded != null) chunks += decoded
+                }
+            } finally {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+            }
+            return chunks
+        } catch (_: Throwable) {
+            return emptyList()
+        } finally {
+            runCatching { extractor.release() }
+            runCatching { rangeSource?.close() }
+        }
+    }
+
+    private fun decodeChunkBins(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        targetStartMs: Long,
+        durationMs: Long,
+        initialSampleRate: Int,
+        initialChannels: Int,
+        onFormatChanged: (Int, Int) -> Unit,
+    ): VadAudioChunk? {
+        var sr = initialSampleRate.coerceAtLeast(8000)
+        var ch = initialChannels.coerceAtLeast(1)
+        val numBins = (durationMs / BIN_MS).toInt().coerceAtLeast(20)
+        val binEnergies = DoubleArray(numBins)
+        val binSpeechRatios = DoubleArray(numBins)
+        val binCounts = IntArray(numBins)
+
+        // Lightweight biquad bandpass 300-3400Hz coefficients updated per sample rate
+        var b0 = 0.0; var b1 = 0.0; var b2 = 0.0; var a1 = 0.0; var a2 = 0.0
+        fun updateFilter(rate: Int) {
+            val f0 = 1200.0
+            val q = 0.75
+            val w0 = 2.0 * PI * f0 / rate.toDouble().coerceAtLeast(8000.0)
+            val alpha = sin(w0) / (2.0 * q)
+            val cosW0 = cos(w0)
+            val a0 = 1.0 + alpha
+            b0 = (alpha) / a0
+            b1 = 0.0
+            b2 = (-alpha) / a0
+            a1 = (-2.0 * cosW0) / a0
+            a2 = (1.0 - alpha) / a0
+        }
+        updateFilter(sr)
+        var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
+
+        val info = MediaCodec.BufferInfo()
+        val endMs = targetStartMs + durationMs + 1_500L
+        var inputDone = false
+        var actualStartMs = -1L
+        var loops = 0
+
+        while (loops++ < 900) {
+            if (!inputDone) {
+                val inIdx = codec.dequeueInputBuffer(8_000L)
+                if (inIdx >= 0) {
+                    val buf = codec.getInputBuffer(inIdx)
+                    val read = if (buf != null) extractor.readSampleData(buf, 0) else -1
+                    val ptsUs = extractor.sampleTime
+                    if (read < 0 || ptsUs < 0L || ptsUs / 1000L > endMs) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+
+            val outIdx = codec.dequeueOutputBuffer(info, 8_000L)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val outFmt = codec.outputFormat
+                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sr = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                onFormatChanged(sr, ch)
+                updateFilter(sr)
+            } else if (outIdx >= 0) {
+                val outBuf = codec.getOutputBuffer(outIdx)
+                if (outBuf != null && info.size > 0) {
+                    val ptsMs = info.presentationTimeUs / 1000L
+                    if (actualStartMs < 0L) actualStartMs = ptsMs
+                    outBuf.position(info.offset)
+                    outBuf.limit(info.offset + info.size)
+                    val sBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    val totalShorts = sBuf.remaining()
+                    val frames = totalShorts / ch
+                    val samplesPerBin = max(1, (sr * BIN_MS / 1000L).toInt())
+
+                    var pos = 0
+                    while (pos < frames) {
+                        val binTimeMs = ptsMs + (pos * 1000L) / sr
+                        val binIdx = ((binTimeMs - actualStartMs) / BIN_MS).toInt()
+                        val block = min(samplesPerBin, frames - pos)
+                        if (binIdx in 0 until numBins) {
+                            var fullSq = 0.0
+                            var bpSq = 0.0
+                            var zcr = 0
+                            var prevSign = 0
+                            for (k in 0 until block) {
+                                var mono = 0.0
+                                val base = (pos + k) * ch
+                                for (c in 0 until ch) mono += sBuf.get(base + c) / 32768.0
+                                mono /= ch
+                                val bp = b0 * mono + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                                x2 = x1; x1 = mono; y2 = y1; y1 = bp
+                                fullSq += mono * mono
+                                bpSq += bp * bp
+                                val sign = if (mono >= 0.0) 1 else -1
+                                if (prevSign != 0 && sign != prevSign) zcr++
+                                prevSign = sign
+                            }
+                            val rms = sqrt(fullSq / block)
+                            val bpRms = sqrt(bpSq / block)
+                            val zcrRate = zcr.toDouble() / block
+                            val speechWeight = if (rms > 1e-4) {
+                                val bandRatio = (bpRms / rms).coerceIn(0.0, 1.5)
+                                val zcrOk = if (zcrRate in 0.015..0.32) 1.0 else 0.45
+                                rms * bandRatio * zcrOk
+                            } else 0.0
+                            binEnergies[binIdx] += rms
+                            binSpeechRatios[binIdx] += speechWeight
+                            binCounts[binIdx]++
+                        }
+                        pos += block
+                    }
+                }
+                codec.releaseOutputBuffer(outIdx, false)
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+            }
+        }
+
+        if (actualStartMs < 0L || binCounts.count { it > 0 } < 15) return null
+        val scores = DoubleArray(numBins) { i ->
+            if (binCounts[i] > 0) binSpeechRatios[i] / binCounts[i] else 0.0
+        }
+        val positive = scores.filter { it > 0.0 }.sorted()
+        if (positive.isEmpty()) return null
+        val floor = positive[(positive.size * 0.25).toInt().coerceIn(0, positive.lastIndex)].coerceAtLeast(1e-5)
+        val ceil = positive[(positive.size * 0.85).toInt().coerceIn(0, positive.lastIndex)].coerceAtLeast(floor * 2.5)
+        val bins = FloatArray(numBins) { i ->
+            val snr = ln(1.0 + (scores[i] / floor)) / ln(1.0 + (ceil / floor))
+            if (scores[i] > floor * 1.45) snr.toFloat().coerceIn(0f, 1f) else 0f
+        }
+        return VadAudioChunk(startMs = actualStartMs, binDurationMs = BIN_MS, bins = bins)
+    }
+
+    private fun probeContentLength(url: String, headers: Map<String, String>): Long {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", Http.UA)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .header("Range", "bytes=0-1")
+            .get()
+            .build()
+        return runCatching {
+            Http.playerClient.newCall(req).execute().use { res ->
+                val cr = res.header("Content-Range") // e.g., bytes 0-1/123456789
+                val totalFromRange = cr?.substringAfter('/')?.trim()?.toLongOrNull()
+                if (totalFromRange != null && totalFromRange > 1024L) return@use totalFromRange
+                res.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1024L } ?: -1L
+            }
+        }.getOrDefault(-1L)
+    }
+
+    /**
+     * Bounded LRU HTTP Range DataSource so MediaExtractor reads only MKV/MP4 header metadata and
+     * 6-8 targeted audio seek windows without streaming the entire file.
+     */
+    private class HttpRangeMediaDataSource(
+        private val url: String,
+        private val headers: Map<String, String>,
+        private val totalSize: Long,
+    ) : MediaDataSource() {
+
+        private val blockSize = 256 * 1024 // 256 KiB per block
+        private val cache = object : LinkedHashMap<Long, ByteArray>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>): Boolean = size > 18
+        }
+
+        override fun getSize(): Long = totalSize
+
+        @Synchronized
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (position >= totalSize || size <= 0) return -1
+            val toRead = min(size.toLong(), totalSize - position).toInt()
+            var copied = 0
+            while (copied < toRead) {
+                val curPos = position + copied
+                val blockIdx = curPos / blockSize
+                val inBlockOffset = (curPos % blockSize).toInt()
+                val block = fetchBlock(blockIdx) ?: return if (copied > 0) copied else -1
+                if (inBlockOffset >= block.size) break
+                val take = min(toRead - copied, block.size - inBlockOffset)
+                System.arraycopy(block, inBlockOffset, buffer, offset + copied, take)
+                copied += take
+            }
+            return if (copied == 0) -1 else copied
+        }
+
+        private fun fetchBlock(blockIdx: Long): ByteArray? {
+            cache[blockIdx]?.let { return it }
+            val start = blockIdx * blockSize
+            val end = min(totalSize - 1, start + blockSize - 1)
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", Http.UA)
+                .apply { headers.forEach { (k, v) -> header(k, v) } }
+                .header("Range", "bytes=$start-$end")
+                .get()
+                .build()
+            val bytes = runCatching {
+                Http.playerClient.newCall(req).execute().use { res ->
+                    if (res.code == 206 || res.code == 200) res.body?.bytes() else null
+                }
+            }.getOrNull() ?: return null
+            cache[blockIdx] = bytes
+            return bytes
+        }
+
+        override fun close() {
+            synchronized(this) { cache.clear() }
+        }
+    }
+}

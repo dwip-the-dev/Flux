@@ -1,0 +1,687 @@
+package com.dwip.flux.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okio.ByteString.Companion.decodeBase64
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import java.net.URLDecoder
+
+class StreamResolver {
+
+    private data class Hop(val url: String, val referer: String?, val depth: Int)
+
+    companion object {
+        private val DEAD_HUBCLOUD_HOSTS = setOf(
+            "hubcloud.ink",
+            "hubcloud.co",
+            "hubcloud.cc",
+            "hubcloud.me",
+            "hubcloud.xyz",
+        )
+
+        private const val MAX_TOTAL_TIME_SECONDS = 10L
+        private const val WP_HTTP_MAX_RETRIES = 5
+        private const val WP_HTTP_RETRY_DELAY_MS = 2000L
+        private const val HUBCLOUD_RETRY_DELAY_MS = 2500L
+
+        private val EXTRACTION_PATTERNS = listOf(
+            Regex("s\\(\\s*['\"]o['\"]\\s*,\\s*['\"]([^'\"]+)['\"]"),
+            Regex("ck\\(\\s*['\"]_wp_http_\\d+['\"]\\s*,\\s*['\"]([^'\"]+)['\"]"),
+            Regex("localStorage\\.setItem\\(\\s*['\"]o['\"]\\s*,\\s*['\"]([^'\"]+)['\"]"),
+            Regex("['\"]o['\"]\\s*[:=]\\s*['\"]([A-Za-z0-9+/=]{40,})['\"]"),
+        )
+        private val LONG_B64_RE = Regex("[A-Za-z0-9+/=]{120,}")
+        private val HUB_URL_RE = Regex("https?://[^\\s\"'<>]*(?:hubcloud|hubdrive|hubcdn|gdflix)[^\\s\"'<>]*", RegexOption.IGNORE_CASE)
+    }
+
+    suspend fun resolve(
+        fileUrl: String,
+        referer: String? = null,
+        hintPrefersMpv: Boolean = false,
+        onLog: (String) -> Unit = {},
+    ): ResolveResult = withContext(Dispatchers.IO) {
+        val log = mutableListOf<String>()
+        fun note(line: String) {
+            log += line
+            onLog(line)
+        }
+
+        val options = LinkedHashMap<String, StreamOption>()
+        val queue = ArrayDeque<Hop>()
+        queue.add(Hop(fileUrl, referer, 0))
+        val visited = HashSet<String>()
+        var lastHubCloud: String? = null
+        var retriedGamer = false
+
+        while (queue.isNotEmpty() && visited.size < 35) {
+            val hop = queue.removeFirst()
+            val url = hop.url.trim().replace(" ", "%20")
+            if (url.isBlank()) continue
+            if (!visited.add(url)) continue
+
+            val host = Util.hostOf(url).lowercase()
+            if (host in DEAD_HUBCLOUD_HOSTS) {
+                note("skip dead · $host")
+                continue
+            }
+
+            if (Util.isDirectMedia(url)) {
+                addOption(options, StreamOption(labelForDirect(url), url, prefersMpv = hintPrefersMpv || shouldPreferMpv(url)))
+                note("direct · $host")
+                continue
+            }
+
+            note("hop · $host")
+
+            try {
+                when {
+                    Util.isRedirectorHost(url) -> {
+                        var page = Http.get(url, referer = hop.referer)
+                        if (page.directUrl != null) {
+                            addOption(options, StreamOption(labelForDirect(page.directUrl), page.directUrl, prefersMpv = hintPrefersMpv || shouldPreferMpv(page.directUrl)))
+                            note("direct · ${Util.hostOf(page.directUrl)}")
+                            continue
+                        }
+                        if (page.body.length < 300 && hop.referer != null) {
+                            runCatching { Http.get(hop.referer) }
+                            page = Http.get(url, referer = hop.referer)
+                        }
+                        val target = resolveRedirectorHtml(page.body, page.url, ::note)
+                        if (target != null) {
+                            note("-> ${Util.hostOf(target)}")
+                            queue.add(Hop(target, page.url, hop.depth + 1))
+                        } else {
+                            extractRedirect(page.body, page.url)?.let {
+                                queue.add(Hop(it, page.url, hop.depth + 1))
+                            }
+                        }
+                    }
+
+                    host.contains("hblinks") -> {
+                        val page = Http.get(url, referer = hop.referer)
+                        val links = Jsoup.parse(page.body, page.url)
+                            .select("a[href]")
+                            .map { it.absUrl("href").ifBlank { it.attr("href") } }
+                            .filter { Util.isHubHost(it) || Util.hostOf(it).lowercase().contains("gdflix") }
+                            .distinct()
+                        note("hblinks · ${links.size} servers")
+                        links.forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
+                    }
+
+                    host.contains("hubdrive") -> {
+                        val page = Http.get(url, referer = hop.referer)
+                        val doc = Jsoup.parse(page.body, page.url)
+                        val hub = doc.select("a[href]")
+                            .firstOrNull { anchor ->
+                                val h = anchor.absUrl("href").ifBlank { anchor.attr("href") }
+                                h.contains("hubcloud", ignoreCase = true) ||
+                                    h.contains("gdflix", ignoreCase = true) ||
+                                    anchor.text().contains("HubCloud", ignoreCase = true)
+                            }
+                            ?.let { it.absUrl("href").ifBlank { it.attr("href") } }
+                        if (!hub.isNullOrBlank()) {
+                            queue.add(Hop(hub, page.url, hop.depth + 1))
+                        } else {
+                            extractRedirect(page.body, page.url)?.let {
+                                queue.add(Hop(it, page.url, hop.depth + 1))
+                            }
+                        }
+                    }
+
+                    host.contains("hubcdn") -> {
+                        val page = Http.get(url, referer = hop.referer)
+                        page.directUrl?.let {
+                            addOption(options, StreamOption(labelForDirect(it), it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
+                        val target = decodeHubCdn(page.body)
+                        if (target != null) {
+                            if (Util.isDirectMedia(target)) {
+                                addOption(options, StreamOption("HubCloud · CDN", target, prefersMpv = hintPrefersMpv || shouldPreferMpv(target)))
+                                note("hubcdn -> ${Util.hostOf(target)}")
+                            } else {
+                                queue.add(Hop(target, page.url, hop.depth + 1))
+                            }
+                        } else {
+                            extractVideoFromHtml(page.body)?.let {
+                                addOption(options, StreamOption("HubCloud · CDN", it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                            }
+                        }
+                    }
+
+                    host.contains("gdflix") -> {
+                        val page = Http.get(url, referer = hop.referer)
+                        page.directUrl?.let {
+                            addOption(options, StreamOption("GDFlix · Direct", it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
+                        val gdOptions = parseGdflixPage(page.body, page.url)
+                        if (gdOptions.isNotEmpty()) {
+                            note("gdflix · ${gdOptions.size} options")
+                            for (opt in gdOptions) {
+                                if (Util.isDirectMedia(opt.url)) {
+                                    addOption(options, opt.copy(prefersMpv = hintPrefersMpv || shouldPreferMpv(opt.url)))
+                                } else {
+                                    val resolved = resolveFinalOrQueue(opt.url, page.url)
+                                    if (resolved != null && Util.isDirectMedia(resolved)) {
+                                        addOption(options, opt.copy(url = resolved, prefersMpv = hintPrefersMpv || shouldPreferMpv(resolved)))
+                                    } else {
+                                        queue.add(Hop(resolved ?: opt.url, page.url, hop.depth + 1))
+                                    }
+                                }
+                            }
+                        } else {
+                            extractVideoFromHtml(page.body)?.let {
+                                addOption(options, StreamOption("GDFlix", it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                            }
+                        }
+                    }
+
+                    host.contains("hubcloud") -> {
+                        lastHubCloud = url
+                        val page = Http.get(url, referer = hop.referer)
+                        page.directUrl?.let {
+                            addOption(options, StreamOption(labelForDirect(it), it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
+                        if (url.contains("t3dl.php", ignoreCase = true) && page.directUrl != null) {
+                            continue
+                        }
+
+                        val rawRedirect = extractHubCloudRedirect(page.body, page.url)
+                        if (!rawRedirect.isNullOrBlank()) {
+                            val redirectUrl = page.url.toHttpUrlOrNull()?.resolve(rawRedirect)?.toString() ?: rawRedirect
+                            extractStckCookieName(page.body)?.let { cookieName ->
+                                Http.setCookie(redirectUrl, "$cookieName=s4t; Path=/")
+                            }
+                            queue.add(Hop(redirectUrl, page.url, hop.depth + 1))
+                        }
+                    }
+
+                    host.contains("gamerxyt") || url.contains("hubcloud.php", ignoreCase = true) -> {
+                        val page = Http.get(url, referer = hop.referer ?: lastHubCloud, cookie = "xla=s4t")
+                        val doc = Jsoup.parse(page.body, page.url)
+                        val titleHint = doc.title()
+                        val valid = hasValidHubCloudDownloadContent(doc)
+                        val expired = page.body.contains("Token Expired", ignoreCase = true) ||
+                            page.body.contains("Token Link has been expired", ignoreCase = true)
+
+                        val parsed = if (valid) parseServerPage(page.body, page.url) else emptyList()
+
+                        if (parsed.isNotEmpty()) {
+                            for (option in parsed) {
+                                resolveServerOption(option, page.url)?.let { resolvedOpt ->
+                                    val mpvFlag = hintPrefersMpv || shouldPreferMpv("$titleHint ${resolvedOpt.url}")
+                                    addOption(options, resolvedOpt.copy(prefersMpv = mpvFlag))
+                                }
+                            }
+                        } else if ((!valid || expired) && !retriedGamer && lastHubCloud != null) {
+                            retriedGamer = true
+                            note("token refresh · retrying")
+                            delay(HUBCLOUD_RETRY_DELAY_MS)
+                            visited.remove(lastHubCloud)
+                            queue.add(Hop(lastHubCloud!!, null, 0))
+                        } else {
+                            extractRedirect(page.body, page.url)?.let {
+                                queue.add(Hop(it, page.url, hop.depth + 1))
+                            }
+                        }
+                    }
+
+                    host.contains("pixeldrain") -> {
+                        val id = url.substringAfterLast('/').substringBefore('?')
+                        val pdHost = if (host.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
+                        if (id.isNotBlank()) {
+                            val apiUrl = "https://$pdHost/api/file/$id?download"
+                            val head = runCatching { Http.head(apiUrl, referer = url) }.getOrNull()
+                            if (head == null || head.code in 200..399) {
+                                addOption(
+                                    options,
+                                    StreamOption(
+                                        "PixelServer",
+                                        apiUrl,
+                                        headers = mapOf("Referer" to url),
+                                        prefersMpv = hintPrefersMpv || shouldPreferMpv(apiUrl),
+                                    ),
+                                )
+                            } else {
+                                note("pixeldrain · ${head.code} dead")
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val page = Http.get(url, referer = hop.referer)
+                        val direct = page.directUrl
+                        if (direct != null) {
+                            addOption(options, StreamOption(labelForDirect(direct), direct, prefersMpv = hintPrefersMpv || shouldPreferMpv(direct)))
+                            continue
+                        }
+                        val decodedTarget = resolveRedirectorHtml(page.body, page.url, ::note)
+                        if (decodedTarget != null) {
+                            queue.add(Hop(decodedTarget, page.url, hop.depth + 1))
+                            continue
+                        }
+                        val doc = Jsoup.parse(page.body, page.url)
+                        doc.select("a[href]")
+                            .map { it.absUrl("href").ifBlank { it.attr("href") } }
+                            .filter { Util.isHubHost(it) || Util.isFileHost(it) }
+                            .distinct()
+                            .take(12)
+                            .forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
+                        extractVideoFromHtml(page.body)?.let {
+                            addOption(options, StreamOption("Direct", it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                note("  ! ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        val finalList = options.values
+            .sortedBy { optionPriority(it.label) }
+            .toList()
+
+        if (finalList.isEmpty()) {
+            ResolveResult.Failure("No playable stream found. The chain may have changed.", log)
+        } else {
+            ResolveResult.Success(finalList, log)
+        }
+    }
+
+    private fun shouldPreferMpv(text: String): Boolean {
+        if (DeviceCapabilities.current.decodes4kHevcMain10) return false
+        return Util.isLikelyHevc10Bit(text) || Util.qualityOf(text).equals("4K", ignoreCase = true)
+    }
+
+    private suspend fun resolveServerOption(option: StreamOption, referer: String): StreamOption? {
+        val url = option.url
+        val lower = url.lowercase()
+
+        if (option.label.contains("PixelServer", ignoreCase = true)) {
+            val head = runCatching { Http.head(url, referer = referer) }.getOrNull()
+            if (head != null && head.code >= 400) return null
+            return option
+        }
+
+        if (lower.contains("t3dl.php") ||
+            lower.contains("gpdl.hubcloud") ||
+            lower.contains("pixel.hubcloud") ||
+            lower.contains("workers.dev")
+        ) {
+            val resolved = resolveFinalOrQueue(url, referer) ?: return option
+            return option.copy(url = resolved)
+        }
+
+        return option
+    }
+
+    private suspend fun resolveFinalOrQueue(url: String, referer: String): String? {
+        val head = runCatching { Http.head(url, referer = referer) }.getOrNull()
+        if (head != null) {
+            val finalUrl = head.finalUrl
+            finalUrl.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") }?.let {
+                return it
+            }
+            if (Util.isDirectMedia(finalUrl) || head.contentType?.startsWith("video/") == true || head.contentType?.contains("octet-stream") == true) {
+                return finalUrl
+            }
+            if (finalUrl != url) return finalUrl
+        }
+        val page = runCatching { Http.get(url, referer = referer) }.getOrNull()
+        page?.directUrl?.let { return it }
+        page?.url?.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") }?.let {
+            return it
+        }
+        return page?.body?.let { extractVideoFromHtml(it) }
+    }
+
+    private fun addOption(map: LinkedHashMap<String, StreamOption>, option: StreamOption) {
+        if (option.url.isBlank()) return
+        if (option.url.contains(".zip", ignoreCase = true)) return
+        if (!map.containsKey(option.url)) map[option.url] = option
+    }
+
+    private fun labelForDirect(url: String): String {
+        val host = Util.hostOf(url).lowercase()
+        return when {
+            host.contains("pixeldrain") -> "PixelServer"
+            host.endsWith("r2.cloudflarestorage.com") -> "HubCloud · FSL"
+            host.endsWith(".r2.dev") -> "HubCloud · R2 CDN"
+            host.contains("googleusercontent") -> "CDN · GDrive"
+            url.contains(".m3u8", ignoreCase = true) -> "HLS Stream"
+            else -> "Direct"
+        }
+    }
+
+    internal fun parseServerPage(html: String, baseUrl: String): List<StreamOption> {
+        val doc = Jsoup.parse(html, baseUrl)
+        val result = mutableListOf<StreamOption>()
+
+        for (anchor in doc.select("a[href]")) {
+            val label = anchor.text().trim()
+            val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
+            if (href.isBlank() || href.contains(".zip", ignoreCase = true)) continue
+
+            when {
+                label.contains("FSLv2", ignoreCase = true) -> {
+                    result += StreamOption("HubCloud · FSLv2", href)
+                }
+
+                label.contains("FSL", ignoreCase = true) -> {
+                    result += StreamOption("HubCloud · FSL", href)
+                }
+
+                label.contains("T3 Server", ignoreCase = true) || href.contains("t3dl.php", ignoreCase = true) -> {
+                    result += StreamOption("HubCloud · T3 Server", href)
+                }
+
+                label.contains("PixelServer", ignoreCase = true) -> {
+                    val host = Util.hostOf(href).lowercase().let {
+                        if (it.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
+                    }
+                    val id = href.substringAfterLast("/u/").substringAfterLast("/api/file/").substringBefore('?')
+                    if (id.isNotBlank() && !id.contains("://")) {
+                        result += StreamOption(
+                            "PixelServer",
+                            "https://$host/api/file/$id?download",
+                            headers = mapOf("Referer" to href),
+                        )
+                    }
+                }
+
+                label.contains("10Gbps", ignoreCase = true) -> {
+                    result += StreamOption("HubCloud · 10Gbps", href)
+                }
+
+                label.contains("PDL", ignoreCase = true) -> {
+                    val host = Util.hostOf(href).lowercase().let {
+                        if (it.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
+                    }
+                    val id = href.substringAfterLast('/').substringBefore('?')
+                    if (id.isNotBlank() && !id.contains("://")) {
+                        result += StreamOption(
+                            "PixelServer · PDL",
+                            "https://$host/api/file/$id?download",
+                            headers = mapOf("Referer" to href),
+                        )
+                    }
+                }
+
+                label.contains("Download File", ignoreCase = true) -> {
+                    result += StreamOption("HubCloud · Direct", href)
+                }
+
+                label.contains("Watch Online", ignoreCase = true) -> {
+                    val encoded = href.toHttpUrlOrNull()?.queryParameter("u")
+                    val decoded = encoded?.decodeBase64()?.utf8()
+                    if (!decoded.isNullOrBlank() && decoded.startsWith("http")) {
+                        result += StreamOption("Watch Online", decoded)
+                    }
+                }
+            }
+        }
+
+        return result.distinctBy { it.url }
+            .sortedBy { optionPriority(it.label) }
+    }
+
+    private fun parseGdflixPage(html: String, baseUrl: String): List<StreamOption> {
+        val doc = Jsoup.parse(html, baseUrl)
+        val result = mutableListOf<StreamOption>()
+        for (anchor in doc.select("a[href]")) {
+            val text = anchor.text().trim()
+            val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
+            if (href.isBlank() || href.contains(".zip", ignoreCase = true)) continue
+            when {
+                text.contains("Instant DL", ignoreCase = true) ||
+                    text.contains("Fast Cloud", ignoreCase = true) ||
+                    text.contains("Cloud Download", ignoreCase = true) ||
+                    text.contains("DIRECT DL", ignoreCase = true) ||
+                    href.contains("workers.dev", ignoreCase = true) ||
+                    href.contains("r2.cloudflarestorage.com", ignoreCase = true) ||
+                    href.contains("googleusercontent.com", ignoreCase = true) -> {
+                    result += StreamOption("GDFlix · ${text.ifBlank { "Fast" }}", href)
+                }
+
+                text.contains("PixelDrain", ignoreCase = true) || href.contains("pixeldrain", ignoreCase = true) -> {
+                    val id = href.substringAfterLast('/').substringBefore('?')
+                    val host = if (href.contains("pixeldrain.dev")) "pixeldrain.dev" else "pixeldrain.com"
+                    if (id.isNotBlank()) {
+                        result += StreamOption("GDFlix · PixelDrain", "https://$host/api/file/$id?download")
+                    }
+                }
+
+                href.contains("hubcloud", ignoreCase = true) -> {
+                    result += StreamOption("GDFlix · HubCloud", href)
+                }
+            }
+        }
+        return result.distinctBy { it.url }
+    }
+
+    private fun optionPriority(label: String): Int = when {
+        label.contains("FSLv2", ignoreCase = true) -> 0
+        label.contains("FSL", ignoreCase = true) -> 1
+        label.contains("T3", ignoreCase = true) -> 2
+        label.contains("PixelServer", ignoreCase = true) -> 3
+        label.contains("10Gbps", ignoreCase = true) -> 4
+        label.contains("R2 CDN", ignoreCase = true) || label.contains("CDN", ignoreCase = true) -> 5
+        label.contains("PDL", ignoreCase = true) -> 6
+        label.contains("Watch", ignoreCase = true) -> 7
+        else -> 8
+    }
+
+    private fun hasValidHubCloudDownloadContent(doc: Document): Boolean {
+        if (doc.select("#size").isNotEmpty() ||
+            doc.select("a:contains(FSL)").isNotEmpty() ||
+            doc.select("a:contains(PixelServer)").isNotEmpty() ||
+            doc.select("a:contains(T3 Server)").isNotEmpty()
+        ) {
+            return true
+        }
+        val selectors = listOf(
+            "a#download",
+            "a[href*=hubcloud.php]",
+            "a[href*=gamerxyt.com]",
+            "a[href*=t3dl.php]",
+            "a[href*=workers.dev]",
+            "a[href*=r2.cloudflarestorage.com]",
+            "a[href*=hubcdn]",
+            ".download-btn",
+            "a.btn.btn-primary",
+            ".btn-success",
+            ".btn-danger",
+        )
+        return selectors.any { doc.select(it).isNotEmpty() }
+    }
+
+    private fun extractHubCloudRedirect(html: String, baseUrl: String): String? {
+        val doc = Jsoup.parse(html, baseUrl)
+        doc.select("a[href]")
+            .firstOrNull {
+                val h = it.absUrl("href")
+                h.contains("gamerxyt", ignoreCase = true) ||
+                    h.contains("hubcloud.php", ignoreCase = true) ||
+                    it.text().contains("Generate", ignoreCase = true) ||
+                    it.text().contains("Direct Download", ignoreCase = true)
+            }
+            ?.absUrl("href")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+
+        val strategies = listOf(
+            Regex("var\\s+url\\s*=\\s*['\"](.*?)['\"]"),
+            Regex("window\\.location(?:\\.href)?\\s*=\\s*['\"](.*?)['\"]"),
+            Regex("location\\.replace\\(['\"](.*?)['\"]\\)"),
+            Regex("<meta[^>]*http-equiv=[\"']?refresh[\"']?[^>]*content=[\"']?\\d+;\\s*url=(.*?)[\"']", RegexOption.IGNORE_CASE),
+            Regex("document\\.location(?:\\.href)?\\s*=\\s*['\"](.*?)['\"]"),
+            Regex("location\\.href\\s*=\\s*['\"](.*?)['\"]"),
+            Regex("location\\.assign\\(['\"](.*?)['\"]\\)"),
+            Regex("window\\.open\\(['\"](.*?)['\"]"),
+            Regex("data-(?:url|href|link)\\s*=\\s*['\"](.*?)['\"]"),
+            Regex("var\\s+\\w+\\s*=\\s*['\"]([^'\"]*(?:hubcloud|gamerxyt|hubdrive|hubcdn)[^'\"]*)['\"]"),
+            Regex("https?://(?:hubcloud\\.[a-z.]+|hubdrive\\.[a-z.]+|gamerxyt\\.com|hubcdn)[^\\s'\"<>)]+"),
+        )
+
+        for (pattern in strategies) {
+            val match = pattern.find(html)
+            val value = if (match != null && match.groupValues.size > 1 && match.groupValues[1].isNotBlank()) {
+                match.groupValues[1]
+            } else {
+                match?.value
+            }
+            if (!value.isNullOrBlank()) return value.trim()
+        }
+        return null
+    }
+
+    private fun extractStckCookieName(html: String): String? =
+        Regex("stck\\(\\s*['\"](\\w+)['\"]\\s*,").find(html)?.groupValues?.get(1)
+
+    internal suspend fun resolveRedirectorHtml(
+        html: String,
+        pageUrl: String,
+        note: (String) -> Unit = {},
+    ): String? {
+        val encrypted = extractEncryptedString(html)
+        if (encrypted != null) {
+            val decoded = decodeChain(encrypted)
+            if (decoded != null) {
+                val o = decoded.optString("o").trim()
+                if (o.isNotBlank()) {
+                    val direct = o.decodeBase64()?.utf8()?.trim()
+                    if (!direct.isNullOrBlank() && direct.startsWith("http")) return direct
+                }
+
+                val data = decoded.optString("data").trim()
+
+                val blogUrl = decoded.optString("blog_url").trim()
+                if (blogUrl.isNotBlank() && data.isNotBlank()) {
+                    note("redirector · blog_url")
+                    val res = runCatching { Http.get("$blogUrl?re=$data", referer = pageUrl) }.getOrNull()
+                    val target = res?.body?.trim()?.takeIf { it.startsWith("http") }
+                    if (target != null) return target
+                }
+
+                val wpHttp1 = decoded.optString("wp_http1").trim()
+                if (wpHttp1.isNotBlank() && data.isNotBlank()) {
+                    val totalTime = decoded.optString("total_time").toLongOrNull() ?: 0L
+                    val capped = totalTime.coerceIn(0L, MAX_TOTAL_TIME_SECONDS)
+                    val waitMs = (capped + 3L) * 1000L
+                    note("timer · waiting ${(waitMs / 1000)}s")
+                    delay(waitMs)
+
+                    val token = java.util.Base64.getEncoder().encodeToString(data.toByteArray(Charsets.UTF_8))
+                    val retryUrl = "$wpHttp1?re=$token"
+                    for (attempt in 0 until WP_HTTP_MAX_RETRIES) {
+                        val res = runCatching { Http.get(retryUrl, referer = pageUrl) }.getOrNull()
+                        val body = res?.body.orEmpty()
+                        if (body.isNotBlank() && !body.contains("Invalid Request", ignoreCase = true)) {
+                            Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']").find(body)?.groupValues?.get(1)
+                                ?.takeIf { it.startsWith("http") }?.let { return it }
+                            val trimmed = body.trim()
+                            if (trimmed.startsWith("http")) return trimmed
+                        }
+                        if (attempt < WP_HTTP_MAX_RETRIES - 1) delay(WP_HTTP_RETRY_DELAY_MS)
+                    }
+                }
+            }
+        }
+
+        Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']").find(html)?.groupValues?.get(1)
+            ?.takeIf { it.startsWith("http") }?.let { return it }
+
+        val hubMatches = HUB_URL_RE.findAll(html).toList()
+        return hubMatches.lastOrNull()?.value
+    }
+
+    internal fun extractEncryptedString(html: String): String? {
+        for (pattern in EXTRACTION_PATTERNS) {
+            val match = pattern.find(html)?.groupValues?.get(1)
+            if (!match.isNullOrBlank()) return match
+        }
+        return LONG_B64_RE.findAll(html).lastOrNull()?.value
+    }
+
+    internal fun decodeChain(payload: String): JSONObject? {
+        fun attempt(transform: () -> String): JSONObject? =
+            runCatching { JSONObject(transform()) }.getOrNull()
+
+        return attempt { atob(rot13(atob(atob(payload)))) }
+            ?: attempt { atob(atob(payload)) }
+            ?: attempt { atob(atob(atob(payload))) }
+    }
+
+    private fun atob(value: String): String = value.decodeBase64()?.utf8().orEmpty()
+
+    private fun rot13(value: String): String = buildString(value.length) {
+        for (char in value) {
+            append(
+                when (char) {
+                    in 'a'..'z' -> 'a' + (char - 'a' + 13) % 26
+                    in 'A'..'Z' -> 'A' + (char - 'A' + 13) % 26
+                    else -> char
+                },
+            )
+        }
+    }
+
+    internal fun decodeHubCdn(html: String): String? {
+        val reurl = Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']")
+            .find(html)?.groupValues?.get(1)
+
+        if (!reurl.isNullOrBlank()) {
+            if (reurl.contains("/dl/?link=")) {
+                reurl.toHttpUrlOrNull()?.queryParameter("link")?.let { return it }
+            }
+
+            val encoded = Regex("[?&]r=([A-Za-z0-9+/=_-]+)").find(reurl)?.groupValues?.get(1)
+            if (encoded != null) {
+                val decoded = atob(encoded)
+                val link = Regex("[?&]link=(.+)$").find(decoded)?.groupValues?.get(1)
+                val target = link?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    ?: decoded
+                if (target.startsWith("http")) return target
+            }
+
+            if (reurl.startsWith("http") && !reurl.contains("/dl/?link=")) return reurl
+        }
+
+        Regex("<a\\s+id=[\"']vd[\"']\\s+href=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)?.let { return it }
+
+        return Regex("https?://[^\\s\"'<>]*googleusercontent\\.com[^\\s\"'<>]*")
+            .find(html)?.value
+    }
+
+    private fun extractRedirect(html: String, baseUrl: String): String? {
+        val patterns = listOf(
+            Regex("var\\s+url\\s*=\\s*['\"]([^'\"]+)['\"]"),
+            Regex("window\\.location(?:\\.href)?\\s*=\\s*['\"]([^'\"]+)['\"]"),
+            Regex("location\\.replace\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)"),
+            Regex("document\\.location(?:\\.href)?\\s*=\\s*['\"]([^'\"]+)['\"]"),
+            Regex("location\\.href\\s*=\\s*['\"]([^'\"]+)['\"]"),
+            Regex("<meta[^>]*http-equiv=[\"']?refresh[\"']?[^>]*content=[\"']?\\d+;\\s*url=([^\"'>]+)", RegexOption.IGNORE_CASE),
+        )
+
+        val base = baseUrl.toHttpUrlOrNull()
+        for (pattern in patterns) {
+            val raw = pattern.find(html)?.groupValues?.get(1)?.trim() ?: continue
+            if (raw.startsWith("http")) return raw
+            val resolved = base?.resolve(raw)?.toString()
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
+    private fun extractVideoFromHtml(html: String): String? {
+        Regex("https?://[^\"'\\s<>]+\\.(?:mp4|m3u8|mkv)[^\"'\\s<>]*", RegexOption.IGNORE_CASE)
+            .find(html)?.value?.let { return it }
+
+        return Regex("https?://[^\"'\\s<>]*(?:r2\\.cloudflarestorage\\.com|googleusercontent\\.com|\\.r2\\.dev)[^\"'\\s<>]*")
+            .find(html)?.value
+    }
+}
