@@ -123,6 +123,7 @@ import com.dwip.flux.data.StremioAddonClient
 import com.dwip.flux.data.StremioAddonConfig
 import com.dwip.flux.data.SubtitleEdgeStyle
 import com.dwip.flux.data.SubtitleStyleConfig
+import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.ui.glass.LiquidGlassButton
@@ -232,6 +233,7 @@ fun SettingsScreen(
     onStartTraktAuth: (String, String) -> Unit,
     onConnectTraktToken: (String, String, String) -> Unit,
     onConnectTraktOneTap: () -> Unit = {},
+    onPrepareTraktBrowserAuth: (String, String) -> String? = { _, _ -> null },
     onSyncTraktNow: () -> Unit,
     onDisconnectTrakt: () -> Unit,
     onStartSimklAuth: (String) -> Unit = {},
@@ -412,6 +414,7 @@ fun SettingsScreen(
                 onStartAuth = onStartTraktAuth,
                 onConnectToken = onConnectTraktToken,
                 onConnectOneTap = onConnectTraktOneTap,
+                onPrepareTraktBrowserAuth = onPrepareTraktBrowserAuth,
                 onSyncNow = onSyncTraktNow,
                 onDisconnect = onDisconnectTrakt,
                 onStartSimklAuth = onStartSimklAuth,
@@ -1405,6 +1408,27 @@ private fun PluginsPanel(
     }
 }
 
+/**
+ * Opens the Trakt authorize URL in Chrome when present, else the
+ * system browser (plain ACTION_VIEW, mirroring Nuvio's
+ * LocalUriHandler approach). The OAuth redirect returns to the app
+ * via the `flux://trakt-auth` deep link.
+ */
+private fun launchTraktAuthInBrowser(context: android.content.Context, url: String) {
+    val uri = Uri.parse(url)
+    val chromeLaunched = runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, uri).apply { setPackage("com.android.chrome") }
+        )
+        true
+    }.getOrDefault(false)
+    if (!chromeLaunched) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+        }
+    }
+}
+
 @Composable
 private fun TraktPanel(
     clientId: String,
@@ -1428,6 +1452,7 @@ private fun TraktPanel(
     onStartAuth: (String, String) -> Unit,
     onConnectToken: (String, String, String) -> Unit,
     onConnectOneTap: () -> Unit,
+    onPrepareTraktBrowserAuth: (String, String) -> String? = { _, _ -> null },
     onSyncNow: () -> Unit,
     onDisconnect: () -> Unit,
     onStartSimklAuth: (String) -> Unit,
@@ -1468,6 +1493,7 @@ private fun TraktPanel(
     var simklSecretText by remember(activeProfileId) { mutableStateOf("") }
     var simklWebAuthOpen by remember { mutableStateOf(false) }
     var simklWebAuthError by remember(activeProfileId) { mutableStateOf<String?>(null) }
+    var traktBrowserError by remember(activeProfileId) { mutableStateOf<String?>(null) }
     var stremioEmailText by remember(activeProfileId) { mutableStateOf("") }
     var stremioPasswordText by remember(activeProfileId) { mutableStateOf("") }
     var stremioPasswordVisible by remember(activeProfileId) { mutableStateOf(false) }
@@ -1569,27 +1595,57 @@ private fun TraktPanel(
                                     Text("Disconnect Trakt", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
                                 }
                             } else {
+                                val fieldColors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color.White,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                )
+                                Text(
+                                    text = "Create a Trakt app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI}, then paste its Client ID + Secret:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textMuted,
+                                )
+                                OutlinedTextField(value = idText, onValueChange = { idText = it }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = secretText, onValueChange = { secretText = it }, label = { Text("Trakt Client Secret") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                                 LiquidGlassButton(
-                                    onClick = onConnectOneTap,
+                                    onClick = {
+                                        val cid = idText.trim()
+                                        val sec = secretText.trim()
+                                        if (cid.isBlank() || sec.isBlank()) {
+                                            traktBrowserError = "Enter your Trakt Client ID and Secret first."
+                                        } else {
+                                            val url = onPrepareTraktBrowserAuth(cid, sec)
+                                            if (url.isNullOrBlank()) {
+                                                traktBrowserError = "Could not start Trakt sign-in. Check your Client ID and Secret."
+                                            } else {
+                                                traktBrowserError = null
+                                                launchTraktAuthInBrowser(context, url)
+                                            }
+                                        }
+                                    },
                                     backdrop = backdrop,
                                     primaryWhite = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("Sign in with Trakt", color = Color.Black, fontWeight = FontWeight.Bold)
+                                    if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                    Text("Sign in with Trakt in browser", color = Color.Black, fontWeight = FontWeight.Bold)
+                                }
+                                traktBrowserError?.let { err ->
+                                    Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                                }
+                                LiquidGlassButton(
+                                    onClick = onConnectOneTap,
+                                    backdrop = backdrop,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("1-tap in-app sign-in (no API key needed)", color = Color.White, fontWeight = FontWeight.SemiBold)
                                 }
                                 TextButton(onClick = { traktManualOpen = !traktManualOpen }) {
                                     Text(if (traktManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
                                 }
                                 AnimatedVisibility(visible = traktManualOpen) {
-                                    val fieldColors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = Color.White,
-                                        unfocusedBorderColor = palette.border,
-                                        focusedTextColor = Color.White,
-                                        unfocusedTextColor = Color.White,
-                                    )
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedTextField(value = idText, onValueChange = { idText = it }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        OutlinedTextField(value = secretText, onValueChange = { secretText = it }, label = { Text("Trakt Client Secret") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                                         LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                             if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                                             Text("Pair via trakt.tv/activate", color = Color.Black, fontWeight = FontWeight.Bold)

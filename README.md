@@ -17,7 +17,7 @@ Flux is a native Android streaming client built with Jetpack Compose. It scrapes
 - **Personal media servers** — Plex/Emby/Jellyfin/MediaBrowser client core with sign-in helpers (Plex PIN, Emby/Jellyfin username/password) and section/item/search models and parsers.
 - **Local cache** — live SQLite cache (`flux.db`, built-in `android.database`) for resolved streams (with media/episode-guide tables), used by the stream resolver.
 - **Integrations** — Stremio addons, Nuvio and CloudStream plugin repositories, Trakt/Simkl sync, debrid accounts (TorBox, AllDebrid), and TorrServe/libtorrent streaming.
-- **Account sign-in** — Stremio Account (email/password, optional Core sync) and AniList token cards in Settings → Trakt, Simkl & Lists, backed by `StremioCoreSync`/`AniListClient` cores; fast in-app WebView sign-ins for Trakt/Simkl (no code pasting), with manual device-code/token methods under "Advanced (manual)".
+- **Account sign-in** — Stremio Account (email/password, optional Core sync) and AniList token cards in Settings → Trakt, Simkl & Lists, backed by `StremioCoreSync`/`AniListClient` cores; browser sign-in for Trakt (Chrome/system browser via the Nuvio-style OAuth flow: authorize → `flux://trakt-auth` deep-link return → code exchange, with the WebView 1-tap kept as a no-API-key fallback) and in-app WebView sign-in for Simkl (no code pasting), with manual device-code/token methods under "Advanced (manual)".
 - **Diagnostics** — crash log persisted to `cacheDir/crash.log`.
 - **UI** — edge-to-edge Compose Material 3 with a custom liquid-glass design system.
 

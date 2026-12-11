@@ -152,7 +152,9 @@ private fun FluxRoot(
         LaunchedEffect(incomingDeepLink) {
             val link = incomingDeepLink
             if (!link.isNullOrBlank()) {
-                vm.handleInstallDeepLink(link)
+                if (!vm.handleTraktRedirectIfPresent(link)) {
+                    vm.handleInstallDeepLink(link)
+                }
             }
             // Consume blank links too: leaving "" in state/Intent would re-deliver a
             // no-op blank on every recreation and never clear the retained Intent.
@@ -529,6 +531,7 @@ private fun FluxRoot(
                                             onStartTraktAuth = vm::startTraktDeviceAuth,
                                             onConnectTraktToken = vm::connectTraktWithToken,
                                             onConnectTraktOneTap = vm::openTraktWebAuth,
+                                            onPrepareTraktBrowserAuth = vm::prepareTraktBrowserAuth,
                                             onSyncTraktNow = { vm.syncTraktFull(silent = false) },
                                             onDisconnectTrakt = vm::disconnectTrakt,
                                             onStartSimklAuth = vm::startSimklDeviceAuth,
