@@ -11,10 +11,8 @@ object Sources {
     val all: List<Source> = listOf(
         Hdhub4uSource,
         FourKhdhubSource,
-        X1337xSource,
         YtsSource,
         KnabenSource,
-        UIndexSource,
         ArchiveOrgSource,
         TmdbSource,
         PeerTubeSource,

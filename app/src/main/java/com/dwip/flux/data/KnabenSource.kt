@@ -52,6 +52,43 @@ object KnabenSource : Source {
         return fetchHits(buildSearchUrl(base(), q, SEARCH_SIZE))
     }
 
+    /** Direct torrent [FileLink]s for [query] (for stream aggregators). */
+    suspend fun searchTorrentFiles(query: String): List<FileLink> {
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+        val page = runCatching {
+            Http.get(buildSearchUrl(base(), q, SEARCH_SIZE), acceptJson = true)
+        }.getOrNull() ?: return emptyList()
+        if (page.code !in 200..299 || page.body.isBlank() || isChallenge(page.body)) return emptyList()
+        return parseTorrentFilesJson(page.body)
+    }
+
+    internal fun parseTorrentFilesJson(json: String): List<FileLink> {
+        val hits = runCatching { JSONObject(json).optJSONArray("hits") }.getOrNull()
+            ?: return emptyList()
+        return buildList {
+            for (i in 0 until hits.length()) {
+                val hit = hits.optJSONObject(i) ?: continue
+                val title = scalarField(hit, "title") ?: continue
+                val magnet = scalarField(hit, "magnetUrl")?.let { normalizeMagnet(it) }
+                val hash = scalarField(hit, "hash")?.lowercase()
+                if (magnet.isNullOrBlank() && hash.isNullOrBlank()) continue
+                val sizeBytes = longField(hit, "bytes")
+                val fileHit = TorrentSearchHit(
+                    title = title,
+                    detailUrl = null,
+                    magnetUri = magnet,
+                    infoHash = hash ?: magnet?.let { Util.extractInfoHash(it) },
+                    seeders = intField(hit, "liveSeeders") ?: intField(hit, "seeders"),
+                    leechers = intField(hit, "livePeers") ?: intField(hit, "peers"),
+                    sizeBytes = sizeBytes,
+                    sizeLabel = sizeBytes?.let { Util.formatBytes(it) },
+                )
+                fileHit.toFileLink("Knaben")?.let { add(it) }
+            }
+        }
+    }
+
     override suspend fun detail(item: MediaItem): MediaDetail {
         val magnet = magnetForItem(item) ?: return fallbackDetail(item)
         return detailWithMagnet(item, magnet)

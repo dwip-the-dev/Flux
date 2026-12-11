@@ -42,6 +42,13 @@ data class VadAudioChunk(
  * seeking), extracts speech-band (300-3400 Hz) + ZCR + adaptive-floor voice activity into
  * 100ms binary/weighted frames, and cross-correlates against subtitle cue intervals across
  * +/-60s and common FPS ratios (1.0, 25/23.976, 23.976/25).
+ *
+ * Upgrades on top of that DSP baseline, each fully defensive (any failure silently
+ * keeps the previous behaviour): decoded mono PCM is also fed to the Silero ONNX VAD
+ * ([SileroVadEngine]) whose per-32ms probabilities are max-pooled into the same 100ms
+ * bins when available, and the pooled correlation is refined near a robust
+ * per-window offset consensus ([SubtitleSpeechAligner]) instead of only around the
+ * global coarse optimum.
  */
 object AutoSubSyncEngine {
 
@@ -111,20 +118,45 @@ object AutoSubSyncEngine {
         }
         val cueMean = cueGrid.count { it }.toDouble() / cueGrid.size.toDouble().coerceAtLeast(1.0)
 
-        // Precompute non-silent chunk bin pairs to evaluate correlation fast
+        // Precompute non-silent chunk bin pairs to evaluate correlation fast.
+        // Observations are kept grouped per chunk so each window can also be scored
+        // independently for the consensus step below; the pooled list preserves the
+        // original global-correlation behaviour exactly.
         data class ChunkObs(val audioSec: Double, val centeredAudio: Double)
+        val perChunkObservations = mutableListOf<List<ChunkObs>>()
         val observations = mutableListOf<ChunkObs>()
-        var rawAudioBins = 0
         for (chunk in audioChunks) {
             val chunkMean = chunk.bins.average().let { if (it.isNaN()) 0.0 else it }
-            for (i in chunk.bins.indices) {
-                rawAudioBins++
-                val tSec = (chunk.startMs + i * chunk.binDurationMs) / 1000.0
-                observations += ChunkObs(tSec, chunk.bins[i] - chunkMean)
+            val chunkObs = chunk.bins.indices.map { i ->
+                ChunkObs((chunk.startMs + i * chunk.binDurationMs) / 1000.0, chunk.bins[i] - chunkMean)
             }
+            perChunkObservations += chunkObs
+            observations += chunkObs
         }
         if (observations.isEmpty()) {
             return VadSyncResult(0.0, 1.0, 0f, audioChunks.size, "No audio speech frames detected.")
+        }
+
+        // Pearson-style correlation of [obs] (audio energy precomputed as [audioNorm])
+        // against the cue grid at one (offset, speed) candidate, with the original
+        // gentle penalty for non-1.0 FPS ratios. Shared by the global search, the
+        // per-window estimates, and the fine refinement so scoring never drifts.
+        fun correlationScore(obs: List<ChunkObs>, audioNorm: Double, offsetSec: Double, speed: Double): Double {
+            var dot = 0.0
+            var subSq = 0.0
+            for (o in obs) {
+                // t_audio = t_sub * speed + offsetSec => t_sub = (t_audio - offsetSec) / speed
+                val subTimeMs = ((o.audioSec - offsetSec) / speed) * 1000.0
+                val binIdx = (subTimeMs / BIN_MS).toInt()
+                val cueActive = if (binIdx in 0 until totalBins) cueGrid[binIdx] else false
+                val centeredSub = (if (cueActive) 1.0 else 0.0) - cueMean
+                dot += o.centeredAudio * centeredSub
+                subSq += centeredSub * centeredSub
+            }
+            val denom = audioNorm * sqrt(subSq).coerceAtLeast(1e-5)
+            // Prefer speed=1.0 gently unless drift clearly improves correlation
+            val penalty = if (abs(speed - 1.0) > 0.002) 0.015 else 0.0
+            return (dot / denom) - penalty
         }
 
         val speedCandidates = listOf(
@@ -143,21 +175,7 @@ object AutoSubSyncEngine {
         for (speed in speedCandidates) {
             for (step in -maxSteps..maxSteps) {
                 val offsetSec = step * 0.2
-                var dot = 0.0
-                var subSq = 0.0
-                for (obs in observations) {
-                    // t_audio = t_sub * speed + offsetSec => t_sub = (t_audio - offsetSec) / speed
-                    val subTimeMs = ((obs.audioSec - offsetSec) / speed) * 1000.0
-                    val binIdx = (subTimeMs / BIN_MS).toInt()
-                    val cueActive = if (binIdx in 0 until totalBins) cueGrid[binIdx] else false
-                    val centeredSub = (if (cueActive) 1.0 else 0.0) - cueMean
-                    dot += obs.centeredAudio * centeredSub
-                    subSq += centeredSub * centeredSub
-                }
-                val denom = audioEnergyNorm * sqrt(subSq).coerceAtLeast(1e-5)
-                // Prefer speed=1.0 gently unless drift clearly improves correlation
-                val penalty = if (abs(speed - 1.0) > 0.002) 0.015 else 0.0
-                val score = (dot / denom) - penalty
+                val score = correlationScore(observations, audioEnergyNorm, offsetSec, speed)
                 if (score > bestScore) {
                     secondBestScore = bestScore
                     bestScore = score
@@ -169,26 +187,55 @@ object AutoSubSyncEngine {
             }
         }
 
-        // Fine refinement +/-0.30s at 0.05s step around bestOffsetSec
-        val center = bestOffsetSec
-        for (deltaIdx in -6..6) {
-            val offsetSec = center + deltaIdx * 0.05
-            var dot = 0.0
-            var subSq = 0.0
-            for (obs in observations) {
-                val subTimeMs = ((obs.audioSec - offsetSec) / bestSpeed) * 1000.0
-                val binIdx = (subTimeMs / BIN_MS).toInt()
-                val cueActive = if (binIdx in 0 until totalBins) cueGrid[binIdx] else false
-                val centeredSub = (if (cueActive) 1.0 else 0.0) - cueMean
-                dot += obs.centeredAudio * centeredSub
-                subSq += centeredSub * centeredSub
+        // Per-window consensus: score each chunk independently at the globally best
+        // FPS ratio (so genuine drift doesn't make windows legitimately disagree),
+        // keep windows whose own best correlation is meaningful, and reduce their
+        // best offsets to a robust consensus. Any failure here (no agreeing windows,
+        // flat/silent chunks) simply leaves consensus null and the original fine
+        // refinement below runs unchanged.
+        val windowOffsets = mutableListOf<Double>()
+        for (chunkObs in perChunkObservations) {
+            if (chunkObs.isEmpty()) continue
+            val chunkNorm = sqrt(chunkObs.sumOf { it.centeredAudio * it.centeredAudio })
+            if (chunkNorm < 1e-4) continue // silent/flat window carries no timing signal
+            var chunkBestScore = Double.NEGATIVE_INFINITY
+            var chunkBestOffsetSec = 0.0
+            for (step in -maxSteps..maxSteps) {
+                val offsetSec = step * 0.2
+                val score = correlationScore(chunkObs, chunkNorm, offsetSec, bestSpeed)
+                if (score > chunkBestScore) {
+                    chunkBestScore = score
+                    chunkBestOffsetSec = offsetSec
+                }
             }
-            val denom = audioEnergyNorm * sqrt(subSq).coerceAtLeast(1e-5)
-            val penalty = if (abs(bestSpeed - 1.0) > 0.002) 0.015 else 0.0
-            val score = (dot / denom) - penalty
-            if (score > bestScore) {
-                bestScore = score
-                bestOffsetSec = offsetSec
+            if (chunkBestScore > 0.10) windowOffsets += chunkBestOffsetSec
+        }
+        val consensusOffsetSec = runCatching {
+            SubtitleSpeechAligner.consensusOffset(windowOffsets)
+        }.getOrNull()
+
+        if (consensusOffsetSec != null) {
+            // Final correlation restricted to +/-1.5s around the consensus at 0.05s
+            // steps. Seeded with the global coarse best, so the result can never be
+            // worse than the pre-consensus estimate if the consensus was misleading.
+            for (deltaIdx in -30..30) {
+                val offsetSec = consensusOffsetSec + deltaIdx * 0.05
+                val score = correlationScore(observations, audioEnergyNorm, offsetSec, bestSpeed)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestOffsetSec = offsetSec
+                }
+            }
+        } else {
+            // Fine refinement +/-0.30s at 0.05s step around bestOffsetSec (original path)
+            val center = bestOffsetSec
+            for (deltaIdx in -6..6) {
+                val offsetSec = center + deltaIdx * 0.05
+                val score = correlationScore(observations, audioEnergyNorm, offsetSec, bestSpeed)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestOffsetSec = offsetSec
+                }
             }
         }
 
@@ -348,6 +395,9 @@ object AutoSubSyncEngine {
             } else 2
 
             val chunks = mutableListOf<VadAudioChunk>()
+            // Optional ML VAD for all chunks; null (or any per-chunk failure) keeps
+            // the DSP bins computed in decodeChunkBins, bit-for-bit the old behaviour.
+            val sileroEngine = runCatching { SileroVadEngine(context) }.getOrNull()
             val codec = MediaCodec.createDecoderByType(mime)
             try {
                 codec.configure(audioFormat, null, null, 0)
@@ -370,12 +420,14 @@ object AutoSubSyncEngine {
                             outSampleRate = sr
                             outChannels = ch
                         },
+                        sileroEngine = sileroEngine,
                     )
                     if (decoded != null) chunks += decoded
                 }
             } finally {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
+                runCatching { sileroEngine?.close() }
             }
             return chunks
         } catch (_: Throwable) {
@@ -394,6 +446,7 @@ object AutoSubSyncEngine {
         initialSampleRate: Int,
         initialChannels: Int,
         onFormatChanged: (Int, Int) -> Unit,
+        sileroEngine: SileroVadEngine? = null,
     ): VadAudioChunk? {
         var sr = initialSampleRate.coerceAtLeast(8000)
         var ch = initialChannels.coerceAtLeast(1)
@@ -419,6 +472,39 @@ object AutoSubSyncEngine {
         }
         updateFilter(sr)
         var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
+
+        // Native-rate mono capture for the optional Silero pass, fed with the same
+        // per-sample mono mix the DSP features already compute. Abandoned (set to
+        // null) if the stream sample rate changes mid-chunk or the buffer grows past
+        // the expected chunk length, in which case DSP bins are used unchanged.
+        var pcmCapture: FloatArray? = FloatArray(16_384)
+        var pcmCount = 0
+        var pcmRate = -1
+        var pcmValid = true
+        fun appendMono(mono: Float) {
+            val buf = pcmCapture ?: return
+            if (pcmRate < 0) {
+                pcmRate = sr
+            } else if (pcmRate != sr) {
+                pcmValid = false
+                pcmCapture = null
+                return
+            }
+            val maxSamples = (((durationMs + 4_000L) * sr.coerceAtLeast(1)) / 1000L)
+                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            if (pcmCount >= maxSamples) {
+                pcmValid = false
+                pcmCapture = null
+                return
+            }
+            if (pcmCount >= buf.size) {
+                val grown = buf.copyOf(min(buf.size * 2, maxSamples.coerceAtLeast(1)))
+                pcmCapture = grown
+                grown[pcmCount++] = mono
+            } else {
+                buf[pcmCount++] = mono
+            }
+        }
 
         val info = MediaCodec.BufferInfo()
         val endMs = targetStartMs + durationMs + 1_500L
@@ -477,6 +563,7 @@ object AutoSubSyncEngine {
                                 val base = (pos + k) * ch
                                 for (c in 0 until ch) mono += sBuf.get(base + c) / 32768.0
                                 mono /= ch
+                                if (pcmValid) appendMono(mono.toFloat().coerceIn(-1f, 1f))
                                 val bp = b0 * mono + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
                                 x2 = x1; x1 = mono; y2 = y1; y1 = bp
                                 fullSq += mono * mono
@@ -517,7 +604,70 @@ object AutoSubSyncEngine {
             val snr = ln(1.0 + (scores[i] / floor)) / ln(1.0 + (ceil / floor))
             if (scores[i] > floor * 1.45) snr.toFloat().coerceIn(0f, 1f) else 0f
         }
-        return VadAudioChunk(startMs = actualStartMs, binDurationMs = BIN_MS, bins = bins)
+
+        // Optional ML upgrade: Silero probabilities max-pooled to the same 100ms
+        // bins. EVERY failure mode (no engine, abandoned capture, resample or
+        // inference failure, empty output) leaves the DSP [bins] untouched.
+        val sileroBins = sileroEngine?.let { engine ->
+            runCatching {
+                val nativePcm = if (pcmValid && pcmRate > 0 && pcmCount >= 1600 * 15) {
+                    pcmCapture?.copyOf(pcmCount)
+                } else {
+                    null
+                }
+                val pcm16k = nativePcm?.let { resampleLinearTo16k(it, pcmRate) }
+                if (pcm16k == null || pcm16k.size < 1600 * 15) {
+                    null
+                } else {
+                    engine.reset()
+                    val probabilities = engine.speechProbabilities(pcm16k)
+                    if (probabilities.isNullOrEmpty()) null else maxPoolSileroProbs(probabilities, numBins)
+                }
+            }.getOrNull()
+        }
+        return VadAudioChunk(startMs = actualStartMs, binDurationMs = BIN_MS, bins = sileroBins ?: bins)
+    }
+
+    /** Linear-interpolation resample of mono PCM to 16kHz for Silero; null on bad input. */
+    private fun resampleLinearTo16k(samples: FloatArray, inRate: Int): FloatArray? {
+        if (samples.isEmpty() || inRate <= 0) return null
+        if (inRate == 16_000) return samples.copyOf()
+        val outCount = ((samples.size.toLong() * 16_000L) / inRate.toLong()).toInt().coerceAtLeast(1)
+        val out = FloatArray(outCount)
+        val step = inRate / 16_000.0
+        for (i in 0 until outCount) {
+            val pos = i * step
+            val idx = pos.toInt()
+            val frac = (pos - idx).toFloat()
+            val a = samples[idx]
+            val b = if (idx + 1 < samples.size) samples[idx + 1] else a
+            out[i] = a + (b - a) * frac
+        }
+        return out
+    }
+
+    /**
+     * Max-pools Silero's per-512-sample probabilities into 100ms bins: each window
+     * contributes to every 1600-sample bin it overlaps, keeping the maximum.
+     * Non-finite probabilities are ignored; null if no window was usable.
+     */
+    private fun maxPoolSileroProbs(probabilities: FloatArray, numBins: Int): FloatArray? {
+        if (probabilities.isEmpty() || numBins <= 0) return null
+        val out = FloatArray(numBins)
+        var anyUsable = false
+        for (w in probabilities.indices) {
+            val p = probabilities[w]
+            if (!p.isFinite()) continue
+            val clamped = p.coerceIn(0f, 1f)
+            val startSample = w * 512L
+            val firstBin = (startSample / 1600L).toInt()
+            val lastBin = ((startSample + 512L - 1L) / 1600L).toInt()
+            for (b in firstBin..lastBin) {
+                if (b in 0 until numBins && clamped > out[b]) out[b] = clamped
+            }
+            anyUsable = true
+        }
+        return if (anyUsable) out else null
     }
 
     private fun probeContentLength(url: String, headers: Map<String, String>): Long {

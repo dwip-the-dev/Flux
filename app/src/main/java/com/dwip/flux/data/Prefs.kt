@@ -21,13 +21,6 @@ class Prefs(context: Context) {
             FourKhdhubSource.setOverrideBase(normalizeBase(value))
         }
 
-    var x1337xBaseUrl: String
-        get() = prefs.getString(KEY_X1337X_BASE, "").orEmpty()
-        set(value) {
-            prefs.edit().putString(KEY_X1337X_BASE, normalizeBase(value)).apply()
-            X1337xSource.setOverrideBase(normalizeBase(value))
-        }
-
     var ytsBaseUrl: String
         get() = prefs.getString(KEY_YTS_BASE, "").orEmpty()
         set(value) {
@@ -42,16 +35,37 @@ class Prefs(context: Context) {
             KnabenSource.setOverrideBase(normalizeBase(value))
         }
 
-    var uindexBaseUrl: String
-        get() = prefs.getString(KEY_UINDEX_BASE, "").orEmpty()
-        set(value) {
-            prefs.edit().putString(KEY_UINDEX_BASE, normalizeBase(value)).apply()
-            UIndexSource.setOverrideBase(normalizeBase(value))
-        }
-
     var autoPlayBest: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
+
+    var appUpdateEnabled: Boolean
+        get() = prefs.getBoolean(KEY_APP_UPDATE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_APP_UPDATE_ENABLED, value).apply()
+
+    var appUpdateChannel: String
+        get() = prefs.getString(KEY_APP_UPDATE_CHANNEL, "stable").orEmpty().trim().lowercase()
+            .takeIf { it == "beta" } ?: "stable"
+        set(value) {
+            val normalized = value.trim().lowercase().takeIf { it == "beta" } ?: "stable"
+            prefs.edit().putString(KEY_APP_UPDATE_CHANNEL, normalized).apply()
+        }
+
+    var appUpdateDismissedVersion: String
+        get() = prefs.getString(KEY_APP_UPDATE_DISMISSED_VERSION, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_APP_UPDATE_DISMISSED_VERSION, value.trim()).apply()
+
+    var appUpdateLastCheckAtMs: Long
+        get() = prefs.getLong(KEY_APP_UPDATE_LAST_CHECK_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_APP_UPDATE_LAST_CHECK_AT, value).apply()
+
+    var episodeReleaseNotificationsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED, value).apply()
+
+    var episodeNotifiedKeys: MutableSet<String>
+        get() = prefs.getStringSet(KEY_EPISODE_NOTIFIED_KEYS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        set(value) = prefs.edit().putStringSet(KEY_EPISODE_NOTIFIED_KEYS, value.toMutableSet()).apply()
 
     var engineMode: PlaybackEngineMode
         get() = PlaybackEngineMode.from(prefs.getString(KEY_ENGINE_MODE, null))
@@ -67,6 +81,7 @@ class Prefs(context: Context) {
             textColorHex = prefs.getLong(KEY_SUB_COLOR, 0xFFFFFFFFL),
             backgroundOpacity = prefs.getFloat(KEY_SUB_BG_ALPHA, 0.45f).coerceIn(0f, 0.85f),
             edgeStyle = SubtitleEdgeStyle.from(prefs.getString(KEY_SUB_EDGE, null)),
+            fontStyle = SubtitleFontStyle.from(prefs.getString(KEY_SUB_FONT, null)),
             bottomPaddingDp = prefs.getFloat(KEY_SUB_BOTTOM_PAD, 32f).coerceIn(12f, 76f),
             bold = prefs.getBoolean(KEY_SUB_BOLD, false),
         )
@@ -77,6 +92,17 @@ class Prefs(context: Context) {
             .putString(KEY_SUB_EDGE, value.edgeStyle.key)
             .putFloat(KEY_SUB_BOTTOM_PAD, value.bottomPaddingDp.coerceIn(12f, 76f))
             .putBoolean(KEY_SUB_BOLD, value.bold)
+            .putString(KEY_SUB_FONT, value.fontStyle.key)
+            .apply()
+
+    var playerAudioConfig: PlayerAudioConfig
+        get() = PlayerAudioConfig(
+            delayMs = prefs.getInt(KEY_PLAYER_AUDIO_DELAY_MS, 0),
+            nightMode = prefs.getBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, false),
+        )
+        set(value) = prefs.edit()
+            .putInt(KEY_PLAYER_AUDIO_DELAY_MS, value.delayMs)
+            .putBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, value.nightMode)
             .apply()
 
     private fun pKey(base: String): String =
@@ -157,10 +183,6 @@ class Prefs(context: Context) {
         get() = prefs.getBoolean(KEY_TMDB_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_TMDB_SOURCE_ENABLED, value).apply()
 
-    var x1337xSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_X1337X_SOURCE_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_X1337X_SOURCE_ENABLED, value).apply()
-
     var ytsSourceEnabled: Boolean
         get() = prefs.getBoolean(KEY_YTS_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_YTS_SOURCE_ENABLED, value).apply()
@@ -168,10 +190,6 @@ class Prefs(context: Context) {
     var knabenSourceEnabled: Boolean
         get() = prefs.getBoolean(KEY_KNABEN_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_KNABEN_SOURCE_ENABLED, value).apply()
-
-    var uindexSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_UINDEX_SOURCE_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_UINDEX_SOURCE_ENABLED, value).apply()
 
     var genericSitesJson: String
         get() = prefs.getString(KEY_GENERIC_SITES_JSON, "").orEmpty()
@@ -184,10 +202,8 @@ class Prefs(context: Context) {
     fun syncSources() {
         Hdhub4uSource.setOverrideBase(hdhubBaseUrl)
         FourKhdhubSource.setOverrideBase(fourKBaseUrl)
-        X1337xSource.setOverrideBase(x1337xBaseUrl)
         YtsSource.setOverrideBase(ytsBaseUrl)
         KnabenSource.setOverrideBase(knabenBaseUrl)
-        UIndexSource.setOverrideBase(uindexBaseUrl)
     }
 
     fun getWatchlist(): List<MediaItem> =
@@ -649,11 +665,13 @@ class Prefs(context: Context) {
     companion object {
         private const val KEY_HDHUB_BASE = "hdhub_base_url"
         private const val KEY_FOURK_BASE = "fourk_base_url"
-        private const val KEY_X1337X_BASE = "x1337x_base_url"
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
-        private const val KEY_UINDEX_BASE = "uindex_base_url"
         private const val KEY_AUTO_PLAY = "auto_play_best"
+        private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
+        private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
+        private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
+        private const val KEY_APP_UPDATE_LAST_CHECK_AT = "app_update_last_check_at"
         private const val KEY_ENGINE_MODE = "engine_mode"
         private const val KEY_THEME_PRESET = "theme_preset"
         private const val KEY_WATCHLIST = "watchlist_json"
@@ -674,6 +692,9 @@ class Prefs(context: Context) {
         private const val KEY_SUB_EDGE = "sub_edge_style"
         private const val KEY_SUB_BOTTOM_PAD = "sub_bottom_pad_dp"
         private const val KEY_SUB_BOLD = "sub_bold"
+        private const val KEY_SUB_FONT = "sub_font_family"
+        private const val KEY_PLAYER_AUDIO_DELAY_MS = "player_audio_delay_ms"
+        private const val KEY_PLAYER_AUDIO_NIGHT_MODE = "player_audio_night_mode"
         private const val KEY_WATCHED_IDS = "watched_ids_v1"
         private const val KEY_WATCHED_EPISODES = "watched_episodes_v1"
         private const val KEY_USER_RATINGS = "user_ratings_v1"
@@ -704,11 +725,11 @@ class Prefs(context: Context) {
         private const val KEY_TMDB_API_KEY = "tmdb_api_key_v1"
         private const val KEY_ARCHIVE_SOURCE_ENABLED = "archive_source_enabled"
         private const val KEY_TMDB_SOURCE_ENABLED = "tmdb_source_enabled"
-        private const val KEY_X1337X_SOURCE_ENABLED = "x1337x_source_enabled"
         private const val KEY_YTS_SOURCE_ENABLED = "yts_source_enabled"
         private const val KEY_KNABEN_SOURCE_ENABLED = "knaben_source_enabled"
-        private const val KEY_UINDEX_SOURCE_ENABLED = "uindex_source_enabled"
         private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"
+        private const val KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED = "episode_release_notifications_enabled"
+        private const val KEY_EPISODE_NOTIFIED_KEYS = "episode_notified_keys"
     }
 }

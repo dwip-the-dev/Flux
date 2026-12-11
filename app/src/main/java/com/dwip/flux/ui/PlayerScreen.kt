@@ -150,11 +150,17 @@ import com.dwip.flux.data.ExternalPlayerIntents
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.IdentifiedSong
+import com.dwip.flux.data.IntroSkipKind
 import com.dwip.flux.data.IntroSkipSegment
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.SongIdClient
 import com.dwip.flux.data.SubtitleEdgeStyle
+import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.PlayerAudioConfig
+import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.SubtitleFontStyle
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TorrentStreamEngine
@@ -214,11 +220,13 @@ private data class PlayerTrackInfo(
 fun PlayerScreen(
     session: PlayerSession,
     subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
+    playerAudioConfig: PlayerAudioConfig = PlayerAudioConfig.DEFAULT,
+    onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     onSwitchOption: (Int) -> Unit,
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
     onTryAutoFailover: (String, Long) -> Unit = { _, _ -> },
-    onPlayNextEpisode: () -> Unit = {},
+    onNextEpisodeClick: () -> Unit = {},
     onDockPip: (Long) -> Unit = {},
     onRefreshSources: () -> Unit = {},
     onSaveProgress: (MediaItem, Long, Long, String?) -> Unit,
@@ -287,13 +295,15 @@ fun PlayerScreen(
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
+    var showChapters by remember { mutableStateOf(false) }
     var syncByEarOpen by remember { mutableStateOf(false) }
     // Back closes only the topmost open picker (sync > track > server), playback
     // continues. Disabled when no picker is open, so MainActivity's PLAYER-layer
     // BackHandler still exits the player.
-    BackHandler(enabled = syncByEarOpen || showTrackPicker || showServerPicker) {
+    BackHandler(enabled = syncByEarOpen || showChapters || showTrackPicker || showServerPicker) {
         when {
             syncByEarOpen -> syncByEarOpen = false
+            showChapters -> showChapters = false
             showTrackPicker -> showTrackPicker = false
             else -> showServerPicker = false
         }
@@ -308,6 +318,9 @@ fun PlayerScreen(
     var scrubFraction by remember(currentOption.url) { mutableFloatStateOf(0f) }
     var preferredAudioHint by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var subDelaySec by remember(currentOption.url) { mutableStateOf(0.0) }
+    var stillWatchingAccumMs by remember(currentOption.url) { mutableLongStateOf(0L) }
+    var stillWatchingPrompted by remember(currentOption.url) { mutableStateOf(false) }
+    var showStillWatching by remember(currentOption.url) { mutableStateOf(false) }
     var activeExternalSub by remember(currentOption.url) { mutableStateOf<SubtitleTrack?>(null) }
     var showAdvisoriesBanner by remember(session.item.id) { mutableStateOf(false) }
     var advisoriesShownOnce by remember(session.item.id) { mutableStateOf(false) }
@@ -316,6 +329,7 @@ fun PlayerScreen(
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var landscape by remember { mutableStateOf(true) }
     var tracks by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerTrackInfo>>(emptyList()) }
+    var chapters by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerChapter>>(emptyList()) }
     var seekPulseLabel by remember { mutableStateOf<String?>(null) }
     var lastProgressAtMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var firedStallKey by remember { mutableStateOf<String?>(null) }
@@ -444,6 +458,22 @@ fun PlayerScreen(
         }
     }
 
+    // Still-watching prompt: accumulate actual playing time (not buffering)
+    // and pause once the threshold is crossed until the user confirms.
+    LaunchedEffect(currentOption.url) {
+        while (true) {
+            delay(1_000L)
+            if (isPlaying && !isBuffering && !showStillWatching) {
+                stillWatchingAccumMs += 1_000L
+                if (StillWatchingPolicy.shouldPrompt(stillWatchingAccumMs, stillWatchingPrompted)) {
+                    stillWatchingPrompted = true
+                    showStillWatching = true
+                    latestTogglePlayPause()
+                }
+            }
+        }
+    }
+
     LaunchedEffect(landscape) {
         activity?.requestedOrientation = if (landscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -452,8 +482,8 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, syncByEarOpen) {
-        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !syncByEarOpen) {
+    LaunchedEffect(showControls, controlsInteractionTick, isPlaying, isScrubbing, showServerPicker, showTrackPicker, showChapters, showStillWatching, syncByEarOpen) {
+        if (showControls && isPlaying && !isScrubbing && !showServerPicker && !showTrackPicker && !showChapters && !showStillWatching && !syncByEarOpen) {
             delay(4_500L)
             showControls = false
         }
@@ -470,8 +500,8 @@ fun PlayerScreen(
     }
 
     // Paused for 5s -> Detail Curtain overlay ("You're watching")
-    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, syncByEarOpen, isScrubbing) {
-        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !syncByEarOpen && !isScrubbing) {
+    LaunchedEffect(isPlaying, isBuffering, playerError, showServerPicker, showTrackPicker, showChapters, showStillWatching, syncByEarOpen, isScrubbing) {
+        if (!isPlaying && !isBuffering && playerError == null && !showServerPicker && !showTrackPicker && !showChapters && !showStillWatching && !syncByEarOpen && !isScrubbing) {
             delay(5_000L)
             showControls = false
             showPauseCurtain = true
@@ -539,6 +569,7 @@ fun PlayerScreen(
                         }
                     },
                     onTracksChanged = { tracks = it },
+                    onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
                         Log.w("FluxPlayer", "ExoPlayer unsupported codec/audio ($audioHint), switching to libmpv automatically")
                         if (!audioHint.isNullOrBlank()) preferredAudioHint = audioHint
@@ -562,6 +593,7 @@ fun PlayerScreen(
                     subtitles = allSubtitles,
                     subtitleStyle = subtitleStyle,
                     subDelaySec = subDelaySec,
+                    playerAudioConfig = playerAudioConfig,
                     resumePositionMs = positionMs,
                     preferredAudioHint = preferredAudioHint,
                     activeExternalSub = activeExternalSub,
@@ -585,6 +617,7 @@ fun PlayerScreen(
                         }
                     },
                     onTracksChanged = { tracks = it },
+                    onChaptersChanged = { chapters = it },
                     onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt ->
                         togglePlayPause = toggle
@@ -885,16 +918,20 @@ fun PlayerScreen(
                 positionMs in seg.startMs..seg.endMs
             }
         }
-        val showNextEpisodePill = remember(positionMs, durationMs, session.nextEpisodeLabel, session.introSkipData) {
+        // Next pill: shown while the skip-outro button is up; when no
+        // outro segment exists for this episode, fall back to the
+        // final minute. Clicking opens manual stream selection for
+        // the next episode (no autoplay).
+        val showNextEpisodePill = remember(positionMs, durationMs, session.nextEpisodeLabel, session.introSkipData, activeSkipSegment) {
             if (session.nextEpisodeLabel == null) return@remember false
-            val outro = session.introSkipData.outro
-            val inOutro = outro != null && positionMs >= outro.startMs
-            val nearEnd = durationMs > 90_000L && (positionMs >= durationMs - 75_000L || positionMs.toFloat() / durationMs.toFloat() >= 0.88f)
-            inOutro || nearEnd
+            val outroAvailable = session.introSkipData.outro != null
+            val inOutroWindow = activeSkipSegment?.kind == IntroSkipKind.OUTRO
+            val lastMinute = durationMs > 60_000L && positionMs >= durationMs - 60_000L
+            inOutroWindow || (!outroAvailable && lastMinute)
         }
 
         AnimatedVisibility(
-            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker,
+            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStillWatching,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
@@ -920,14 +957,14 @@ fun PlayerScreen(
                     LiquidGlassButton(
                         onClick = {
                             controlsInteractionTick++
-                            onPlayNextEpisode()
+                            onNextEpisodeClick()
                         },
                         backdrop = glassBackdrop,
                         primaryWhite = true,
                     ) {
                         Icon(Icons.Rounded.SkipNext, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
                         Text(
-                            text = if (session.nextEpisodePrefetched) "Next · ${session.nextEpisodeLabel} ⚡" else "Next · ${session.nextEpisodeLabel}",
+                            text = "Next · ${session.nextEpisodeLabel}",
                             color = Color.Black,
                             fontWeight = FontWeight.Bold,
                         )
@@ -1499,6 +1536,14 @@ fun PlayerScreen(
                                 Icon(Icons.Rounded.Subtitles, contentDescription = "Tracks", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                             LiquidGlassOrb(
+                                onClick = { showChapters = true },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                                active = chapters.isNotEmpty(),
+                            ) {
+                                Icon(Icons.Rounded.List, contentDescription = "Chapters", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            LiquidGlassOrb(
                                 onClick = {
                                     resizeMode = when (resizeMode) {
                                         AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -1721,6 +1766,148 @@ fun PlayerScreen(
         }
 
         // 3-Column Subtitles & Audio Picker Menu (Screenshot 2)
+        if (showStillWatching) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable(enabled = false) {},
+                contentAlignment = Alignment.Center,
+            ) {
+                LiquidGlassCard(
+                    backdrop = glassBackdrop,
+                    cornerRadius = 26.dp,
+                    frosted = true,
+                    modifier = Modifier.fillMaxWidth(0.72f).clickable(enabled = false) {},
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "Still watching?",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "You've been playing for a while. Continue playback?",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textMuted,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            LiquidGlassButton(
+                                onClick = {
+                                    stillWatchingAccumMs = StillWatchingPolicy.accumulatedAfterPrompt()
+                                    stillWatchingPrompted = false
+                                    showStillWatching = false
+                                    latestTogglePlayPause()
+                                },
+                                backdrop = glassBackdrop,
+                                primaryWhite = true,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Continue", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                            LiquidGlassButton(
+                                onClick = {
+                                    showStillWatching = false
+                                    stillWatchingAccumMs = 0L
+                                    stillWatchingPrompted = false
+                                    onBack()
+                                },
+                                backdrop = glassBackdrop,
+                                primaryWhite = false,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Stop", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showChapters) {
+            val currentChapter = ChapterList.chapterAt(chapters, positionMs)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.36f))
+                    .clickable { showChapters = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                LiquidGlassCard(
+                    backdrop = glassBackdrop,
+                    cornerRadius = 26.dp,
+                    frosted = true,
+                    modifier = Modifier.fillMaxWidth(0.72f).fillMaxHeight(0.72f).clickable(enabled = false) {},
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.34f)).padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Chapters",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LiquidGlassOrb(onClick = { showChapters = false }, backdrop = glassBackdrop, size = 34.dp) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        if (chapters.isEmpty()) {
+                            Text(
+                                text = "No chapters in this file.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted,
+                            )
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(chapters, key = { "ch_${it.startMs}" }) { ch ->
+                                    val isCurrent = ch == currentChapter
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (isCurrent) Color.White else Color.Transparent)
+                                            .clickable {
+                                                seekToFn(ch.startMs.coerceAtLeast(0L))
+                                                showChapters = false
+                                                controlsInteractionTick++
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = ch.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (isCurrent) Color.Black else Color.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = formatTime(ch.startMs),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isCurrent) Color.Black.copy(alpha = 0.7f) else palette.textMuted,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (showTrackPicker) {
             var pickerTab by remember { mutableStateOf(0) } // 0 = Subtitles, 1 = Audio
             val audioTracks = tracks.filter { it.isAudio }
@@ -2191,27 +2378,100 @@ fun PlayerScreen(
                                 }
                             }
                         } else {
-                            // Audio Track list tab
-                            LazyColumn(
+                            // Audio Track list tab + audio delay / night mode controls
+                            Column(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                if (audioTracks.isEmpty()) {
-                                    item {
-                                        Text("Only 1 default audio stream available.", style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
-                                    }
-                                } else {
-                                    items(audioTracks.withIndex().toList(), key = { "a_${it.index}_${it.value.id}" }) { (_, trk) ->
-                                        TrackRowItem(
-                                            label = if (trk.supported) trk.label else "${trk.label} · Auto libmpv",
-                                            selected = trk.selected,
-                                            onClick = {
-                                                if (tracks.any { it.id == trk.id }) {
-                                                    selectTrackFn(trk, true)
-                                                }
-                                                showTrackPicker = false
-                                            },
+                                Text("Audio Delay", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DelayStepButton("-") {
+                                        val updated = playerAudioConfig.copy(
+                                            delayMs = (playerAudioConfig.delayMs - 100).coerceIn(-2000, 2000)
                                         )
+                                        onPlayerAudioConfigChange(updated)
+                                        if (activeEngine == ActiveEngine.EXO && updated.delayMs != 0) {
+                                            activeEngine = ActiveEngine.MPV
+                                        }
+                                        controlsInteractionTick++
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color.White.copy(alpha = 0.10f))
+                                            .border(0.7.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = String.format(Locale.US, "%+dms", playerAudioConfig.clampedDelayMs()),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = Color.White,
+                                        )
+                                    }
+                                    DelayStepButton("+") {
+                                        val updated = playerAudioConfig.copy(
+                                            delayMs = (playerAudioConfig.delayMs + 100).coerceIn(-2000, 2000)
+                                        )
+                                        onPlayerAudioConfigChange(updated)
+                                        if (activeEngine == ActiveEngine.EXO && updated.delayMs != 0) {
+                                            activeEngine = ActiveEngine.MPV
+                                        }
+                                        controlsInteractionTick++
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.White.copy(alpha = if (playerAudioConfig.nightMode) 0.22f else 0.12f))
+                                        .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            val updated = playerAudioConfig.copy(nightMode = !playerAudioConfig.nightMode)
+                                            onPlayerAudioConfigChange(updated)
+                                            if (activeEngine == ActiveEngine.EXO && updated.nightMode) {
+                                                activeEngine = ActiveEngine.MPV
+                                            }
+                                            controlsInteractionTick++
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Text("Night mode audio", style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = if (playerAudioConfig.nightMode) "On" else "Off",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (playerAudioConfig.nightMode) Color(0xFF6EE7B7) else palette.textMuted,
+                                    )
+                                }
+                                LazyColumn(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (audioTracks.isEmpty()) {
+                                        item {
+                                            Text("Only 1 default audio stream available.", style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
+                                        }
+                                    } else {
+                                        items(audioTracks.withIndex().toList(), key = { "a_${it.index}_${it.value.id}" }) { (_, trk) ->
+                                            TrackRowItem(
+                                                label = if (trk.supported) trk.label else "${trk.label} · Auto libmpv",
+                                                selected = trk.selected,
+                                                onClick = {
+                                                    if (tracks.any { it.id == trk.id }) {
+                                                        selectTrackFn(trk, true)
+                                                    }
+                                                    showTrackPicker = false
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2363,6 +2623,7 @@ private fun ExoEngineView(
     speed: Float,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
+    onChaptersChanged: (List<PlayerChapter>) -> Unit,
     onDecoderUnsupported: (String?) -> Unit,
     onFatalError: (String) -> Unit,
     onBindControls: (
@@ -2401,6 +2662,7 @@ private fun ExoEngineView(
     // Updated-state delegates so long-lived player listeners/closures never capture stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
     val latestOnFatalError by rememberUpdatedState(onFatalError)
     val latestOnBindControls by rememberUpdatedState(onBindControls)
@@ -2567,6 +2829,18 @@ private fun ExoEngineView(
                     }
                 }
                 latestOnTracksChanged(list)
+                runCatching {
+                    val rawChapters = player.currentMediaItem?.mediaMetadata?.chapters.orEmpty().map { ch ->
+                        PlayerChapter(
+                            title = ch.title?.toString().orEmpty(),
+                            startMs = ch.startTimeMs,
+                            endMs = ch.endTimeMs,
+                        )
+                    }
+                    latestOnChaptersChanged(
+                        ChapterList.normalize(rawChapters, player.duration.coerceAtLeast(0L))
+                    )
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -2635,7 +2909,16 @@ private fun ExoEngineView(
                     SubtitleEdgeStyle.OUTLINE -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
                     SubtitleEdgeStyle.NONE -> CaptionStyleCompat.EDGE_TYPE_NONE
                 }
-                val tf = if (subtitleStyle.bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                val baseTf = when (subtitleStyle.fontStyle) {
+                    SubtitleFontStyle.SERIF -> Typeface.SERIF
+                    SubtitleFontStyle.MONOSPACE -> Typeface.MONOSPACE
+                    else -> Typeface.DEFAULT
+                }
+                val tf = if (subtitleStyle.bold || subtitleStyle.fontStyle == SubtitleFontStyle.SANS_BOLD) {
+                    Typeface.create(baseTf, Typeface.BOLD)
+                } else {
+                    baseTf
+                }
                 setStyle(
                     CaptionStyleCompat(
                         subtitleStyle.textColorHex.toInt(),
@@ -2659,6 +2942,7 @@ private fun MpvEngineView(
     subtitles: List<SubtitleTrack>,
     subtitleStyle: SubtitleStyleConfig,
     subDelaySec: Double,
+    playerAudioConfig: PlayerAudioConfig,
     resumePositionMs: Long,
     preferredAudioHint: String?,
     activeExternalSub: SubtitleTrack?,
@@ -2666,6 +2950,7 @@ private fun MpvEngineView(
     speed: Float,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
+    onChaptersChanged: (List<PlayerChapter>) -> Unit,
     onError: (String) -> Unit,
     onBindControls: (
         togglePlay: () -> Unit,
@@ -2683,6 +2968,7 @@ private fun MpvEngineView(
     // Updated-state delegates so the long-lived MPV observer never captures stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnError by rememberUpdatedState(onError)
     val latestOnBindControls by rememberUpdatedState(onBindControls)
     val latestPreferredAudioHint by rememberUpdatedState(preferredAudioHint)
@@ -2799,8 +3085,10 @@ private fun MpvEngineView(
                             .toLong().coerceAtLeast(0L)
                         if (loadedDurMs > 0L) durMs = loadedDurMs
                         val extracted = hostView.readTracks()
+                        val loadedChapters = hostView.readChapters(durMs)
                         scope.launch(Dispatchers.Main) {
                             latestOnTracksChanged(extracted)
+                            latestOnChaptersChanged(loadedChapters)
                             latestOnStateUpdate(!paused, false, posMs, durMs)
                         }
                     }
@@ -2871,6 +3159,10 @@ private fun MpvEngineView(
 
     LaunchedEffect(subtitleStyle) {
         hostView.applySubtitleStyle(subtitleStyle)
+    }
+
+    LaunchedEffect(playerAudioConfig) {
+        hostView.applyAudioConfig(playerAudioConfig)
     }
 
     LaunchedEffect(subDelaySec) {
@@ -3077,6 +3369,48 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
         mpv.setPropertyDouble("sub-delay", delaySec)
     }
 
+    fun applyAudioConfig(config: PlayerAudioConfig) = exec {
+        mpv.setPropertyDouble("audio-delay", config.delaySec)
+        mpv.setPropertyString(
+            "af",
+            if (config.nightMode) "dynaudnorm=f=250:g=15:p=0.95:m=30:s=1" else ""
+        )
+    }
+
+    fun readChapters(durationMs: Long): List<PlayerChapter> {
+        val raw = mutableListOf<PlayerChapter>()
+        runCatching {
+            val count = (mpv.getPropertyInt("chapter-list/count") ?: 0)
+                .takeIf { it > 0 }
+                ?: (mpv.getPropertyInt("chapters") ?: 0)
+            for (i in 0 until count) {
+                val startSec = mpv.getPropertyDouble("chapter-list/$i/time") ?: continue
+                if (!startSec.isFinite()) continue
+                val title = mpv.getPropertyString("chapter-list/$i/title").orEmpty()
+                raw += PlayerChapter(
+                    title = title,
+                    startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L),
+                    endMs = 0L,
+                )
+            }
+        }
+        if (raw.isEmpty()) {
+            val text = runCatching { mpv.getPropertyString("chapter-list") }.getOrNull().orEmpty()
+            if (text.isNotBlank()) {
+                raw += ChapterList.parseMpvChapterListText(text)
+            }
+        }
+        val effectiveDurationMs = if (durationMs > 0L) {
+            durationMs
+        } else {
+            runCatching { (mpv.getPropertyDouble("duration") ?: 0.0) * 1000.0 }
+                .getOrDefault(0.0)
+                .toLong()
+                .coerceAtLeast(0L)
+        }
+        return ChapterList.normalize(raw, effectiveDurationMs)
+    }
+
     fun applySubtitleStyle(style: SubtitleStyleConfig) = exec {
         mpv.setPropertyDouble("sub-font-size", (style.fontSizeSp * 2.25).coerceIn(24.0, 90.0))
         val rgb = style.textColorHex and 0xFFFFFFL
@@ -3084,6 +3418,11 @@ private class FluxMpvHostView(context: Context) : FrameLayout(context) {
         val bgAlpha = (style.backgroundOpacity * 255).toInt().coerceIn(0, 255)
         mpv.setPropertyString("sub-back-color", String.format(Locale.US, "#%02X000000", bgAlpha))
         mpv.setPropertyBoolean("sub-bold", style.bold)
+        mpv.setPropertyString("sub-fonts", when (style.fontStyle) {
+            SubtitleFontStyle.SERIF -> "serif"
+            SubtitleFontStyle.MONOSPACE -> "monospace"
+            else -> "sans-serif"
+        })
         mpv.setPropertyDouble("sub-border-size", if (style.edgeStyle == SubtitleEdgeStyle.NONE) 0.0 else 2.4)
         mpv.setPropertyDouble("sub-shadow-offset", if (style.edgeStyle == SubtitleEdgeStyle.DROP_SHADOW) 2.2 else 0.0)
         mpv.setPropertyInt("sub-margin-y", style.bottomPaddingDp.toInt().coerceIn(10, 120))

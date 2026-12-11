@@ -122,6 +122,7 @@ import com.dwip.flux.data.SimklPinCode
 import com.dwip.flux.data.StremioAddonClient
 import com.dwip.flux.data.StremioAddonConfig
 import com.dwip.flux.data.SubtitleEdgeStyle
+import com.dwip.flux.data.SubtitleFontStyle
 import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
@@ -184,6 +185,8 @@ fun SettingsScreen(
     allDebridKey: String,
     hdhubOverride: String,
     fourKOverride: String,
+    ytsOverride: String = "",
+    knabenOverride: String = "",
     autoPlayBest: Boolean,
     engineMode: PlaybackEngineMode,
     subtitleStyle: SubtitleStyleConfig,
@@ -262,7 +265,7 @@ fun SettingsScreen(
     onRemoveGenericSite: (String) -> Unit = {},
     onSaveDebridConfig: (String, String, String, String) -> Unit,
     onResetAddons: () -> Unit,
-    onSaveUrls: (String, String) -> Unit,
+    onSaveUrls: (String, String, String, String) -> Unit,
     onResetUrls: () -> Unit,
     onAutoPlayChange: (Boolean) -> Unit,
     onEngineChange: (PlaybackEngineMode) -> Unit,
@@ -476,6 +479,8 @@ fun SettingsScreen(
             SettingsDestination.MIRRORS -> MirrorsPanel(
                 hdhubOverride = hdhubOverride,
                 fourKOverride = fourKOverride,
+                ytsOverride = ytsOverride,
+                knabenOverride = knabenOverride,
                 diagnosticState = diagnosticState,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
@@ -1993,21 +1998,6 @@ private fun SourcesSection(
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("1337x", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                    Text("Torrent index listings & magnets (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
-                }
-                Spacer(modifier = Modifier.width(10.dp))
-                LiquidGlassToggle(
-                    checked = sourceToggles["1337x"] ?: false,
-                    onCheckedChange = { onToggleSource("1337x", it) },
-                    backdrop = backdrop,
-                )
-            }
-
-            SettingsHairline()
-
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
                     Text("YTS", style = MaterialTheme.typography.titleMedium, color = Color.White)
                     Text("Movie torrents via the YTS API (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                 }
@@ -2038,13 +2028,43 @@ private fun SourcesSection(
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("UIndex", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                    Text("Torrent listings scraper (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                    Text("New episode alerts", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Notify when episodes of watchlist/history series are released", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 LiquidGlassToggle(
-                    checked = sourceToggles["uindex"] ?: false,
-                    onCheckedChange = { onToggleSource("uindex", it) },
+                    checked = sourceToggles["episode_notifs"] ?: true,
+                    onCheckedChange = { onToggleSource("episode_notifs", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("App updates", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Check GitHub releases for new Flux versions", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["app_updates"] ?: true,
+                    onCheckedChange = { onToggleSource("app_updates", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Beta updates", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Include prerelease builds in update checks", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["app_beta"] ?: false,
+                    onCheckedChange = { onToggleSource("app_beta", it) },
                     backdrop = backdrop,
                 )
             }
@@ -2725,7 +2745,12 @@ private fun SubtitlesPanel(
                             text = "This is how your subtitles will appear\nduring playback.",
                             color = Color(style.textColorHex.toInt()),
                             fontSize = (displayedFontSizeSp * 0.86f).sp,
-                            fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Medium,
+                            fontWeight = if (style.bold || style.fontStyle == SubtitleFontStyle.SANS_BOLD) FontWeight.Bold else FontWeight.Medium,
+                            fontFamily = when (style.fontStyle) {
+                                SubtitleFontStyle.SERIF -> androidx.compose.ui.text.font.FontFamily.Serif
+                                SubtitleFontStyle.MONOSPACE -> androidx.compose.ui.text.font.FontFamily.Monospace
+                                else -> androidx.compose.ui.text.font.FontFamily.SansSerif
+                            },
                             textAlign = TextAlign.Center,
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 shadow = if (style.edgeStyle != SubtitleEdgeStyle.NONE) {
@@ -2768,6 +2793,22 @@ private fun SubtitlesPanel(
                                 inactiveTrackColor = Color.White.copy(alpha = 0.2f),
                             ),
                         )
+                    }
+
+                    SettingsHairline()
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Font", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SubtitleFontStyle.entries.forEach { font ->
+                                LiquidGlassChip(
+                                    label = font.label,
+                                    selected = style.fontStyle == font,
+                                    onClick = { onUpdate(style.copy(fontStyle = font)) },
+                                    backdrop = backdrop,
+                                )
+                            }
+                        }
                     }
 
                     SettingsHairline()
@@ -2904,16 +2945,20 @@ private fun SubtitlesPanel(
 private fun MirrorsPanel(
     hdhubOverride: String,
     fourKOverride: String,
+    ytsOverride: String = "",
+    knabenOverride: String = "",
     diagnosticState: DiagnosticState,
     backdrop: Backdrop,
     onBack: () -> Unit,
-    onSaveUrls: (String, String) -> Unit,
+    onSaveUrls: (String, String, String, String) -> Unit,
     onResetUrls: () -> Unit,
     onRunDiagnostics: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
     var hdhubText by remember(hdhubOverride) { mutableStateOf(hdhubOverride) }
     var fourkText by remember(fourKOverride) { mutableStateOf(fourKOverride) }
+    var ytsText by remember(ytsOverride) { mutableStateOf(ytsOverride) }
+    var knabenText by remember(knabenOverride) { mutableStateOf(knabenOverride) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
@@ -2959,9 +3004,27 @@ private fun MirrorsPanel(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = ytsText,
+                        onValueChange = { ytsText = it },
+                        label = { Text("YTS Base URL") },
+                        placeholder = { Text("https://yts.pw") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = knabenText,
+                        onValueChange = { knabenText = it },
+                        label = { Text("Knaben API URL") },
+                        placeholder = { Text("https://api.knaben.org") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiquidGlassButton(
-                            onClick = { onSaveUrls(hdhubText, fourkText) },
+                            onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText) },
                             backdrop = backdrop,
                             primaryWhite = true,
                             modifier = Modifier.weight(1f),
@@ -2972,6 +3035,8 @@ private fun MirrorsPanel(
                             onClick = {
                                 hdhubText = ""
                                 fourkText = ""
+                                ytsText = ""
+                                knabenText = ""
                                 onResetUrls()
                             },
                             backdrop = backdrop,

@@ -8,10 +8,8 @@ enum class SourceId(val key: String, val label: String) {
     ADDON("addon", "Stremio Addon"),
     HDHUB4U("hdhub4u", "HDHub4u"),
     FOURKHDHUB("4khdhub", "4KHDHub"),
-    X1337X("1337x", "1337x"),
     YTS("yts", "YTS"),
     KNABEN("knaben", "Knaben"),
-    UINDEX("uindex", "UIndex"),
     ARCHIVE_ORG("archive", "Internet Archive"),
     TMDB("tmdb", "TMDB"),
     GENERIC_WP("generic_wp", "Custom Site"),
@@ -62,11 +60,23 @@ enum class SubtitleEdgeStyle(val key: String, val label: String) {
     }
 }
 
+enum class SubtitleFontStyle(val key: String, val label: String) {
+    SANS("sans", "Sans"),
+    SERIF("serif", "Serif"),
+    MONOSPACE("monospace", "Monospace"),
+    SANS_BOLD("sans_bold", "Sans Bold");
+
+    companion object {
+        fun from(key: String?): SubtitleFontStyle = entries.firstOrNull { it.key == key } ?: SANS
+    }
+}
+
 data class SubtitleStyleConfig(
     val fontSizeSp: Float = 20f,
     val textColorHex: Long = 0xFFFFFFFFL,
     val backgroundOpacity: Float = 0.45f,
     val edgeStyle: SubtitleEdgeStyle = SubtitleEdgeStyle.DROP_SHADOW,
+    val fontStyle: SubtitleFontStyle = SubtitleFontStyle.SANS,
     val bottomPaddingDp: Float = 32f,
     val bold: Boolean = false,
 )

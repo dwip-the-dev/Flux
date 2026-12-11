@@ -163,6 +163,10 @@ private fun FluxRoot(
             }
         }
 
+        LaunchedEffect(Unit) {
+            vm.checkForAppUpdate()
+        }
+
         LaunchedEffect(vm.requestSwitchToSettings) {
             if (vm.requestSwitchToSettings) {
                 // Never kill a docked mini-player on the way to Settings (e.g. the
@@ -302,11 +306,12 @@ private fun FluxRoot(
                             PlayerScreen(
                                 session = session,
                                 subtitleStyle = vm.subtitleStyle,
+                                playerAudioConfig = vm.playerAudioConfig,
                                 auddApiToken = vm.auddApiToken,
                                 onSwitchOption = vm::switchPlayerOption,
                                 onSwitchSourceFile = vm::switchPlayerSourceFile,
                                 onTryAutoFailover = vm::tryAutoFailover,
-                                onPlayNextEpisode = vm::playNextEpisodeInPlayer,
+                                onNextEpisodeClick = vm::openNextEpisodeStreamSelection,
                                 onDockPip = vm::dockPlayerInPip,
                                 onRefreshSources = vm::refreshPlayerSources,
                                 onSaveProgress = vm::savePlaybackProgress,
@@ -472,6 +477,8 @@ private fun FluxRoot(
                                             allDebridKey = vm.allDebridKey,
                                             hdhubOverride = vm.hdhubOverride,
                                             fourKOverride = vm.fourKOverride,
+                                            ytsOverride = vm.ytsOverride,
+                                            knabenOverride = vm.knabenOverride,
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,
                                             subtitleStyle = vm.subtitleStyle,
@@ -610,6 +617,77 @@ private fun FluxRoot(
                             tint = Color.White.copy(alpha = 0.7f),
                             modifier = Modifier.clickable { vm.dismissDeepLinkBanner() },
                         )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = vm.appUpdateAvailable != null,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(top = 54.dp),
+            ) {
+                val rel = vm.appUpdateAvailable
+                val bannerContext = LocalContext.current
+                if (rel != null) {
+                    LiquidGlassCard(
+                        backdrop = ambientBackdrop,
+                        cornerRadius = 18.dp,
+                        frosted = true,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Extension, contentDescription = null, tint = Color(0xFF7CE7FF))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update available: v${rel.versionName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = rel.name.ifBlank { rel.tagName } +
+                                        if (rel.isPrerelease) " · Beta" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .clickable {
+                                        val target = rel.apkUrl?.takeIf { it.isNotBlank() } ?: rel.htmlUrl
+                                        if (target.isNotBlank()) {
+                                            runCatching {
+                                                bannerContext.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, android.net.Uri.parse(target))
+                                                )
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Text("Update", style = MaterialTheme.typography.labelLarge, color = Color.Black)
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Dismiss update",
+                                tint = Color.White.copy(alpha = 0.7f),
+                                modifier = Modifier.clickable { vm.dismissAppUpdate() },
+                            )
+                        }
                     }
                 }
             }
