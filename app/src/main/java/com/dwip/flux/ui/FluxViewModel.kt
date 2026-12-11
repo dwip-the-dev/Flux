@@ -32,6 +32,7 @@ import com.dwip.flux.data.HouseholdProfile
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.IntroSkipClient
 import com.dwip.flux.data.IntroSkipData
+import com.dwip.flux.data.KnabenSource
 import com.dwip.flux.data.LocalTorrentEntry
 import com.dwip.flux.data.LocalTorrentIndex
 import com.dwip.flux.data.MagnetParser
@@ -62,8 +63,11 @@ import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktDeviceCode
 import com.dwip.flux.data.TraktRefreshedTokens
 import com.dwip.flux.data.TraktTokenPoll
+import com.dwip.flux.data.UIndexSource
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
+import com.dwip.flux.data.X1337xSource
+import com.dwip.flux.data.YtsSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -369,7 +373,14 @@ class FluxViewModel : ViewModel() {
         private set
 
     var sourceToggles by mutableStateOf(
-        mapOf("archive" to prefs.archiveSourceEnabled, "tmdb" to prefs.tmdbSourceEnabled)
+        mapOf(
+            "archive" to prefs.archiveSourceEnabled,
+            "tmdb" to prefs.tmdbSourceEnabled,
+            "1337x" to prefs.x1337xSourceEnabled,
+            "yts" to prefs.ytsSourceEnabled,
+            "knaben" to prefs.knabenSourceEnabled,
+            "uindex" to prefs.uindexSourceEnabled,
+        )
     )
         private set
 
@@ -617,6 +628,22 @@ class FluxViewModel : ViewModel() {
                     if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
                     else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                 }
+                val x1337xDeferred = async {
+                    if (!prefs.x1337xSourceEnabled) emptyList()
+                    else runCatching { X1337xSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+                val ytsDeferred = async {
+                    if (!prefs.ytsSourceEnabled) emptyList()
+                    else runCatching { YtsSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+                val knabenDeferred = async {
+                    if (!prefs.knabenSourceEnabled) emptyList()
+                    else runCatching { KnabenSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
+                val uindexDeferred = async {
+                    if (!prefs.uindexSourceEnabled) emptyList()
+                    else runCatching { UIndexSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                }
                 // One row per user-configured generic WP site; a failing or
                 // empty site contributes no row. genericSiteSources() derives
                 // from genericSites in order, so zip keeps the display name.
@@ -640,6 +667,10 @@ class FluxViewModel : ViewModel() {
                 val fourk = fourkDeferred.await()
                 val archive = archiveDeferred.await()
                 val tmdb = tmdbDeferred.await()
+                val x1337x = x1337xDeferred.await()
+                val yts = ytsDeferred.await()
+                val knaben = knabenDeferred.await()
+                val uindex = uindexDeferred.await()
                 val genericRows = genericDeferreds.awaitAll().filterNotNull()
 
                 val allRows = buildList {
@@ -655,6 +686,18 @@ class FluxViewModel : ViewModel() {
                     }
                     if (tmdb.isNotEmpty()) {
                         add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdb.take(25), HomeFilter.ALL))
+                    }
+                    if (x1337x.isNotEmpty()) {
+                        add(CatalogRow("idx_1337x", "1337x Movies", "1337x", x1337x.take(25), HomeFilter.MOVIES))
+                    }
+                    if (yts.isNotEmpty()) {
+                        add(CatalogRow("idx_yts", "YTS Latest", "YTS", yts.take(25), HomeFilter.MOVIES))
+                    }
+                    if (knaben.isNotEmpty()) {
+                        add(CatalogRow("idx_knaben", "Knaben Movies", "Knaben", knaben.take(25), HomeFilter.MOVIES))
+                    }
+                    if (uindex.isNotEmpty()) {
+                        add(CatalogRow("idx_uindex", "UIndex Trending", "UIndex", uindex.take(25), HomeFilter.MOVIES))
                     }
                     addAll(genericRows)
                 }
@@ -796,6 +839,18 @@ class FluxViewModel : ViewModel() {
                             }
                             if (prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank()) {
                                 addAll(runCatching { TmdbSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            if (prefs.x1337xSourceEnabled) {
+                                addAll(runCatching { X1337xSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            if (prefs.ytsSourceEnabled) {
+                                addAll(runCatching { YtsSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            if (prefs.knabenSourceEnabled) {
+                                addAll(runCatching { KnabenSource.search(q) }.getOrDefault(emptyList()))
+                            }
+                            if (prefs.uindexSourceEnabled) {
+                                addAll(runCatching { UIndexSource.search(q) }.getOrDefault(emptyList()))
                             }
                             // Generic WP sites (cap 3): all results share
                             // SourceId.GENERIC_WP, but ids are page URLs, so the
@@ -2299,6 +2354,10 @@ class FluxViewModel : ViewModel() {
         when (sourceKey) {
             "archive" -> prefs.archiveSourceEnabled = enabled
             "tmdb" -> prefs.tmdbSourceEnabled = enabled
+            "1337x" -> prefs.x1337xSourceEnabled = enabled
+            "yts" -> prefs.ytsSourceEnabled = enabled
+            "knaben" -> prefs.knabenSourceEnabled = enabled
+            "uindex" -> prefs.uindexSourceEnabled = enabled
             else -> return
         }
         sourceToggles = sourceToggles + (sourceKey to enabled)

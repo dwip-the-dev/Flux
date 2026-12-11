@@ -4,7 +4,7 @@ Flux is a native Android streaming client built with Jetpack Compose. It scrapes
 
 ## Features
 
-- **Indexers** — HDHub4u and 4KHDHub scrapers (search, home catalogs, details, episodes).
+- **Indexers** — HDHub4u and 4KHDHub scrapers (search, home catalogs, details, episodes), plus opt-in torrent indexes **1337x** (HTML listing scraper: search/category rows, detail-page magnets, mirrors + base-URL override), **YTS** (JSON API client: `list_movies`/`movie_details`, hashes/qualities/seeds per torrent), **Knaben** (meta-search API aggregating many trackers — TPB, 1337x, YTS, NyaaSi… — with inline magnets), and **UIndex** (HTML listing scraper with inline magnets). All are off by default — enable them in Settings → Sources. Results are handed to the existing torrent/debrid pipeline as magnet `FileLink`s.
 - **Additional sources** — Internet Archive (public-domain/CC films via archive.org) and TMDB (metadata-only discovery/search/details, no playable streams), registered in `Sources` alongside the indexers above, with Settings toggles (Archive on by default; TMDB needs your API key).
 - **Custom sites** — generic WordPress source driven by a site base URL plus selector config, and generic torrent-site search for user-configured sites (data-layer cores; site and selectors are supplied by the caller).
 - **Local torrent library** — magnet and `.torrent` import with offline search over a local index (`LocalTorrentIndex` data core).
@@ -57,6 +57,10 @@ app/src/main/java/com/dwip/flux/
 └── ui/                    # Compose screens, glass components, theme
 ```
 
+## Legal & disclaimer
+
+Flux is a client app: it does not host, store, or distribute any media or torrents — its sources (including the 1337x and YTS scrapers) only read listings/metadata that third-party sites serve publicly and pass stream/torrent links to services you configure. Flux is not affiliated with those sites or services, and you are responsible for only accessing content you have the right to access and for complying with copyright law and each site's terms. See [DISCLAIMER.md](DISCLAIMER.md) for the full notes, including rights-holder/takedown handling.
+
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE). The MIT License covers the Flux **code only**; it grants no rights in any third-party media, artwork, or metadata the app may display.
