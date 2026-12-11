@@ -7,10 +7,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
 import com.dwip.flux.FluxApp
 import com.dwip.flux.data.ArchiveOrgSource
+import com.dwip.flux.data.ArtworkTintExtractor
+import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
+import com.dwip.flux.data.CollectionsAndShuffle
 import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
@@ -56,6 +60,9 @@ import com.dwip.flux.data.ResolveResult
 import com.dwip.flux.data.ServiceLogin
 import com.dwip.flux.data.SimklAndListsClient
 import com.dwip.flux.data.SimklPinCode
+import com.dwip.flux.data.SmartPlaylist
+import com.dwip.flux.data.SmartPlaylistInputs
+import com.dwip.flux.data.SmartPlaylists
 import com.dwip.flux.data.Source
 import com.dwip.flux.data.SourceId
 import com.dwip.flux.data.Sources
@@ -895,6 +902,15 @@ class FluxViewModel : ViewModel() {
     var introAlreadySeen by mutableStateOf(false)
         private set
 
+    /**
+     * True once the async StartupSnapshot has been published. MainActivity
+     * holds the intro/onboarding until this flips when a launch PIN is
+     * required, so a PIN-locked launch cannot flash ungated UI (or play
+     * the intro over the PIN gate) while the bulk prefs parse is in flight.
+     */
+    var startupSnapshotReady by mutableStateOf(false)
+        private set
+
     fun markIntroSeen() {
         introAlreadySeen = true
         prefs.seenIntro = true
@@ -960,6 +976,19 @@ class FluxViewModel : ViewModel() {
         private set
 
     private var top10Seq = 0
+
+    /** Artwork-derived tint for the settled Home hero page (see [refreshHeroTint]); null = default theme. */
+    var heroTint by mutableStateOf<ArtworkTintRoles?>(null)
+        private set
+
+    /** Artwork-derived tint for the currently open Detail backdrop; null = default theme. */
+    var detailTint by mutableStateOf<ArtworkTintRoles?>(null)
+        private set
+
+    // Sequence tokens: a stale extraction (hero swiped past / detail replaced
+    // or closed) must not publish over the tint for the artwork now on screen.
+    private var heroTintSeq = 0
+    private var detailTintSeq = 0
 
     var searchState by mutableStateOf(SearchUiState())
         private set
@@ -1069,6 +1098,14 @@ class FluxViewModel : ViewModel() {
     var subscribedSeriesKeys by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** User-defined smart playlists (profile-scoped Prefs storage; no UI yet). */
+    var smartPlaylists by mutableStateOf<List<SmartPlaylist>>(emptyList())
+        private set
+
+    /** Series keys with shuffle-play enabled (see [CollectionsAndShuffle]); profile-scoped. */
+    var shuffleSeriesKeys by mutableStateOf<Set<String>>(emptySet())
+        private set
+
     var subscribedSeries by mutableStateOf<List<MediaItem>>(emptyList())
         private set
 
@@ -1112,6 +1149,7 @@ class FluxViewModel : ViewModel() {
         val userRatings: Map<String, Int>,
         val cloudStreamPlugins: List<CloudStreamPluginConfig>,
         val customLists: List<CustomListConfig>,
+        val smartPlaylists: List<SmartPlaylist>,
         val localTorrents: List<LocalTorrentEntry>,
         val profiles: List<HouseholdProfile>,
         val cachedHome: com.dwip.flux.data.Prefs.CachedHome?,
@@ -1144,6 +1182,7 @@ class FluxViewModel : ViewModel() {
         streamExcludeText = prefs.streamExcludeText
         safeModeEnabled = prefs.safeModeEnabled
         subscribedSeriesKeys = prefs.subscribedSeriesKeys
+        shuffleSeriesKeys = prefs.shuffleSeriesKeys
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
         subtitleStyle = prefs.subtitleStyle
@@ -1160,6 +1199,16 @@ class FluxViewModel : ViewModel() {
         lockSettingsWithPin = prefs.lockSettingsWithPin
         hasCompletedOnboarding = prefs.hasCompletedOnboarding
         introAlreadySeen = prefs.seenIntro
+        // Early launch PIN lock from cheap scalar reads only (active profile
+        // id + PIN verifier presence): the profiles list itself is part of
+        // the async snapshot below, but the gate must be visible from the
+        // first frame so ungated content never flashes on a PIN launch.
+        // The snapshot publish re-checks (incl. legacy-PIN migration and a
+        // PIN entered in the meantime) before keeping it locked.
+        if (requirePinOnLaunch && prefs.hasProfilePin(prefs.activeProfileId)) {
+            lockedProfileKey = prefs.activeProfileId
+            pinVerifiedForSession = false
+        }
         tmdbApiKey = prefs.tmdbApiKey
         auddApiToken = prefs.auddApiToken
         downloadConfig = prefs.downloadConfig
@@ -1177,6 +1226,7 @@ class FluxViewModel : ViewModel() {
                     userRatings = prefs.getUserRatings(),
                     cloudStreamPlugins = prefs.getCloudStreamPlugins(),
                     customLists = prefs.getCustomLists(),
+                    smartPlaylists = prefs.getSmartPlaylists(),
                     localTorrents = loadLocalTorrents(),
                     // Legacy plaintext PINs (HouseholdProfile.pinCode) are migrated to
                     // salted-hash storage and cleared from the profiles JSON; Kids /
@@ -1201,13 +1251,17 @@ class FluxViewModel : ViewModel() {
             userRatings = snapshot.userRatings
             cloudStreamPlugins = snapshot.cloudStreamPlugins
             customLists = snapshot.customLists
+            smartPlaylists = snapshot.smartPlaylists
             localTorrents = snapshot.localTorrents
             profiles = snapshot.profiles
             activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
             refreshPinProtectedIds()
             val activeHasPin = activeProfile.id in pinProtectedProfileIds
-            settingsPinLocked = lockSettingsWithPin && activeHasPin
-            if (requirePinOnLaunch && activeHasPin) {
+            // A PIN entered against the early (pre-snapshot) lock above must
+            // not be re-locked by this publish.
+            val pinAlreadyEntered = pinEnteredProfileId == activeProfile.id
+            settingsPinLocked = lockSettingsWithPin && activeHasPin && !pinAlreadyEntered
+            if (requirePinOnLaunch && activeHasPin && !pinAlreadyEntered) {
                 lockedProfileKey = activeProfile.id
                 pinVerifiedForSession = false
             } else {
@@ -1234,6 +1288,7 @@ class FluxViewModel : ViewModel() {
             } else {
                 loadHome(silent = false)
             }
+            startupSnapshotReady = true
 
             // Post-first-frame syncs: none is on a login-critical path (each
             // reads its tokens straight from prefs, and the explicit connect
@@ -1737,12 +1792,70 @@ class FluxViewModel : ViewModel() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Artwork tint producer (settled Home hero + Detail backdrop only;
+    // never per poster row — one 64px decode + Palette pass per artwork,
+    // memoised in ArtworkTintExtractor's LRU)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Extracts the tint for the settled Home hero artwork at [url]
+     * (null/blank clears it). The sequence token drops completions for an
+     * artwork that is no longer settled, so a fast hero swipe cannot
+     * publish a stale tint; a failed load publishes null (default theme).
+     *
+     * Note: no playerAmbientTint — the player's gated backdrop must not
+     * gain a competing tint source in this round.
+     */
+    fun refreshHeroTint(url: String?) {
+        val clean = url?.trim().orEmpty()
+        val mySeq = ++heroTintSeq
+        if (clean.isEmpty()) {
+            heroTint = null
+            return
+        }
+        viewModelScope.launch {
+            val roles = tintRolesFor(clean)
+            if (mySeq == heroTintSeq) heroTint = roles
+        }
+    }
+
+    /** Same producer for the Detail backdrop; cleared when a new detail opens or closes. */
+    private fun refreshDetailTint(url: String?) {
+        val clean = url?.trim().orEmpty()
+        val mySeq = ++detailTintSeq
+        if (clean.isEmpty()) {
+            detailTint = null
+            return
+        }
+        viewModelScope.launch {
+            val roles = tintRolesFor(clean)
+            if (mySeq == detailTintSeq) detailTint = roles
+        }
+    }
+
+    private suspend fun tintRolesFor(url: String): ArtworkTintRoles? = try {
+        ArtworkTintExtractor.tintFor(
+            context = FluxApp.instance,
+            imageLoader = Coil.imageLoader(FluxApp.instance),
+            url = url,
+        )
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
     fun openDetail(item: MediaItem) {
         // Invalidate any in-flight detail/manual/stream fetch for the
         // previously shown item so it cannot publish over this one
         // (the id-only checks below missed same-item reopens).
         detailTargetOverride = null
         detailFetchSeq++
+        // The previous detail's tint must not wash the new page while its
+        // replacement extracts (refreshDetailTint runs on each success path).
+        detailTintSeq++
+        detailTint = null
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
         manualStreamJob?.cancel()
@@ -1767,6 +1880,7 @@ class FluxViewModel : ViewModel() {
                 matchedFiles = cachedDetail.files.filter { Util.isPlayableVideoSource(it) },
                 loading = false,
             )
+            refreshDetailTint(cachedDetail.backdrop ?: cachedDetail.item.backdrop ?: cachedDetail.item.poster)
             if (cachedDetail.item.kind == MediaKind.MOVIE && cachedDetail.files.isEmpty()) {
                 fetchStreamsForDetail(cachedDetail.item, season = null, episode = null, openSheet = false, autoPlay = false)
             }
@@ -1812,6 +1926,7 @@ class FluxViewModel : ViewModel() {
                         resumeProgressPct = plan?.progressPct ?: (movieHist?.progress ?: 0f),
                         loading = false,
                     )
+                    refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
                     if (detail.item.kind == MediaKind.MOVIE) {
                         fetchStreamsForDetail(detail.item, season = null, episode = null, openSheet = false, autoPlay = false)
                     }
@@ -1826,6 +1941,7 @@ class FluxViewModel : ViewModel() {
                         matchedFiles = detail.files.filter { Util.isPlayableVideoSource(it) },
                         loading = false,
                     )
+                    refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1851,6 +1967,10 @@ class FluxViewModel : ViewModel() {
         // the manual sheet state set up below.
         detailTargetOverride = null
         detailFetchSeq++
+        // Same detail-tint invalidation as openDetail: this path also lands
+        // on the Detail page (with its stream sheet open).
+        detailTintSeq++
+        detailTint = null
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
         manualStreamJob?.cancel()
@@ -1881,6 +2001,7 @@ class FluxViewModel : ViewModel() {
                 streamSheetOpen = true,
                 activeEpisodeLabel = label,
             )
+            refreshDetailTint(cachedDetail.backdrop ?: cachedDetail.item.backdrop ?: cachedDetail.item.poster)
             if (resolvedItem.source == SourceId.CINEMETA || resolvedItem.source == SourceId.ADDON) {
                 fetchStreamsForDetail(
                     item = resolvedItem,
@@ -1938,6 +2059,7 @@ class FluxViewModel : ViewModel() {
                         streamSheetOpen = keepSheetOpen,
                         activeEpisodeLabel = label,
                     )
+                    refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
                     if (keepSheetOpen || detail.item.kind == MediaKind.MOVIE) {
                         fetchStreamsForDetail(
                             item = detail.item,
@@ -1963,6 +2085,7 @@ class FluxViewModel : ViewModel() {
                         streamSheetOpen = detailState.streamSheetOpen,
                         resolveError = if (cleanFiles.isEmpty() && detailState.streamSheetOpen) "No links found on this page." else null,
                     )
+                    refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -2001,6 +2124,8 @@ class FluxViewModel : ViewModel() {
         manualStreamJob?.cancel()
         detailFetchJob?.cancel()
         detailFetchSeq++
+        detailTintSeq++
+        detailTint = null
         detailTargetOverride = null
         streamFetchJob?.cancel()
         streamFetchSeq++
@@ -3417,6 +3542,8 @@ class FluxViewModel : ViewModel() {
         favorites = prefs.getFavoritePins()
         dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys
         subscribedSeriesKeys = prefs.subscribedSeriesKeys
+        smartPlaylists = prefs.getSmartPlaylists()
+        shuffleSeriesKeys = prefs.shuffleSeriesKeys
         refreshSubscribedSeries()
         customLists = prefs.getCustomLists()
         traktClientId = prefs.traktClientId
@@ -3907,6 +4034,46 @@ class FluxViewModel : ViewModel() {
         val clean = key.trim()
         return clean.isNotBlank() && clean in subscribedSeriesKeys
     }
+
+    /** Persists [list] as the active profile's smart playlists (see [Prefs.saveSmartPlaylists]). */
+    fun saveSmartPlaylists(list: List<SmartPlaylist>) {
+        smartPlaylists = prefs.saveSmartPlaylists(list)
+    }
+
+    /**
+     * Evaluates [playlist] against the active profile's library snapshot
+     * read straight from Prefs (watchlist/history/records/ratings/watched
+     * marks + now). Parses stored JSON on the caller thread: call
+     * occasionally and off the hot path, never per recomposition.
+     */
+    fun evaluateSmartPlaylist(playlist: SmartPlaylist): List<MediaItem> =
+        SmartPlaylists.evaluate(
+            playlist = playlist,
+            inputs = SmartPlaylistInputs(
+                watchlist = prefs.getWatchlist(),
+                history = prefs.getHistory(),
+                watchedRecords = prefs.getWatchedRecords(),
+                userRatings = prefs.getUserRatings(),
+                watchedIds = prefs.getWatchedIds(),
+                nowMs = System.currentTimeMillis(),
+            ),
+        )
+
+    /**
+     * Toggles shuffle-play for [item]'s series (stable key `imdbId ?: id`,
+     * mirroring subscriptions; see [ContinueWatchingPolicy.keyFor]) and
+     * persists the updated key set. Blank-key items are ignored.
+     */
+    fun toggleSeriesShuffle(item: MediaItem) {
+        val key = ContinueWatchingPolicy.keyFor(item)
+        if (key.isBlank()) return
+        val updated = CollectionsAndShuffle.toggleShuffle(shuffleSeriesKeys, key)
+        prefs.shuffleSeriesKeys = updated
+        shuffleSeriesKeys = updated
+    }
+
+    fun isSeriesShuffleEnabled(item: MediaItem): Boolean =
+        CollectionsAndShuffle.isShuffleEnabled(shuffleSeriesKeys, ContinueWatchingPolicy.keyFor(item))
 
     fun isItemWatched(item: MediaItem): Boolean {
         val key = item.imdbId ?: item.id

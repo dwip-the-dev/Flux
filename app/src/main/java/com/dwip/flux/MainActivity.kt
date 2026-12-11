@@ -167,6 +167,13 @@ private fun FluxRoot(
         var activeTab by rememberSaveable { mutableIntStateOf(0) }
         var heroArtworkUrl by remember { mutableStateOf<String?>(null) }
 
+        // Settled-hero tint producer: HomeScreen reports the settled page's
+        // artwork via onHeroArtworkChanged -> heroArtworkUrl; extraction is
+        // seq-guarded + LRU-cached in the VM/extractor.
+        LaunchedEffect(heroArtworkUrl) {
+            vm.refreshHeroTint(heroArtworkUrl)
+        }
+
         LaunchedEffect(incomingDeepLink) {
             val link = incomingDeepLink
             if (!link.isNullOrBlank()) {
@@ -277,6 +284,12 @@ private fun FluxRoot(
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
         var showIntro by rememberSaveable { mutableStateOf(!vm.introAlreadySeen) }
+        // PIN-launch hold: until the VM's async startup snapshot publishes,
+        // do not compose the intro/onboarding on top of the (early-locked)
+        // PIN gate — the intro block sits after the PIN gate in this Box,
+        // so ungated it would cover the gate, and the tabs behind it are
+        // still in their loading state. Released by startupSnapshotReady.
+        val startupPinHold = vm.requirePinOnLaunch && !vm.startupSnapshotReady
 
         // Predictive back: as the back gesture starts, the whole app
         // surface follows/zooms slightly (see the root Box graphicsLayer),
@@ -483,6 +496,7 @@ private fun FluxRoot(
                             isWatched = activeDetailItem?.let { vm.isItemWatched(it) } ?: false,
                             watchedEpisodes = vm.watchedEpisodes[dSeriesKey].orEmpty(),
                             userRating10 = activeDetailItem?.let { vm.getUserRating(it) } ?: 0,
+                            ambientTint = vm.detailTint,
                             downloadConfig = vm.downloadConfig,
                             onBack = vm::closeDetail,
                             onRetry = { detailState.item?.let(vm::openDetail) },
@@ -540,6 +554,7 @@ private fun FluxRoot(
                                             activeProfile = vm.activeProfile,
                                             onOpenProfiles = { vm.openProfileSwitcher(true) },
                                             ambientBackdrop = ambientBackdrop,
+                                            ambientTint = vm.heroTint,
                                             onHeroArtworkChanged = { heroArtworkUrl = it },
                                             onSelectFilter = vm::setHomeFilter,
                                             onRefresh = vm::loadHome,
@@ -925,7 +940,7 @@ private fun FluxRoot(
                     onCancel = null,
                 )
             }
-            if (!showIntro && !vm.hasCompletedOnboarding) {
+            if (!showIntro && !vm.hasCompletedOnboarding && !startupPinHold) {
                 BackHandler {}
                 FirstLaunchOnboardingScreen(
                     backdrop = ambientBackdrop,
@@ -950,7 +965,7 @@ private fun FluxRoot(
                     onDismiss = vm::closeStremioWebLogin,
                 )
             }
-            if (showIntro) {
+            if (showIntro && !startupPinHold) {
                 BackHandler {}
                 NetflixFluxIntroOverlay(
                     onFinished = {

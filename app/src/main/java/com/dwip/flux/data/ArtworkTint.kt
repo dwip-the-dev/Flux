@@ -329,7 +329,9 @@ class ArtworkTintCache(
 }
 
 private object ArtworkTintPaletteFilter : Palette.Filter {
-    override fun isCandidate(rgb: Int): Boolean = ArtworkTint.isPaletteCandidateArgb(rgb)
+    // Palette.Filter's abstract method in palette 1.0.0 is isAllowed(rgb, hsl).
+    override fun isAllowed(rgb: Int, hsl: FloatArray): Boolean =
+        ArtworkTint.isPaletteCandidateArgb(rgb)
 }
 
 /**
@@ -422,7 +424,7 @@ object ArtworkTintExtractor {
 
         val palette = Palette.Builder(bitmap)
             .maximumColorCount(MAX_PALETTE_COLORS)
-            .resizeArea(MAX_PALETTE_PIXELS)
+            .resizeBitmapArea(MAX_PALETTE_PIXELS)
             .addFilter(ArtworkTintPaletteFilter)
             .generate()
 
