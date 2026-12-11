@@ -294,6 +294,7 @@ fun ProfileScreen(
     onOpenWhosWatching: () -> Unit,
     onEditProfile: (HouseholdProfile) -> Unit,
     onConnectTraktOneTap: () -> Unit,
+    onConnectTraktSmart: () -> Unit = {},
     onStartTraktDeviceAuth: (String, String) -> Unit,
     onConnectTraktToken: (String, String, String) -> Unit,
     onSyncTraktNow: () -> Unit,
