@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a problem with Flux (crash, broken source, playback issue)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please fill in as much as you can.
+        **Never paste API keys, access tokens, passwords, or other secrets into an issue.**
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+      placeholder: e.g. Tapping a movie from Knaben shows "No links found" even though results exist in search…
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to …
+        2. Tap …
+        3. See …
+    validations:
+      required: true
+  - type: input
+    id: flux-version
+    attributes:
+      label: Flux version
+      description: From the APK (Settings, or the release you installed).
+      placeholder: e.g. 1.1.0 / commit abc1234
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device & Android version
+      placeholder: e.g. Pixel 8, Android 15
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots / video
+      description: "Optional but very helpful. Crash log: cacheDir/crash.log via the in-app diagnostics. Redact any tokens/keys first!"
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and didn't find a duplicate
+          required: true
+        - label: This report contains no API keys, tokens, passwords, or other secrets
+          required: true
