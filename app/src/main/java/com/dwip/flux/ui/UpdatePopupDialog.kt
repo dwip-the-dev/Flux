@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.dwip.flux.data.AppRelease
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
-import com.kashif_e.backdrop.backdrops.Backdrop
+import com.kashif_e.backdrop.Backdrop
 
 /**
  * In-app update popup: shown when [com.dwip.flux.data.AppUpdater] finds a
