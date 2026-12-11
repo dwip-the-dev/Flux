@@ -152,6 +152,7 @@ fun parseMediaRating(text: String?): Float? {
  * hides fields the caller has no data for.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Suppress("DEPRECATION") // rememberModalBottomSheetState: replacement API needs a behavior-verified migration
 @Composable
 fun ListOptionsSheet(
     options: ListOptions,

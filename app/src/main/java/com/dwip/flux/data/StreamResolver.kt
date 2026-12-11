@@ -295,7 +295,7 @@ class StreamResolver {
                             // page yields the same URL string, the dequeue visited-check
                             // would otherwise silently drop the retry.
                             visited.remove(url)
-                            queue.add(Hop(lastHubCloud!!, null, 0))
+                            queue.add(Hop(lastHubCloud, null, 0))
                         } else {
                             extractRedirect(page.body, page.url)?.let {
                                 queue.add(Hop(it, page.url, hop.depth + 1))

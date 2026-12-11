@@ -240,7 +240,7 @@ fun InAppPipMiniPlayer(
                     }
                 }
             } else {
-                val player = exo!!
+                val player = exo
 
                 AndroidView(
                     factory = { ctx ->

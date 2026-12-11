@@ -188,7 +188,7 @@ object PeerTubeSource : Source {
                     for (j in 0 until pFiles.length()) {
                         val pf = pFiles.optJSONObject(j) ?: continue
                         val h = resolutionHeightOf(pf)
-                        if (h != null && (maxHeight == null || h > maxHeight!!)) maxHeight = h
+                        if (h != null && (maxHeight == null || h > maxHeight)) maxHeight = h
                         val s = pf.optLong("size", 0L)
                         if (s > 0) totalSize += s
                     }

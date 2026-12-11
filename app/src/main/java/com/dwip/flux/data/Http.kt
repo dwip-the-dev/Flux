@@ -267,7 +267,7 @@ object Http {
             }
 
             if (!location.isNullOrBlank()) {
-                val next = parsed.resolve(location!!)?.toString() ?: break
+                val next = parsed.resolve(location)?.toString() ?: break
                 current = next
                 ref = parsed.toString()
                 continue

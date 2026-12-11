@@ -155,10 +155,11 @@ fun PersonDetailScreen(
                             Text(kf, style = MaterialTheme.typography.bodyMedium, color = palette.textMuted, textAlign = TextAlign.Center)
                         }
 
-                        if (!person?.biography.isNullOrBlank()) {
+                        val biography = person?.biography
+                        if (!biography.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
-                                text = person!!.biography!!,
+                                text = biography,
                                 style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                                 color = Color.White.copy(alpha = 0.86f),
                                 maxLines = if (bioExpanded) Int.MAX_VALUE else 6,
