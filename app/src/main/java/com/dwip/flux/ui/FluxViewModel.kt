@@ -3420,10 +3420,15 @@ class FluxViewModel : ViewModel() {
                             prefs.stremioCoreEmail = cleanEmail
                             stremioCoreConnected = true
                             stremioCoreMessage = "Signed in to Stremio as $cleanEmail"
-                        } else if (resp.code in 200..299) {
-                            stremioCoreMessage = "Stremio sign-in failed: no session returned."
                         } else {
-                            stremioCoreMessage = "Stremio sign-in failed (HTTP ${resp.code})."
+                            val serverMessage = StremioCoreSync.parseAuthError(resp.body)
+                            stremioCoreMessage = if (!serverMessage.isNullOrBlank()) {
+                                "Stremio sign-in failed: $serverMessage"
+                            } else if (resp.code in 200..299) {
+                                "Stremio sign-in failed: no session returned."
+                            } else {
+                                "Stremio sign-in failed (HTTP ${resp.code})."
+                            }
                         }
                     }
                     .onFailure { err ->

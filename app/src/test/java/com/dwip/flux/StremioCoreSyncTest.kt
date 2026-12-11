@@ -84,51 +84,56 @@ class StremioCoreSyncTest {
     }
 
     @Test
-    fun `authHeaders returns bearer header and empty map for blank key`() {
+    fun `parseAuthError surfaces server error messages`() {
         assertEquals(
-            mapOf("Authorization" to "Bearer key123abc"),
-            StremioCoreSync.authHeaders("key123abc"),
+            "Incorrect email or password",
+            StremioCoreSync.parseAuthError("""{"error": {"message": "Incorrect email or password"}}"""),
         )
         assertEquals(
-            mapOf("Authorization" to "Bearer key123abc"),
-            StremioCoreSync.authHeaders("  key123abc  "),
+            "Login failed",
+            StremioCoreSync.parseAuthError("""{"error": "Login failed"}"""),
         )
-        assertTrue(StremioCoreSync.authHeaders("").isEmpty())
-        assertTrue(StremioCoreSync.authHeaders("   ").isEmpty())
+        assertEquals(
+            "invalid_password",
+            StremioCoreSync.parseAuthError("""{"error": {"code": "invalid_password"}}"""),
+        )
+        assertNull(StremioCoreSync.parseAuthError("""{"result": {"authKey": "k"}}"""))
+        assertNull(StremioCoreSync.parseAuthError("not json"))
+        assertNull(StremioCoreSync.parseAuthError(""))
     }
 
     @Test
-    fun `base constants match public auth and core endpoints`() {
-        assertEquals("https://www.strem.io/api/auth", StremioCoreSync.AUTH_BASE)
-        assertEquals("https://www.strem.io/sync/stremio-core/api", StremioCoreSync.CORE_BASE)
+    fun `base constants match the official api endpoint`() {
+        assertEquals("https://api.strem.io/api", StremioCoreSync.API_BASE)
+        assertEquals(StremioCoreSync.API_BASE, StremioCoreSync.AUTH_BASE)
+        assertEquals(StremioCoreSync.API_BASE, StremioCoreSync.CORE_BASE)
         assertEquals("libraryItem", StremioCoreSync.LIBRARY_COLLECTION)
     }
 
     @Test
-    fun `datastoreGetPayload builds json-rpc envelope with get command and keys`() {
+    fun `datastoreGetPayload merges authKey into body with collection and ids`() {
         val payload = StremioCoreSync.datastoreGetPayload(
-            requestId = 42L,
+            authKey = "key123abc",
             collection = "libraryItem",
             keys = listOf("tt0111161", "tt0068646"),
         )
-        val envelope = JSONObject(payload)
+        val body = JSONObject(payload)
 
-        assertEquals(42L, envelope.optLong("id"))
-        assertEquals("datastore", envelope.optString("method"))
-        val params = envelope.optJSONObject("params")
-        assertEquals("libraryItem", params?.optString("collection"))
-        assertEquals("get", params?.optString("command"))
+        assertEquals("key123abc", body.optString("authKey"))
+        assertEquals("libraryItem", body.optString("collection"))
         assertEquals(
             listOf("tt0111161", "tt0068646"),
-            params?.optJSONArray("keys")?.toStringList(),
+            body.optJSONArray("ids")?.toStringList(),
         )
-        assertFalse(params?.has("changes") ?: true)
+        assertFalse(body.has("params"))
+        assertFalse(body.has("method"))
+        assertFalse(body.has("keys"))
     }
 
     @Test
-    fun `datastorePutPayload builds put envelope and converts lastWatched ms to seconds`() {
+    fun `datastorePutPayload merges authKey into body and converts lastWatched ms to seconds`() {
         val payload = StremioCoreSync.datastorePutPayload(
-            requestId = 7L,
+            authKey = "key123abc",
             collection = "libraryItem",
             changes = listOf(
                 CoreLibraryItem(
@@ -142,15 +147,13 @@ class StremioCoreSyncTest {
                 ),
             ),
         )
-        val envelope = JSONObject(payload)
+        val body = JSONObject(payload)
 
-        assertEquals(7L, envelope.optLong("id"))
-        assertEquals("datastore", envelope.optString("method"))
-        val params = envelope.optJSONObject("params")
-        assertEquals("libraryItem", params?.optString("collection"))
-        assertEquals("put", params?.optString("command"))
+        assertEquals("key123abc", body.optString("authKey"))
+        assertEquals("libraryItem", body.optString("collection"))
+        assertFalse(body.has("params"))
 
-        val changes = params?.optJSONArray("changes")
+        val changes = body.optJSONArray("changes")
         assertEquals(1, changes?.length())
         val change = changes?.optJSONObject(0)
         assertEquals("tt0111161", change?.optString("_id"))
@@ -165,7 +168,7 @@ class StremioCoreSyncTest {
     @Test
     fun `datastorePutPayload omits null state fields and omits state when all null`() {
         val payload = StremioCoreSync.datastorePutPayload(
-            requestId = 8L,
+            authKey = "key123abc",
             collection = "libraryItem",
             changes = listOf(
                 CoreLibraryItem(
@@ -185,8 +188,7 @@ class StremioCoreSyncTest {
                 CoreLibraryItem(id = "   ", removed = false, progressMs = 5L),
             ),
         )
-        val params = JSONObject(payload).optJSONObject("params")
-        val changes = params?.optJSONArray("changes")
+        val changes = JSONObject(payload).optJSONArray("changes")
 
         // The blank-id item is skipped.
         assertEquals(2, changes?.length())
@@ -329,6 +331,8 @@ class StremioCoreSyncTest {
         assertTrue(StremioCoreSync.parseDatastorePutResult("""{"result": {"success": true}}"""))
         assertTrue(StremioCoreSync.parseDatastorePutResult("""{"result": true}"""))
         assertTrue(StremioCoreSync.parseDatastorePutResult("""{"id": 3, "result": {"success": true}}"""))
+        assertTrue(StremioCoreSync.parseDatastorePutResult("""{"result": ["tt0111161"]}"""))
+        assertFalse(StremioCoreSync.parseDatastorePutResult("""{"error": {"message": "unauthorized"}}"""))
 
         assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": {"success": false}}"""))
         assertFalse(StremioCoreSync.parseDatastorePutResult("""{"result": false}"""))
