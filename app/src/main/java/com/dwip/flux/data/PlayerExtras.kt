@@ -1,6 +1,9 @@
 package com.dwip.flux.data
 
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToLong
 
 /**
@@ -363,4 +366,162 @@ object SubtitlePreferencePolicy {
         "bg" to "bulgarian", "bul" to "bulgarian", "bulgarian" to "bulgarian",
         "zh" to "chinese", "zho" to "chinese", "chi" to "chinese", "chinese" to "chinese",
     )
+}
+
+/** Which time the seekbar label shows; tapping the label cycles in this order. */
+enum class SeekbarTimeMode { ELAPSED, REMAINING, ENDS_AT }
+
+/**
+ * Pure seekbar-time / clock policy (Stremio-style player info density).
+ *
+ * [label] renders the mode-dependent seekbar text: elapsed keeps the classic
+ * `"pos / dur"`, remaining prefixes the (clamped) remaining time, and ends-at
+ * estimates wall-clock finish as `now + remaining / speed` formatted
+ * `"Ends HH:mm"`. Unknown duration (`durationMs <= 0`) makes remaining and
+ * ends-at fall back to the elapsed label, so the cycle never shows a bogus
+ * `-0:00` / finish time for live or still-buffering media.
+ */
+object SeekbarTimePolicy {
+
+    fun next(mode: SeekbarTimeMode): SeekbarTimeMode = when (mode) {
+        SeekbarTimeMode.ELAPSED -> SeekbarTimeMode.REMAINING
+        SeekbarTimeMode.REMAINING -> SeekbarTimeMode.ENDS_AT
+        SeekbarTimeMode.ENDS_AT -> SeekbarTimeMode.ELAPSED
+    }
+
+    /** Non-finite/non-positive speeds are treated as 1x (engines ignore them too). */
+    fun effectiveSpeed(speed: Float): Float =
+        if (speed.isFinite() && speed > 0f) speed else 1f
+
+    /** Remaining media time clamped to 0; 0 when the duration is unknown. */
+    fun remainingMs(positionMs: Long, durationMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        return (durationMs - positionMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    /** Estimated finish epoch ms at [speed], or null when the duration is unknown. */
+    fun finishEpochMs(
+        nowEpochMs: Long,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+    ): Long? {
+        if (durationMs <= 0L) return null
+        val remaining = remainingMs(positionMs, durationMs).toDouble()
+        return nowEpochMs + (remaining / effectiveSpeed(speed).toDouble()).roundToLong()
+    }
+
+    /** Media-clock format used across the player (`0:00`, `12:34`, `1:02:03`). */
+    fun formatMediaTime(ms: Long): String {
+        if (ms <= 0L) return "0:00"
+        val totalSec = ms / 1000L
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%d:%02d", m, s)
+        }
+    }
+
+    /** 24-hour wall clock (`23:41`) for [epochMs] in [timeZone]. */
+    fun formatClockTime(epochMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
+        val fmt = SimpleDateFormat("HH:mm", Locale.US)
+        fmt.timeZone = timeZone
+        return fmt.format(Date(epochMs))
+    }
+
+    fun label(
+        mode: SeekbarTimeMode,
+        positionMs: Long,
+        durationMs: Long,
+        speed: Float,
+        nowEpochMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val elapsed = "${formatMediaTime(positionMs)} / ${formatMediaTime(durationMs)}"
+        return when (mode) {
+            SeekbarTimeMode.ELAPSED -> elapsed
+            SeekbarTimeMode.REMAINING ->
+                if (durationMs <= 0L) elapsed
+                else "-${formatMediaTime(remainingMs(positionMs, durationMs))} / ${formatMediaTime(durationMs)}"
+            SeekbarTimeMode.ENDS_AT ->
+                finishEpochMs(nowEpochMs, positionMs, durationMs, speed)
+                    ?.let { "Ends ${formatClockTime(it, timeZone)}" }
+                    ?: elapsed
+        }
+    }
+}
+
+/** Press-and-hold temporary speed-up policy (release restores the base speed). */
+object HoldSpeedPolicy {
+    const val SPEED: Float = 2f
+
+    fun effectiveSpeed(holdActive: Boolean, baseSpeed: Float): Float =
+        if (holdActive) SPEED else SeekbarTimePolicy.effectiveSpeed(baseSpeed)
+}
+
+/** Selected-video-track format surfaced by ExoPlayer's TrackFormat (plain values). */
+data class SelectedVideoFormat(
+    val width: Int = 0,
+    val height: Int = 0,
+    val frameRate: Float = 0f,
+    val bitrateBps: Int = 0,
+)
+
+/** Pure stream-info formatting/host policy for the player info panel. */
+object StreamInfoPolicy {
+
+    /**
+     * Host (no port/userinfo/path) of [url] by manual authority parsing, so
+     * malformed engine URLs never throw. IPv6 literals keep their brackets.
+     * A scheme-less string yields its authority-like head (e.g. a losing
+     * relative path simply returns that first segment).
+     */
+    fun hostOf(url: String): String {
+        if (url.isBlank()) return ""
+        val afterScheme = url.substringAfter("://", url)
+        val authority = afterScheme.takeWhile { it != '/' && it != '?' && it != '#' }
+        val hostPort = authority.substringAfterLast('@', authority)
+        return if (hostPort.startsWith("[")) {
+            hostPort.substringBefore("]", "").let { if (it.isEmpty()) hostPort else "$it]" }
+        } else {
+            hostPort.substringBefore(":")
+        }
+    }
+
+    fun isLoopbackUrl(url: String): Boolean = when (hostOf(url).lowercase(Locale.US)) {
+        "127.0.0.1", "localhost", "[::1]" -> true
+        else -> false
+    }
+
+    /**
+     * `"1920x1080 · 23.976 fps · 8.0 Mbps"` from whichever fields are known;
+     * null when nothing is known. Bitrate uses Mbps at >= 1 Mbit/s, else kbps.
+     */
+    fun formatVideoSummary(format: SelectedVideoFormat?): String? {
+        if (format == null) return null
+        val parts = mutableListOf<String>()
+        if (format.width > 0 && format.height > 0) {
+            parts += "${format.width}x${format.height}"
+        }
+        if (format.frameRate.isFinite() && format.frameRate > 0f) {
+            val fps = if (format.frameRate == format.frameRate.toInt().toFloat()) {
+                format.frameRate.toInt().toString()
+            } else {
+                String.format(Locale.US, "%.3f", format.frameRate)
+                    .trimEnd('0').trimEnd('.')
+            }
+            if (fps.isNotEmpty() && fps != "0") parts += "$fps fps"
+        }
+        if (format.bitrateBps > 0) {
+            parts += if (format.bitrateBps >= 1_000_000) {
+                String.format(Locale.US, "%.1f Mbps", format.bitrateBps / 1_000_000f)
+            } else {
+                "${(format.bitrateBps + 500) / 1000} kbps"
+            }
+        }
+        return parts.joinToString(" · ").ifEmpty { null }
+    }
 }

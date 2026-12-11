@@ -20,13 +20,20 @@ object DebridResolver {
         val realDebridKey: String = "",
         val torBoxKey: String = "",
         val allDebridKey: String = "",
+        // Premiumize API key (sent as a Bearer token per the official API docs).
+        // Prefs/Settings wiring is pending (see resolveViaPremiumize); the field
+        // defaults to blank so existing Config constructions keep compiling.
+        val premiumizeKey: String = "",
     ) {
         val hasAnyResolver: Boolean
             get() = torrServeUrl.isNotBlank() ||
                 realDebridKey.isNotBlank() ||
                 torBoxKey.isNotBlank() ||
-                allDebridKey.isNotBlank()
+                allDebridKey.isNotBlank() ||
+                premiumizeKey.isNotBlank()
 
+        // Premiumize participates in resolveTorrent only for now: cloud listing
+        // needs a DebridProvider enum entry (Models.kt) wired in its whens.
         val hasCloudBrowser: Boolean
             get() = realDebridKey.isNotBlank() ||
                 torBoxKey.isNotBlank() ||
@@ -119,7 +126,14 @@ object DebridResolver {
             if (res is ResolveResult.Success) return res
         }
 
-        // 5. Built-in on-device P2P libtorrent4j streamer (no Debrid / no external app needed!)
+        // 5. Premiumize API (failure falls through to the next resolver, never terminal)
+        if (config.premiumizeKey.isNotBlank()) {
+            val res = resolveViaPremiumize(magnet, file, config.premiumizeKey.trim(), ::note, log)
+            if (res is ResolveResult.Success) return res
+            note("premiumize · failed – trying next resolver")
+        }
+
+        // 6. Built-in on-device P2P libtorrent4j streamer (no Debrid / no external app needed!)
         if (!allowP2PFallback) {
             return ResolveResult.Failure("No debrid resolver could provide this torrent.", log)
         }
@@ -274,16 +288,23 @@ object DebridResolver {
 
         val fileId = file.fileIdx ?: 0
         note("torbox · requesting CDN link")
-        val dlRes = Http.request(
-            // Bearer header in `auth` carries the credential; never put the token in the URL (logs/proxies).
-            url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=$torrentId&file_id=$fileId&zip_link=false",
-            headers = auth,
-        )
-        if (dlRes.code !in 200..299) {
-            return ResolveResult.Failure("TorBox requestdl failed (HTTP ${dlRes.code}).", log)
+        // requestdl right after createtorrent fails while the torrent is still
+        // caching server-side (HTTP 200 with no data link): poll a few times
+        // like the Real-Debrid path instead of failing the whole resolve.
+        var dlUrl: String? = null
+        for (attempt in 0 until 4) {
+            val dlRes = Http.request(
+                // Bearer header in `auth` carries the credential; never put the token in the URL (logs/proxies).
+                url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=$torrentId&file_id=$fileId&zip_link=false",
+                headers = auth,
+            )
+            if (dlRes.code in 200..299) {
+                dlUrl = parseTorBoxDirectLink(dlRes.body)
+                if (dlUrl != null) break
+            }
+            if (attempt < 3) delay(1500L)
         }
-        val dlUrl = JSONObject(dlRes.body).optString("data").takeIf { it.startsWith("http") }
-            ?: return ResolveResult.Failure("TorBox returned no direct URL (torrent may still be caching).", log)
+        dlUrl ?: return ResolveResult.Failure("TorBox returned no direct URL (torrent may still be caching).", log)
 
         ResolveResult.Success(
             options = listOf(
@@ -333,7 +354,11 @@ object DebridResolver {
             ?: JSONArray()
         val chosenIdx = (file.fileIdx ?: 0).coerceIn(0, (linksArr.length() - 1).coerceAtLeast(0))
         val lockedLink = linksArr.optJSONObject(chosenIdx)?.optString("link")?.takeIf { it.startsWith("http") }
-            ?: (0 until linksArr.length()).mapNotNull { linksArr.optJSONObject(it)?.optString("link") }.firstOrNull()
+            // Same http filter on the fallback: a blank/non-http first link used
+            // to win here and poison the unlock call with an empty link.
+            ?: (0 until linksArr.length()).mapNotNull {
+                linksArr.optJSONObject(it)?.optString("link")?.takeIf { s -> s.startsWith("http") }
+            }.firstOrNull()
             ?: return ResolveResult.Failure("AllDebrid magnet not cached yet.", log)
 
         note("alldebrid · unlocking link")
@@ -359,6 +384,240 @@ object DebridResolver {
         if (err is CancellationException) throw err
         ResolveResult.Failure("AllDebrid error: ${err.message}", log)
     }
+
+    // -------------------------------------------------------------------------
+    // Premiumize (official API docs: https://www.premiumize.me/api)
+    // Auth: `Authorization: Bearer <api_key>` header (recommended by the docs;
+    // legacy ?apikey= also accepted server-side, deliberately not used).
+    // Every endpoint returns HTTP 200 with a {"status":"success"|"error",...}
+    // envelope, so parsers below check `status`, not just the HTTP code.
+    // Flow: POST /api/transfer/directdl (src=magnet) resolves a cached torrent
+    // synchronously to content[] links; on a miss, POST /api/transfer/create
+    // queues the transfer, GET /api/transfer/list is polled until
+    // finished/seeding, then /api/item/details (single file) or
+    // /api/folder/list (multi-file folder) yields the playable `link`.
+    // -------------------------------------------------------------------------
+
+    internal data class PremiumizeEntry(
+        val path: String,
+        val size: Long,
+        val link: String,
+    )
+
+    internal data class PremiumizeTransfer(
+        val id: String,
+        val name: String,
+        val status: String,
+        val progress: Float,
+        val fileId: String?,
+        val folderId: String?,
+    )
+
+    private suspend fun resolveViaPremiumize(
+        magnet: String,
+        file: FileLink,
+        token: String,
+        note: (String) -> Unit,
+        log: List<String>,
+    ): ResolveResult = runCatching {
+        val auth = mapOf("Authorization" to "Bearer $token")
+        fun premiumizeSuccess(label: String, url: String) = ResolveResult.Success(
+            options = listOf(
+                StreamOption(
+                    label = label,
+                    url = url,
+                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    subtitles = file.subtitles,
+                ),
+            ),
+            log = log,
+        )
+
+        note("premiumize · resolving via directdl")
+        val directRes = Http.request(
+            url = "https://www.premiumize.me/api/transfer/directdl",
+            method = "POST",
+            headers = auth,
+            body = "src=${URLEncoder.encode(magnet, "UTF-8")}",
+        )
+        val directEntries = if (directRes.code in 200..299) {
+            parsePremiumizeDirectDl(directRes.body)
+        } else {
+            emptyList()
+        }
+        pickPremiumizeEntry(directEntries, file.fileIdx)?.let { entry ->
+            note("premiumize · directdl hit")
+            return@runCatching premiumizeSuccess("Premiumize · ${file.label}", entry.link)
+        }
+
+        // directdl miss (torrent not cached): queue a transfer and poll it.
+        note("premiumize · directdl miss – creating transfer")
+        val createRes = Http.request(
+            url = "https://www.premiumize.me/api/transfer/create",
+            method = "POST",
+            headers = auth,
+            body = "src=${URLEncoder.encode(magnet, "UTF-8")}",
+        )
+        val transferId = (if (createRes.code in 200..299) {
+            parsePremiumizeCreatedTransferId(createRes.body)
+        } else {
+            null
+        }) ?: return@runCatching ResolveResult.Failure(
+            "Premiumize directdl + transfer/create failed (HTTP ${createRes.code}).", log,
+        )
+
+        var fileId: String? = null
+        var folderId: String? = null
+        var finished = false
+        for (attempt in 0 until 10) {
+            val listRes = Http.request(
+                url = "https://www.premiumize.me/api/transfer/list",
+                headers = auth,
+            )
+            val transfer = if (listRes.code in 200..299) {
+                parsePremiumizeTransfers(listRes.body).firstOrNull { it.id == transferId }
+            } else {
+                null
+            }
+            if (transfer != null) {
+                if (transfer.status.equals("error", ignoreCase = true)) {
+                    return@runCatching ResolveResult.Failure("Premiumize transfer errored.", log)
+                }
+                if (transfer.status.equals("finished", ignoreCase = true) ||
+                    transfer.status.equals("seeding", ignoreCase = true)
+                ) {
+                    fileId = transfer.fileId
+                    folderId = transfer.folderId
+                    finished = true
+                    break
+                }
+            }
+            if (attempt < 9) delay(2000L)
+        }
+        if (!finished) {
+            return@runCatching ResolveResult.Failure(
+                "Premiumize torrent is not cached yet (transfer still downloading).", log,
+            )
+        }
+
+        val downloadUrl = when {
+            !fileId.isNullOrBlank() -> {
+                val itemRes = Http.request(
+                    url = "https://www.premiumize.me/api/item/details?id=${URLEncoder.encode(fileId, "UTF-8")}",
+                    headers = auth,
+                )
+                if (itemRes.code in 200..299) parsePremiumizeItemLink(itemRes.body) else null
+            }
+            !folderId.isNullOrBlank() -> {
+                val folderRes = Http.request(
+                    url = "https://www.premiumize.me/api/folder/list?id=${URLEncoder.encode(folderId, "UTF-8")}",
+                    headers = auth,
+                )
+                val entries = if (folderRes.code in 200..299) {
+                    parsePremiumizeFolder(folderRes.body)
+                } else {
+                    emptyList()
+                }
+                pickPremiumizeEntry(entries, file.fileIdx)?.link
+            }
+            else -> null
+        }?.takeIf { it.startsWith("http") }
+            ?: return@runCatching ResolveResult.Failure(
+                "Premiumize transfer finished but no playable link resolved.", log,
+            )
+
+        premiumizeSuccess("Premiumize · ${file.label}", downloadUrl)
+    }.getOrElse { err ->
+        if (err is CancellationException) throw err
+        ResolveResult.Failure("Premiumize error: ${err.message}", log)
+    }
+
+    /** String-or-number id read for Premiumize payloads (ids are strings in
+     *  the docs, but tolerate numeric ids / JSONObject.NULL / "null"). */
+    private fun JSONObject.optPremiumizeId(key: String): String? {
+        val raw = opt(key) ?: return null
+        if (raw === JSONObject.NULL) return null
+        return raw.toString().trim().takeIf { it.isNotBlank() && it != "null" }
+    }
+
+    private fun premiumizeSuccessObject(json: String): JSONObject? = runCatching {
+        JSONObject(json).takeIf { it.optString("status").equals("success", ignoreCase = true) }
+    }.getOrNull()
+
+    internal fun parsePremiumizeDirectDl(json: String): List<PremiumizeEntry> {
+        val obj = premiumizeSuccessObject(json) ?: return emptyList()
+        val content = obj.optJSONArray("content") ?: return emptyList()
+        return (0 until content.length()).mapNotNull { i ->
+            val e = content.optJSONObject(i) ?: return@mapNotNull null
+            val link = e.optString("link").trim().takeIf { it.startsWith("http") } ?: return@mapNotNull null
+            PremiumizeEntry(
+                path = e.optString("path").trim(),
+                size = e.optTolerantLong("size", 0L),
+                link = link,
+            )
+        }
+    }
+
+    internal fun parsePremiumizeCreatedTransferId(json: String): String? =
+        premiumizeSuccessObject(json)?.optPremiumizeId("id")
+
+    internal fun parsePremiumizeTransfers(json: String): List<PremiumizeTransfer> {
+        val obj = premiumizeSuccessObject(json) ?: return emptyList()
+        val arr = obj.optJSONArray("transfers") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val t = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = t.optPremiumizeId("id") ?: return@mapNotNull null
+            val progress = when (val raw = t.opt("progress")) {
+                is Number -> raw.toFloat()
+                is String -> raw.trim().toFloatOrNull() ?: 0f
+                else -> 0f
+            }
+            PremiumizeTransfer(
+                id = id,
+                name = t.optString("name").trim().ifBlank { id },
+                status = t.optString("status").trim(),
+                progress = progress,
+                fileId = t.optPremiumizeId("file_id"),
+                folderId = t.optPremiumizeId("folder_id"),
+            )
+        }
+    }
+
+    internal fun parsePremiumizeItemLink(json: String): String? =
+        premiumizeSuccessObject(json)?.optString("link")?.trim()?.takeIf { it.startsWith("http") }
+
+    internal fun parsePremiumizeFolder(json: String): List<PremiumizeEntry> {
+        val obj = premiumizeSuccessObject(json) ?: return emptyList()
+        val content = obj.optJSONArray("content") ?: return emptyList()
+        return (0 until content.length()).mapNotNull { i ->
+            val e = content.optJSONObject(i) ?: return@mapNotNull null
+            if (e.optString("type").equals("folder", ignoreCase = true)) return@mapNotNull null
+            val link = e.optString("link").trim().takeIf { it.startsWith("http") } ?: return@mapNotNull null
+            PremiumizeEntry(
+                path = e.optString("name").trim(),
+                size = e.optTolerantLong("size", 0L),
+                link = link,
+            )
+        }
+    }
+
+    /**
+     * directdl `content[]` order follows the torrent's file order; folder/list
+     * entries are used the same way. A desired index is honoured when in
+     * range (mirrors pickRdFileId); otherwise the largest video file wins.
+     */
+    internal fun pickPremiumizeEntry(entries: List<PremiumizeEntry>, desiredIdx: Int?): PremiumizeEntry? {
+        if (entries.isEmpty()) return null
+        if (desiredIdx != null && desiredIdx in entries.indices) return entries[desiredIdx]
+        val videoExt = listOf(".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts")
+        return entries.filter { e -> videoExt.any { e.path.endsWith(it, ignoreCase = true) } }
+            .maxByOrNull { it.size }
+            ?: entries.maxByOrNull { it.size }
+    }
+
+    internal fun parseTorBoxDirectLink(json: String): String? = runCatching {
+        JSONObject(json).optString("data").takeIf { it.startsWith("http") }
+    }.getOrNull()
 
     // -------------------------------------------------------------------------
     // Real-Time Debrid Cloud Browser (Real-Debrid, TorBox, AllDebrid)
@@ -444,7 +703,7 @@ object DebridResolver {
                     url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=${file.id}&file_id=${file.fileId}&zip_link=false",
                     headers = mapOf("Authorization" to "Bearer $token"),
                 )
-                val dl = JSONObject(res.body).optString("data").takeIf { it.startsWith("http") }
+                val dl = parseTorBoxDirectLink(res.body)
                     ?: error("TorBox link not ready (${file.status})")
                 StreamOption(
                     label = "TorBox · ${file.name}",

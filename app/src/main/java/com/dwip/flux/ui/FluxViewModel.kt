@@ -11,6 +11,7 @@ import com.dwip.flux.FluxApp
 import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
+import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.CloudStreamClient
 import com.dwip.flux.data.CloudStreamPluginConfig
 import com.dwip.flux.data.ContentAdvisory
@@ -22,6 +23,7 @@ import com.dwip.flux.data.DebridResolver
 import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.data.DownloadConfig
 import com.dwip.flux.data.DownloadService
+import com.dwip.flux.data.DownloadStatus
 import com.dwip.flux.data.DownloadTask
 import com.dwip.flux.data.EpisodeItem
 import com.dwip.flux.data.FileLink
@@ -396,6 +398,124 @@ object DownloadQueueReorder {
     }
 }
 
+/**
+ * Pure Stremio-style stream filter rules: comma/semicolon-separated substrings
+ * matched case-insensitively against a stream's label+quality+sourceLabel+host. A stream
+ * passes when it contains at least one include term (when any are configured)
+ * and none of the exclude terms. Empty rules pass everything.
+ */
+object StreamFilterRules {
+    fun parseTerms(raw: String?): List<String> =
+        raw.orEmpty().split(',', ';')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    fun haystack(file: FileLink): String =
+        listOf(file.label, file.quality.orEmpty(), file.sourceLabel, file.host)
+            .joinToString(" ")
+            .lowercase()
+
+    fun matches(file: FileLink, includeTerms: List<String>, excludeTerms: List<String>): Boolean {
+        val include = includeTerms.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+        val exclude = excludeTerms.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+        if (include.isEmpty() && exclude.isEmpty()) return true
+        val haystack = haystack(file)
+        if (include.isNotEmpty() && include.none { haystack.contains(it) }) return false
+        if (exclude.any { haystack.contains(it) }) return false
+        return true
+    }
+
+    /** Alias for [matches] (kept-term wording used by filter call sites). */
+    fun keep(file: FileLink, includeTerms: List<String>, excludeTerms: List<String>): Boolean =
+        matches(file, includeTerms, excludeTerms)
+
+    fun filter(files: List<FileLink>, includeText: String?, excludeText: String?): List<FileLink> {
+        val include = parseTerms(includeText)
+        val exclude = parseTerms(excludeText)
+        if (include.isEmpty() && exclude.isEmpty()) return files
+        return files.filter { matches(it, include, exclude) }
+    }
+}
+
+/**
+ * Pure subscription key policy: a series is subscribed by its `imdbId ?: id`
+ * key (blank imdbIds fall back to id, matching the notifier's dedupe).
+ * Subscriptions are distinct from the watchlist and only feed release alerts.
+ */
+object SeriesSubscriptions {
+    fun keyFor(item: MediaItem): String =
+        item.imdbId?.takeIf { it.isNotBlank() } ?: item.id
+
+    /** Adds [key] when absent, removes it when present; blank keys are a no-op. */
+    fun toggled(keys: Set<String>, key: String): Set<String> {
+        val clean = key.trim()
+        if (clean.isBlank()) return keys
+        return if (clean in keys) keys - clean else keys + clean
+    }
+
+    /** Materializes subscribed items for [keys] from [cache], title-sorted; unknown keys are skipped. */
+    fun itemsFor(keys: Set<String>, cache: Map<String, MediaItem>): List<MediaItem> =
+        keys.mapNotNull { cache[it] }.sortedBy { it.title.lowercase() }
+}
+
+/**
+ * Pure pasted-URL classification and title derivation for
+ * [FluxViewModel.openPastedStreamUrl]. Kept string-only (no android.net.Uri)
+ * so it is unit-testable on the JVM.
+ */
+object PastedStream {
+    private val videoExtensions = setOf(
+        "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "m3u8", "mpd", "flv", "wmv",
+    )
+
+    fun isMagnet(url: String): Boolean = url.trim().startsWith("magnet:", ignoreCase = true)
+
+    fun isHttp(url: String): Boolean {
+        val trimmed = url.trim()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+    }
+
+    /** Host portion of an http(s) URL (no port/userinfo); "" for magnets and host-less input. */
+    fun hostFor(url: String): String {
+        val trimmed = url.trim()
+        if (!isHttp(trimmed)) return ""
+        val afterScheme = trimmed.substringAfter("://", "")
+        return afterScheme.substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+            .substringBefore(':')
+            .trim()
+    }
+
+    /** Hint mirroring other plays: resolvers prefer mpv for likely HEVC 10-bit files. */
+    fun looksHevc10Bit(url: String): Boolean {
+        val lower = url.lowercase()
+        return listOf("hevc", "h265", "x265", "10bit", "10-bit").any { lower.contains(it) }
+    }
+
+    fun titleFor(url: String): String {
+        val trimmed = url.trim()
+        if (isMagnet(trimmed)) {
+            return MagnetParser.parseMagnet(trimmed)?.displayName
+                ?.takeIf { it.isNotBlank() } ?: "Pasted magnet"
+        }
+        val clean = trimmed.substringBefore('#').substringBefore('?')
+        val afterHost = clean.substringAfter("://", clean).substringAfter('/', "")
+        val tailRaw = afterHost.substringAfterLast('/')
+        val decoded = runCatching { java.net.URLDecoder.decode(tailRaw, "UTF-8") }
+            .getOrDefault(tailRaw)
+            .trim()
+        val withoutExt = decoded.substringBeforeLast('.', decoded).takeIf {
+            decoded.substringAfterLast('.', "").lowercase() in videoExtensions
+        } ?: decoded
+        val tidy = withoutExt.replace('_', ' ').replace('-', ' ').trim()
+        return tidy.ifBlank { hostFor(trimmed) }.ifBlank { "Pasted stream" }
+    }
+}
+
 class FluxViewModel : ViewModel() {
     private val prefs = FluxApp.instance.prefs
     private val resolver = FluxApp.instance.resolver
@@ -444,6 +564,42 @@ class FluxViewModel : ViewModel() {
     private val failedFailoverKeys = mutableSetOf<String>()
 
     val downloadsFlow = DownloadService.downloadsFlow
+
+    // Calendar tab data: airing refs for followed/sub­scribed series + the
+    // resolved items keyed by series key (LibraryScreen.CalendarAgendaTab).
+    var calendarRefs by mutableStateOf<List<com.dwip.flux.data.AiringRef>>(emptyList())
+        private set
+
+    var calendarItems by mutableStateOf<Map<String, MediaItem>>(emptyMap())
+        private set
+
+    private var lastCalendarRefreshMs: Long = 0L
+
+    fun refreshCalendarRefs(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && lastCalendarRefreshMs > 0L &&
+            now - lastCalendarRefreshMs < 30L * 60L * 1000L && calendarRefs.isNotEmpty()
+        ) {
+            return
+        }
+        lastCalendarRefreshMs = now
+        viewModelScope.launch {
+            val series = EpisodeReleaseNotifier.seriesCandidates(
+                baseItems = prefs.getWatchlist() + prefs.getHistory().map { it.item },
+                subscribedKeys = prefs.subscribedSeriesKeys,
+            )
+            val refs = mutableListOf<com.dwip.flux.data.AiringRef>()
+            val items = mutableMapOf<String, MediaItem>()
+            for (seriesItem in series) {
+                val key = seriesItem.imdbId?.takeIf { it.isNotBlank() } ?: seriesItem.id
+                val detail = runCatching { CinemetaSource.detail(seriesItem) }.getOrNull() ?: continue
+                refs += EpisodeReleaseNotifier.refsFromEpisodes(key, seriesItem.title, detail.episodes)
+                items[key] = seriesItem
+            }
+            calendarRefs = refs
+            calendarItems = items
+        }
+    }
 
     var watchedIds by mutableStateOf<Set<String>>(emptySet())
         private set
@@ -680,6 +836,12 @@ class FluxViewModel : ViewModel() {
     var allDebridKey by mutableStateOf("")
         private set
 
+    var premiumizeKey by mutableStateOf("")
+        private set
+
+    var subdlApiKey by mutableStateOf("")
+        private set
+
     var hdhubOverride by mutableStateOf("")
         private set
 
@@ -701,6 +863,26 @@ class FluxViewModel : ViewModel() {
 
     var preferredSubtitleLanguage by mutableStateOf("en")
         private set
+
+    var streamIncludeText by mutableStateOf("")
+        private set
+
+    var streamExcludeText by mutableStateOf("")
+        private set
+
+    var safeModeEnabled by mutableStateOf(false)
+        private set
+
+    var subscribedSeriesKeys by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    var subscribedSeries by mutableStateOf<List<MediaItem>>(emptyList())
+        private set
+
+    // Items remembered at subscribe time (and seeded from watchlist/history/
+    // records) so persisted keys can materialize into subscribedSeries;
+    // keys without a cached item still drive EpisodeReleaseNotifier via stubs.
+    private val subscribedItemCache = mutableMapOf<String, MediaItem>()
 
     var engineMode by mutableStateOf(PlaybackEngineMode.AUTO)
         private set
@@ -736,6 +918,8 @@ class FluxViewModel : ViewModel() {
         realDebridKey = prefs.realDebridKey
         torBoxKey = prefs.torBoxKey
         allDebridKey = prefs.allDebridKey
+        premiumizeKey = prefs.premiumizeKey
+        subdlApiKey = prefs.subdlApiKey
         hdhubOverride = prefs.hdhubBaseUrl
         fourKOverride = prefs.fourKBaseUrl
         ytsOverride = prefs.ytsBaseUrl
@@ -743,6 +927,10 @@ class FluxViewModel : ViewModel() {
         autoPlayBest = prefs.autoPlayBest
         preferredSourceLabels = prefs.preferredSourceLabels.sorted()
         preferredSubtitleLanguage = prefs.preferredSubtitleLanguage
+        streamIncludeText = prefs.streamIncludeText
+        streamExcludeText = prefs.streamExcludeText
+        safeModeEnabled = prefs.safeModeEnabled
+        subscribedSeriesKeys = prefs.subscribedSeriesKeys
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
         subtitleStyle = prefs.subtitleStyle
@@ -776,6 +964,7 @@ class FluxViewModel : ViewModel() {
             maxCertification = "",
         )
         watchedRecords = prefs.getWatchedRecords()
+        refreshSubscribedSeries()
         hasCompletedOnboarding = prefs.hasCompletedOnboarding
         tmdbApiKey = prefs.tmdbApiKey
         auddApiToken = prefs.auddApiToken
@@ -1611,6 +1800,9 @@ class FluxViewModel : ViewModel() {
         }
         val capturedSeason = capturedEpisodePair?.first
         val capturedEpisode = capturedEpisodePair?.second
+        // Captured at fetch start like preferredSources below: toggling Safe
+        // Mode or filters mid-fetch applies from the next fetch.
+        val safeMode = prefs.safeModeEnabled
         fun isMine() = StreamFetchGuard.isCurrent(mySeq, streamFetchSeq, item.id, detailState.item?.id) &&
             StreamFetchGuard.episodeMatches(capturedSeason, capturedEpisode, detailState.activeEpisodeLabel)
         detailState = detailState.copy(
@@ -1621,13 +1813,25 @@ class FluxViewModel : ViewModel() {
             resolveError = null,
             resolvedOptions = emptyList(),
             resolvingFile = null,
-            resolveLogs = if (openSheet) listOf("Searching Stremio addons, Nuvio plugins & scrapers…") else emptyList(),
+            resolveLogs = if (openSheet) {
+                listOf(
+                    if (safeMode) {
+                        "Searching addons & indexers (Safe Mode — plugins skipped)…"
+                    } else {
+                        "Searching Stremio addons, Nuvio plugins & scrapers…"
+                    },
+                )
+            } else {
+                emptyList()
+            },
         )
         val moviedbId = detailState.detail?.moviedbId
         val decodes4kMain10 = DeviceCapabilities.current.decodes4kHevcMain10
         // Captured at fetch start (like addons above): toggling a preferred
         // source mid-fetch applies from the next fetch, never mid-publish.
         val preferredSources = prefs.preferredSourceLabels
+        val streamIncludeTerms = StreamFilterRules.parseTerms(prefs.streamIncludeText)
+        val streamExcludeTerms = StreamFilterRules.parseTerms(prefs.streamExcludeText)
         // Bound each source so one slow addon/indexer on mobile data cannot
         // stall the whole sheet until the 60s HTTP call timeout. Partial
         // batches already published stay published when a job times out.
@@ -1647,7 +1851,10 @@ class FluxViewModel : ViewModel() {
             // sources streamed in. Heavy work runs on Default; only the
             // state publish (and autoplay kickoff) touches Main.
             val playableChunk = withContext(Dispatchers.Default) {
-                chunk.filter { Util.isPlayableVideoSource(it) }
+                chunk.filter {
+                    Util.isPlayableVideoSource(it) &&
+                        StreamFilterRules.matches(it, streamIncludeTerms, streamExcludeTerms)
+                }
             }
             if (playableChunk.isEmpty()) return
             var shouldPublish = false
@@ -1706,7 +1913,7 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 val nJob = async {
-                    if (nuvioPluginsEnabled) {
+                    if (nuvioPluginsEnabled && !safeMode) {
                         withTimeoutOrNull(pluginTimeoutMs) {
                             runCatching {
                                 NuvioPluginClient.fetchPluginStreamsStreaming(nuvioPlugins, moviedbId, item.kind, season, episode) { batch ->
@@ -1718,7 +1925,7 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 val csJob = async {
-                    if (cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
+                    if (!safeMode && cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
                         withTimeoutOrNull(pluginTimeoutMs) {
                             runCatching {
                                 CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, season, episode) { batch ->
@@ -1796,7 +2003,11 @@ class FluxViewModel : ViewModel() {
                     matchedFiles = finalFiles,
                     loadingStreams = false,
                     resolveError = if (finalFiles.isEmpty() && openSheet) {
-                        "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, 4KHDHub, YTS, or Knaben."
+                        if (streamIncludeTerms.isNotEmpty() || streamExcludeTerms.isNotEmpty()) {
+                            "No streams matched your stream filters. Clear the include/exclude filters in Settings → Sources and try again."
+                        } else {
+                            "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, 4KHDHub, YTS, or Knaben."
+                        }
                     } else null,
                 )
                 playerSession?.let { cur ->
@@ -1942,6 +2153,79 @@ class FluxViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Plays a user-pasted magnet or http(s) stream URL through the same
+     * resolve machinery as a picked stream ([resolveAndPlay] torrent/http
+     * paths, honoring the Auto-Play preference). A minimal stub item (title
+     * from the magnet display name or the URL host/path tail) stands in for
+     * the absent detail; invalid input surfaces via [deepLinkBanner].
+     */
+    fun openPastedStreamUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            deepLinkBanner = "Paste a magnet or http(s) stream URL first."
+            return
+        }
+        if (PastedStream.isMagnet(trimmed)) {
+            val infoHash = Util.extractInfoHash(trimmed)
+            if (infoHash.isNullOrBlank()) {
+                deepLinkBanner = "Invalid magnet link — no info hash found."
+                return
+            }
+            val parsed = MagnetParser.parseMagnet(trimmed)
+            val title = parsed?.displayName?.takeIf { it.isNotBlank() } ?: "Pasted magnet"
+            val file = FileLink(
+                label = title,
+                url = trimmed,
+                host = "Pasted URL",
+                sourceLabel = "Pasted URL",
+                infoHash = infoHash,
+                trackers = parsed?.trackers.orEmpty(),
+            )
+            val stub = MediaItem(
+                id = "pasted:$infoHash",
+                title = title,
+                poster = null,
+                source = SourceId.CINEMETA,
+                kind = MediaKind.MOVIE,
+            )
+            deepLinkBanner = null
+            // Fresh detail state: a stale activeEpisodeLabel from a previous
+            // detail would fail resolveAndPlay's episode-match check and
+            // silently drop the resolved playback.
+            detailState = DetailUiState(item = stub, matchedFiles = listOf(file))
+            resolveAndPlay(file, forceChooser = false, episodeLabel = null)
+            return
+        }
+        if (PastedStream.isHttp(trimmed)) {
+            val host = PastedStream.hostFor(trimmed)
+            if (host.isBlank()) {
+                deepLinkBanner = "Invalid URL — missing host."
+                return
+            }
+            val title = PastedStream.titleFor(trimmed)
+            val file = FileLink(
+                label = title,
+                url = trimmed,
+                host = host,
+                sourceLabel = "Pasted URL",
+                likelyHevc10Bit = PastedStream.looksHevc10Bit(trimmed),
+            )
+            val stub = MediaItem(
+                id = trimmed,
+                title = title,
+                poster = null,
+                source = SourceId.CINEMETA,
+                kind = MediaKind.MOVIE,
+            )
+            deepLinkBanner = null
+            detailState = DetailUiState(item = stub, matchedFiles = listOf(file))
+            resolveAndPlay(file, forceChooser = false, episodeLabel = null)
+            return
+        }
+        deepLinkBanner = "Unsupported link — paste a magnet: or http(s) URL."
+    }
+
     fun openStreamSheet() {
         detailState = detailState.copy(streamSheetOpen = true)
         if (detailState.matchedFiles.isEmpty() && !detailState.loadingStreams) {
@@ -2080,7 +2364,7 @@ class FluxViewModel : ViewModel() {
             // leads with it regardless of addon return order.
             val externalSubs = SubtitleLanguagePreference.orderByPreferred(
                 runCatching {
-                    StremioAddonClient.fetchAddonSubtitles(addons, item, epSeason, epNum)
+                    StremioAddonClient.fetchAddonSubtitles(addons, item, epSeason, epNum, subdlApiKey = prefs.subdlApiKey)
                 }.getOrDefault(emptyList()),
                 preferredSubtitleLanguage,
             )
@@ -2269,7 +2553,7 @@ class FluxViewModel : ViewModel() {
             subtitleFetchJob = viewModelScope.launch {
                 val externalSubs = SubtitleLanguagePreference.orderByPreferred(
                     runCatching {
-                        StremioAddonClient.fetchAddonSubtitles(addons, session.item, nextEp.season, nextEp.episode)
+                        StremioAddonClient.fetchAddonSubtitles(addons, session.item, nextEp.season, nextEp.episode, subdlApiKey = prefs.subdlApiKey)
                     }.getOrDefault(emptyList()),
                     preferredSubtitleLanguage,
                 )
@@ -2326,11 +2610,12 @@ class FluxViewModel : ViewModel() {
             runCatching {
                 val moviedbId = detailState.detail?.moviedbId
                 val aRes = StremioAddonClient.fetchAddonStreams(addons, item, moviedbId, nextEp.season, nextEp.episode)
-                val nRes = if (nuvioPluginsEnabled) {
+                // Safe Mode skips plugin jobs here too (background prefetch).
+                val nRes = if (nuvioPluginsEnabled && !safeModeEnabled) {
                     NuvioPluginClient.fetchPluginStreams(nuvioPlugins, moviedbId, item.kind, nextEp.season, nextEp.episode)
                 } else emptyList()
                 val csRes = mutableListOf<FileLink>()
-                if (cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
+                if (!safeModeEnabled && cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {
                     CloudStreamClient.fetchStreamsStreaming(cloudStreamPlugins, item, nextEp.season, nextEp.episode) { batch ->
                         csRes += batch
                     }
@@ -2784,6 +3069,8 @@ class FluxViewModel : ViewModel() {
         userRatings = prefs.getUserRatings()
         watchlist = prefs.getWatchlist()
         history = prefs.getHistory()
+        subscribedSeriesKeys = prefs.subscribedSeriesKeys
+        refreshSubscribedSeries()
         customLists = prefs.getCustomLists()
         traktClientId = prefs.traktClientId
         traktClientSecret = prefs.traktClientSecret
@@ -3035,6 +3322,40 @@ class FluxViewModel : ViewModel() {
     }
 
     fun isInWatchlist(id: String): Boolean = watchlist.any { it.id == id }
+
+    /** Seeds [subscribedItemCache] from known items and rebuilds [subscribedSeries]. */
+    private fun refreshSubscribedSeries() {
+        (watchlist + history.map { it.item } + watchedRecords.map { it.item }).forEach { item ->
+            val key = SeriesSubscriptions.keyFor(item)
+            if (key.isNotBlank()) subscribedItemCache.putIfAbsent(key, item)
+        }
+        subscribedSeries = SeriesSubscriptions.itemsFor(subscribedSeriesKeys, subscribedItemCache)
+    }
+
+    /**
+     * Toggles subscription to [item] (key `imdbId ?: id`), distinct from the
+     * watchlist: subscribed series drive new-episode notifications via
+     * EpisodeReleaseNotifier. Blank-key items are ignored.
+     */
+    fun toggleSubscribe(item: MediaItem) {
+        val key = SeriesSubscriptions.keyFor(item)
+        if (key.isBlank()) return
+        subscribedItemCache[key] = item
+        val updated = SeriesSubscriptions.toggled(subscribedSeriesKeys, key)
+        prefs.subscribedSeriesKeys = updated
+        subscribedSeriesKeys = updated
+        subscribedSeries = SeriesSubscriptions.itemsFor(updated, subscribedItemCache)
+    }
+
+    fun isSubscribed(item: MediaItem): Boolean {
+        val key = SeriesSubscriptions.keyFor(item)
+        return key.isNotBlank() && key in subscribedSeriesKeys
+    }
+
+    fun isSubscribedKey(key: String): Boolean {
+        val clean = key.trim()
+        return clean.isNotBlank() && clean in subscribedSeriesKeys
+    }
 
     fun isItemWatched(item: MediaItem): Boolean {
         val key = item.imdbId ?: item.id
@@ -3406,6 +3727,16 @@ class FluxViewModel : ViewModel() {
         allDebridKey = prefs.allDebridKey
     }
 
+    fun savePremiumizeKey(key: String) {
+        prefs.premiumizeKey = key
+        premiumizeKey = prefs.premiumizeKey
+    }
+
+    fun saveSubdlApiKey(key: String) {
+        prefs.subdlApiKey = key
+        subdlApiKey = prefs.subdlApiKey
+    }
+
     fun resetAddons() {
         val defaults = StremioAddonClient.defaultAddons()
         addons = defaults
@@ -3467,6 +3798,23 @@ class FluxViewModel : ViewModel() {
         if (clean == preferredSubtitleLanguage) return
         prefs.preferredSubtitleLanguage = clean
         preferredSubtitleLanguage = clean
+    }
+
+    /**
+     * Persists the stream filter rules (see [StreamFilterRules]); applies
+     * from the next stream fetch (in-flight fetches captured their terms).
+     */
+    fun updateStreamFilterRules(includeText: String, excludeText: String) {
+        prefs.streamIncludeText = includeText.trim()
+        prefs.streamExcludeText = excludeText.trim()
+        streamIncludeText = prefs.streamIncludeText
+        streamExcludeText = prefs.streamExcludeText
+    }
+
+    /** Toggles Safe Mode (skips Nuvio/CloudStream plugin jobs; see [safeModeEnabled]). */
+    fun updateSafeMode(enabled: Boolean) {
+        prefs.safeModeEnabled = enabled
+        safeModeEnabled = enabled
     }
 
     fun setEngine(mode: PlaybackEngineMode) {
@@ -3699,6 +4047,22 @@ class FluxViewModel : ViewModel() {
     fun pauseDownload(id: String) = DownloadService.pause(FluxApp.instance, id)
     fun resumeDownload(id: String) = DownloadService.resume(FluxApp.instance, id)
     fun removeDownload(id: String) = DownloadService.removeOrCancel(FluxApp.instance, id)
+
+    /** Pauses every queued/downloading task (snapshot ids first: pause intents mutate the flow async). */
+    fun pauseAllDownloads() {
+        downloadsFlow.value
+            .filter { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
+            .map { it.id }
+            .forEach { pauseDownload(it) }
+    }
+
+    /** Resumes every paused task (snapshot ids first: resume mutates the flow synchronously). */
+    fun resumeAllDownloads() {
+        downloadsFlow.value
+            .filter { it.status == DownloadStatus.PAUSED }
+            .map { it.id }
+            .forEach { resumeDownload(it) }
+    }
 
     /**
      * Moves a download task to [toIndex] in the persisted queue order,

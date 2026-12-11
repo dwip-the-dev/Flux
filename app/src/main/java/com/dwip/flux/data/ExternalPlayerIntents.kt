@@ -19,8 +19,27 @@ package com.dwip.flux.data
  * - `"title"`: the trimmed media title, only when non-blank.
  * - `"position"`: playback start position in milliseconds as a decimal
  *   string, only when the requested start is > 0 (never negative).
+ *   (Callers that putExtra it as a number should convert it back to Long.)
+ * - `"subtitles_location"`: VLC only. The preferred-language subtitle
+ *   location (URL or path), only when a subtitle URL was provided. Verified
+ *   in VLC-Android source (`PLAY_EXTRA_SUBTITLES_LOCATION`, read via
+ *   `extras.getString(...)` and handed to `addSubtitleTrack(path, true)`).
  * - `"android.intent.extra.title"` (the Intent.EXTRA_TITLE convention key):
  *   chooser title, only in [chooserSpec] and only when non-blank.
+ *
+ * Subtitle / skip-segment forwarding for MX Player and mpv-android:
+ * their documented keys are `"subs"` / `"subs.enable"` **Uri-array** extras
+ * (mpv-android intent docs: `subs (ParcelableArray of Uri)`, with the note
+ * that the API was inspired by the MX Player counterpart). A
+ * `Map<String, String>` spec cannot encode an array extra faithfully, and a
+ * String extra under `"subs"` is silently ignored by those players — so
+ * [mxSpec]/[mpvSpec] carry the preferred subtitle and intro/outro segments
+ * as pure [Spec] fields ([Spec.subtitleUrl], [Spec.introStartMs], …) for the
+ * caller to turn into typed array/segment extras when building the intent.
+ * Neither VLC, MX, nor mpv documents a string extra for intro/outro skip
+ * segments, so those are fields-only on every spec. VLC's
+ * `"subtitles_location"` is a genuine String extra, so [vlcSpec] also puts
+ * it in [Spec.extras] when a subtitle URL is provided.
  */
 object ExternalPlayerIntents {
 
@@ -32,26 +51,111 @@ object ExternalPlayerIntents {
     /** Intent.EXTRA_TITLE convention key, used for the chooser title. */
     private const val EXTRA_TITLE_KEY = "android.intent.extra.title"
 
+    /** VLC String extra carrying the subtitle location to load. */
+    const val VLC_SUBTITLES_LOCATION_KEY = "subtitles_location"
+
     /**
      * A pure intent specification: the package to target (null for the
      * system chooser) and the string extras to `putExtra` on the intent.
+     *
+     * [subtitleUrl] is the caller's preferred-language subtitle URL (trimmed,
+     * null when none/blank). [introStartMs]/[introEndMs] and
+     * [outroStartMs]/[outroEndMs] are a validated skip segment (both null
+     * unless start >= 0 and end > start). These fields exist so callers can
+     * build player-typed extras (e.g. MX/mpv `"subs"` Uri arrays) that this
+     * string-only layer cannot express; see the file doc.
      */
     data class Spec(
         val packageName: String?,
         val extras: Map<String, String>,
+        val subtitleUrl: String? = null,
+        val subtitleLanguage: String? = null,
+        val introStartMs: Long? = null,
+        val introEndMs: Long? = null,
+        val outroStartMs: Long? = null,
+        val outroEndMs: Long? = null,
     )
 
-    /** VLC-first explicit spec: targets [VLC_PACKAGE]. */
-    fun vlcSpec(title: String?, startMs: Long): Spec =
-        Spec(packageName = VLC_PACKAGE, extras = playbackExtras(title, startMs))
+    /**
+     * VLC-first explicit spec: targets [VLC_PACKAGE]. When [subtitleUrl] is
+     * non-blank it is also forwarded as the verified String extra
+     * `"subtitles_location"`.
+     */
+    fun vlcSpec(
+        title: String?,
+        startMs: Long,
+        subtitleUrl: String? = null,
+        subtitleLanguage: String? = null,
+        introStartMs: Long? = null,
+        introEndMs: Long? = null,
+        outroStartMs: Long? = null,
+        outroEndMs: Long? = null,
+    ): Spec {
+        val sub = trimmedOrNull(subtitleUrl)
+        val extras = playbackExtras(title, startMs).toMutableMap().apply {
+            if (sub != null) put(VLC_SUBTITLES_LOCATION_KEY, sub)
+        }
+        return forwardingSpec(
+            packageName = VLC_PACKAGE,
+            extras = extras,
+            subtitleUrl = sub,
+            subtitleLanguage = subtitleLanguage,
+            introStartMs = introStartMs,
+            introEndMs = introEndMs,
+            outroStartMs = outroStartMs,
+            outroEndMs = outroEndMs,
+        )
+    }
 
-    /** MX Player (free/ad) explicit spec: targets [MX_PACKAGE]. */
-    fun mxSpec(title: String?, startMs: Long): Spec =
-        Spec(packageName = MX_PACKAGE, extras = playbackExtras(title, startMs))
+    /**
+     * MX Player (free/ad) explicit spec: targets [MX_PACKAGE]. The subtitle
+     * URL and skip segments are carried as [Spec] fields only (MX reads
+     * them from Uri-array extras this string layer cannot encode).
+     */
+    fun mxSpec(
+        title: String?,
+        startMs: Long,
+        subtitleUrl: String? = null,
+        subtitleLanguage: String? = null,
+        introStartMs: Long? = null,
+        introEndMs: Long? = null,
+        outroStartMs: Long? = null,
+        outroEndMs: Long? = null,
+    ): Spec = forwardingSpec(
+        packageName = MX_PACKAGE,
+        extras = playbackExtras(title, startMs),
+        subtitleUrl = subtitleUrl,
+        subtitleLanguage = subtitleLanguage,
+        introStartMs = introStartMs,
+        introEndMs = introEndMs,
+        outroStartMs = outroStartMs,
+        outroEndMs = outroEndMs,
+    )
 
-    /** mpv-android explicit spec: targets [MPV_PACKAGE]. */
-    fun mpvSpec(title: String?, startMs: Long): Spec =
-        Spec(packageName = MPV_PACKAGE, extras = playbackExtras(title, startMs))
+    /**
+     * mpv-android explicit spec: targets [MPV_PACKAGE]. Same field-only
+     * subtitle/skip forwarding as [mxSpec] (mpv-android's `"subs"` /
+     * `"subs.enable"` extras are Uri arrays).
+     */
+    fun mpvSpec(
+        title: String?,
+        startMs: Long,
+        subtitleUrl: String? = null,
+        subtitleLanguage: String? = null,
+        introStartMs: Long? = null,
+        introEndMs: Long? = null,
+        outroStartMs: Long? = null,
+        outroEndMs: Long? = null,
+    ): Spec = forwardingSpec(
+        packageName = MPV_PACKAGE,
+        extras = playbackExtras(title, startMs),
+        subtitleUrl = subtitleUrl,
+        subtitleLanguage = subtitleLanguage,
+        introStartMs = introStartMs,
+        introEndMs = introEndMs,
+        outroStartMs = outroStartMs,
+        outroEndMs = outroEndMs,
+    )
 
     /**
      * System-chooser fallback spec: no target package (null). Carries the
@@ -77,6 +181,40 @@ object ExternalPlayerIntents {
     /** True only for an exact match against [knownPlayerPackages] (null-safe). */
     fun isKnownPlayer(packageName: String?): Boolean =
         packageName != null && packageName in knownPlayerPackages
+
+    private fun forwardingSpec(
+        packageName: String,
+        extras: Map<String, String>,
+        subtitleUrl: String?,
+        subtitleLanguage: String?,
+        introStartMs: Long?,
+        introEndMs: Long?,
+        outroStartMs: Long?,
+        outroEndMs: Long?,
+    ): Spec {
+        val intro = validSegmentMs(introStartMs, introEndMs)
+        val outro = validSegmentMs(outroStartMs, outroEndMs)
+        return Spec(
+            packageName = packageName,
+            extras = extras,
+            subtitleUrl = trimmedOrNull(subtitleUrl),
+            subtitleLanguage = trimmedOrNull(subtitleLanguage),
+            introStartMs = intro?.first,
+            introEndMs = intro?.second,
+            outroStartMs = outro?.first,
+            outroEndMs = outro?.second,
+        )
+    }
+
+    /** A segment is usable only when both bounds exist and end > start >= 0. */
+    private fun validSegmentMs(startMs: Long?, endMs: Long?): Pair<Long, Long>? {
+        val start = startMs?.coerceAtLeast(0L) ?: return null
+        val end = endMs ?: return null
+        return if (end > start) start to end else null
+    }
+
+    private fun trimmedOrNull(value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun trimmedTitleOrNull(title: String?): String? =
         title?.trim()?.takeIf { it.isNotEmpty() }

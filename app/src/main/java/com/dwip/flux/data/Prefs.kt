@@ -65,6 +65,28 @@ class Prefs(context: Context) {
             .putString(KEY_PREFERRED_SUBTITLE_LANG, value.trim().lowercase().ifBlank { "en" })
             .apply()
 
+    /**
+     * Stremio-style stream filter rules: comma-separated substrings, matched
+     * case-insensitively against a stream's label+quality+sourceLabel. A
+     * stream must contain at least one include term (when non-blank) and no
+     * exclude term. Stored verbatim apart from outer trimming.
+     */
+    var streamIncludeText: String
+        get() = prefs.getString(KEY_STREAM_INCLUDE_TEXT, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_STREAM_INCLUDE_TEXT, value.trim()).apply()
+
+    var streamExcludeText: String
+        get() = prefs.getString(KEY_STREAM_EXCLUDE_TEXT, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_STREAM_EXCLUDE_TEXT, value.trim()).apply()
+
+    /**
+     * Safe Mode (default off): skip the crash-prone Nuvio/CloudStream plugin
+     * jobs during stream fetches; addons, indexers and direct sources still run.
+     */
+    var safeModeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SAFE_MODE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, value).apply()
+
     var appUpdateEnabled: Boolean
         get() = prefs.getBoolean(KEY_APP_UPDATE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_APP_UPDATE_ENABLED, value).apply()
@@ -257,6 +279,23 @@ class Prefs(context: Context) {
         prefs.edit().putString(pKey(KEY_WATCHLIST), MediaItem.listToJson(trimmed)).apply()
         return trimmed
     }
+
+    /**
+     * Subscribed series keys (`imdbId ?: id` of the subscribed item), distinct
+     * from the watchlist: subscriptions only drive new-episode notifications
+     * (see EpisodeReleaseNotifier). Profile-scoped like watchlist/history.
+     */
+    var subscribedSeriesKeys: Set<String>
+        get() = prefs.getStringSet(pKey(KEY_SUBSCRIBED_SERIES), emptySet())
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet() ?: emptySet()
+        set(value) = prefs.edit()
+            .putStringSet(
+                pKey(KEY_SUBSCRIBED_SERIES),
+                value.map { it.trim() }.filter { it.isNotBlank() }.toSet(),
+            )
+            .apply()
 
     fun getWatchedIds(): Set<String> =
         prefs.getStringSet(pKey(KEY_WATCHED_IDS), emptySet())?.toSet() ?: emptySet()
@@ -508,6 +547,14 @@ class Prefs(context: Context) {
         get() = prefs.getString(KEY_AD_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_AD_KEY, value.trim()).apply()
 
+    var premiumizeKey: String
+        get() = prefs.getString(KEY_PREMIUMIZE_KEY, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_PREMIUMIZE_KEY, value.trim()).apply()
+
+    var subdlApiKey: String
+        get() = prefs.getString(KEY_SUBDL_API_KEY, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_SUBDL_API_KEY, value.trim()).apply()
+
     var traktClientId: String
         get() = prefs.getString(pKey(KEY_TRAKT_CLIENT_ID), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_CLIENT_ID), value.trim()).apply()
@@ -690,6 +737,7 @@ class Prefs(context: Context) {
         realDebridKey = realDebridKey,
         torBoxKey = torBoxKey,
         allDebridKey = allDebridKey,
+        premiumizeKey = premiumizeKey,
     )
 
     private fun normalizeBase(raw: String): String {
@@ -710,6 +758,10 @@ class Prefs(context: Context) {
         private const val KEY_AUTO_PLAY = "auto_play_best"
         private const val KEY_PREFERRED_SOURCE_LABELS = "preferred_source_labels_v1"
         private const val KEY_PREFERRED_SUBTITLE_LANG = "preferred_subtitle_lang_v1"
+        private const val KEY_STREAM_INCLUDE_TEXT = "stream_include_text_v1"
+        private const val KEY_STREAM_EXCLUDE_TEXT = "stream_exclude_text_v1"
+        private const val KEY_SAFE_MODE_ENABLED = "safe_mode_enabled_v1"
+        private const val KEY_SUBSCRIBED_SERIES = "subscribed_series_keys_v1"
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
@@ -727,6 +779,8 @@ class Prefs(context: Context) {
         private const val KEY_RD_KEY = "rd_api_key"
         private const val KEY_TORBOX_KEY = "torbox_api_key"
         private const val KEY_AD_KEY = "alldebrid_api_key"
+        private const val KEY_PREMIUMIZE_KEY = "premiumize_api_key"
+        private const val KEY_SUBDL_API_KEY = "subdl_api_key"
         private const val KEY_HOME_CACHE = "home_cache_v1"
         private const val KEY_SUB_FONT_SIZE = "sub_font_size_sp"
         private const val KEY_SUB_COLOR = "sub_text_color_hex"
