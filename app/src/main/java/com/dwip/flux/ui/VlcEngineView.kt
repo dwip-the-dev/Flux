@@ -326,12 +326,12 @@ internal fun VlcEngineView(
             currentMedia = media
             runCatching { previousMedia?.release() }
         }
-        // play() returns Boolean: Result.isSuccess only reports "no
-        // exception", so a play() that returns false (failed to start)
-        // must be checked as a value or the failure surfaces only via the
-        // stall watchdog 20s later.
-        val playOk: Boolean = try { mediaPlayer.play() } catch (e: Exception) { false }
-        val playStarted = latestStartPaused || playOk
+        // play() is void in this libVLC binding: a throw is the only
+        // synchronous failure signal (there is no Boolean result to
+        // check); async start failures still surface via the event
+        // listener / stall watchdog.
+        val playThrew = try { mediaPlayer.play(); false } catch (e: Exception) { true }
+        val playStarted = latestStartPaused || !playThrew
         if (media == null || !playStarted) {
             latestOnFatalError("libVLC playback error")
         }
