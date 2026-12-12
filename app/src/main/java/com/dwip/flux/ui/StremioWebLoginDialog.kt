@@ -74,16 +74,38 @@ private fun stremioHttpsHost(url: String?): String? {
 // core-managed key (not flat `user`/`authKey` keys), so the whole storage
 // has to be scanned; Kotlin extracts the session from the dump.
 private const val STREMIO_SESSION_JS =
-    "(function(){try{var found=false;" +
-        // Current stremio-web stores the session under localStorage 'profile'
-        // as {auth:{key, user}} — no 'authKey' substring anywhere.
-        "try{var p=localStorage.getItem('profile')||'';if(p.indexOf('\"auth\"')>=0)found=true;}catch(e){}" +
-        "if(!found){for(var i=0;i<localStorage.length;i++){var v='';try{v=localStorage.getItem(localStorage.key(i))||'';}catch(e){}" +
-        "if(v.indexOf('authKey')>=0||v.indexOf('auth_key')>=0){found=true;break;}}}" +
-        "if(!found)return;" +
-        "var dump={};" +
-        "for(var j=0;j<localStorage.length;j++){var kk=localStorage.key(j);try{dump[kk]=localStorage.getItem(kk);}catch(e){}}" +
-        "if(window.FluxStremioBridge){window.FluxStremioBridge.onStoredSession(JSON.stringify(dump),'');}" +
+    "(function(){try{" +
+        // Dump localStorage + sessionStorage; current stremio-web stores the
+        // session under 'profile' as {auth:{key, user}} (no 'authKey' text).
+        "var dump={};var txt='';" +
+        "try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);try{var v=localStorage.getItem(k)||'';dump[k]=v;txt+=v;}catch(e){}}}catch(e){}" +
+        "try{for(var s=0;s<sessionStorage.length;s++){var sk=sessionStorage.key(s);try{var sv=sessionStorage.getItem(sk)||'';dump['session:'+sk]=sv;txt+=sv;}catch(e){}}}catch(e){}" +
+        "var hit=txt.indexOf('authKey')>=0||txt.indexOf('auth_key')>=0||txt.indexOf('\"auth\"')>=0;" +
+        "var send=function(extra){try{if(extra)dump['___indexeddb']=extra;}catch(e){}" +
+        "if(window.FluxStremioBridge){window.FluxStremioBridge.onStoredSession(JSON.stringify(dump),'');}};" +
+        "if(hit){send(null);return;}" +
+        // No web-storage hit: stremio-core may persist in IndexedDB instead.
+        // Scan databases (bounded) and hand any auth-bearing text to Kotlin.
+        "if(window.indexedDB&&indexedDB.databases){" +
+        "indexedDB.databases().then(function(dbs){" +
+        "var pending=(dbs&&dbs.length)||0;var foundText='';" +
+        "if(!pending)return;" +
+        "var doneDb=function(){if(--pending===0&&foundText){send(foundText);}};" +
+        "(dbs||[]).forEach(function(info){" +
+        "try{var req=indexedDB.open(info.name);req.onerror=function(){doneDb();};" +
+        "req.onsuccess=function(){var db=req.result;try{" +
+        "var stores=[];try{stores=Array.from(db.objectStoreNames);}catch(e){}" +
+        "if(!stores.length){db.close();doneDb();return;}" +
+        "var remaining=stores.length;" +
+        "var storeDone=function(){if(--remaining===0){try{db.close();}catch(e){}doneDb();}};" +
+        "stores.forEach(function(sn){try{" +
+        "var gr=db.transaction(sn,'readonly').objectStore(sn).getAll();" +
+        "gr.onsuccess=function(){try{var vals=gr.result||[];for(var vi=0;vi<Math.min(vals.length,200);vi++){var sv=typeof vals[vi]==='string'?vals[vi]:JSON.stringify(vals[vi]);if(sv&&sv.indexOf('auth')>=0)foundText+=sv;}}catch(e){}storeDone();};" +
+        "gr.onerror=function(){storeDone();};" +
+        "}catch(e){storeDone();}});" +
+        "}catch(e){try{db.close();}catch(e2){}doneDb();}};" +
+        "}catch(e){doneDb();}});" +
+        "}).catch(function(){});}" +
         "}catch(e){}})()"
 
 /**
@@ -184,6 +206,9 @@ fun StremioWebLoginDialog(
                                     if (!authKey.isNullOrBlank()) {
                                         statusLabel = "Signed in! Finishing…"
                                         finish(authKey, session?.email)
+                                    } else {
+                                        statusLabel =
+                                            "Found browser storage, but no signed-in Stremio session yet — finish logging in above, or paste your AuthKey in Settings."
                                     }
                                 }
                             }

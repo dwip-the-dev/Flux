@@ -765,6 +765,10 @@ class FluxViewModel : ViewModel() {
         private set
 
     var stremioCoreConnected by mutableStateOf(prefs.isStremioCoreConnected)
+
+    /** Stored Stremio account email for display (read-through; prefs is the source of truth). */
+    val stremioCoreEmail: String
+        get() = prefs.stremioCoreEmail
         private set
 
     var stremioCoreBusy by mutableStateOf(false)
@@ -5231,9 +5235,14 @@ class FluxViewModel : ViewModel() {
         if (!appUpdateEnabled && !force) return
         val nowMs = System.currentTimeMillis()
         val lastCheck = prefs.appUpdateLastCheckAtMs
+        val currentAtCheck = currentAppVersion()
+        // A new app build must check on first launch even if the previous
+        // version checked <24h ago — otherwise a fresh release's popup is
+        // suppressed until the throttle expires.
+        val versionChanged = prefs.appUpdateLastCheckedVersion != currentAtCheck
         // A future last-check (clock moved backwards / restored backup)
         // must not suppress checks for up to a day repeatedly.
-        if (!force && lastCheck in 1L..nowMs && nowMs - lastCheck < 24L * 60L * 60L * 1000L) return
+        if (!force && !versionChanged && lastCheck in 1L..nowMs && nowMs - lastCheck < 24L * 60L * 60L * 1000L) return
         if (!force && appUpdateChecking) return
         // A forced check supersedes an in-flight one (e.g. the user just
         // switched channel while a check for the old channel was running):
@@ -5247,7 +5256,8 @@ class FluxViewModel : ViewModel() {
                 val rel = AppUpdater.fetchLatest(channel)
                 if (mySeq != updateCheckSeq) return@launch
                 prefs.appUpdateLastCheckAtMs = System.currentTimeMillis()
-                val current = currentAppVersion()
+                prefs.appUpdateLastCheckedVersion = currentAtCheck
+                val current = currentAtCheck
                 // A manual check (Settings "Check for updates now") is an
                 // explicit re-ask: clear any dismissal for the newest release
                 // so the popup/download is offered again instead of making
