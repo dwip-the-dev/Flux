@@ -445,7 +445,36 @@ object WpSiteParser {
             val first = host.substringBefore(':').toIntOrNull(16)
             return first != null && (first in 0xFE80..0xFEBF || first in 0xFC00..0xFDFF)
         }
+        inetAtonDotted(host)?.let { return isNonPublicIpv4(it) }
         return isNonPublicIpv4(host)
+    }
+
+    /** inet_aton short forms ("2130706433", "127.1", "0x7f000001") folded to dotted quad; null when not such a form. */
+    private fun inetAtonDotted(host: String): String? {
+        fun part(p: String): Long? = when {
+            p.isEmpty() -> null
+            p.startsWith("0x", ignoreCase = true) -> p.substring(2).toLongOrNull(16)
+            p.length > 1 && p[0] == '0' && p.all { it in '0'..'7' } -> p.toLongOrNull(8)
+            p.all { it.isDigit() } -> p.toLongOrNull()
+            else -> null
+        }
+        fun quad(v: Long) = "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
+        val parts = host.split('.')
+        return when (parts.size) {
+            1 -> part(parts[0])?.takeIf { it in 0..0xFFFF_FFFFL }?.let { quad(it) }
+            2 -> {
+                val a = part(parts[0])?.takeIf { it in 0..255L } ?: return null
+                val b = part(parts[1])?.takeIf { it in 0..0xFF_FFFFL } ?: return null
+                quad((a shl 24) or b)
+            }
+            3 -> {
+                val a = part(parts[0])?.takeIf { it in 0..255L } ?: return null
+                val b = part(parts[1])?.takeIf { it in 0..255L } ?: return null
+                val c = part(parts[2])?.takeIf { it in 0..0xFFFFL } ?: return null
+                quad((a shl 24) or (b shl 16) or c)
+            }
+            else -> null
+        }
     }
 
     private fun isNonPublicIpv4(host: String): Boolean {

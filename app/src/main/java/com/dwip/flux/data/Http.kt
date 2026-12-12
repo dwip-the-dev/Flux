@@ -73,7 +73,13 @@ object Http {
 
     private fun parseIpv4Literal(host: String): IntArray? {
         val parts = host.split('.')
-        if (parts.size != 4) return null
+        if (parts.size != 4) {
+            // inet_aton short forms ("2130706433", "127.1", "0x7f000001"):
+            // OkHttp keeps these as host strings, but Java/Python/socket
+            // resolvers fold them to the dotted quad — classify by the
+            // folded address or a decimal loopback bypasses the guard.
+            return parseInetAtonShortForm(parts)
+        }
         val out = IntArray(4)
         for (i in parts.indices) {
             val p = parts[i]
@@ -82,6 +88,36 @@ object Http {
             if (out[i] > 255) return null
         }
         return out
+    }
+
+    private fun parseAtonPart(p: String): Long? = when {
+        p.isEmpty() -> null
+        p.startsWith("0x", ignoreCase = true) -> p.substring(2).toLongOrNull(16)
+        p.length > 1 && p[0] == '0' && p.all { it in '0'..'7' } -> p.toLongOrNull(8)
+        p.all { it.isDigit() } -> p.toLongOrNull()
+        else -> null
+    }
+
+    private fun parseInetAtonShortForm(parts: List<String>): IntArray? {
+        fun quad(v: Long) = intArrayOf(
+            ((v shr 24) and 0xFF).toInt(), ((v shr 16) and 0xFF).toInt(),
+            ((v shr 8) and 0xFF).toInt(), (v and 0xFF).toInt(),
+        )
+        return when (parts.size) {
+            1 -> parseAtonPart(parts[0])?.takeIf { it in 0..0xFFFF_FFFFL }?.let { quad(it) }
+            2 -> {
+                val a = parseAtonPart(parts[0])?.takeIf { it in 0..255L } ?: return null
+                val b = parseAtonPart(parts[1])?.takeIf { it in 0..0xFF_FFFFL } ?: return null
+                quad((a shl 24) or b)
+            }
+            3 -> {
+                val a = parseAtonPart(parts[0])?.takeIf { it in 0..255L } ?: return null
+                val b = parseAtonPart(parts[1])?.takeIf { it in 0..255L } ?: return null
+                val c = parseAtonPart(parts[2])?.takeIf { it in 0..0xFFFFL } ?: return null
+                quad((a shl 24) or (b shl 16) or c)
+            }
+            else -> null
+        }
     }
 
     private fun isNonPublicIpv4(b: IntArray): Boolean {
