@@ -749,6 +749,7 @@ private fun FluxRoot(
                                             onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
                                             onLoginStremioCore = vm::loginStremioCore,
                                             onLoginStremioWeb = vm::openStremioWebLogin,
+                                            onConnectStremioAuthKey = vm::connectStremioWithPastedAuthKey,
                                             appUpdateMessage = vm.appUpdateMessage,
                                             appUpdateChecking = vm.appUpdateChecking,
                                             onCheckForAppUpdate = vm::checkForAppUpdateNow,

@@ -273,6 +273,7 @@ fun SettingsScreen(
     onSaveTmdbAndAuddKeys: (String, String) -> Unit = { _, _ -> },
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginStremioWeb: () -> Unit = {},
+    onConnectStremioAuthKey: (String) -> Unit = {},
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
     stremioCoreMessage: String? = null,
@@ -476,6 +477,7 @@ fun SettingsScreen(
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
                 onLoginStremioCore = onLoginStremioCore,
                 onLoginStremioWeb = onLoginStremioWeb,
+                onConnectStremioAuthKey = onConnectStremioAuthKey,
                 appUpdateMessage = appUpdateMessage,
                 appUpdateChecking = appUpdateChecking,
                 onCheckForAppUpdate = onCheckForAppUpdate,
@@ -1552,6 +1554,7 @@ private fun TraktPanel(
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginStremioWeb: () -> Unit = {},
+    onConnectStremioAuthKey: (String) -> Unit = {},
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
@@ -1597,6 +1600,7 @@ private fun TraktPanel(
     var traktBrowserError by remember(activeProfileId) { mutableStateOf<String?>(null) }
     var stremioEmailText by remember(activeProfileId) { mutableStateOf("") }
     var stremioPasswordText by remember(activeProfileId) { mutableStateOf("") }
+    var stremioAuthKeyText by remember(activeProfileId) { mutableStateOf("") }
     var stremioPasswordVisible by remember(activeProfileId) { mutableStateOf(false) }
     var anilistTokenText by remember(activeProfileId) { mutableStateOf("") }
     var listsCardOpen by remember { mutableStateOf(false) }
@@ -1883,6 +1887,18 @@ private fun TraktPanel(
                     }
                     LiquidGlassButton(onClick = onLoginStremioWeb, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
                         Text("Sign in via browser window", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedTextField(
+                        value = stremioAuthKeyText,
+                        onValueChange = { stremioAuthKeyText = it },
+                        label = { Text("Or paste your AuthKey") },
+                        placeholder = { Text("From Stremio Web: JSON.parse(localStorage.getItem(\"profile\")).auth.key") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    LiquidGlassButton(onClick = { onConnectStremioAuthKey(stremioAuthKeyText) }, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
+                        Text("Connect with pasted AuthKey", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                     stremioCoreMessage?.let { msg ->
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))

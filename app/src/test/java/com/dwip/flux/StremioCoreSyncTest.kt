@@ -491,6 +491,74 @@ class StremioCoreSyncTest {
         assertFalse(isStremioHost(null))
     }
 
+    @Test
+    fun `profile auth key shape is extracted from stored user and dump`() {
+        // Current stremio-web: localStorage "profile" = {"auth":{"key": "...", "user": {...}}}
+        val profileJson = """{"auth":{"key":"PROFILEKEY123","user":{"_id":"u9","email":"p@example.com"}}}"""
+        val fromUser = StremioCoreSync.parseStoredUserJson(profileJson)
+        assertEquals("PROFILEKEY123", fromUser?.authKey)
+        assertEquals("u9", fromUser?.userId)
+        assertEquals("p@example.com", fromUser?.email)
+
+        val fromExtract = StremioCoreSync.extractSessionFromStoredText(profileJson)
+        assertEquals("PROFILEKEY123", fromExtract?.authKey)
+        assertEquals("p@example.com", fromExtract?.email)
+
+        val dump = JSONObject()
+            .put("settings", """{"theme":"dark"}""")
+            .put("profile", profileJson)
+            .toString()
+        val fromDump = StremioCoreSync.parseStoredLocalStorageDump(dump)
+        assertEquals("PROFILEKEY123", fromDump?.authKey)
+        assertEquals("p@example.com", fromDump?.email)
+
+        // Guest profile: auth key absent -> no session.
+        assertNull(
+            StremioCoreSync.extractSessionFromStoredText(
+                """{"auth":{"user":{"_id":"guest","email":""}} }"""
+            )
+        )
+    }
+
+    @Test
+    fun `parseAddonCollection maps account addons to configs`() {
+        val json = """{"result":{"addons":[
+            {"transportUrl":"https://v3-cinemeta.strem.io/manifest.json","transportName":"Cinemeta",
+             "manifest":{"id":"com.linvo.cinemeta","name":"Cinemeta","description":"Catalogs",
+               "resources":[{"name":"meta","types":["movie","series"],"idPrefixes":["tt"]},
+                            {"name":"stream","types":["movie","series"],"idPrefixes":["tt"]}],
+               "catalogs":[{"type":"movie","id":"top","name":"Top Movies","extra":[{"name":"search"}]}]}},
+            {"transportUrl":"https://opensubtitles.strem.io/stremio/v1","transportName":"OpenSubtitles",
+             "manifest":{"id":"org.stremio.opensubtitles","name":"OpenSubtitles","resources":["subtitles"]}},
+            {"transportUrl":"","manifest":{"id":"broken"}},
+            42
+        ],"lastModified":"2026-12-10T18:38:14.697Z"}}"""
+        val addons = StremioCoreSync.parseAddonCollection(json)
+        assertEquals(2, addons.size)
+
+        val cinemeta = addons[0]
+        assertEquals("com.linvo.cinemeta", cinemeta.id)
+        assertEquals("Cinemeta", cinemeta.name)
+        assertEquals("https://v3-cinemeta.strem.io", cinemeta.baseUrl)
+        assertTrue(cinemeta.supportsMeta)
+        assertTrue(cinemeta.supportsStreams)
+        assertEquals(listOf("movie", "series"), cinemeta.streamTypes)
+        assertEquals(listOf("tt"), cinemeta.streamIdPrefixes)
+        assertEquals(1, cinemeta.catalogs.size)
+        assertEquals("top", cinemeta.catalogs[0].id)
+        assertTrue(cinemeta.catalogs[0].supportsSearch)
+
+        val subs = addons[1]
+        assertEquals("org.stremio.opensubtitles", subs.id)
+        assertEquals("https://opensubtitles.strem.io/stremio/v1", subs.baseUrl)
+        assertTrue(subs.supportsSubtitles)
+        assertFalse(subs.supportsStreams)
+
+        assertTrue(StremioCoreSync.parseAddonCollection("").isEmpty())
+        assertTrue(StremioCoreSync.parseAddonCollection("not json").isEmpty())
+        assertTrue(StremioCoreSync.parseAddonCollection("""{"result":{}}""").isEmpty())
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).map { optString(it) }
 }
