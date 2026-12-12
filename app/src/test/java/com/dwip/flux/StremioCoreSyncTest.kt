@@ -2,7 +2,6 @@ package com.dwip.flux
 
 import com.dwip.flux.data.CoreLibraryItem
 import com.dwip.flux.data.StremioCoreSync
-import com.dwip.flux.ui.isStremioHost
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -471,24 +470,52 @@ class StremioCoreSyncTest {
     }
 
     @Test
-    fun `isStremioHost accepts only https stremio hosts`() {
-        assertTrue(isStremioHost("https://app.strem.io/"))
-        assertTrue(isStremioHost("https://strem.io/"))
-        assertTrue(isStremioHost("https://api.strem.io/api/login"))
-        assertTrue(isStremioHost("HTTPS://APP.STREM.IO/login"))
-        assertTrue(isStremioHost("https://app.strem.io:8443/"))
+    fun `link code response parses code link and qrcode`() {
+        val parsed = StremioCoreSync.parseLinkCodeResponse(
+            """{"result":{"success":true,"code":"GMVB","link":"https://link.stremio.com/GMVB","qrcode":"https://link.stremio.com/qr?data=x"}}"""
+        )
+        assertEquals("GMVB", parsed?.code)
+        assertEquals("https://link.stremio.com/GMVB", parsed?.link)
+        assertTrue(parsed?.qrcode?.startsWith("https://link.stremio.com/qr") == true)
+        assertNull(StremioCoreSync.parseLinkCodeResponse(""))
+        assertNull(StremioCoreSync.parseLinkCodeResponse(null))
+        assertNull(StremioCoreSync.parseLinkCodeResponse("""{"result":{"success":true}}"""))
+        assertNull(StremioCoreSync.parseLinkCodeResponse("not json"))
+    }
 
-        // http downgrade is rejected even on the real app host: an http page
-        // must never be able to feed a session to the bridge.
-        assertFalse(isStremioHost("http://app.strem.io/"))
-        assertFalse(isStremioHost("http://strem.io/"))
-        assertFalse(isStremioHost("https://app.strem.io.evil.example/"))
-        assertFalse(isStremioHost("https://strem.io.evil.example/"))
-        assertFalse(isStremioHost("https://evilappstrem.io/"))
-        assertFalse(isStremioHost("https://app.strem.io@evil.example/"))
-        assertFalse(isStremioHost("app.strem.io/"))
-        assertFalse(isStremioHost(""))
-        assertFalse(isStremioHost(null))
+    @Test
+    fun `link read response maps success pending and failures`() {
+        val success = StremioCoreSync.parseLinkReadResponse(
+            """{"result":{"authKey":"AUTHKEY123","success":true}}"""
+        )
+        assertTrue(success is StremioCoreSync.LinkReadResult.Success)
+        assertEquals("AUTHKEY123", (success as StremioCoreSync.LinkReadResult.Success).authKey)
+
+        // Live-verified pending shape before the user authorizes.
+        val pending = StremioCoreSync.parseLinkReadResponse(
+            """{"error":{"code":101,"message":"Invalid or expired token"}}"""
+        )
+        assertTrue(pending is StremioCoreSync.LinkReadResult.Pending)
+
+        val failed = StremioCoreSync.parseLinkReadResponse(
+            """{"error":{"code":400,"message":"bad code"}}"""
+        )
+        assertTrue(failed is StremioCoreSync.LinkReadResult.Failed)
+        assertEquals("bad code", (failed as StremioCoreSync.LinkReadResult.Failed).message)
+
+        // Blank/malformed bodies keep polling rather than failing the flow.
+        assertTrue(StremioCoreSync.parseLinkReadResponse("") is StremioCoreSync.LinkReadResult.Pending)
+        assertTrue(StremioCoreSync.parseLinkReadResponse(null) is StremioCoreSync.LinkReadResult.Pending)
+        assertTrue(StremioCoreSync.parseLinkReadResponse("garbage") is StremioCoreSync.LinkReadResult.Pending)
+    }
+
+    @Test
+    fun `link urls are well formed`() {
+        assertEquals("https://link.stremio.com/api/v2/create?type=Create", StremioCoreSync.createLinkUrl())
+        assertEquals(
+            "https://link.stremio.com/api/v2/read?type=Read&code=GMVB",
+            StremioCoreSync.readLinkUrl("GMVB"),
+        )
     }
 
     @Test
