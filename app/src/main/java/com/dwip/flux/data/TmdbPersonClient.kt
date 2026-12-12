@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -59,21 +60,27 @@ object TmdbPersonClient {
     }
 
     /** One TMDB GET; honours a sane Retry-After on 429 with a single retry. */
-    private suspend fun tmdbRequest(url: String, key: String): Http.ApiResponse? = runCatching<Http.ApiResponse> {
+    private suspend fun tmdbRequest(url: String, key: String): Http.ApiResponse? {
         var retried = false
         while (true) {
-            val res = Http.request(url, headers = TmdbSource.authHeaders(key))
-            if (res.code == 429) {
+            val res = try {
+                Http.request(url, headers = TmdbSource.authHeaders(key))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return null
+            }
+            if (res.code == 429 && !retried) {
                 val waitSeconds = TmdbSource.parseRetryAfterSeconds(res.headers)
-                if (waitSeconds != null && !retried) {
+                if (waitSeconds != null) {
                     retried = true
                     if (waitSeconds > 0) delay(waitSeconds * 1000L)
                     continue
                 }
             }
-            return@runCatching res
+            return res
         }
-    }.getOrNull()
+    }
 
     private fun JSONObject.optCleanString(name: String): String? =
         optString(name).trim().takeIf { it.isNotBlank() && it != "null" }
