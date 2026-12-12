@@ -274,6 +274,9 @@ fun SettingsScreen(
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginStremioWeb: () -> Unit = {},
     onConnectStremioAuthKey: (String) -> Unit = {},
+    stremioCoreConnected: Boolean = false,
+    stremioCoreEmail: String = "",
+    onDisconnectStremioCore: () -> Unit = {},
     onVerifyServiceKey: (String, String) -> Unit = { _, _ -> },
     onLoginAniListToken: (String) -> Unit = {},
     stremioCoreMessage: String? = null,
@@ -478,6 +481,9 @@ fun SettingsScreen(
                 onLoginStremioCore = onLoginStremioCore,
                 onLoginStremioWeb = onLoginStremioWeb,
                 onConnectStremioAuthKey = onConnectStremioAuthKey,
+                stremioCoreConnected = stremioCoreConnected,
+                stremioCoreEmail = stremioCoreEmail,
+                onDisconnectStremioCore = onDisconnectStremioCore,
                 appUpdateMessage = appUpdateMessage,
                 appUpdateChecking = appUpdateChecking,
                 onCheckForAppUpdate = onCheckForAppUpdate,
@@ -1555,6 +1561,9 @@ private fun TraktPanel(
     onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
     onLoginStremioWeb: () -> Unit = {},
     onConnectStremioAuthKey: (String) -> Unit = {},
+    stremioCoreConnected: Boolean = false,
+    stremioCoreEmail: String = "",
+    onDisconnectStremioCore: () -> Unit = {},
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
@@ -1865,6 +1874,23 @@ private fun TraktPanel(
                 ) {
                     Text("Stremio Account", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                     Text("Syncs watchlist/progress (optional)", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                    if (stremioCoreConnected) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (stremioCoreEmail.isNotBlank()) "Connected as ${stremioCoreEmail}" else "Connected to Stremio",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFF6EE7B7),
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onDisconnectStremioCore) {
+                                Text("Disconnect", color = Color(0xFFFF8FA3))
+                            }
+                        }
+                    }
                     val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
                     OutlinedTextField(value = stremioEmailText, onValueChange = { stremioEmailText = it }, label = { Text("Stremio Email") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), colors = fieldColors, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
@@ -2325,10 +2351,10 @@ private fun SourcesSection(
                 LiquidGlassButton(
                     onClick = onShowUpdatePopup,
                     backdrop = backdrop,
-                    primaryWhite = true,
+                    primaryWhite = false,
                     modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                 ) {
-                    Text("Download update v$appUpdateVersion", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Download update v$appUpdateVersion", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
 

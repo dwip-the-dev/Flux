@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -82,7 +84,7 @@ fun UpdatePopupDialog(
                 )
                 if (release.body.isNotBlank()) {
                     Text(
-                        text = release.body.take(500),
+                        text = release.body.take(500).replace("**", "").replace("`", ""),
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFB0B3BE),
                         maxLines = 8,
@@ -99,18 +101,20 @@ fun UpdatePopupDialog(
                     )
                 }
                 if (downloadProgress != null && downloadProgress < 1f) {
+                    val palette = LocalFluxPalette.current
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Color.White.copy(alpha = 0.12f))
-                            .padding(vertical = 3.dp),
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(Color.White.copy(alpha = 0.12f)),
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(downloadProgress.coerceIn(0f, 1f))
-                                .background(Color.White)
-                                .padding(vertical = 3.dp),
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(100.dp))
+                                .background(Brush.horizontalGradient(palette.accentGradient)),
                         )
                     }
                     Text(
@@ -126,22 +130,23 @@ fun UpdatePopupDialog(
                         LiquidGlassButton(
                             onClick = onInstall,
                             backdrop = backdrop,
-                            primaryWhite = true,
+                            primaryWhite = false,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Install update", color = Color.Black, fontWeight = FontWeight.Bold)
+                            Text("Install update", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                         }
                     } else if (downloadProgress == null) {
                         LiquidGlassButton(
                             onClick = onDownload,
                             backdrop = backdrop,
-                            primaryWhite = true,
+                            primaryWhite = false,
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
                                 text = if (release.apkUrl.isNullOrBlank()) "View release" else "Download update",
-                                color = Color.Black,
+                                color = Color.White,
                                 fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
@@ -152,7 +157,7 @@ fun UpdatePopupDialog(
                         primaryWhite = false,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Later", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        Text("Later", color = Color.White, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                     }
                 }
                 if (release.htmlUrl.isNotBlank()) {
