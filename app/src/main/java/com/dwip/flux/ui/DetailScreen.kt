@@ -119,6 +119,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import com.dwip.flux.R
 import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.CastMember
@@ -213,7 +214,7 @@ fun DetailScreen(
     var logoFailed by logoFailedState
     // Coil keys its painter (and reload) on the error callback instance, so a
     // fresh lambda per recomposition restarted the hero logo load.
-    val onLogoError = remember(item.logo) { { logoFailedState.value = true } }
+    val onLogoError = remember(item.logo) { { _: AsyncImagePainter.State.Error -> logoFailedState.value = true } }
     var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
     var trailerDialog by remember(item.id) { mutableStateOf<TrailerItem?>(null) }
 

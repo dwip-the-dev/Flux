@@ -508,7 +508,8 @@ fun TraktWebAuthDialog(
                 traktWebView?.let { wv ->
                     try {
                         runCatching { wv.stopLoading() }
-                        runCatching { wv.removeCallbacksAndMessages(null) }
+                        // No purge-all on View (removeCallbacksAndMessages is a
+                        // Handler API); destroy() below detaches the view.
                         runCatching { wv.removeJavascriptInterface("FluxTraktBridge") }
                         runCatching { wv.webViewClient = WebViewClient() }
                         runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }

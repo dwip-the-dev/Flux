@@ -522,7 +522,7 @@ class DownloadService : Service() {
         // Fire-and-forget IO scope for blocking SAF deletes off the UI thread.
         private val deleteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        private fun mutateDownloads(transform: (List<DownloadTask>) -> List<DownloadTask>, persist: Boolean = true) {
+        private fun mutateDownloads(persist: Boolean = true, transform: (List<DownloadTask>) -> List<DownloadTask>) {
             _downloadsFlow.update { current -> transform(current).toList() }
             // Persist after the CAS commits (not inside the lambda, which may run
             // for a losing attempt): save the value that actually won. Skipped
@@ -578,7 +578,7 @@ class DownloadService : Service() {
          * spacing varies ("Bytes=500-...", "bytes 500-..."), where the old
          * `substringAfter("bytes ")` returned "" -> null and let a 206 slice
          * starting at 0 be appended onto a partial file (corruption).
-         * "bytes */total" (416) yields null, as does any malformed header.
+         * "bytes star/total" (416) yields null, as does any malformed header.
          */
         internal fun parseContentRangeStart(header: String?): Long? {
             val range = header?.trim()?.lowercase()?.substringBefore('/')?.trim() ?: return null
@@ -586,7 +586,7 @@ class DownloadService : Service() {
                 .substringBefore('-').trim().toLongOrNull()
         }
 
-        /** Total file size from "bytes 500-999/2000" (or "bytes */2000"); null if absent/malformed. */
+        /** Total file size from "bytes 500-999/2000" (or "bytes star/2000"); null if absent/malformed. */
         internal fun parseContentRangeTotal(header: String?): Long? {
             val total = header?.substringAfter('/', "")?.trim() ?: return null
             return total.toLongOrNull()?.takeIf { it > 0L }

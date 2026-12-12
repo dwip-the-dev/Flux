@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.HistoryEntry
@@ -419,8 +420,8 @@ fun NuvioPosterCard(
     // every frame of the press-scale animation) restarted the load and
     // thrashed posterFailed. Remembered lambdas over the state holder keep
     // the painter's keys constant for a given poster URL.
-    val onPosterError = remember(item.poster) { { posterFailedState.value = true } }
-    val onPosterSuccess = remember(item.poster) { { posterFailedState.value = false } }
+    val onPosterError = remember(item.poster) { { _: AsyncImagePainter.State.Error -> posterFailedState.value = true } }
+    val onPosterSuccess = remember(item.poster) { { _: AsyncImagePainter.State.Success -> posterFailedState.value = false } }
     val borderBrush = remember {
         Brush.verticalGradient(
             listOf(

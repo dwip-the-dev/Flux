@@ -808,7 +808,7 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
                                 total += n
                             }
                             if (total > BackupRestore.MAX_BACKUP_JSON_CHARS) null
-                            else out.toByteArray().decodeToString(Charsets.UTF_8)
+                            else String(out.toByteArray(), Charsets.UTF_8)
                         }
                     }.getOrNull()
                     BackupRestore.parseBackupJson(text)

@@ -84,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import com.dwip.flux.data.ArtworkTintRoles
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.MediaItem
@@ -459,7 +460,7 @@ private fun GlassHeroSection(
             var logoFailed by logoFailedState
             // Coil keys its painter (and reload) on the error callback instance,
             // so a fresh lambda per recomposition restarted the logo load.
-            val onLogoError = remember(item.logo) { { logoFailedState.value = true } }
+            val onLogoError = remember(item.logo) { { _: AsyncImagePainter.State.Error -> logoFailedState.value = true } }
 
             Box(
                 modifier = Modifier
