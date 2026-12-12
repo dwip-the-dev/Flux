@@ -248,16 +248,15 @@ class DampedDragAnimation(
 
     fun updateValue(value: Float) {
         val target = value.coerceIn(valueRange)
-        // Coalesced drag update: cancel the previous tracked animation
-        // instead of queueing a new animateTo per drag event (the nested
-        // launch this replaces queued two coroutines per event). Animatable's
-        // own mutex still serializes against animateToValue(), and
-        // interrupting the in-flight spring toward the new target is exactly
-        // what animateTo did when the calls raced — same feel, no backlog
-        // of stale targets waiting on the mutex at 120Hz.
+        // Direct manipulation while dragging: snap to the finger (one frame
+        // of latency) instead of spring-chasing every intermediate target.
+        // Springing to each pointer event (cancel + restart per event at
+        // 120Hz) made the droplet trail behind and move in sticky jumps;
+        // the settle spring runs on release via animateToValue().
         valueJob?.cancel()
         valueJob = animationScope.launch {
-            valueAnimation.animateTo(target, valueSpec) { updateVelocity() }
+            valueAnimation.snapTo(target)
+            updateVelocity()
         }
     }
 
