@@ -54,7 +54,7 @@ class HttpHardeningTest {
         // Builder-made cookie bypasses Cookie.parse, so the jar itself must
         // reject Domain=com (would otherwise match every .com host).
         val origin = "https://www.flux-psfx.com/".toHttpUrl()
-        val cookie = Cookie.Builder("psfx2", "1").domain("com").path("/").build()
+        val cookie = Cookie.Builder().name("psfx2").value("1").domain("com").path("/").build()
         Http.cookieJar.saveFromResponse(origin, listOf(cookie))
 
         val loaded = Http.cookieJar.loadForRequest("https://other.flux-psfx.com/".toHttpUrl())
@@ -68,7 +68,7 @@ class HttpHardeningTest {
     @Test
     fun `cookie for unrelated domain is rejected on save`() {
         val origin = "https://evil.flux-crosshost.com/".toHttpUrl()
-        val cookie = Cookie.Builder("bad", "1")
+        val cookie = Cookie.Builder().name("bad").value("1")
             .domain("flux-crossvictim.com").path("/").build()
         Http.cookieJar.saveFromResponse(origin, listOf(cookie))
 
