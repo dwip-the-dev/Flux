@@ -765,11 +765,11 @@ class FluxViewModel : ViewModel() {
         private set
 
     var stremioCoreConnected by mutableStateOf(prefs.isStremioCoreConnected)
+        private set
 
     /** Stored Stremio account email for display (read-through; prefs is the source of truth). */
     val stremioCoreEmail: String
         get() = prefs.stremioCoreEmail
-        private set
 
     var stremioCoreBusy by mutableStateOf(false)
         private set
