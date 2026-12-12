@@ -216,6 +216,7 @@ fun LiquidGlassButton(
             )
             .height(height)
             .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
         content = content,

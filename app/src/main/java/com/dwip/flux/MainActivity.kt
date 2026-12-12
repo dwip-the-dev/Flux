@@ -341,6 +341,16 @@ private fun FluxRoot(
             activity?.onBackPressedDispatcher?.addCallback(activity, predictiveBackCallback)
             onDispose { predictiveBackCallback.remove() }
         }
+        // Completing an install deferred for the unknown-sources grant:
+        // when the user returns from system settings, retry the installer.
+        DisposableEffect(context) {
+            val activity = context as? ComponentActivity
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) vm.retryPendingInstallIfPermitted()
+            }
+            activity?.lifecycle?.addObserver(observer)
+            onDispose { activity?.lifecycle?.removeObserver(observer) }
+        }
         SideEffect {
             // Disabled only on the Home tab, where the double-press
             // BackHandler below owns back instead.
@@ -742,6 +752,8 @@ private fun FluxRoot(
                                             appUpdateMessage = vm.appUpdateMessage,
                                             appUpdateChecking = vm.appUpdateChecking,
                                             onCheckForAppUpdate = vm::checkForAppUpdateNow,
+                                            appUpdateVersion = vm.appUpdateAvailable?.versionName,
+                                            onShowUpdatePopup = vm::showUpdatePopup,
                                             onVerifyServiceKey = vm::verifyServiceKey,
                                             onLoginAniListToken = vm::loginAniListWithToken,
                                             onSaveDebridConfig = vm::saveDebridConfig,
@@ -830,7 +842,7 @@ private fun FluxRoot(
             }
 
             AnimatedVisibility(
-                visible = vm.appUpdateEnabled && vm.appUpdateAvailable != null,
+                visible = vm.appUpdateEnabled && vm.appUpdateAvailable != null && !vm.appUpdateDismissed,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
                 modifier = Modifier

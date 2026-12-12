@@ -937,6 +937,12 @@ class FluxViewModel : ViewModel() {
     var appUpdateAvailable by mutableStateOf<AppRelease?>(null)
         private set
 
+    /** True when the currently available update is the one the user dismissed with "Later". */
+    val appUpdateDismissed: Boolean
+        get() = appUpdateAvailable?.let { isAppUpdateDismissed(it.versionName) } ?: false
+
+    private var pendingInstallAfterPermission = false
+
     var appUpdateChecking by mutableStateOf(false)
         private set
 
@@ -5242,9 +5248,15 @@ class FluxViewModel : ViewModel() {
                 if (mySeq != updateCheckSeq) return@launch
                 prefs.appUpdateLastCheckAtMs = System.currentTimeMillis()
                 val current = currentAppVersion()
+                // A manual check (Settings "Check for updates now") is an
+                // explicit re-ask: clear any dismissal for the newest release
+                // so the popup/download is offered again instead of making
+                // the user toggle channels to reset it.
+                if (force && rel != null && AppUpdater.isNewer(current, rel.versionName)) {
+                    prefs.appUpdateDismissedVersion = ""
+                }
                 appUpdateAvailable = rel?.takeIf { candidate ->
                     AppUpdater.isNewer(current, candidate.versionName) &&
-                        !isAppUpdateDismissed(candidate.versionName) &&
                         (!candidate.apkUrl.isNullOrBlank() || candidate.htmlUrl.isNotBlank())
                 }
                 // A downloaded APK only matches the release it was fetched
@@ -5255,15 +5267,12 @@ class FluxViewModel : ViewModel() {
                     updateDownloadProgress = null
                     updateDownloadError = null
                 }
-                showUpdatePopup = appUpdateEnabled && appUpdateAvailable != null
+                val candidate = appUpdateAvailable
+                showUpdatePopup = appUpdateEnabled && candidate != null &&
+                    !isAppUpdateDismissed(candidate.versionName)
                 if (force) {
                     appUpdateMessage = when {
                         rel == null -> "Couldn't check for updates right now."
-                        // Manual check after dismissing this version: say so
-                        // instead of promising an update popup that the
-                        // dismissed-version filter will keep suppressing.
-                        AppUpdater.isNewer(current, rel.versionName) && isAppUpdateDismissed(rel.versionName) ->
-                            "Update available: ${rel.versionName} (previously dismissed)"
                         AppUpdater.isNewer(current, rel.versionName) -> "Update available: ${rel.versionName}"
                         else -> "You're up to date (${current.ifBlank { "unknown version" }})."
                     }
@@ -5293,7 +5302,9 @@ class FluxViewModel : ViewModel() {
         downloadedUpdateVersion = null
         updateDownloadProgress = null
         updateDownloadError = null
-        appUpdateAvailable = null
+        // appUpdateAvailable intentionally kept: Settings still offers the
+        // download for this version (popup/banner stay hidden via the
+        // dismissal flag), so "Later" never strands the user.
         showUpdatePopup = false
     }
 
@@ -5369,6 +5380,24 @@ class FluxViewModel : ViewModel() {
     fun installDownloadedUpdate() {
         val file = downloadedUpdateFile ?: return
         val ctx = FluxApp.instance
+        // First-time installs need the per-app unknown-sources grant; without
+        // it the installer intent fails silently. Send the user to grant it,
+        // then retry automatically when they return (ON_RESUME hook).
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPermission = true
+            updateDownloadError =
+                "Allow installs from Flux in system settings, then you'll be brought back to install."
+            runCatching {
+                ctx.startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${ctx.packageName}"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+            return
+        }
+        pendingInstallAfterPermission = false
         val uri = androidx.core.content.FileProvider.getUriForFile(
             ctx,
             "${ctx.packageName}.fileprovider",
@@ -5383,6 +5412,15 @@ class FluxViewModel : ViewModel() {
                 updateDownloadError =
                     "Couldn't open the installer. Allow installs from this app in system settings, then try again."
             }
+    }
+
+    /** Called on ON_RESUME: completes an install deferred for the permission grant. */
+    fun retryPendingInstallIfPermitted() {
+        if (!pendingInstallAfterPermission) return
+        val ctx = FluxApp.instance
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) return
+        pendingInstallAfterPermission = false
+        installDownloadedUpdate()
     }
 
     fun openUpdateReleasePage() {

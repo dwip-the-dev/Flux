@@ -255,6 +255,8 @@ fun SettingsScreen(
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
+    appUpdateVersion: String? = null,
+    onShowUpdatePopup: () -> Unit = {},
     onSyncTraktNow: () -> Unit,
     onDisconnectTrakt: () -> Unit,
     onStartSimklAuth: (String) -> Unit = {},
@@ -477,6 +479,8 @@ fun SettingsScreen(
                 appUpdateMessage = appUpdateMessage,
                 appUpdateChecking = appUpdateChecking,
                 onCheckForAppUpdate = onCheckForAppUpdate,
+                appUpdateVersion = appUpdateVersion,
+                onShowUpdatePopup = onShowUpdatePopup,
                 onLoginAniListToken = onLoginAniListToken,
                 stremioCoreMessage = stremioCoreMessage,
                 anilistMessage = anilistMessage,
@@ -1551,6 +1555,8 @@ private fun TraktPanel(
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
+    appUpdateVersion: String? = null,
+    onShowUpdatePopup: () -> Unit = {},
     onLoginAniListToken: (String) -> Unit = {},
     stremioCoreMessage: String? = null,
     anilistMessage: String? = null,
@@ -1924,6 +1930,8 @@ private fun TraktPanel(
                 appUpdateMessage = appUpdateMessage,
                 appUpdateChecking = appUpdateChecking,
                 onCheckForAppUpdate = onCheckForAppUpdate,
+                appUpdateVersion = appUpdateVersion,
+                onShowUpdatePopup = onShowUpdatePopup,
                 genericSites = genericSites,
                 onAddGenericSite = onAddGenericSite,
                 onRemoveGenericSite = onRemoveGenericSite,
@@ -2057,6 +2065,8 @@ private fun SourcesSection(
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
     onCheckForAppUpdate: () -> Unit = {},
+    appUpdateVersion: String? = null,
+    onShowUpdatePopup: () -> Unit = {},
     genericSites: List<Pair<String, String>>,
     onAddGenericSite: (String, String) -> Unit,
     onRemoveGenericSite: (String) -> Unit,
@@ -2294,6 +2304,16 @@ private fun SourcesSection(
                     color = authStatusColor(msg),
                     modifier = Modifier.padding(top = 6.dp),
                 )
+            }
+            if (appUpdateVersion != null) {
+                LiquidGlassButton(
+                    onClick = onShowUpdatePopup,
+                    backdrop = backdrop,
+                    primaryWhite = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                ) {
+                    Text("Download update v$appUpdateVersion", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
             }
 
             SettingsHairline()
