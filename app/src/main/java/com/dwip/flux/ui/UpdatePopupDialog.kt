@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.activity.compose.BackHandler
@@ -68,14 +69,16 @@ fun UpdatePopupDialog(
                     style = MaterialTheme.typography.headlineSmall,
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(bottom = 4.dp),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                 )
                 Text(
                     text = "Flux v${release.versionName}" +
                         if (release.isPrerelease) " (Beta)" else "",
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
-                    modifier = Modifier.padding(bottom = 8.dp),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 )
                 if (release.body.isNotBlank()) {
                     Text(
@@ -114,7 +117,8 @@ fun UpdatePopupDialog(
                         text = "Downloading update… ${(downloadProgress * 100).toInt()}%",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xFFB0B3BE),
-                        modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
                     )
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
@@ -154,13 +158,16 @@ fun UpdatePopupDialog(
                 if (release.htmlUrl.isNotBlank()) {
                     Box(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .padding(top = 10.dp)
                             .clickable(onClick = onViewRelease),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = "View release page",
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White.copy(alpha = 0.75f),
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
