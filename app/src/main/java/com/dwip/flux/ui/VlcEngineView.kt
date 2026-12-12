@@ -330,7 +330,8 @@ internal fun VlcEngineView(
         // exception", so a play() that returns false (failed to start)
         // must be checked as a value or the failure surfaces only via the
         // stall watchdog 20s later.
-        val playStarted = latestStartPaused || runCatching { mediaPlayer.play() }.getOrDefault(false)
+        val playOk: Boolean = try { mediaPlayer.play() } catch (e: Exception) { false }
+        val playStarted = latestStartPaused || playOk
         if (media == null || !playStarted) {
             latestOnFatalError("libVLC playback error")
         }

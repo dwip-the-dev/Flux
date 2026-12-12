@@ -59,7 +59,7 @@ object TmdbPersonClient {
     }
 
     /** One TMDB GET; honours a sane Retry-After on 429 with a single retry. */
-    private suspend fun tmdbRequest(url: String, key: String): Http.ApiResponse? = runCatching {
+    private suspend fun tmdbRequest(url: String, key: String): Http.ApiResponse? = runCatching<Http.ApiResponse> {
         var retried = false
         while (true) {
             val res = Http.request(url, headers = TmdbSource.authHeaders(key))
