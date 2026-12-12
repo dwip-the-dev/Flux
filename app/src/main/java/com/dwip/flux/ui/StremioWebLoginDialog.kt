@@ -75,8 +75,11 @@ private fun stremioHttpsHost(url: String?): String? {
 // has to be scanned; Kotlin extracts the session from the dump.
 private const val STREMIO_SESSION_JS =
     "(function(){try{var found=false;" +
-        "for(var i=0;i<localStorage.length;i++){var v='';try{v=localStorage.getItem(localStorage.key(i))||'';}catch(e){}" +
-        "if(v.indexOf('authKey')>=0||v.indexOf('auth_key')>=0){found=true;break;}}" +
+        // Current stremio-web stores the session under localStorage 'profile'
+        // as {auth:{key, user}} — no 'authKey' substring anywhere.
+        "try{var p=localStorage.getItem('profile')||'';if(p.indexOf('\"auth\"')>=0)found=true;}catch(e){}" +
+        "if(!found){for(var i=0;i<localStorage.length;i++){var v='';try{v=localStorage.getItem(localStorage.key(i))||'';}catch(e){}" +
+        "if(v.indexOf('authKey')>=0||v.indexOf('auth_key')>=0){found=true;break;}}}" +
         "if(!found)return;" +
         "var dump={};" +
         "for(var j=0;j<localStorage.length;j++){var kk=localStorage.key(j);try{dump[kk]=localStorage.getItem(kk);}catch(e){}}" +

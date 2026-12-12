@@ -97,7 +97,16 @@ object StremioCoreSync {
      * Body for `POST {AUTH_BASE}/login`: `{"email","password"}`.
      * The email is trimmed; the password is sent exactly as given.
      */
-    fun loginPayload(email: String, password: String): String = authPayload(email, password)
+    /**
+     * Body for `POST {AUTH_BASE}/login`. Mirrors the official JS client
+     * (`stremio-api-client`): `{"email","password","facebook":false}`.
+     * Verified live against api.strem.io (HTTP 200).
+     */
+    fun loginPayload(email: String, password: String): String = JSONObject().apply {
+        put("email", email.trim())
+        put("password", password)
+        put("facebook", false)
+    }.toString()
 
     /**
      * Body for `POST {AUTH_BASE}/register`. Assumed to be the same
@@ -177,11 +186,17 @@ object StremioCoreSync {
         } else {
             val root = JSONObject(json)
             val holder = root.optJSONObject("user") ?: root
-            val authKey = flexibleString(holder, "authKey") ?: flexibleString(holder, "auth_key") ?: return null
+            // Current stremio-web stores `profile.auth.key` (not a flat
+            // authKey field) — accept that shape too.
+            val authObj = holder.optJSONObject("auth") ?: root.optJSONObject("auth")
+            val authKey = flexibleString(holder, "authKey") ?: flexibleString(holder, "auth_key")
+                ?: authObj?.let { flexibleString(it, "key") }
+                ?: return null
+            val userHolder = authObj?.optJSONObject("user") ?: holder
             CoreSession(
                 authKey = authKey,
-                userId = flexibleString(holder, "_id") ?: flexibleString(holder, "id"),
-                email = flexibleString(holder, "email"),
+                userId = flexibleString(userHolder, "_id") ?: flexibleString(userHolder, "id"),
+                email = flexibleString(userHolder, "email"),
             )
         }
     } catch (_: Exception) {
@@ -209,6 +224,7 @@ object StremioCoreSync {
     }
 
     private val authKeyInTextRegex = Regex("\"auth_?key\"\\s*:\\s*\"([^\"]+)\"")
+    private val profileAuthKeyInTextRegex = Regex("\"auth\"\\s*:\\s*\\{[^}]*?\"key\"\\s*:\\s*\"([^\"]+)\"")
     private val emailInTextRegex = Regex("\"email\"\\s*:\\s*\"([^\"]+@[^\"]+)\"")
 
     /**
@@ -233,7 +249,10 @@ object StremioCoreSync {
         }
         if (parsed != null) return parsed
         val authKey = authKeyInTextRegex.find(trimmed)?.groupValues?.get(1)
-            ?.takeIf { it.isNotBlank() } ?: return null
+            ?.takeIf { it.isNotBlank() }
+            ?: profileAuthKeyInTextRegex.find(trimmed)?.groupValues?.get(1)
+                ?.takeIf { it.isNotBlank() }
+            ?: return null
         return CoreSession(
             authKey = authKey,
             email = emailInTextRegex.find(trimmed)?.groupValues?.get(1),
@@ -272,6 +291,18 @@ object StremioCoreSync {
     private fun searchSession(node: Any?): CoreSession? {
         return when (node) {
             is JSONObject -> {
+                // stremio-web profile shape: {"auth": {"key": "...", "user": {...}}}
+                val authObj = node.optJSONObject("auth")
+                val profileKey = authObj?.let { flexibleString(it, "key") }?.takeIf { it.isNotBlank() }
+                    ?: flexibleString(node, "key")?.takeIf { node.has("user") && it.isNotBlank() }
+                if (profileKey != null) {
+                    val user = authObj?.optJSONObject("user") ?: node.optJSONObject("user")
+                    return CoreSession(
+                        authKey = profileKey,
+                        userId = user?.let { flexibleString(it, "_id") ?: flexibleString(it, "id") },
+                        email = user?.let { flexibleString(it, "email") },
+                    )
+                }
                 val authKey = flexibleString(node, "authKey") ?: flexibleString(node, "auth_key")
                 if (!authKey.isNullOrBlank()) {
                     return CoreSession(
@@ -292,6 +323,118 @@ object StremioCoreSync {
                 null
             }
             else -> null
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Account addon collection (addonCollectionGet)
+    // ------------------------------------------------------------------
+
+    /** Body for `POST {API_BASE}/addonCollectionGet` (official transport). */
+    fun addonCollectionGetPayload(authKey: String): String = JSONObject().apply {
+        put("authKey", authKey.trim())
+    }.toString()
+
+    /**
+     * Parses an `addonCollectionGet` response
+     * (`{"result": {"addons": [{transportUrl, transportName, manifest, flags}], "lastModified": ...}}`)
+     * into Flux [StremioAddonConfig]s: baseUrl is the transport URL minus a
+     * trailing `/manifest.json`, capabilities come from `manifest.resources`
+     * (string entries or `{name, types, idPrefixes}` objects), catalogs from
+     * `manifest.catalogs`. Junk entries are skipped; never throws.
+     */
+    fun parseAddonCollection(json: String?): List<StremioAddonConfig> = try {
+        if (json.isNullOrBlank()) {
+            emptyList()
+        } else {
+            val root = JSONObject(json)
+            val addons = (root.optJSONObject("result") ?: root).optJSONArray("addons") ?: return emptyList()
+            val out = mutableListOf<StremioAddonConfig>()
+            for (i in 0 until addons.length()) {
+                val obj = addons.optJSONObject(i) ?: continue
+                val transportUrl = flexibleString(obj, "transportUrl")?.trim()?.takeIf { it.isNotBlank() } ?: continue
+                val manifest = obj.optJSONObject("manifest")
+                val baseUrl = transportUrl.removeSuffix("/manifest.json").trimEnd('/')
+                if (baseUrl.isBlank()) continue
+                val id = flexibleString(manifest, "id")?.takeIf { it.isNotBlank() }
+                    ?: flexibleString(obj, "transportName")?.takeIf { it.isNotBlank() }
+                    ?: baseUrl
+                val name = flexibleString(manifest, "name")?.takeIf { it.isNotBlank() }
+                    ?: flexibleString(obj, "transportName")?.takeIf { it.isNotBlank() }
+                    ?: id
+                val resourceNames = mutableSetOf<String>()
+                var streamTypes: List<String> = emptyList()
+                var streamIdPrefixes: List<String> = emptyList()
+                val resources = manifest?.optJSONArray("resources")
+                if (resources != null) {
+                    for (j in 0 until resources.length()) {
+                        val entry = resources.opt(j)
+                        when (entry) {
+                            is String -> resourceNames += entry
+                            is JSONObject -> {
+                                val resName = flexibleString(entry, "name") ?: continue
+                                resourceNames += resName
+                                if (resName == "stream") {
+                                    streamTypes = stringList(entry.optJSONArray("types"))
+                                    streamIdPrefixes = stringList(entry.optJSONArray("idPrefixes"))
+                                }
+                            }
+                        }
+                    }
+                }
+                val catalogs = mutableListOf<StremioCatalogRef>()
+                val catalogArr = manifest?.optJSONArray("catalogs")
+                if (catalogArr != null) {
+                    for (j in 0 until catalogArr.length()) {
+                        val cat = catalogArr.optJSONObject(j) ?: continue
+                        val type = flexibleString(cat, "type") ?: continue
+                        val catId = flexibleString(cat, "id") ?: continue
+                        val extraNames = stringList(cat.optJSONArray("extra").let { arr ->
+                            // extra entries are objects like {"name":"search",...} or plain strings.
+                            if (arr == null) null else JSONArray().apply {
+                                for (k in 0 until arr.length()) {
+                                    val e = arr.opt(k)
+                                    when (e) {
+                                        is String -> put(e)
+                                        is JSONObject -> flexibleString(e, "name")?.let { put(it) }
+                                    }
+                                }
+                            }
+                        })
+                        catalogs += StremioCatalogRef(
+                            type = type,
+                            id = catId,
+                            name = flexibleString(cat, "name") ?: catId,
+                            supportsSearch = extraNames.any { it.equals("search", ignoreCase = true) },
+                        )
+                    }
+                }
+                out += StremioAddonConfig(
+                    id = id,
+                    name = name,
+                    baseUrl = baseUrl,
+                    description = flexibleString(manifest, "description").orEmpty(),
+                    logo = flexibleString(manifest, "logo"),
+                    enabled = true,
+                    builtIn = false,
+                    supportsMeta = "meta" in resourceNames,
+                    supportsStreams = "stream" in resourceNames,
+                    supportsSubtitles = "subtitles" in resourceNames,
+                    streamTypes = streamTypes,
+                    streamIdPrefixes = streamIdPrefixes,
+                    catalogs = catalogs,
+                )
+            }
+            out
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun stringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            (arr.opt(i) as? String)?.trim()?.takeIf { it.isNotBlank() }
         }
     }
 

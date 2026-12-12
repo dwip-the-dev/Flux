@@ -5693,6 +5693,80 @@ class FluxViewModel : ViewModel() {
         } else {
             "Signed in to Stremio"
         }
+        syncStremioAddonsFromAccount(cleanKey)
+    }
+
+    /** Connects with an AuthKey pasted from Stremio Web DevTools (profile.auth.key). */
+    fun connectStremioWithPastedAuthKey(rawKey: String) {
+        val cleanKey = StremioCoreSync.parseStoredAuthKeyRaw(rawKey) ?: rawKey.trim()
+        if (cleanKey.isBlank()) {
+            stremioCoreMessage =
+                "Paste your Stremio AuthKey first (Stremio Web DevTools: JSON.parse(localStorage.getItem(\"profile\")).auth.key)."
+            return
+        }
+        connectStremioFromWeb(cleanKey, null)
+    }
+
+    /**
+     * Pulls the account's installed add-ons (addonCollectionGet) into the
+     * local addon list: existing entries matched by base URL are refreshed
+     * from their manifests (user enabled/builtIn/querySuffix preserved),
+     * new account add-ons are appended enabled. Local-only add-ons are kept.
+     */
+    private fun syncStremioAddonsFromAccount(authKey: String) {
+        viewModelScope.launch {
+            val resp = try {
+                Http.request(
+                    url = "${StremioCoreSync.API_BASE}/addonCollectionGet",
+                    method = "POST",
+                    headers = mapOf(
+                        "Origin" to "https://app.strem.io",
+                        "Referer" to "https://app.strem.io/",
+                    ),
+                    body = StremioCoreSync.addonCollectionGetPayload(authKey),
+                    contentType = "application/json",
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            if (resp.code !in 200..299) return@launch
+            // User disconnected or re-connected with another key mid-flight.
+            if (prefs.stremioCoreAuthKey != authKey) return@launch
+            val synced = StremioCoreSync.parseAddonCollection(resp.body)
+            if (synced.isEmpty()) return@launch
+            fun keyOf(config: com.dwip.flux.data.StremioAddonConfig): String =
+                config.baseUrl.trim().trimEnd('/').removeSuffix("/manifest.json").lowercase()
+            val incomingByKey = synced.associateBy { keyOf(it) }
+            var updated = 0
+            val merged = addons.map { existing ->
+                val incoming = incomingByKey[keyOf(existing)]
+                if (incoming == null) {
+                    existing
+                } else {
+                    updated++
+                    existing.copy(
+                        name = incoming.name,
+                        description = incoming.description.ifBlank { existing.description },
+                        logo = incoming.logo ?: existing.logo,
+                        supportsMeta = incoming.supportsMeta,
+                        supportsStreams = incoming.supportsStreams,
+                        supportsSubtitles = incoming.supportsSubtitles,
+                        streamTypes = incoming.streamTypes.ifEmpty { existing.streamTypes },
+                        streamIdPrefixes = incoming.streamIdPrefixes.ifEmpty { existing.streamIdPrefixes },
+                        catalogs = incoming.catalogs.ifEmpty { existing.catalogs },
+                    )
+                }
+            }
+            val existingKeys = merged.map { keyOf(it) }.toSet()
+            val added = synced.filter { keyOf(it) !in existingKeys }
+            if (added.isEmpty() && updated == 0) return@launch
+            val result = merged + added
+            addons = result
+            prefs.saveAddons(result)
+            stremioCoreMessage = "${stremioCoreMessage} · synced ${synced.size} add-ons from your account"
+        }
     }
 
     fun verifyServiceKey(provider: String, key: String) {
