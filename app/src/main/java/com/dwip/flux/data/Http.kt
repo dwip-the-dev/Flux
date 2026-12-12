@@ -157,8 +157,11 @@ object Http {
         a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
     internal fun mayForwardCredentials(from: HttpUrl, to: HttpUrl): Boolean =
-        from.host == to.host && from.port == to.port &&
-            !(from.scheme == "https" && to.scheme == "http")
+        from.host == to.host &&
+            !(from.scheme == "https" && to.scheme == "http") &&
+            // Same connection, or a same-host http->https upgrade (port
+            // 80 -> 443): forwarding into the encrypted hop is safe.
+            (from.port == to.port || (from.scheme == "http" && to.scheme == "https"))
 
     internal fun refererForNextHop(previous: HttpUrl, next: HttpUrl): String =
         if (sameOrigin(previous, next)) previous.toString() else originOf(previous)
