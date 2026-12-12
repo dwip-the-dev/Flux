@@ -47,6 +47,10 @@ object SubdlSubsSource {
     // call in its own timeout, this bound only protects standalone callers.
     private const val FETCH_TIMEOUT_MS = 10_000L
 
+    private val YEAR_REGEX = Regex("""\d{4}""")
+    private const val MAX_SUBTITLES = 1000
+    private const val MAX_UNPACK_FILES = 1000
+
     /**
      * Fetches SubDL subtitles for [item] (IMDb id preferred, title+year
      * fallback per the documented `film_name`/`year` parameters), scoped
@@ -134,7 +138,7 @@ object SubdlSubsSource {
             // Documented error shape: {"status":false,"error":"..."}.
             if (root.has("status") && !root.optBoolean("status", true)) return@runCatching
             val arr = root.optJSONArray("subtitles") ?: return@runCatching
-            for (i in 0 until arr.length()) {
+            for (i in 0 until minOf(arr.length(), MAX_SUBTITLES)) {
                 val sub = arr.optJSONObject(i) ?: continue
                 val parentLang = normalizeLang(firstString(sub, "language", "lang"))
                 val parentId = firstString(sub, "n_id", "id")
@@ -142,7 +146,7 @@ object SubdlSubsSource {
                 val unpack = sub.optJSONArray("unpack_files")
                 var emittedFromPack = false
                 if (unpack != null) {
-                    for (j in 0 until unpack.length()) {
+                    for (j in 0 until minOf(unpack.length(), MAX_UNPACK_FILES)) {
                         val file = unpack.optJSONObject(j) ?: continue
                         if (!episodeMatches(file, season, episode)) continue
                         val resolved = resolveDownloadUrl(firstString(file, "url"))
@@ -222,7 +226,7 @@ object SubdlSubsSource {
     }
 
     private fun yearOf(raw: String?): Int? =
-        raw?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
+        raw?.let { YEAR_REGEX.find(it)?.value?.toIntOrNull() }
 
     // URLEncoder is form-encoding (space='+'); query values here join a
     // query string built by hand, so keep spaces as %20 (mirrors YtsSource).

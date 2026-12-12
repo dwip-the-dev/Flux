@@ -36,7 +36,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,7 +85,6 @@ import com.kashif_e.backdrop.highlight.Highlight
 import com.kashif_e.backdrop.shadow.InnerShadow
 import com.kashif_e.backdrop.shadow.Shadow
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -466,13 +464,21 @@ fun LiquidGlassToggle(
             initialScale = 1f,
             pressedScale = 1.35f,
             onDragStarted = {},
+            // Drag callbacks drive the thumb directly via updateValue()
+            // (receiver scope): the previous snapshotFlow{fraction} collector
+            // added a snapshot round-trip of latency to every pointer event
+            // and, worse, its snapTo cancelled the spring started by the
+            // checked-change effect below, so external toggles teleported
+            // and spiked the velocity tracker instead of springing.
             onDragStopped = {
                 if (didDrag) {
                     fraction = if (targetValue >= 0.5f) 1f else 0f
+                    updateValue(fraction)
                     currentOnCheckedChange(fraction == 1f)
                     didDrag = false
                 } else {
                     fraction = if (currentChecked) 0f else 1f
+                    updateValue(fraction)
                     currentOnCheckedChange(fraction == 1f)
                 }
             },
@@ -480,26 +486,27 @@ fun LiquidGlassToggle(
                 if (!didDrag) didDrag = dragAmount.x != 0f
                 val delta = dragAmount.x / currentDragWidth.coerceAtLeast(1f)
                 fraction = if (currentIsLtr) (fraction + delta).fastCoerceIn(0f, 1f) else (fraction - delta).fastCoerceIn(0f, 1f)
+                updateValue(fraction)
             },
             // Interrupted drag: settle back to the pre-drag state WITHOUT
             // committing a toggle the user never completed.
             onDragCancelled = {
                 fraction = if (currentChecked) 1f else 0f
+                updateValue(fraction)
                 didDrag = false
             },
         )
     }
 
-    LaunchedEffect(drag) {
-        snapshotFlow { fraction }.collectLatest { drag.updateValue(it) }
-    }
-    LaunchedEffect(checked) {
-        snapshotFlow { checked }.collectLatest { isSelected ->
-            val target = if (isSelected) 1f else 0f
-            if (target != fraction) {
-                fraction = target
-                drag.animateToValue(target)
-            }
+    // External checked changes (parent/VM state, not a user drag — drags set
+    // fraction and the thumb value directly above, then report through
+    // onCheckedChange, which lands here with target == fraction and no-ops):
+    // sync the drag base fraction and spring the thumb to the new state.
+    LaunchedEffect(checked, drag) {
+        val target = if (checked) 1f else 0f
+        if (target != fraction) {
+            fraction = target
+            drag.animateToValue(target)
         }
     }
 
@@ -515,6 +522,7 @@ fun LiquidGlassToggle(
                 stateDescription = if (currentChecked) "On" else "Off"
                 onClick {
                     fraction = if (currentChecked) 0f else 1f
+                    drag.updateValue(fraction)
                     currentOnCheckedChange(fraction == 1f)
                     true
                 }
@@ -682,8 +690,13 @@ fun LiquidBottomTabs(
 
     BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
         val density = LocalDensity.current
+        // Single guarded count for every index/range use below: the raw
+        // `tabsCount - 1` coerces in onDrag/onDragStopped threw
+        // IllegalArgumentException (fastCoerceIn(0, -1)) for an empty tab
+        // set, and a mid-drag shrink could report an out-of-range index.
+        val safeTabsCount = tabsCount.coerceAtLeast(1)
         val tabWidth = with(density) {
-            (constraints.maxWidth.toFloat() - 8f.dp.toPx()) / tabsCount.coerceAtLeast(1)
+            (constraints.maxWidth.toFloat() - 8f.dp.toPx()) / safeTabsCount
         }
 
         val offsetAnimation = remember { Animatable(0f) }
@@ -722,14 +735,14 @@ fun LiquidBottomTabs(
             var offsetSnapJob: Job? = null
             DampedDragAnimation(
                 animationScope = animationScope,
-                initialValue = selectedTabIndex.toFloat(),
-                valueRange = 0f..(tabsCount - 1).coerceAtLeast(1).toFloat(),
+                initialValue = selectedTabIndex.coerceIn(0, safeTabsCount - 1).toFloat(),
+                valueRange = 0f..(safeTabsCount - 1).toFloat(),
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
                 pressedScale = 1.24f,
                 onDragStarted = {},
                 onDragStopped = {
-                    val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                    val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, safeTabsCount - 1)
                     currentOnTabSelected(targetIndex)
                     animateToValue(targetIndex.toFloat())
                     animationScope.launch {
@@ -739,7 +752,7 @@ fun LiquidBottomTabs(
                 },
                 onDrag = { _, dragAmount ->
                     val nextVal = (targetValue + dragAmount.x / currentTabWidth.coerceAtLeast(1f) * if (currentIsLtr) 1f else -1f)
-                        .fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                        .fastCoerceIn(0f, (safeTabsCount - 1).toFloat())
                     updateValue(nextVal)
                     offsetSnapJob?.cancel()
                     offsetSnapJob = animationScope.launch {
@@ -761,9 +774,14 @@ fun LiquidBottomTabs(
         }
 
         // Sync droplet immediately whenever selectedTabIndex changes via direct tap or programmatic navigation!
-        LaunchedEffect(selectedTabIndex) {
-            if (drag.targetValue != selectedTabIndex.toFloat()) {
-                drag.animateToValue(selectedTabIndex.toFloat())
+        // Keyed on drag too: when tabsCount rebuilds the drag instance, the
+        // new one's initialValue is already the selected tab, but an
+        // out-of-range selectedTabIndex must still be pulled into the new
+        // range instead of leaving the droplet parked beyond the last tab.
+        LaunchedEffect(selectedTabIndex, drag) {
+            val targetIndex = selectedTabIndex.coerceIn(0, safeTabsCount - 1)
+            if (drag.targetValue != targetIndex.toFloat()) {
+                drag.animateToValue(targetIndex.toFloat())
             }
         }
 
@@ -880,7 +898,7 @@ fun LiquidBottomTabs(
                     },
                 )
                 .height(56.dp)
-                .fillMaxWidth(1f / tabsCount.coerceAtLeast(1)),
+                .fillMaxWidth(1f / safeTabsCount),
         )
     }
 }

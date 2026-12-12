@@ -53,7 +53,12 @@ fun StillWatchingDialog(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.45f))
-            .clickable(enabled = false) {},
+            // Enabled (absorbing) click handler, unlike the dismiss-on-tap
+            // panels: a disabled clickable does not consume touches, so
+            // taps/double-taps would fall through to the gesture layer
+            // beneath the dialog and seek/toggle behind it. Buttons inside
+            // the card still receive their clicks first.
+            .clickable {},
         contentAlignment = Alignment.Center,
     ) {
         LiquidGlassCard(
@@ -223,7 +228,10 @@ fun ChaptersPanel(
                     )
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(chapters, key = { "ch_${it.startMs}" }) { ch ->
+                        // Index in the key: duplicate startMs values (an
+                        // unnormalized list from an engine) would otherwise
+                        // produce duplicate LazyColumn keys and crash.
+                        items(chapters.withIndex().toList(), key = { "ch_${it.index}_${it.value.startMs}" }) { (_, ch) ->
                             val isCurrent = ch == currentChapter
                             Row(
                                 modifier = Modifier

@@ -6,6 +6,7 @@ import com.dwip.flux.data.TorrentSiteConfig
 import com.dwip.flux.data.TorrentSiteParser
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -392,6 +393,172 @@ class GenericTorrentSiteScraperTest {
             "Custom Index",
         )
         assertEquals("$base/?s=a%20b", customPath.buildSearchUrl("a b"))
+    }
+
+    @Test
+    fun `adversarial detail hrefs never become followed detail urls`() {
+        val html = """
+            <html><body>
+            <table><tbody>
+              <tr><td>
+                <a href="javascript:alert(1)">Fake JS Title</a>
+                <a href="data:text/html;base64,AAAA">Fake Data Title</a>
+                <a href="file:///etc/passwd">Fake File Title</a>
+                <a href="/torrent/real/">Real Title 2024 1080p</a>
+              </td></tr>
+              <tr><td>
+                <a href="https://other.example/torrent/2/">Cross Host Title</a>
+                <a href="magnet:?xt=urn:btih:$hashA">Magnet</a>
+              </td></tr>
+              <tr><td><a href="//other.example/torrent/3/">Protocol Relative Cross</a></td></tr>
+              <tr><td><a href="//example.com/torrent/4/">Protocol Relative Same</a></td></tr>
+              <tr><td><a href="https://example.com@other.example/torrent/5/">Credential Trick</a></td></tr>
+              <tr><td><a href="https:\other.example\torrent\6">Backslash Trick</a></td></tr>
+              <tr><td><a href="http://2130706433/torrent/7/">Decimal Loopback</a></td></tr>
+            </tbody></table>
+            </body></html>
+        """.trimIndent()
+
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+
+        // Only the real same-host rows survive as followable detail pages.
+        // The cross-host row survives solely via its valid inline magnet.
+        assertEquals(
+            listOf("Real Title 2024 1080p", "Cross Host Title", "Protocol Relative Same"),
+            hits.map { it.title },
+        )
+        assertEquals("$base/torrent/real/", hits[0].detailUrl)
+        assertNull(hits[1].detailUrl)
+        assertEquals(hashA, hits[1].infoHash)
+        assertEquals("$base/torrent/4/", hits[2].detailUrl)
+    }
+
+    @Test
+    fun `magnet extraction ignores script and text magnets and bogus or oversized magnet anchors`() {
+        val oversized = "magnet:?xt=urn:btih:$hashB&dn=" + "a".repeat(9000)
+        val html = """
+            <html><body>
+              <script>var m = "magnet:?xt=urn:btih:$hashA";</script>
+              <p>magnet:?xt=urn:btih:$hashA</p>
+              <a href="magnet:not-a-real-hash">Bogus Magnet</a>
+              <a href="$oversized">Oversized Magnet</a>
+              <a href="magnet:?xt=urn:btih:$hashB">Real Magnet</a>
+            </body></html>
+        """.trimIndent()
+
+        assertEquals(
+            "magnet:?xt=urn:btih:$hashB",
+            TorrentSiteParser.parseDetailMagnet(Jsoup.parse(html, "$base/"), TorrentSiteConfig()),
+        )
+    }
+
+    @Test
+    fun `toFileLink rejects bogus magnets and hashes and strips control payloads`() {
+        fun hit(magnet: String?, hash: String?) = TorrentSearchHit(
+            title = "Some Movie 2024 1080p",
+            detailUrl = null,
+            magnetUri = magnet,
+            infoHash = hash,
+            seeders = null,
+            leechers = null,
+            sizeBytes = null,
+            sizeLabel = null,
+        )
+
+        assertNull(hit("magnet:hello", null).toFileLink("Custom Index"))
+        assertNull(hit(null, "not-a-hash").toFileLink("Custom Index"))
+        assertNull(hit("magnet:?xt=urn:btih:$hashA\njavascript:alert(1)", null).toFileLink("Custom Index"))
+
+        // Control-tainted magnet is dropped as a magnet; the valid bare
+        // hash field still yields a clean built magnet (no raw payload).
+        val cleaned = hit("magnet:?xt=urn:btih:$hashA\njavascript:alert(1)", hashA).toFileLink("Custom Index")
+        assertNotNull(cleaned)
+        assertTrue(cleaned!!.url.startsWith("magnet:?xt=urn:btih:$hashA"))
+        assertFalse(cleaned.url.contains("javascript"))
+        assertEquals(hashA, cleaned.infoHash)
+    }
+
+    @Test
+    fun `giant digit runs and overflowing sizes parse to null instead of truncated values`() {
+        assertNull(TorrentSiteParser.parseSizeBytes("999999999999 TB"))
+        assertNull(TorrentSiteParser.parseSizeBytes("9".repeat(100) + " GB"))
+
+        val html = """
+            <html><body>
+            <table><tbody>
+              <tr>
+                <td><a href="/torrent/9/">Giant Movie 2024 1080p</a></td>
+                <td><span class="seed">${"9".repeat(100)}</span></td>
+                <td><span class="leech">5</span></td>
+                <td>${"9".repeat(100)} GB</td>
+              </tr>
+            </tbody></table>
+            </body></html>
+        """.trimIndent()
+
+        val hits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(html, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+        assertEquals(1, hits.size)
+        assertNull(hits[0].seeders)
+        assertEquals(5, hits[0].leechers)
+        assertNull(hits[0].sizeLabel)
+        assertNull(hits[0].sizeBytes)
+    }
+
+    @Test
+    fun `configured size fallback and titles are capped and deep nesting still parses`() {
+        val longSize = "a".repeat(5000)
+        val html = """
+            <html><body>
+              <div class="res">
+                <a class="t" href="/x/1">${"A".repeat(5000)}</a>
+                <span class="z">$longSize</span>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val config = TorrentSiteConfig(rowSelector = ".res", sizeSelector = ".z")
+        val hits = TorrentSiteParser.parseSearchResults(Jsoup.parse(html, "$base/"), base, config)
+        assertEquals(1, hits.size)
+        assertEquals(1024, hits[0].title.length)
+        assertEquals(128, hits[0].sizeLabel?.length)
+
+        val deep = "<html><body><table><tbody><tr><td>" + "<div>".repeat(2000) +
+            "<a href=\"/deep/\">Deep Movie 2024</a>" + "</div>".repeat(2000) +
+            "</td></tr></tbody></table></body></html>"
+        val deepHits = TorrentSiteParser.parseSearchResults(
+            Jsoup.parse(deep, "$base/"),
+            base,
+            TorrentSiteConfig(),
+        )
+        assertEquals(1, deepHits.size)
+        assertEquals("Deep Movie 2024", deepHits[0].title)
+        assertEquals("$base/deep/", deepHits[0].detailUrl)
+    }
+
+    @Test
+    fun `same site helper folds credential and decimal ip tricks to the real host`() {
+        assertTrue(TorrentSiteParser.isSameSiteUrl("https://www.example.com/x", "https://example.com/"))
+        assertFalse(TorrentSiteParser.isSameSiteUrl("https://example.com@other.example/x", "https://example.com/"))
+        assertFalse(TorrentSiteParser.isSameSiteUrl("https://example.com.other.example/x", "https://example.com/"))
+        assertFalse(TorrentSiteParser.isSameSiteUrl("http://2130706433/x", "https://example.com/"))
+    }
+
+    @Test
+    fun `custom entity declarations stay inert in html parsing`() {
+        val html = "<!DOCTYPE html [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]>" +
+            "<html><body><a href=\"magnet:?xt=urn:btih:$hashA\">Magnet</a></body></html>"
+        val magnet = TorrentSiteParser.parseDetailMagnet(
+            Jsoup.parse(html, "$base/"),
+            TorrentSiteConfig(),
+        )
+        assertEquals("magnet:?xt=urn:btih:$hashA", magnet)
     }
 
     @Test

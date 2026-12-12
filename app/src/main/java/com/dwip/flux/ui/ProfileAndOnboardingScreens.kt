@@ -60,6 +60,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +94,25 @@ import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.dwip.flux.ui.glass.LiquidGlassToggle
 import com.kashif_e.backdrop.Backdrop
+import kotlinx.coroutines.delay
+
+/**
+ * Debounced avatar URL for live-typing previews: the preview avatar fed the
+ * raw text field value straight into the image loader, so every keystroke of
+ * a half-typed "https://…" URL fired a fresh network load (and full-size
+ * decode) that was immediately superseded. The settled value is passed
+ * through after a short pause; [resetKey] re-seeds instantly when the
+ * underlying profile changes.
+ */
+@Composable
+private fun rememberDebouncedAvatarUrl(url: String, resetKey: Any? = null): String {
+    var debounced by remember(resetKey) { mutableStateOf(url) }
+    LaunchedEffect(url, resetKey) {
+        delay(400L)
+        debounced = url
+    }
+    return debounced
+}
 
 private val GENRE_PALETTE = listOf(
     Color(0xFFFF4F79),
@@ -123,6 +143,7 @@ fun FirstLaunchOnboardingScreen(
     var name by remember { mutableStateOf("Dwip") }
     var selectedAvatarId by remember { mutableStateOf("bram") }
     var customUrl by remember { mutableStateOf("") }
+    val debouncedCustomUrl = rememberDebouncedAvatarUrl(customUrl)
 
     val selectedPreset = FLUX_AVATAR_PRESETS.firstOrNull { it.id == selectedAvatarId } ?: FLUX_AVATAR_PRESETS.first()
     var avatarsExpanded by remember { mutableStateOf(false) }
@@ -176,14 +197,14 @@ fun FirstLaunchOnboardingScreen(
 
             ProfileAvatarView(
                 avatarId = selectedAvatarId,
-                customAvatarUrl = customUrl,
+                customAvatarUrl = debouncedCustomUrl,
                 fallbackColorHex = selectedPreset.bgColor,
                 size = 96.dp,
             )
 
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = { name = it.take(64) },
                 label = { Text("Profile Name") },
                 singleLine = true,
                 colors = fieldColors,
@@ -232,7 +253,7 @@ fun FirstLaunchOnboardingScreen(
                             }
                             OutlinedTextField(
                                 value = customUrl,
-                                onValueChange = { customUrl = it },
+                                onValueChange = { customUrl = it.take(2048) },
                                 label = { Text("Custom Avatar Image URL (optional)") },
                                 singleLine = true,
                                 colors = fieldColors,
@@ -1022,6 +1043,7 @@ private fun EditProfileFullOverlay(
     var avatarGridExpanded by remember { mutableStateOf(false) }
     var pinInput by remember(profile.id) { mutableStateOf("") }
     var pinMessage by remember(profile.id) { mutableStateOf<String?>(null) }
+    val debouncedCustomUrl = rememberDebouncedAvatarUrl(customUrl, profile.id)
 
     val selectedPreset = FLUX_AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: FLUX_AVATAR_PRESETS.first()
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -1089,13 +1111,13 @@ private fun EditProfileFullOverlay(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        ProfileAvatarView(avatarId = avatarId, customAvatarUrl = customUrl, fallbackColorHex = selectedPreset.bgColor, size = 68.dp)
+                        ProfileAvatarView(avatarId = avatarId, customAvatarUrl = debouncedCustomUrl, fallbackColorHex = selectedPreset.bgColor, size = 68.dp)
                         Column {
                             Text(name.ifBlank { profile.name }, style = MaterialTheme.typography.titleLarge, color = Color.White, fontWeight = FontWeight.Bold)
                             Text("Avatar: ${selectedPreset.label}", style = MaterialTheme.typography.labelMedium, color = palette.textMuted)
                         }
                     }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it.take(64) }, label = { Text("Profile Name") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Use Primary Addons", style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -1125,7 +1147,7 @@ private fun EditProfileFullOverlay(
                     AnimatedVisibility(visible = urlExpanded) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Paste an image link, or leave blank to use built-in avatars.", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
-                            OutlinedTextField(value = customUrl, onValueChange = { customUrl = it }, placeholder = { Text("https://example.com/avatar.png") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = customUrl, onValueChange = { customUrl = it.take(2048) }, placeholder = { Text("https://example.com/avatar.png") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
@@ -1201,7 +1223,11 @@ private fun EditProfileFullOverlay(
                     }
                     OutlinedTextField(
                         value = pinInput,
-                        onValueChange = { pinInput = it.filter(Char::isDigit).take(8) },
+                        // ASCII digits only: Char::isDigit also accepts e.g.
+                        // Arabic-Indic/Devanagari digits via IME/paste, which
+                        // the NumberPassword keyboard can never re-type —
+                        // a PIN set that way could never be entered again.
+                        onValueChange = { pinInput = it.filter { ch -> ch in '0'..'9' }.take(8) },
                         label = { Text(if (hasPin) "New PIN (4–8 digits)" else "Set a PIN (4–8 digits)") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -1464,7 +1490,10 @@ fun ProfilePinEntryScreen(
             OutlinedTextField(
                 value = pinInput,
                 onValueChange = {
-                    pinInput = it.filter(Char::isDigit).take(8)
+                    // ASCII digits only (see the set-PIN field): non-ASCII
+                    // digits from IME/paste could never be typed back on
+                    // this keyboard and would permanently lock the profile.
+                    pinInput = it.filter { ch -> ch in '0'..'9' }.take(8)
                     localError = null
                 },
                 label = { Text("PIN") },

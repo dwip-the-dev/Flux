@@ -4,8 +4,11 @@ import com.dwip.flux.data.AutoSubtitlePolicy
 import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.EscalatingSkipPolicy
 import com.dwip.flux.data.EscalatingSkipTracker
+import com.dwip.flux.data.FailoverDebouncePolicy
 import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlaybackIntentPolicy
+import com.dwip.flux.data.ProgressSavePolicy
+import com.dwip.flux.data.StallProgressPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.PlayerDefaults
@@ -337,6 +340,120 @@ class PlayerExtrasTest {
         assertFalse(PlaybackIntentPolicy.shouldResume(intendedPlaying = true))
     }
 
+    @Test
+    fun `reconciledIntent keeps a fresh intent against a stale engine poll`() {
+        // User just paused: the next poll still reports the pre-pause
+        // playing state. Inside the confirm window the intent wins, so
+        // the poll cannot resurrect playback behind the pause.
+        assertFalse(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = false, reportedPlaying = true,
+                intentChangedAtMs = 10_000L, nowMs = 10_300L,
+            ),
+        )
+        assertTrue(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = true, reportedPlaying = false,
+                intentChangedAtMs = 10_000L, nowMs = 10_500L,
+            ),
+        )
+        // Boundary: exactly at the window end the intent still wins.
+        assertFalse(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = false, reportedPlaying = true,
+                intentChangedAtMs = 10_000L, nowMs = 12_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun `reconciledIntent adopts a persistent engine initiated change`() {
+        // Past the window a disagreement is engine-initiated (EOF, noisy
+        // pause): adopt the report so the intent self-heals.
+        assertFalse(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = true, reportedPlaying = false,
+                intentChangedAtMs = 10_000L, nowMs = 12_001L,
+            ),
+        )
+        // Agreement always returns the agreed state, whatever the clock.
+        assertTrue(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = true, reportedPlaying = true,
+                intentChangedAtMs = 0L, nowMs = 999_999L,
+            ),
+        )
+        // Backwards clock / non-positive window adopt the report.
+        assertFalse(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = true, reportedPlaying = false,
+                intentChangedAtMs = 10_000L, nowMs = 9_000L,
+            ),
+        )
+        assertTrue(
+            PlaybackIntentPolicy.reconciledIntent(
+                intendedPlaying = false, reportedPlaying = true,
+                intentChangedAtMs = 10_000L, nowMs = 10_100L, confirmWindowMs = 0L,
+            ),
+        )
+    }
+
+    // ---------- StallProgressPolicy ----------
+
+    @Test
+    fun `stall progress compares consecutive reports not the displayed position`() {
+        // First report counts as progress activity at load.
+        assertTrue(StallProgressPolicy.isProgress(previousReportedMs = null, reportedMs = 0L))
+        // The stuck resume case: engine keeps reporting 0 while the
+        // display holds the resume target. Compared report-to-report
+        // there is no progress (the old displayed-position comparison
+        // refreshed the stall clock forever here).
+        assertFalse(StallProgressPolicy.isProgress(previousReportedMs = 0L, reportedMs = 0L))
+        assertFalse(StallProgressPolicy.isProgress(previousReportedMs = 90_000L, reportedMs = 90_000L))
+        // Movement in either direction (play, seek) is progress.
+        assertTrue(StallProgressPolicy.isProgress(previousReportedMs = 0L, reportedMs = 500L))
+        assertTrue(StallProgressPolicy.isProgress(previousReportedMs = 90_000L, reportedMs = 10_000L))
+        // Negative reports are not real positions.
+        assertFalse(StallProgressPolicy.isProgress(previousReportedMs = 0L, reportedMs = -1L))
+        assertFalse(StallProgressPolicy.isProgress(previousReportedMs = null, reportedMs = -1L))
+    }
+
+    // ---------- ProgressSavePolicy ----------
+
+    @Test
+    fun `progress save requires playing past the intro and a moved position`() {
+        assertTrue(ProgressSavePolicy.shouldSave(previousSavedPosMs = null, posMs = 6_000L, playing = true))
+        assertFalse(ProgressSavePolicy.shouldSave(previousSavedPosMs = null, posMs = 6_000L, playing = false))
+        assertFalse(ProgressSavePolicy.shouldSave(previousSavedPosMs = null, posMs = 5_000L, playing = true))
+        assertFalse(ProgressSavePolicy.shouldSave(previousSavedPosMs = 100_000L, posMs = 104_999L, playing = true))
+        assertTrue(ProgressSavePolicy.shouldSave(previousSavedPosMs = 100_000L, posMs = 105_000L, playing = true))
+        // Seeking back by a full interval also persists the new position.
+        assertTrue(ProgressSavePolicy.shouldSave(previousSavedPosMs = 100_000L, posMs = 95_000L, playing = true))
+        // A corrupt/negative previous save behaves like no previous save.
+        assertTrue(ProgressSavePolicy.shouldSave(previousSavedPosMs = -1L, posMs = 6_000L, playing = true))
+    }
+
+    // ---------- FailoverDebouncePolicy ----------
+
+    @Test
+    fun `failover debounce allows new signatures and expires after the window`() {
+        val key = FailoverDebouncePolicy.failureKey("http://x/v.mkv", 61_000L, "boom")
+        assertEquals("http://x/v.mkv|30|boom", key)
+        // No previous failure / different signature: always allowed.
+        assertTrue(FailoverDebouncePolicy.shouldAllow(null, 0L, 1_000L, key))
+        assertTrue(FailoverDebouncePolicy.shouldAllow("other", 1_000L, 1_100L, key))
+        // Same signature inside the window: swallowed (error flapping).
+        assertFalse(FailoverDebouncePolicy.shouldAllow(key, 1_000L, 5_999L, key))
+        // At/after the window (incl. the watchdog's slower re-arm): allowed.
+        assertTrue(FailoverDebouncePolicy.shouldAllow(key, 1_000L, 6_000L, key))
+        assertTrue(FailoverDebouncePolicy.shouldAllow(key, 1_000L, 60_000L, key))
+        // Backwards clock allows rather than latching forever.
+        assertTrue(FailoverDebouncePolicy.shouldAllow(key, 10_000L, 9_000L, key))
+        // A 2s position-bucket change is a different signature.
+        val laterKey = FailoverDebouncePolicy.failureKey("http://x/v.mkv", 63_000L, "boom")
+        assertTrue(FailoverDebouncePolicy.shouldAllow(key, 1_000L, 1_100L, laterKey))
+    }
+
     // ---------- SubtitlePreferencePolicy ----------
 
     private fun candidate(id: String, label: String, lang: String? = null) =
@@ -500,6 +617,15 @@ class PlayerExtrasTest {
         )
         assertNull(SeekbarTimePolicy.finishEpochMs(0L, 0L, 0L, 1f))
         assertEquals(0L, SeekbarTimePolicy.remainingMs(62_000L, 0L))
+    }
+
+    @Test
+    fun `canScrub requires a known positive duration`() {
+        assertTrue(SeekbarTimePolicy.canScrub(1L))
+        assertTrue(SeekbarTimePolicy.canScrub(3_600_000L))
+        assertFalse(SeekbarTimePolicy.canScrub(0L))
+        assertFalse(SeekbarTimePolicy.canScrub(-1L))
+        assertFalse(SeekbarTimePolicy.canScrub(Long.MIN_VALUE))
     }
 
     @Test
@@ -747,6 +873,9 @@ class PlayerExtrasTest {
         assertEquals(30_000L, EscalatingSkipPolicy.stepMs(1, 10_000L, 100L, 200L, 1))
         assertEquals(10_000L, EscalatingSkipPolicy.stepMs(-1, 30_000L, 100L, 200L, 1))
         assertEquals(10_000L, EscalatingSkipPolicy.stepMs(1, 30_000L, 100L, 701L, 1))
+        // Extreme backwards clock: the subtraction would overflow into
+        // the escalation window; the guard must restart at the base step.
+        assertEquals(10_000L, EscalatingSkipPolicy.stepMs(1, 10_000L, Long.MAX_VALUE, 0L, 1))
         assertEquals(-30_000L, EscalatingSkipPolicy.signedStepMs(30_000L, -1))
         assertEquals(30_000L, EscalatingSkipPolicy.signedStepMs(30_000L, 7))
         assertEquals(0L, EscalatingSkipPolicy.signedStepMs(30_000L, 0))
@@ -769,6 +898,66 @@ class PlayerExtrasTest {
         assertEquals("-60s", EscalatingSkipPolicy.formatLabel(-60_000L))
         assertEquals("+180s", EscalatingSkipPolicy.formatLabel(180_000L))
         assertEquals("0s", EscalatingSkipPolicy.formatLabel(0L))
+    }
+
+    @Test
+    fun `clamped seek target saturates and clamps instead of wrapping`() {
+        assertEquals(40_000L, EscalatingSkipPolicy.clampedSeekTarget(30_000L, 10_000L, 60_000L))
+        assertEquals(0L, EscalatingSkipPolicy.clampedSeekTarget(5_000L, -10_000L, 60_000L))
+        assertEquals(60_000L, EscalatingSkipPolicy.clampedSeekTarget(55_000L, 10_000L, 60_000L))
+        // Unknown duration: only the lower clamp applies.
+        assertEquals(40_000L, EscalatingSkipPolicy.clampedSeekTarget(30_000L, 10_000L, 0L))
+        assertEquals(0L, EscalatingSkipPolicy.clampedSeekTarget(5_000L, -10_000L, 0L))
+        // Overflow saturates to the corresponding end instead of wrapping.
+        assertEquals(
+            60_000L,
+            EscalatingSkipPolicy.clampedSeekTarget(Long.MAX_VALUE - 1_000L, 10_000L, 60_000L),
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            EscalatingSkipPolicy.clampedSeekTarget(Long.MAX_VALUE - 1_000L, 10_000L, 0L),
+        )
+        assertEquals(
+            0L,
+            EscalatingSkipPolicy.clampedSeekTarget(Long.MIN_VALUE + 1_000L, -10_000L, 60_000L),
+        )
+    }
+
+    @Test
+    fun `chapter seek target clamps a past-the-end chapter to the known duration`() {
+        // Malformed containers can list a chapter starting past the reported
+        // duration (normalize keeps it); the seek must land at the end, not
+        // seek beyond EOF and end playback.
+        val chapters = ChapterList.normalize(
+            listOf(
+                PlayerChapter(title = "Intro", startMs = 0L, endMs = 0L),
+                PlayerChapter(title = "Bogus tail", startMs = 120_000L, endMs = 0L),
+            ),
+            durationMs = 60_000L,
+        )
+        assertEquals(2, chapters.size)
+        val bogus = chapters.last()
+        assertEquals(
+            60_000L,
+            EscalatingSkipPolicy.clampedSeekTarget(bogus.startMs, 0L, 60_000L),
+        )
+        // In-range chapters and unknown durations pass through unchanged.
+        assertEquals(
+            0L,
+            EscalatingSkipPolicy.clampedSeekTarget(chapters.first().startMs, 0L, 60_000L),
+        )
+        assertEquals(
+            120_000L,
+            EscalatingSkipPolicy.clampedSeekTarget(bogus.startMs, 0L, 0L),
+        )
+    }
+
+    @Test
+    fun `chapter count is clamped into a sane range`() {
+        assertEquals(0, ChapterList.clampedChapterCount(-5))
+        assertEquals(0, ChapterList.clampedChapterCount(0))
+        assertEquals(12, ChapterList.clampedChapterCount(12))
+        assertEquals(ChapterList.MAX_CHAPTERS, ChapterList.clampedChapterCount(Int.MAX_VALUE))
     }
 
     // ---------- PlayerDefaultsPolicy / Keys ----------

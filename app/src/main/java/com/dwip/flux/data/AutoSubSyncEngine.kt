@@ -8,7 +8,9 @@ import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteOrder
 import java.util.Locale
@@ -55,6 +57,39 @@ object AutoSubSyncEngine {
     private const val BIN_MS = 100L
     private const val CHUNK_DURATION_MS = 12_000L
 
+    // Defensive bounds for untrusted subtitle bodies / public API inputs.
+    // Legitimate tracks have at most a few thousand cues and the extractor
+    // produces 7 chunks of 120 bins; these caps keep parsing, correlation
+    // (steps x observations) and rewriting linear-ish on adversarial input.
+    private const val MAX_SUBTITLE_CUES = 20_000
+    private const val MAX_AUDIO_CHUNKS = 16
+    private const val MAX_BINS_PER_CHUNK = 1_200
+    private const val MAX_OFFSET_SEC = 300.0
+    private const val MAX_TIMESTAMP_MS = 24L * 3_600_000L
+    private const val AUTO_SYNC_TIMEOUT_MS = 180_000L
+    private const val CHUNK_DECODE_TIMEOUT_MS = 20_000L
+
+    private val srtVttRegex = Regex(
+        """(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""",
+    )
+    private val assDialogueRegex = Regex("""Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2}),""")
+
+    // One process-wide Silero engine/session reused across syncs instead of
+    // creating (asset read + native session) and closing it on every sync.
+    // processClip() makes reset+inference atomic, so sharing is safe.
+    @Volatile
+    private var sharedSileroEngineRef: SileroVadEngine? = null
+
+    private fun sharedSileroEngine(context: Context): SileroVadEngine? {
+        sharedSileroEngineRef?.let { return it }
+        synchronized(this) {
+            sharedSileroEngineRef?.let { return it }
+            val created = runCatching { SileroVadEngine(context.applicationContext) }.getOrNull()
+            sharedSileroEngineRef = created
+            return created
+        }
+    }
+
     /**
      * Parses SRT, WebVTT, or ASS cue intervals into sorted milliseconds intervals.
      */
@@ -62,30 +97,30 @@ object AutoSubSyncEngine {
         if (rawText.isBlank()) return emptyList()
         val out = mutableListOf<SubtitleCueInterval>()
 
-        val srtVttRx = Regex(
-            """(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""",
-        )
-        for (m in srtVttRx.findAll(rawText)) {
+        for (m in srtVttRegex.findAll(rawText)) {
             val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
             val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
             if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
+            if (out.size >= MAX_SUBTITLE_CUES) break
         }
 
         if (out.isEmpty()) {
-            val assRx = Regex("""Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2}),""")
-            for (m in assRx.findAll(rawText)) {
+            for (m in assDialogueRegex.findAll(rawText)) {
                 val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4] + "0")
                 val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8] + "0")
                 if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
+                if (out.size >= MAX_SUBTITLE_CUES) break
             }
         }
         return out.sortedBy { it.startMs }
     }
 
     private fun toMillis(hStr: String, mStr: String, sStr: String, msStr: String): Long {
-        val h = hStr.toLongOrNull() ?: 0L
-        val m = mStr.toLongOrNull() ?: 0L
-        val s = sStr.toLongOrNull() ?: 0L
+        // Saturate components: ASS hour fields are \d+ (unbounded), and
+        // h * 3_600_000 would overflow Long on adversarial timestamps.
+        val h = (hStr.toLongOrNull() ?: 0L).coerceIn(0L, 10_000L)
+        val m = (mStr.toLongOrNull() ?: 0L).coerceIn(0L, 10_000L)
+        val s = (sStr.toLongOrNull() ?: 0L).coerceIn(0L, 100_000L)
         val ms = when (msStr.length) {
             1 -> (msStr.toLongOrNull() ?: 0L) * 100L
             2 -> (msStr.toLongOrNull() ?: 0L) * 10L
@@ -103,20 +138,40 @@ object AutoSubSyncEngine {
         cues: List<SubtitleCueInterval>,
         maxOffsetSec: Double = 60.0,
     ): VadSyncResult {
-        if (audioChunks.isEmpty() || cues.isEmpty()) {
-            return VadSyncResult(0.0, 1.0, 0f, audioChunks.size, "Not enough speech chunks or subtitle cues.")
+        val boundedChunks = audioChunks.take(MAX_AUDIO_CHUNKS)
+        val boundedCues = cues.take(MAX_SUBTITLE_CUES)
+        if (boundedChunks.isEmpty() || boundedCues.isEmpty()) {
+            return VadSyncResult(0.0, 1.0, 0f, boundedChunks.size, "Not enough speech chunks or subtitle cues.")
+        }
+        val safeMaxOffsetSec = if (maxOffsetSec.isFinite()) {
+            maxOffsetSec.coerceIn(0.0, MAX_OFFSET_SEC)
+        } else {
+            0.0
         }
 
-        val maxEndMs = (cues.maxOf { it.endMs } + (maxOffsetSec * 1000.0).toLong() + 60_000L)
+        val maxCueEndMs = boundedCues.maxOf { it.endMs }.coerceIn(0L, 6L * 3_600_000L)
+        val maxEndMs = (maxCueEndMs + (safeMaxOffsetSec * 1000.0).toLong() + 60_000L)
             .coerceAtMost(6L * 3_600_000L)
         val totalBins = ((maxEndMs / BIN_MS) + 2).toInt().coerceAtLeast(100)
-        val cueGrid = BooleanArray(totalBins)
-        for (cue in cues) {
+        // Difference array: O(cues + bins). The previous per-bin fill loop was
+        // O(cues x bins) when many cues span the whole grid (adversarial
+        // start/end timestamps clamped onto the same grid).
+        val diff = IntArray(totalBins + 1)
+        for (cue in boundedCues) {
             val sIdx = (cue.startMs / BIN_MS).toInt().coerceIn(0, totalBins - 1)
             val eIdx = (cue.endMs / BIN_MS).toInt().coerceIn(sIdx, totalBins - 1)
-            for (idx in sIdx..eIdx) cueGrid[idx] = true
+            diff[sIdx]++
+            diff[eIdx + 1]--
         }
-        val cueMean = cueGrid.count { it }.toDouble() / cueGrid.size.toDouble().coerceAtLeast(1.0)
+        val cueGrid = BooleanArray(totalBins)
+        var runningCues = 0
+        var activeBins = 0
+        for (idx in 0 until totalBins) {
+            runningCues += diff[idx]
+            cueGrid[idx] = runningCues > 0
+            if (runningCues > 0) activeBins++
+        }
+        val cueMean = activeBins.toDouble() / totalBins.toDouble().coerceAtLeast(1.0)
 
         // Precompute non-silent chunk bin pairs to evaluate correlation fast.
         // Observations are kept grouped per chunk so each window can also be scored
@@ -125,16 +180,24 @@ object AutoSubSyncEngine {
         data class ChunkObs(val audioSec: Double, val centeredAudio: Double)
         val perChunkObservations = mutableListOf<List<ChunkObs>>()
         val observations = mutableListOf<ChunkObs>()
-        for (chunk in audioChunks) {
-            val chunkMean = chunk.bins.average().let { if (it.isNaN()) 0.0 else it }
-            val chunkObs = chunk.bins.indices.map { i ->
-                ChunkObs((chunk.startMs + i * chunk.binDurationMs) / 1000.0, chunk.bins[i] - chunkMean)
+        for (chunk in boundedChunks) {
+            val binCount = min(chunk.bins.size, MAX_BINS_PER_CHUNK)
+            // Sanitize bins to the documented [0,1] activity range: a NaN or
+            // huge finite bin would poison every correlation score (NaN
+            // confidence also slips past the caller's `< 0.12` weak check).
+            val cleanBins = DoubleArray(binCount) { i ->
+                val v = chunk.bins[i].toDouble()
+                if (v.isFinite()) v.coerceIn(0.0, 1.0) else 0.0
+            }
+            val chunkMean = if (binCount > 0) cleanBins.average() else 0.0
+            val chunkObs = (0 until binCount).map { i ->
+                ChunkObs((chunk.startMs + i * chunk.binDurationMs.coerceAtLeast(1L)) / 1000.0, cleanBins[i] - chunkMean)
             }
             perChunkObservations += chunkObs
             observations += chunkObs
         }
         if (observations.isEmpty()) {
-            return VadSyncResult(0.0, 1.0, 0f, audioChunks.size, "No audio speech frames detected.")
+            return VadSyncResult(0.0, 1.0, 0f, boundedChunks.size, "No audio speech frames detected.")
         }
 
         // Pearson-style correlation of [obs] (audio energy precomputed as [audioNorm])
@@ -164,7 +227,7 @@ object AutoSubSyncEngine {
             25.0 / 23.976, // PAL 25fps subtitle playing on 23.976fps stream
             23.976 / 25.0, // 23.976fps subtitle playing on 25fps stream
         )
-        val maxSteps = ((maxOffsetSec * 10.0) / 2.0).toInt() // 0.2s coarse step
+        val maxSteps = ((safeMaxOffsetSec * 10.0) / 2.0).toInt() // 0.2s coarse step
         var bestScore = Double.NEGATIVE_INFINITY
         var bestOffsetSec = 0.0
         var bestSpeed = 1.0
@@ -239,9 +302,8 @@ object AutoSubSyncEngine {
             }
         }
 
-        val confidence = ((bestScore * 2.5) + ((bestScore - secondBestScore) * 3.0))
-            .toFloat()
-            .coerceIn(0f, 1f)
+        val rawConfidence = ((bestScore * 2.5) + ((bestScore - secondBestScore) * 3.0)).toFloat()
+        val confidence = if (rawConfidence.isFinite()) rawConfidence.coerceIn(0f, 1f) else 0f
         val roundedOffset = (bestOffsetSec * 20.0).roundToLong() / 20.0
         val fpsLabel = if (abs(bestSpeed - 1.0) > 0.002) {
             String.format(Locale.US, " · FPS %.4fx", bestSpeed)
@@ -252,17 +314,17 @@ object AutoSubSyncEngine {
             offsetSec = roundedOffset,
             speedRatio = bestSpeed,
             confidence = confidence,
-            sampledChunks = audioChunks.size,
+            sampledChunks = boundedChunks.size,
             message = if (confidence >= 0.12f) {
                 String.format(
                     Locale.US,
                     "VAD synced %d chunks: %+.2fs%s",
-                    audioChunks.size,
+                    boundedChunks.size,
                     roundedOffset,
                     fpsLabel,
                 )
             } else {
-                "Weak speech correlation (${audioChunks.size} chunks); kept best estimate ${String.format(Locale.US, "%+.2fs", roundedOffset)}"
+                "Weak speech correlation (${boundedChunks.size} chunks); kept best estimate ${String.format(Locale.US, "%+.2fs", roundedOffset)}"
             },
         )
     }
@@ -287,19 +349,30 @@ object AutoSubSyncEngine {
      * start/end fields are rewritten in place (the SRT regex previously
      * corrupted ASS lines into `start --> end` text and broke VTT separators).
      */
-    fun rewriteSrtWithTransform(rawSrt: String, offsetSec: Double, speedRatio: Double): String = when {
-        isAssSubtitle(rawSrt) -> rewriteAssTimestamps(rawSrt, offsetSec, speedRatio)
-        isVttSubtitle(rawSrt) -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = true)
-        else -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = false)
+    fun rewriteSrtWithTransform(rawSrt: String, offsetSec: Double, speedRatio: Double): String {
+        // Non-finite/degenerate transforms would saturate roundToLong() and
+        // corrupt every cue; leave the track untouched instead.
+        if (!offsetSec.isFinite() || !speedRatio.isFinite() || speedRatio <= 0.0) return rawSrt
+        return when {
+            isAssSubtitle(rawSrt) -> rewriteAssTimestamps(rawSrt, offsetSec, speedRatio)
+            isVttSubtitle(rawSrt) -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = true)
+            else -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = false)
+        }
+    }
+
+    private fun shiftMs(ms: Long, offsetSec: Double, speedRatio: Double): Long {
+        val v = ms * speedRatio + offsetSec * 1000.0
+        if (v.isNaN()) return 0L
+        return v.roundToLong().coerceIn(0L, MAX_TIMESTAMP_MS)
     }
 
     private fun rewriteTimingLines(raw: String, offsetSec: Double, speedRatio: Double, vtt: Boolean): String {
-        val rx = Regex("""(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""")
-        return rx.replace(raw) { m ->
+        return srtVttRegex.replace(raw) { m ->
             val s0 = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
             val e0 = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
-            val s1 = ((s0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(0L)
-            val e1 = ((e0 * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(s1 + 200L)
+            val s1 = shiftMs(s0, offsetSec, speedRatio)
+            val e1 = shiftMs(e0, offsetSec, speedRatio)
+                .coerceAtLeast(minOf(s1 + 200L, MAX_TIMESTAMP_MS))
             if (vtt) "${formatVttMs(s1)} --> ${formatVttMs(e1)}" else "${formatSrtMs(s1)} --> ${formatSrtMs(e1)}"
         }
     }
@@ -319,8 +392,9 @@ object AutoSubSyncEngine {
                 if (parts.size < 3 || startMs == null || endMs == null) {
                     line
                 } else {
-                    val s1 = ((startMs * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(0L)
-                    val e1 = ((endMs * speedRatio) + (offsetSec * 1000.0)).roundToLong().coerceAtLeast(s1 + 20L)
+                    val s1 = shiftMs(startMs, offsetSec, speedRatio)
+                    val e1 = shiftMs(endMs, offsetSec, speedRatio)
+                        .coerceAtLeast(minOf(s1 + 20L, MAX_TIMESTAMP_MS))
                     buildString {
                         append(prefix)
                         append(parts[0])
@@ -386,6 +460,7 @@ object AutoSubSyncEngine {
         onProgress: (String) -> Unit = {},
     ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
         runCatching {
+            withTimeout(AUTO_SYNC_TIMEOUT_MS) {
             val cues = parseSubtitleCues(subtitleText)
             if (cues.size < 6) {
                 error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")
@@ -412,6 +487,7 @@ object AutoSubSyncEngine {
                 error("Weak speech correlation (${chunks.size} chunks, confidence ${sync.confidence}) — sync not applied. Use Sync by Ear.")
             }
             sync
+            }
         }
     }
 
@@ -479,7 +555,7 @@ object AutoSubSyncEngine {
             val chunks = mutableListOf<VadAudioChunk>()
             // Optional ML VAD for all chunks; null (or any per-chunk failure) keeps
             // the DSP bins computed in decodeChunkBins, bit-for-bit the old behaviour.
-            val sileroEngine = runCatching { SileroVadEngine(context) }.getOrNull()
+            val sileroEngine = sharedSileroEngine(context)
             val codec = MediaCodec.createDecoderByType(mime)
             try {
                 codec.configure(audioFormat, null, null, 0)
@@ -509,7 +585,7 @@ object AutoSubSyncEngine {
             } finally {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
-                runCatching { sileroEngine?.close() }
+                // Shared Silero engine is intentionally not closed here.
             }
             return chunks
         } catch (_: Throwable) {
@@ -593,10 +669,16 @@ object AutoSubSyncEngine {
         var inputDone = false
         var actualStartMs = -1L
         var loops = 0
+        // A wedged codec otherwise loops TRY_AGAIN_LATER for up to
+        // 900 x (8s input + 8s output) dequeue waits per chunk. The wall
+        // deadline (plus short dequeue waits) bounds every chunk; partial
+        // bins below the usability check are discarded as before.
+        val decodeDeadlineNanos = System.nanoTime() + CHUNK_DECODE_TIMEOUT_MS * 1_000_000L
 
-        while (loops++ < 900) {
+        while (loops++ < 4_000) {
+            if (System.nanoTime() >= decodeDeadlineNanos) break
             if (!inputDone) {
-                val inIdx = codec.dequeueInputBuffer(8_000L)
+                val inIdx = codec.dequeueInputBuffer(1_000L)
                 if (inIdx >= 0) {
                     val buf = codec.getInputBuffer(inIdx)
                     val read = if (buf != null) extractor.readSampleData(buf, 0) else -1
@@ -611,11 +693,15 @@ object AutoSubSyncEngine {
                 }
             }
 
-            val outIdx = codec.dequeueOutputBuffer(info, 8_000L)
+            val outIdx = codec.dequeueOutputBuffer(info, 1_000L)
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val outFmt = codec.outputFormat
-                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sr = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    sr = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                }
+                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                }
                 onFormatChanged(sr, ch)
                 updateFilter(sr)
             } else if (outIdx >= 0) {
@@ -701,8 +787,7 @@ object AutoSubSyncEngine {
                 if (pcm16k == null || pcm16k.size < 1600 * 15) {
                     null
                 } else {
-                    engine.reset()
-                    val probabilities = engine.speechProbabilities(pcm16k)
+                    val probabilities = engine.processClip(pcm16k)
                     if (probabilities == null || probabilities.isEmpty()) null else maxPoolSileroProbs(probabilities, numBins)
                 }
             }.getOrNull()
@@ -823,10 +908,24 @@ object AutoSubSyncEngine {
                     if (res.code != 206) {
                         null
                     } else {
-                        val bodyBytes = res.body?.bytes()
                         val expected = (end - start + 1).toInt()
+                        // Read at most expected+1 bytes: bytes() would first
+                        // allocate the entire body (a multi-GB 206 from a
+                        // hostile/broken host) and only then check its size.
+                        val bodyBytes = res.body?.byteStream()?.use { input ->
+                            val out = ByteArrayOutputStream(expected)
+                            val tmp = ByteArray(8192)
+                            var total = 0
+                            while (total <= expected) {
+                                val read = input.read(tmp)
+                                if (read == -1) break
+                                total += read
+                                if (total <= expected) out.write(tmp, 0, read)
+                            }
+                            if (total == expected) out.toByteArray() else null
+                        }
                         val contentRange = res.header("Content-Range")
-                        if (bodyBytes != null && bodyBytes.size == expected &&
+                        if (bodyBytes != null &&
                             (contentRange == null || contentRange.startsWith("bytes $start-"))) {
                             bodyBytes
                         } else {

@@ -64,6 +64,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -120,6 +121,17 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
+    // Static gradient hoisted: HomeScreen recomposes on every VM state batch
+    // (watched sets, rows), and a fresh Brush per recomposition is pure waste.
+    val topGradientBrush = remember {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to Color.Black.copy(alpha = 0.54f),
+                0.5f to Color.Black.copy(alpha = 0.18f),
+                1.0f to Color.Transparent,
+            ),
+        )
+    }
 
     // No opaque background here (audit Q1): MainActivity's root black
     // fallback + AmbientAuroraWallpaper show through, so the ambient hero
@@ -171,11 +183,23 @@ fun HomeScreen(
 
             else -> {
                 val visibleRows = state.visibleRows
+                // Occurrence-suffixed keys: row ids are "${addon.id}:${type}:${cat.id}"
+                // built in the VM, and a duplicate addon/catalog pair (duplicate
+                // install, misconfigured addon, stale cached rows) would hand the
+                // LazyColumn duplicate keys and crash. Suffix only true duplicates.
+                val keyedVisibleRows = remember(visibleRows) {
+                    occurrenceKeyed(visibleRows) { it.id }
+                }
+                val keyedCustomListRows = remember(customListRows) {
+                    occurrenceKeyed(customListRows) { "clist_${it.config.id}" }
+                }
                 // Rows render only when they hold items (and Continue/custom
                 // rows are ALL-filter only), so a filter with no loaded
                 // titles would otherwise leave chips over a blank page.
-                val hasRowContent = visibleRows.any { it.items.isNotEmpty() } ||
-                    (state.filter == HomeFilter.ALL && (history.isNotEmpty() || customListRows.any { it.items.isNotEmpty() }))
+                val hasRowContent = remember(visibleRows, history, customListRows, state.filter) {
+                    visibleRows.any { it.items.isNotEmpty() } ||
+                        (state.filter == HomeFilter.ALL && (history.isNotEmpty() || customListRows.any { it.items.isNotEmpty() }))
+                }
                 LazyColumn(
                     state = listState,
                     cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.0f, behindFraction = 0.2f),
@@ -226,7 +250,7 @@ fun HomeScreen(
                         }
                     }
 
-                    items(visibleRows, key = { it.id }, contentType = { "poster_row" }) { row ->
+                    items(keyedVisibleRows, key = { it.first }, contentType = { "poster_row" }) { (_, row) ->
                         if (row.items.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(22.dp))
                             PosterCarouselRow(
@@ -246,7 +270,7 @@ fun HomeScreen(
                     }
 
                     if (state.filter == HomeFilter.ALL && customListRows.isNotEmpty()) {
-                        items(customListRows, key = { "clist_${it.config.id}" }, contentType = { "poster_row" }) { clRow ->
+                        items(keyedCustomListRows, key = { it.first }, contentType = { "poster_row" }) { (_, clRow) ->
                             if (clRow.items.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(22.dp))
                                 PosterCarouselRow(
@@ -303,15 +327,7 @@ fun HomeScreen(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .height(104.dp)
-                .background(
-                    Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Black.copy(alpha = 0.54f),
-                            0.5f to Color.Black.copy(alpha = 0.18f),
-                            1.0f to Color.Transparent,
-                        ),
-                    ),
-                ),
+                .background(topGradientBrush),
         )
 
         // Floating top crystal bending Liquid Glass chrome over live feedBackdrop
@@ -361,6 +377,9 @@ private fun GlassHeroSection(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val pagerState = rememberPagerState(pageCount = { items.size })
+    // One scrim brush shared by every pager page: building it per page
+    // composition allocated a 7-stop gradient for each composed page.
+    val heroScrimBrush = remember(palette.background) { HeroScrimBrush(palette.background) }
     var autoScrolling by remember { mutableStateOf(false) }
     var lastPagerSettledAt by remember { mutableLongStateOf(0L) }
 
@@ -381,22 +400,30 @@ private fun GlassHeroSection(
         }
     }
 
+    // Read the hero list through updated state inside the loop: this
+    // effect captures the list from its launch composition, so if a
+    // refresh shrinks the heroes between recomposition and effect
+    // restart, the stale size could target a page the pager no longer
+    // has (animateScrollToPage out of bounds).
+    val currentHeroItems by rememberUpdatedState(items)
     LaunchedEffect(items.size) {
-        if (items.size > 1) {
-            while (true) {
-                delay(6500L)
-                if (!pagerState.isScrollInProgress && listState.firstVisibleItemIndex == 0) {
-                    val next = (pagerState.currentPage + 1) % items.size
-                    autoScrolling = true
-                    try {
-                        pagerState.animateScrollToPage(
-                            next,
-                            animationSpec = FluxMotion.heroSpec,
-                        )
-                    } finally {
-                        autoScrolling = false
-                        lastPagerSettledAt = System.currentTimeMillis()
-                    }
+        while (true) {
+            delay(6500L)
+            val currentItems = currentHeroItems
+            if (currentItems.size <= 1) break
+            if (!pagerState.isScrollInProgress && listState.firstVisibleItemIndex == 0 &&
+                pagerState.currentPage in 0 until currentItems.size
+            ) {
+                val next = (pagerState.currentPage + 1) % currentItems.size
+                autoScrolling = true
+                try {
+                    pagerState.animateScrollToPage(
+                        next,
+                        animationSpec = FluxMotion.heroSpec,
+                    )
+                } finally {
+                    autoScrolling = false
+                    lastPagerSettledAt = System.currentTimeMillis()
                 }
             }
         }
@@ -420,7 +447,19 @@ private fun GlassHeroSection(
             val item = items.getOrNull(page) ?: return@HorizontalPager
             val heroUrl = item.backdrop ?: item.poster
             val heroModel = remember(context, heroUrl) { backdropRequest(context, heroUrl) }
-            var logoFailed by remember(item.id, item.logo) { mutableStateOf(false) }
+            // Per-page derived flag: reading pagerState.currentPage directly in
+            // each page's composition subscribed EVERY composed page (current
+            // +/- beyondViewport) to page flips, recomposing all of them per
+            // swipe. A derivedStateOf only notifies a page when its own
+            // current/not-current status actually flips (2 pages per swipe).
+            val isCurrentPage by remember(page, pagerState) {
+                derivedStateOf { pagerState.currentPage == page }
+            }
+            val logoFailedState = remember(item.id, item.logo) { mutableStateOf(false) }
+            var logoFailed by logoFailedState
+            // Coil keys its painter (and reload) on the error callback instance,
+            // so a fresh lambda per recomposition restarted the logo load.
+            val onLogoError = remember(item.logo) { { logoFailedState.value = true } }
 
             Box(
                 modifier = Modifier
@@ -437,7 +476,7 @@ private fun GlassHeroSection(
                     // action to TalkBack; adjacent partially off-screen pages are
                     // cleared from the semantics tree so they can't be focused.
                     .then(
-                        if (page == pagerState.currentPage) {
+                        if (isCurrentPage) {
                             Modifier.semantics(mergeDescendants = true) {
                                 onClick(label = "Open details") {
                                     // Guard against activation racing a page change
@@ -500,7 +539,7 @@ private fun GlassHeroSection(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(HeroScrimBrush(palette.background)),
+                        .background(heroScrimBrush),
                 )
 
                 Column(
@@ -527,7 +566,7 @@ private fun GlassHeroSection(
                             modifier = Modifier
                                 .fillMaxWidth(0.76f)
                                 .height(82.dp),
-                            onError = { logoFailed = true },
+                            onError = onLogoError,
                         )
                     } else {
                         Text(
@@ -542,12 +581,14 @@ private fun GlassHeroSection(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    val metaLine = buildList {
-                        add(if (item.kind == com.dwip.flux.data.MediaKind.SERIES) "Series" else "Movie")
-                        item.genres.firstOrNull()?.let { add(it) }
-                        item.runtime?.let { add(it) }
-                        item.year?.let { add(it) }
-                    }.joinToString("  •  ")
+                    val metaLine = remember(item.kind, item.genres, item.runtime, item.year) {
+                        buildList {
+                            add(if (item.kind == com.dwip.flux.data.MediaKind.SERIES) "Series" else "Movie")
+                            item.genres.firstOrNull()?.let { add(it) }
+                            item.runtime?.let { add(it) }
+                            item.year?.let { add(it) }
+                        }.joinToString("  •  ")
+                    }
                     if (metaLine.isNotBlank()) {
                         Text(
                             text = metaLine,
@@ -566,7 +607,9 @@ private fun GlassHeroSection(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val certLabel = item.certification?.let { "$it | RELEASED" } ?: "RELEASED"
+                        val certLabel = remember(item.certification) {
+                            item.certification?.let { "$it | RELEASED" } ?: "RELEASED"
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))

@@ -58,6 +58,13 @@ object PublicDomainReviewSource : Source {
     // 1900: an 18xx film year must still beat the WP publish date fallback.
     private val TITLE_YEAR = Regex("""(?<![0-9])((?:18|19|20)\d{2})(?![0-9])""")
     private val POST_ID_IN_URL = Regex("""(?:/posts?/|post=|p=)(\d+)""")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private const val MAX_POSTS = 1000
+    // stripHtml feeds titles/excerpts and the 300-char overview fallback;
+    // capping the parsed fragment bounds the repeated Jsoup parses of
+    // full post content (once here, once for the poster) per post.
+    private const val MAX_STRIP_HTML_CHARS = 65_536
+    private const val MAX_ACF_DEPTH = 32
 
     override suspend fun home(): List<MediaItem> = fetchPosts(postsUrl(null, HOME_PER_PAGE))
 
@@ -110,7 +117,9 @@ object PublicDomainReviewSource : Source {
 
     internal fun stripHtml(html: String?): String {
         if (html.isNullOrBlank()) return ""
-        val text = runCatching { Jsoup.parseBodyFragment(html).text() }.getOrDefault("")
+        val text = runCatching {
+            Jsoup.parseBodyFragment(html.take(MAX_STRIP_HTML_CHARS)).text()
+        }.getOrDefault("")
         return collapseWhitespace(text)
     }
 
@@ -122,7 +131,7 @@ object PublicDomainReviewSource : Source {
         val out = mutableListOf<MediaItem>()
         runCatching {
             val arr = JSONArray(json)
-            for (i in 0 until arr.length()) {
+            for (i in 0 until minOf(arr.length(), MAX_POSTS)) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val item = runCatching { parsePostObject(obj) }.getOrNull() ?: continue
                 out += item
@@ -223,7 +232,7 @@ object PublicDomainReviewSource : Source {
     private fun ogImageUrl(obj: JSONObject): String? {
         val yoast = obj.optJSONObject("yoast_head_json") ?: return null
         val images = yoast.optJSONArray("og_image") ?: return null
-        for (i in 0 until images.length()) {
+        for (i in 0 until minOf(images.length(), MAX_POSTS)) {
             val fromObject = images.optJSONObject(i)?.optString("url")?.trim().orEmpty()
             if (fromObject.startsWith("http")) return fromObject
             val fromString = images.optString(i).trim()
@@ -241,24 +250,33 @@ object PublicDomainReviewSource : Source {
         return null
     }
 
-    private fun urlFromAcfValue(value: Any?): String? = when (value) {
-        is String -> value.trim().takeIf { it.startsWith("http") }
-        is JSONObject -> value.optString("url").trim().takeIf { it.startsWith("http") }
-        is JSONArray -> {
-            var found: String? = null
-            for (i in 0 until value.length()) {
-                found = urlFromAcfValue(value.opt(i))
-                if (found != null) break
+    private fun urlFromAcfValue(value: Any?): String? = urlFromAcfValue(value, 0)
+
+    // Depth-capped: a pathologically nested ACF array would otherwise
+    // recurse once per nesting level on attacker-controlled JSON.
+    private fun urlFromAcfValue(value: Any?, depth: Int): String? {
+        if (depth > MAX_ACF_DEPTH) return null
+        return when (value) {
+            is String -> value.trim().takeIf { it.startsWith("http") }
+            is JSONObject -> value.optString("url").trim().takeIf { it.startsWith("http") }
+            is JSONArray -> {
+                var found: String? = null
+                for (i in 0 until minOf(value.length(), MAX_POSTS)) {
+                    found = urlFromAcfValue(value.opt(i), depth + 1)
+                    if (found != null) break
+                }
+                found
             }
-            found
+            else -> null
         }
-        else -> null
     }
 
     private fun contentPosterUrl(contentHtml: String): String? {
         if (contentHtml.isBlank()) return null
-        val doc = runCatching { Jsoup.parseBodyFragment(contentHtml, "$SITE_ROOT/") }.getOrNull()
-            ?: return null
+        // First <img> is sought; parsing a bounded prefix suffices.
+        val doc = runCatching {
+            Jsoup.parseBodyFragment(contentHtml.take(MAX_STRIP_HTML_CHARS), "$SITE_ROOT/")
+        }.getOrNull() ?: return null
         for (img in doc.select("img")) {
             for (attr in listOf("src", "data-src", "data-lazy-src")) {
                 val abs = img.absUrl(attr).trim()
@@ -400,7 +418,7 @@ object PublicDomainReviewSource : Source {
 
     private fun collapseWhitespace(text: String): String =
         // &nbsp; decodes to U+00A0, which \s does not match.
-        text.replace('\u00A0', ' ').replace(Regex("\\s+"), " ").trim()
+        text.replace('\u00A0', ' ').replace(WHITESPACE_REGEX, " ").trim()
 
     // URLEncoder is form-encoding (space='+'); use %20 so decoded query
     // segments round-trip and match the ArchiveOrgSource convention.

@@ -242,6 +242,55 @@ class HdhubHardeningTest {
         assertFalse(FourKhdhubSource.episodeFileMatches("1080p WEB-DL", season = 1, episode = 5))
     }
 
+    @Test
+    fun `4khdhub parseDetail prefixes ancestor season onto episode badges`() {
+        // Live shape: individual-episode badges ("Episode-01") carry no season;
+        // the season lives on the ancestor .episode-item ("S05"). Without the
+        // prefix, findForMeta's episode-only fallback accepted S01E01 when
+        // S05E01 was requested.
+        val html = """
+            <html><body>
+              <h1>Breaking Bad</h1>
+              <div class="season-item episode-item">
+                <div class="episode-header">
+                  <div class="episode-number">S05</div>
+                  <div class="episode-info"><h3 class="episode-title">S05 1080p BluRay H265</h3></div>
+                </div>
+                <div class="download-item episode-download-item">
+                  <div class="episode-file-title">Breaking.Bad.S05E01.1080p.BluRay.x264</div>
+                  <div class="episode-file-info"><span class="badge-psa">Episode-01</span><span class="badge-size">1.65 GB</span></div>
+                  <div class="episode-links"><a href="https://hubcloud.one/file-s05e01" target="_blank">HubCloud</a></div>
+                </div>
+              </div>
+              <div class="season-item episode-item">
+                <div class="episode-header">
+                  <div class="episode-number">S01</div>
+                  <div class="episode-info"><h3 class="episode-title">S01 1080p BluRay H264</h3></div>
+                </div>
+                <div class="download-item episode-download-item">
+                  <div class="episode-file-title">Breaking.Bad.S01E01.1080p.BluRay.x264</div>
+                  <div class="episode-file-info"><span class="badge-psa">Episode-01</span><span class="badge-size">1.40 GB</span></div>
+                  <div class="episode-links"><a href="https://hubcloud.one/file-s01e01" target="_blank">HubCloud</a></div>
+                </div>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val detail = FourKhdhubSource.parseDetail(
+            Jsoup.parse(html, "https://4khdhub.one/"),
+            item("https://4khdhub.one/breaking-bad-series-1385/", "Breaking Bad"),
+        )
+        assertEquals(2, detail.files.size)
+        val s05 = detail.files.first { it.url.contains("s05e01") }
+        val s01 = detail.files.first { it.url.contains("s01e01") }
+        assertTrue(s05.label.startsWith("S05"))
+        assertTrue(s01.label.startsWith("S01"))
+        // The gate that matters: requested S05E01 must reject the S01 file.
+        assertTrue(FourKhdhubSource.episodeFileMatches(s05.label, season = 5, episode = 1))
+        assertFalse(FourKhdhubSource.episodeFileMatches(s01.label, season = 5, episode = 1))
+        assertTrue(FourKhdhubSource.episodeFileMatches(s01.label, season = 1, episode = 1))
+    }
+
     // ---- Mirror base() failure-cache retry ----
 
     @Test

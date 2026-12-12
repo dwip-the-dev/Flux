@@ -414,6 +414,123 @@ class TmdbSourceTest {
     }
 
     @Test
+    fun `search without media_type infers kind from fields and skips name-only rows`() {
+        val json = """
+            {"results":[
+              {"id":27205,"title":"Inception","release_date":"2010-07-15"},
+              {"id":1396,"name":"Breaking Bad","first_air_date":"2008-01-20"},
+              {"id":287,"name":"Brad Pitt","profile_path":"/bp.jpg"},
+              {"id":10,"name":"Some Collection","poster_path":"/c.jpg"},
+              {"id":999,"media_type":"person","name":"Person With Type"}
+            ]}
+        """.trimIndent()
+
+        val items = TmdbSource.parseSearchJson(json)
+
+        // Absent media_type no longer drops movie/tv hits; person-shaped
+        // and name-only dateless rows (Brad Pitt, collection) stay out.
+        assertEquals(2, items.size)
+        assertEquals(MediaKind.MOVIE, items[0].kind)
+        assertEquals("2010", items[0].year)
+        assertEquals(MediaKind.SERIES, items[1].kind)
+        assertEquals("2008", items[1].year)
+    }
+
+    @Test
+    fun `duplicate rows within a page are deduped by kind and id`() {
+        val json = """
+            {"results":[
+              {"id":27205,"title":"Inception","release_date":"2010-07-15"},
+              {"id":27205,"title":"Inception","release_date":"2010-07-15"},
+              {"id":1396,"media_type":"tv","name":"Breaking Bad","first_air_date":"2008-01-20"}
+            ]}
+        """.trimIndent()
+
+        val items = TmdbSource.parseDiscoverJson(json, MediaKind.MOVIE)
+
+        assertEquals(2, items.size)
+        assertEquals("tmdb:27205", items[0].id)
+        assertEquals(MediaKind.SERIES, items[1].kind)
+    }
+
+    @Test
+    fun `invalid and out of window dates emit no year and no releaseInfo`() {
+        val listJson = """
+            {"results":[
+              {"id":1,"title":"Bad Month","release_date":"2010-02-30"},
+              {"id":2,"title":"Zero Year","release_date":"0000-01-01"},
+              {"id":3,"title":"Far Future","release_date":"9999-01-01"},
+              {"id":4,"title":"Good","release_date":"1999-12-31"}
+            ]}
+        """.trimIndent()
+        val items = TmdbSource.parseDiscoverJson(listJson, MediaKind.MOVIE)
+        assertEquals(4, items.size)
+        assertNull(items[0].year)
+        assertNull(items[1].year)
+        assertNull(items[2].year)
+        assertEquals("1999", items[3].year)
+
+        val fallback = fallbackItem().copy(year = "2010")
+        val detail = TmdbSource.parseDetailsJson(
+            """{"id":27205,"title":"Inception","release_date":"2010-13-45"}""",
+            fallback,
+        )
+        assertNull(detail.releaseInfo)
+        assertEquals("2010", detail.item.year) // falls back, never garbage
+    }
+
+    @Test
+    fun `image paths reject scheme tricks and protocol relative values`() {
+        val json = """
+            {"results":[
+              {"id":1,"title":"A","poster_path":"httposter.jpg"},
+              {"id":2,"title":"B","poster_path":"//evil.example.com/x.jpg"},
+              {"id":3,"title":"C","poster_path":"javascript:alert(1)"},
+              {"id":4,"title":"D","poster_path":"/../../secret.jpg"},
+              {"id":5,"title":"E","poster_path":"https://cdn.example.com/e.jpg"},
+              {"id":6,"title":"F","poster_path":"bare.jpg"},
+              {"id":7,"title":"G","poster_path":"http://cdn.example.com/g.jpg"}
+            ]}
+        """.trimIndent()
+
+        val items = TmdbSource.parseDiscoverJson(json, MediaKind.MOVIE)
+
+        // Bare relative filename builds a CDN url (it is not an http URL).
+        assertEquals("https://image.tmdb.org/t/p/w500/httposter.jpg", items[0].poster)
+        assertNull(items[1].poster)
+        assertNull(items[2].poster)
+        assertNull(items[3].poster)
+        assertEquals("https://cdn.example.com/e.jpg", items[4].poster)
+        assertEquals("https://image.tmdb.org/t/p/w500/bare.jpg", items[5].poster)
+        assertEquals("http://cdn.example.com/g.jpg", items[6].poster)
+    }
+
+    @Test
+    fun `fractional and saturating numbers do not become runtimes or ratings`() {
+        val fractional = TmdbSource.parseDetailsJson(
+            """{"id":27205,"title":"Inception","runtime":148.9,"vote_average":85.0}""",
+            fallbackItem(),
+        )
+        assertNull(fractional.runtime)
+        assertNull(fractional.item.rating)
+
+        val integralDouble = TmdbSource.parseDetailsJson(
+            """{"id":27205,"title":"Inception","runtime":148.0}""",
+            fallbackItem(),
+        )
+        assertEquals("2h 28m", integralDouble.runtime)
+    }
+
+    @Test
+    fun `retry after parsing accepts sane seconds only`() {
+        assertEquals(5, TmdbSource.parseRetryAfterSeconds(mapOf("Retry-After" to "5")))
+        assertEquals(0, TmdbSource.parseRetryAfterSeconds(mapOf("retry-after" to " 0 ")))
+        assertNull(TmdbSource.parseRetryAfterSeconds(mapOf("Retry-After" to "999")))
+        assertNull(TmdbSource.parseRetryAfterSeconds(mapOf("Retry-After" to "soon")))
+        assertNull(TmdbSource.parseRetryAfterSeconds(emptyMap()))
+    }
+
+    @Test
     fun `source id is tmdb`() {
         assertEquals(SourceId.TMDB, TmdbSource.id)
         assertEquals("tmdb", TmdbSource.id.key)

@@ -62,7 +62,7 @@ class SearchHistoryStore(context: Context) {
     private val prefs = context.getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
 
     fun history(): List<String> = synchronized(LOCK) {
-        SearchHistoryLogic.deserialize(prefs.getString(KEY, null))
+        SearchHistoryLogic.deserialize(safeGetString(scopedKeyLocked()))
     }
 
     fun record(query: String) {
@@ -71,24 +71,47 @@ class SearchHistoryStore(context: Context) {
         // exist (one per composition), and record() is a read-modify-write
         // that would otherwise lose concurrent updates between them.
         synchronized(LOCK) {
-            val updated = SearchHistoryLogic.updated(historyLocked(), query)
-            prefs.edit().putString(KEY, SearchHistoryLogic.serialize(updated)).apply()
+            // Capture the scoped key once: a profile switch landing between
+            // the read and the write must not persist this profile's
+            // history under the new profile's key.
+            val key = scopedKeyLocked()
+            val updated = SearchHistoryLogic.updated(
+                SearchHistoryLogic.deserialize(safeGetString(key)),
+                query,
+            )
+            prefs.edit().putString(key, SearchHistoryLogic.serialize(updated)).apply()
         }
     }
 
     fun clear() {
         synchronized(LOCK) {
-            prefs.edit().remove(KEY).apply()
+            prefs.edit().remove(scopedKeyLocked()).apply()
         }
     }
 
-    // Caller must already hold LOCK; reads prefs directly instead of
-    // re-entering through history().
-    private fun historyLocked(): List<String> =
-        SearchHistoryLogic.deserialize(prefs.getString(KEY, null))
+    // Caller must already hold LOCK.
+    private fun scopedKeyLocked(): String =
+        ProfileKeyPolicy.scopedKey(activeProfileIdLocked(), KEY)
+
+    // A backup-restored wrong-typed value (e.g. an Int under this key)
+    // makes getString throw ClassCastException; heal by dropping the
+    // entry instead of crashing every Search open.
+    private fun safeGetString(key: String): String? = try {
+        prefs.getString(key, null)
+    } catch (e: Exception) {
+        runCatching { prefs.edit().remove(key).apply() }
+        null
+    }
+
+    private fun activeProfileIdLocked(): String = try {
+        prefs.getString(KEY_ACTIVE_PROFILE, "main").orEmpty().ifBlank { "main" }
+    } catch (e: Exception) {
+        "main"
+    }
 
     companion object {
         const val KEY = "search_history_v1"
+        private const val KEY_ACTIVE_PROFILE = "active_profile_id_v1"
         private val LOCK = Any()
     }
 }

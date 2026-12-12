@@ -35,6 +35,7 @@ object YtsSource : Source {
 
     private const val HOME_LIMIT = 20
     private const val SEARCH_LIMIT = 40
+    private const val MAX_ITEMS = 1000
 
     @Volatile
     private var overrideBase: String = ""
@@ -177,15 +178,15 @@ object YtsSource : Source {
     // interstitial is identified by its <title>.
     internal fun isChallenge(body: String): Boolean {
         if (body.isBlank()) return false
-        val lower = body.lowercase()
-        return "<title>just a moment" in lower ||
-            "attention required! | cloudflare" in lower
+        // Case-insensitive contains: no lowercase copy of an 8MB body.
+        return body.contains("<title>just a moment", ignoreCase = true) ||
+            body.contains("attention required! | cloudflare", ignoreCase = true)
     }
 
     internal fun parseListJson(json: String): List<MediaItem> {
         val movies = movieArray(json) ?: return emptyList()
         val out = mutableListOf<MediaItem>()
-        for (i in 0 until movies.length()) {
+        for (i in 0 until minOf(movies.length(), MAX_ITEMS)) {
             val movie = movies.optJSONObject(i) ?: continue
             val ref = movieRefOf(movie) ?: continue
             out += toMediaItem(movie, ref)
@@ -252,7 +253,7 @@ object YtsSource : Source {
             ?: scalarField(movie, "title")
             ?: item.title
         return buildList {
-            for (i in 0 until torrents.length()) {
+            for (i in 0 until minOf(torrents.length(), MAX_ITEMS)) {
                 val torrent = torrents.optJSONObject(i) ?: continue
                 val hash = scalarField(torrent, "hash")
                     ?.trim()?.takeIf { it.isNotBlank() }?.lowercase()
@@ -311,7 +312,7 @@ object YtsSource : Source {
 
     private fun stringArrayField(obj: JSONObject, key: String): List<String> {
         val arr = obj.optJSONArray(key) ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { i ->
+        return (0 until minOf(arr.length(), MAX_ITEMS)).mapNotNull { i ->
             arr.optString(i).takeIf { it.isNotBlank() && it != "null" }
         }
     }

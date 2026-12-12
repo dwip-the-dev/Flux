@@ -1,7 +1,6 @@
 package com.dwip.flux.ui
 
 import android.annotation.SuppressLint
-import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
@@ -43,10 +42,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.dwip.flux.data.SimklAndListsClient
 
-/** Only these hosts may load in the Simkl auth WebView. */
-private fun isSimklHost(url: String?): Boolean {
-    if (url.isNullOrBlank()) return false
-    val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+/**
+ * Only https simkl.com hosts may load in the Simkl auth WebView. Pure string
+ * parsing (no Android Uri) so it is unit-testable, mirroring TraktWebAuthDialog:
+ * an http downgrade page on a real Simkl hostname must not load in the auth
+ * WebView, userinfo (`https://simkl.com@evil.example/`) is stripped before the
+ * host check, and IP-literal authorities never match.
+ */
+internal fun isSimklHost(url: String?): Boolean {
+    val trimmed = url?.trim()?.takeIf { it.isNotBlank() } ?: return false
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return false
+    if (!trimmed.substring(0, schemeEnd).equals("https", ignoreCase = true)) return false
+    val authority = trimmed.substring(schemeEnd + 3)
+        .takeWhile { it != '/' && it != '?' && it != '#' }
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.startsWith("[")) return false
+    val host = hostPort.substringBefore(':').trim().lowercase()
     return host == "simkl.com" || host == "www.simkl.com"
 }
 
@@ -65,10 +77,22 @@ fun SimklWebAuthDialog(
 ) {
     var simklWebView by remember { mutableStateOf<WebView?>(null) }
     var captured by remember { mutableStateOf(false) }
+    // Set on dispose: late WebViewClient callbacks must not capture codes (or
+    // touch the destroyed view) after teardown has begun.
+    var webViewDisposed by remember { mutableStateOf(false) }
 
     fun captureFromUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        if (!url.startsWith(SimklAndListsClient.SIMKL_REDIRECT_URI)) return false
+        if (url.isNullOrBlank() || webViewDisposed) return false
+        // Require a boundary after the redirect URI so lookalike hosts
+        // (flux://simkl-auth.evil/…, flux://simkl-auth-evil…) cannot feed an
+        // attacker-chosen code into the exchange (mirrors the Trakt VM gate).
+        val base = SimklAndListsClient.SIMKL_REDIRECT_URI
+        val trimmed = url.trim()
+        val isCallback = trimmed.equals(base, ignoreCase = true) ||
+            trimmed.startsWith("$base?", ignoreCase = true) ||
+            trimmed.startsWith("$base/", ignoreCase = true) ||
+            trimmed.startsWith("$base#", ignoreCase = true)
+        if (!isCallback) return false
         if (!captured) {
             val code = SimklAndListsClient.parseRedirectCode(url)
             if (code != null) {
@@ -149,6 +173,17 @@ fun SimklWebAuthDialog(
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            // This WebView only ever loads https Simkl pages
+                            // that must never reach device files/content
+                            // providers or spawn windows: pin those defaults
+                            // off explicitly.
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            settings.allowFileAccessFromFileURLs = false
+                            settings.allowUniversalAccessFromFileURLs = false
+                            settings.javaScriptCanOpenWindowsAutomatically = false
+                            settings.setSupportMultipleWindows(false)
+                            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
                             webViewClient = object : WebViewClient() {
@@ -183,6 +218,7 @@ fun SimklWebAuthDialog(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
+                                    if (webViewDisposed) return
                                     // Redirect may only surface here on some builds.
                                     if (captureFromUrl(url)) {
                                         view?.stopLoading()
@@ -202,16 +238,25 @@ fun SimklWebAuthDialog(
         }
 
         // Actually destroy the WebView on dispose (mirrors TraktWebAuthDialog).
+        // Each step is isolated so one failure cannot skip destroy(), and the
+        // view is detached from its parent before destroy() (required teardown).
         DisposableEffect(Unit) {
             onDispose {
+                webViewDisposed = true
                 simklWebView?.let { wv ->
-                    runCatching {
-                        wv.stopLoading()
-                        wv.removeJavascriptInterface("FluxSimklBridge")
-                        wv.loadUrl("about:blank")
-                        wv.destroy()
+                    try {
+                        runCatching { wv.stopLoading() }
+                        runCatching { wv.removeCallbacksAndMessages(null) }
+                        runCatching { wv.removeJavascriptInterface("FluxSimklBridge") }
+                        runCatching { wv.webViewClient = WebViewClient() }
+                        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                        runCatching { wv.clearHistory() }
+                        runCatching { wv.loadUrl("about:blank") }
+                    } finally {
+                        runCatching { wv.destroy() }
                     }
                 }
+                simklWebView = null
             }
         }
     }

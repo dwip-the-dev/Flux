@@ -67,6 +67,7 @@ import com.dwip.flux.ui.glass.LiquidGlassSearchField
 import com.kashif_e.backdrop.Backdrop
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private val QUICK_SEARCHES = listOf("Inception", "Pushpa", "Solo Leveling", "Dune", "Attack on Titan", "Interstellar", "Breaking Bad")
 
@@ -98,20 +99,42 @@ fun SearchScreen(
     // Default options keep addon order; the sheet re-sorts/filters client-side.
     // No history is available here, so watched state is watched/unwatched only.
     val optionedItems = remember(state.items, searchListOptions, watchedIds) {
+        // Decorate-sort at the call site: ListOptionsLogic's comparator re-runs
+        // its selectors per comparison, so the year/rating regex parses and the
+        // title lowercase are precomputed once per item (O(n)) into lookup maps
+        // and the selectors become O(1) map reads per comparison.
+        val titles = HashMap<MediaItem, String>(state.items.size)
+        val years = HashMap<MediaItem, Int?>(state.items.size)
+        val ratings = HashMap<MediaItem, Float?>(state.items.size)
+        val watchedStates = HashMap<MediaItem, ListWatchedState>(state.items.size)
+        state.items.forEach { item ->
+            titles[item] = item.title.lowercase(Locale.ROOT)
+            years[item] = parseMediaYear(item.year)
+            ratings[item] = parseMediaRating(item.rating)
+            val watched = watchedIds.contains(item.id) ||
+                (item.imdbId != null && watchedIds.contains(item.imdbId))
+            watchedStates[item] = if (watched) ListWatchedState.WATCHED else ListWatchedState.UNWATCHED
+        }
         ListOptionsLogic.apply(
             items = state.items,
             options = searchListOptions,
-            title = { it.title },
-            year = { parseMediaYear(it.year) },
-            rating = { parseMediaRating(it.rating) },
-            watchedState = { item ->
-                val watched = watchedIds.contains(item.id) ||
-                    (item.imdbId != null && watchedIds.contains(item.imdbId))
-                if (watched) ListWatchedState.WATCHED else ListWatchedState.UNWATCHED
-            },
+            title = { titles[it].orEmpty() },
+            year = { years[it] },
+            rating = { ratings[it] },
+            watchedState = { watchedStates[it] ?: ListWatchedState.UNWATCHED },
         )
     }
-    val visibleItems = optionedItems.take(state.visibleLimit)
+    // Remembered take(): an unremembered take() allocated a fresh list on every
+    // recomposition, which invalidated the keyedVisibleItems remember below on
+    // every frame (e.g. each keystroke) and rebuilt all grid keys.
+    val visibleItems = remember(optionedItems, state.visibleLimit) {
+        optionedItems.take(state.visibleLimit.coerceAtLeast(0))
+    }
+    // Occurrence-suffixed keys: source+id alone can repeat when several
+    // catalogs return the same meta, and a duplicate LazyGrid key throws.
+    val keyedVisibleItems = remember(visibleItems) {
+        occurrenceKeyed(visibleItems) { "${it.source.key}_${it.id}" }
+    }
 
     // Live suggestions while typing. The VM already debounces catalog
     // searches (360ms, >=2 chars) into state.items, so catalog suggestions
@@ -144,6 +167,7 @@ fun SearchScreen(
     val catalogMatches = remember(state.items, state.searched, state.loading) {
         if (state.searched && !state.loading) state.items.take(5) else emptyList()
     }
+    val visibleHistory = remember(history) { history.take(8) }
     // Compare against the trimmed query: after submitting "dune " the raw
     // query still differs from the stored trimmed dismissal and the dropdown
     // would immediately reopen.
@@ -167,7 +191,12 @@ fun SearchScreen(
     // rememberUpdatedState the loading/limit reads go stale between relaunches.
     val currentSearchState by rememberUpdatedState(state)
     val currentOnLoadMore by rememberUpdatedState(onLoadMore)
-    LaunchedEffect(gridState, state.items.size, state.visibleLimit, state.loadingMore, state.canLoadMore) {
+    // loadingMore is deliberately not an effect key: flipping it relaunched
+    // the collector, whose initial snapshotFlow emission re-entered
+    // onLoadMore while a fetch was already in flight (the VM dedupes, but
+    // the guard below keeps that contract local). items/visibleLimit/
+    // canLoadMore still change on completion, re-arming the trigger.
+    LaunchedEffect(gridState, state.items.size, state.visibleLimit, state.canLoadMore) {
         snapshotFlow {
             val lastIdx = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val total = gridState.layoutInfo.totalItemsCount
@@ -176,7 +205,7 @@ fun SearchScreen(
             .distinctUntilChanged()
             .collect { nearBottom ->
                 val s = currentSearchState
-                if (nearBottom && !s.loading && (s.visibleLimit < s.items.size || s.canLoadMore)) {
+                if (nearBottom && !s.loading && !s.loadingMore && (s.visibleLimit < s.items.size || s.canLoadMore)) {
                     currentOnLoadMore()
                 }
             }
@@ -372,7 +401,6 @@ fun SearchScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(12.dp))
-                                val visibleHistory = history.take(8)
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -462,7 +490,7 @@ fun SearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(visibleItems, key = { "${it.source.key}_${it.id}" }, contentType = { "poster" }) { item ->
+                        items(keyedVisibleItems, key = { it.first }, contentType = { "poster" }) { (_, item) ->
                             val isW = watchedIds.contains(item.id) || (item.imdbId != null && watchedIds.contains(item.imdbId))
                             NuvioPosterCard(
                                 item = item,

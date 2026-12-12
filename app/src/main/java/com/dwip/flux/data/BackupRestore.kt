@@ -2,6 +2,7 @@ package com.dwip.flux.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.Writer
 import java.util.Locale
 
 /**
@@ -21,11 +22,28 @@ import java.util.Locale
  * "set"=Set<String> (JSON array of strings, written sorted).
  *
  * All functions are total: they never throw.
+ *
+ * Size guards: a legitimate backup (every `flux_prefs` entry: watchlist,
+ * history, home cache, addons, ...) is well under a megabyte of JSON.
+ * [parseBackupJson] therefore rejects documents over
+ * [MAX_BACKUP_JSON_CHARS] chars and processes at most
+ * [MAX_BACKUP_ENTRIES] entry objects, instead of materialising an
+ * arbitrarily large picked file as a String + org.json tree (callers
+ * used to `readText()` the whole file on the main thread, then parse it
+ * again here: file bytes, decoded string, JSON tree and the parsed
+ * entries map all alive at once). Use [writeBackupJsonTo] for export so
+ * the serialised document is never held as one giant String either.
  */
 object BackupRestore {
 
     const val APP_ID = "flux-backup"
     const val CURRENT_VERSION = 1
+
+    /** Upper bound on a backup document accepted by [parseBackupJson]. */
+    const val MAX_BACKUP_JSON_CHARS = 8_000_000
+
+    /** Upper bound on entry objects examined by [parseBackupJson]. */
+    const val MAX_BACKUP_ENTRIES = 10_000
 
     data class BackupData(
         val version: Int,
@@ -35,7 +53,43 @@ object BackupRestore {
 
     private val SENSITIVE_NEEDLES = listOf(
         "token", "secret", "password", "passwd", "api_key", "apikey", "auth",
+        // Container keys whose VALUE embeds credentials under an innocuous
+        // name (verified against the producing models): the profiles JSON
+        // carries Trakt client secrets/access+refresh tokens inline
+        // (HouseholdProfile.toJson), addon base URLs routinely embed API
+        // keys in the path (StremioAddonConfig.baseUrl), download tasks
+        // carry raw HTTP headers, and the PKCE verifier / OAuth state are
+        // single-use secrets with no marker substring.
+        "code_verifier", "oauth_state", "household_profiles", "stremio_addons", "downloads_v1",
     )
+
+    // Preference keys whose String value is used verbatim as a base URL by
+    // data-layer sources (the corresponding Prefs setters normalize these to
+    // http(s)://, but a restore writes raw values that bypass the setters).
+    // Keep in sync with Prefs' KEY_*_BASE / KEY_TORRSERVE_URL constants.
+    private val HTTP_URL_KEYS = setOf(
+        "hdhub_base_url", "fourk_base_url", "yts_base_url", "knaben_base_url", "torrserve_url",
+    )
+
+    /** SAF tree URI key: only blank or a content:// URI is meaningful. */
+    private const val DL_TREE_URI_KEY = "dl_tree_uri"
+
+    // Embedded-JSON list keys whose elements carry the URL a later fetch (or,
+    // for Nuvio/CloudStream plugins, code download) will use. Keep in sync
+    // with Prefs' addon/plugin keys and the URL field each fromJson() reads.
+    private val EMBEDDED_URL_FIELD_BY_KEY = mapOf(
+        "stremio_addons_v3" to "baseUrl",
+        "stremio_addons_v2" to "baseUrl",
+        "nuvio_plugins_v1" to "scriptUrl",
+        "cloudstream_plugins_v1" to "pluginUrl",
+    )
+
+    /** Persisted download queue key (see DownloadTask's JSON shape). */
+    private const val DOWNLOADS_KEY = "downloads_v1"
+
+    // Legit file:// download outputs live under the app-external Flux
+    // folder: <external storage>/Android/data/<applicationId>/files/...
+    private const val APP_EXTERNAL_FILE_MARKER = "/Android/data/com.dwip.flux/"
 
     /**
      * Serialize [entries] to a single backup JSON document.
@@ -57,46 +111,7 @@ object BackupRestore {
             root.put("exportedAt", exportedAtMs)
             val array = JSONArray()
             for (key in entries.keys.sorted()) {
-                val value = entries[key] ?: continue
-                val obj = JSONObject()
-                obj.put("k", key)
-                var skip = false
-                when (value) {
-                    is String -> {
-                        obj.put("t", "s")
-                        obj.put("v", value)
-                    }
-                    is Boolean -> {
-                        obj.put("t", "b")
-                        obj.put("v", value)
-                    }
-                    is Int -> {
-                        obj.put("t", "i")
-                        obj.put("v", value)
-                    }
-                    is Long -> {
-                        obj.put("t", "l")
-                        obj.put("v", value)
-                    }
-                    is Float -> {
-                        if (value.isFinite()) {
-                            obj.put("t", "f")
-                            obj.put("v", value.toDouble())
-                        } else {
-                            skip = true
-                        }
-                    }
-                    is Set<*> -> {
-                        if (value.any { it !is String }) {
-                            skip = true
-                        } else {
-                            obj.put("t", "set")
-                            obj.put("v", JSONArray(value.filterIsInstance<String>().sorted()))
-                        }
-                    }
-                    else -> skip = true
-                }
-                if (skip) continue
+                val obj = entryObjectOrNull(key, entries[key]) ?: continue
                 array.put(obj)
             }
             root.put("entries", array)
@@ -107,19 +122,107 @@ object BackupRestore {
     }
 
     /**
+     * Streaming variant of [buildBackupJson]: writes the same document to
+     * [out] one entry at a time (only a single entry's `JSONObject` is
+     * alive at a time) instead of building the whole org.json tree and
+     * then a whole-document String copy of it. The caller owns [out]:
+     * it is flushed when it is a [Writer] but never closed.
+     *
+     * @return number of entries written, or -1 if writing failed partway
+     * (the destination then holds a truncated document and must be
+     * discarded by the caller).
+     */
+    fun writeBackupJsonTo(
+        entries: Map<String, Any?>,
+        out: Appendable,
+        exportedAtMs: Long,
+        version: Int = CURRENT_VERSION,
+    ): Int {
+        var written = 0
+        return try {
+            out.append("{\"app\":")
+            out.append(JSONObject.quote(APP_ID))
+            out.append(",\"version\":")
+            out.append(version.toString())
+            out.append(",\"exportedAt\":")
+            out.append(exportedAtMs.toString())
+            out.append(",\"entries\":[")
+            var first = true
+            for (key in entries.keys.sorted()) {
+                val obj = entryObjectOrNull(key, entries[key]) ?: continue
+                if (!first) out.append(",")
+                first = false
+                out.append(obj.toString())
+                written++
+            }
+            out.append("]}")
+            (out as? Writer)?.flush()
+            written
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    /**
+     * One entry object for the backup document, or null when [value] must
+     * be skipped (null, unsupported type, non-finite Float, set containing
+     * non-strings) — exactly the [buildBackupJson] skip rules.
+     */
+    private fun entryObjectOrNull(key: String, value: Any?): JSONObject? {
+        if (value == null) return null
+        val obj = JSONObject()
+        obj.put("k", key)
+        when (value) {
+            is String -> {
+                obj.put("t", "s")
+                obj.put("v", value)
+            }
+            is Boolean -> {
+                obj.put("t", "b")
+                obj.put("v", value)
+            }
+            is Int -> {
+                obj.put("t", "i")
+                obj.put("v", value)
+            }
+            is Long -> {
+                obj.put("t", "l")
+                obj.put("v", value)
+            }
+            is Float -> {
+                if (!value.isFinite()) return null
+                obj.put("t", "f")
+                obj.put("v", value.toDouble())
+            }
+            is Set<*> -> {
+                if (value.any { it !is String }) return null
+                obj.put("t", "set")
+                obj.put("v", JSONArray(value.filterIsInstance<String>().sorted()))
+            }
+            else -> return null
+        }
+        return obj
+    }
+
+    /**
      * Parse and validate a backup document, preserving entry types
      * ("i" stays Int, "l" stays Long, "f" becomes Float, "set" becomes
      * a Set<String>).
      *
-     * Returns null for null/blank/malformed input, a wrong or missing
-     * "app", or a "version" outside 1..[CURRENT_VERSION]. Junk entries
-     * (blank/missing key, unknown tag, missing "v", unparseable numeric)
-     * are skipped individually; duplicate keys resolve last-wins. A valid
+     * Returns null for null/blank/oversized/malformed input, a wrong or
+     * missing "app", or a "version" outside 1..[CURRENT_VERSION] (a newer
+     * app's backup is rejected whole, never partially applied). Junk entries
+     * (blank/missing key, unknown tag, missing "v", a value whose type does
+     * not match its tag, an out-of-range numeric) are skipped individually;
+     * duplicate keys resolve last-wins. A valid
      * document with no usable entries still returns a [BackupData] with an
      * empty entries map. Never throws.
      */
     fun parseBackupJson(json: String?): BackupData? {
         if (json.isNullOrBlank()) return null
+        // Reject oversized documents before org.json materialises a tree
+        // (see class doc): a picked junk file must not OOM/hang restore.
+        if (json.length > MAX_BACKUP_JSON_CHARS) return null
         return try {
             val root = JSONObject(json)
             if (root.optString("app") != APP_ID) return null
@@ -129,15 +232,22 @@ object BackupRestore {
             val entries = LinkedHashMap<String, Any?>()
             val array = root.optJSONArray("entries")
             if (array != null) {
-                for (i in 0 until array.length()) {
+                // Bound the work: beyond the cap the remaining entry
+                // objects are ignored rather than walked one by one.
+                val limit = minOf(array.length(), MAX_BACKUP_ENTRIES)
+                for (i in 0 until limit) {
                     val obj = array.optJSONObject(i) ?: continue
                     val key = obj.optString("k")
-                    if (key.isBlank()) continue
+                    if (key.isBlank() || !isUsableKey(key)) continue
                     if (!obj.has("v")) continue
                     val raw = obj.opt("v")
                     val parsed: Any? = when (obj.optString("t")) {
-                        "s" -> obj.optString("v")
-                        "b" -> obj.optBoolean("v", false)
+                        // Strict per-tag typing: optString/optBoolean silently
+                        // coerce numbers/objects/junk into ""/false, which
+                        // would then overwrite a live preference with garbage
+                        // instead of skipping a malformed entry.
+                        "s" -> raw as? String
+                        "b" -> tolerantBoolean(raw)
                         "i" -> tolerantInt(raw)
                         "l" -> tolerantLong(raw)
                         "f" -> tolerantFloat(raw)
@@ -145,7 +255,15 @@ object BackupRestore {
                         else -> null
                     }
                     if (parsed == null) continue
-                    entries[key] = parsed
+                    // A backup file is an untrusted document: a shared/swapped
+                    // file must not smuggle non-http(s) base URLs (which the
+                    // Prefs setters would have normalized away), plugin/addon
+                    // entries pointing at non-http(s) code/endpoint URLs, or
+                    // a download queue whose planted file paths later reach
+                    // DownloadService's file delete/truncate sinks. See
+                    // [sanitizeRestoredEntry].
+                    val sanitized = sanitizeRestoredEntry(key, parsed) ?: continue
+                    entries[key] = sanitized
                 }
             }
             BackupData(version = version, exportedAtMs = exportedAtMs, entries = entries)
@@ -156,7 +274,8 @@ object BackupRestore {
 
     /**
      * Keys (sorted) whose lowercase form contains any sensitive marker:
-     * token, secret, password, passwd, api_key, apikey, auth.
+     * token, secret, password, passwd, api_key, apikey, auth, code_verifier,
+     * oauth_state, household_profiles, stremio_addons, downloads_v1.
      * Note this is a substring match, so e.g. "author" also matches "auth".
      */
     fun sensitiveKeys(data: BackupData): List<String> {
@@ -198,17 +317,52 @@ object BackupRestore {
         return root.optString("exportedAt").trim().toLongOrNull() ?: 0L
     }
 
-    private fun tolerantInt(raw: Any?): Int? = when (raw) {
-        is Number -> raw.toInt()
-        is String -> raw.trim().toIntOrNull()
+    /** Booleans and `"true"/"false"` strings only; anything else is junk (skipped). */
+    private fun tolerantBoolean(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
         else -> null
     }
 
-    private fun tolerantLong(raw: Any?): Long? = when (raw) {
-        is Number -> raw.toLong()
-        is String -> raw.trim().toLongOrNull()
+    /** Range-checked (never wraps): an out-of-Int-range value is junk (skipped). */
+    private fun tolerantInt(raw: Any?): Int? = when (raw) {
+        is Int -> raw
+        is Long -> raw.toInt().takeIf { it.toLong() == raw }
+        is Float -> if (raw.isFinite()) doubleToInt(raw.toDouble()) else null
+        is Double -> doubleToInt(raw)
+        is String -> raw.trim().toIntOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToInt(it) }
         else -> null
     }
+
+    /** Range-checked (never saturates/wraps): an out-of-Long-range value is junk. */
+    private fun tolerantLong(raw: Any?): Long? = when (raw) {
+        is Long -> raw
+        is Int -> raw.toLong()
+        is Float -> if (raw.isFinite()) doubleToLong(raw.toDouble()) else null
+        is Double -> doubleToLong(raw)
+        is String -> raw.trim().toLongOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToLong(it) }
+        else -> null
+    }
+
+    private fun doubleToInt(value: Double): Int? =
+        if (value.isFinite() && value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()) {
+            value.toInt()
+        } else {
+            null
+        }
+
+    private fun doubleToLong(value: Double): Long? =
+        // Upper bound exclusive 2^63: Long.MAX_VALUE.toDouble() rounds UP to
+        // 2^63, whose toLong() would saturate instead of rejecting.
+        if (value.isFinite() && value >= Long.MIN_VALUE.toDouble() && value < 9223372036854775808.0) {
+            value.toLong()
+        } else {
+            null
+        }
 
     private fun tolerantFloat(raw: Any?): Float? = when (raw) {
         is Number -> raw.toFloat().takeIf { it.isFinite() }
@@ -226,4 +380,90 @@ object BackupRestore {
         }
         return out
     }
+
+    // Legitimate preference keys are short plain identifiers. Reject keys
+    // with surrounding whitespace, control characters, or absurd length:
+    // they can never be read back by a typed getter, and keeping the import
+    // surface to plausible keys is free.
+    private fun isUsableKey(key: String): Boolean {
+        if (key.length > 512 || key != key.trim()) return false
+        return key.none { it.isISOControl() }
+    }
+
+    private fun isHttpUrl(value: String): Boolean {
+        val v = value.trim()
+        return v.startsWith("http://", ignoreCase = true) || v.startsWith("https://", ignoreCase = true)
+    }
+
+    /**
+     * Restored-value gate for the entry types a hostile backup would abuse;
+     * everything else passes through unchanged. Returns null to drop the
+     * entry. Never throws.
+     *
+     * - Plain URL keys ([HTTP_URL_KEYS]): blank (unset) or http(s):// only.
+     * - [DL_TREE_URI_KEY]: blank or content:// only.
+     * - Embedded addon/plugin lists: elements whose URL field is not
+     *   http(s):// are dropped (the element objects are otherwise preserved
+     *   verbatim). A value that does not parse as a JSON array is kept as-is:
+     *   the typed getters reject it just as they would today.
+     * - The download queue: in-flight tasks (QUEUED/DOWNLOADING) are forced
+     *   to PAUSED (a restored task must never auto-fetch from a
+     *   backup-supplied URL on the next service start), and a `localUri` that is neither
+     *   content:// nor a file:// under this app's own external-files folder
+     *   is stripped — DownloadService writes/truncates and deletes whatever
+     *   path a task's `localUri` names.
+     */
+    private fun sanitizeRestoredEntry(key: String, value: Any): Any? {
+        if (value !is String) return value
+        return when {
+            key in HTTP_URL_KEYS -> {
+                val v = value.trim()
+                if (v.isEmpty() || isHttpUrl(v)) v else null
+            }
+            key == DL_TREE_URI_KEY -> {
+                val v = value.trim()
+                if (v.isEmpty() || v.startsWith("content://", ignoreCase = true)) v else null
+            }
+            key in EMBEDDED_URL_FIELD_BY_KEY -> filterEmbeddedUrls(value, EMBEDDED_URL_FIELD_BY_KEY.getValue(key)) ?: value
+            key == DOWNLOADS_KEY -> sanitizeRestoredDownloads(value) ?: value
+            else -> value
+        }
+    }
+
+    /** Drops array elements whose [field] is not an http(s):// URL; null when [json] is not a JSON array. */
+    private fun filterEmbeddedUrls(json: String, field: String): String? = runCatching {
+        val arr = JSONArray(json)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (isHttpUrl(obj.optString(field))) out.put(obj)
+        }
+        out.toString()
+    }.getOrNull()
+
+    /** See [sanitizeRestoredEntry]; null when [json] is not a JSON array. */
+    private fun sanitizeRestoredDownloads(json: String): String? = runCatching {
+        val arr = JSONArray(json)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            // Resume only on the user's explicit tap in Library: a restored
+            // in-flight task must not auto-fetch. Terminal states
+            // (COMPLETED/FAILED) and PAUSED keep their meaning.
+            val status = obj.optString("status")
+            if (status.equals("QUEUED", ignoreCase = true) || status.equals("DOWNLOADING", ignoreCase = true)) {
+                obj.put("status", "PAUSED")
+            }
+            if (obj.has("localUri") && !obj.isNull("localUri")) {
+                val localUri = obj.optString("localUri").trim()
+                val keep = localUri.isEmpty() ||
+                    localUri.startsWith("content://", ignoreCase = true) ||
+                    (localUri.startsWith("file://", ignoreCase = true) &&
+                        localUri.contains(APP_EXTERNAL_FILE_MARKER))
+                if (!keep) obj.remove("localUri")
+            }
+            out.put(obj)
+        }
+        out.toString()
+    }.getOrNull()
 }

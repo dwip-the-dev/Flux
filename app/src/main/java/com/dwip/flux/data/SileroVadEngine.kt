@@ -69,12 +69,28 @@ class SileroVadEngine(context: Context) {
      * in [-1, 1]), one value in [0, 1] per 512-sample window; a trailing partial
      * window is zero-padded. Returns null on any failure (caller falls back to DSP).
      */
-    fun speechProbabilities(samples16kMono: FloatArray): FloatArray? {
-        if (samples16kMono.isEmpty()) return null
+    fun speechProbabilities(samples16kMono: FloatArray): FloatArray? =
+        runClip(samples16kMono, resetFirst = false)
+
+    /**
+     * Like [speechProbabilities] but resets recurrent state first, atomically
+     * under the same lock that runs inference. Safe to share one engine
+     * across concurrent/subsequent clips: a separate [reset] call cannot
+     * interleave with another thread's inference and corrupt its state.
+     */
+    fun processClip(samples16kMono: FloatArray): FloatArray? =
+        runClip(samples16kMono, resetFirst = true)
+
+    private fun runClip(samples16kMono: FloatArray, resetFirst: Boolean): FloatArray? {
+        if (samples16kMono.isEmpty() || samples16kMono.size > MAX_SAMPLES) return null
         val sess = ensureSession() ?: return null
         return try {
             val env = OrtEnvironment.getEnvironment()
             synchronized(stateLock) {
+                if (resetFirst) {
+                    state = FloatArray(STATE_SIZE)
+                    contextTail = FloatArray(CONTEXT_SIZE)
+                }
                 val numWindows = (samples16kMono.size + WINDOW_SIZE - 1) / WINDOW_SIZE
                 val probabilities = FloatArray(numWindows)
                 for (window in 0 until numWindows) {
@@ -104,29 +120,34 @@ class SileroVadEngine(context: Context) {
             System.arraycopy(samples16kMono, start, input, CONTEXT_SIZE, available)
         }
 
-        val inputTensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1L, (CONTEXT_SIZE + WINDOW_SIZE).toLong()),
-        )
-        val stateTensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(state),
-            longArrayOf(2L, 1L, 128L),
-        )
-        val srTensor = OnnxTensor.createTensor(
-            env,
-            LongBuffer.wrap(longArrayOf(SAMPLE_RATE.toLong())),
-            longArrayOf(),
-        )
+        // Tensors are created inside the try so a failure creating a later
+        // tensor still closes the earlier ones (previously leaked).
+        var inputTensor: OnnxTensor? = null
+        var stateTensor: OnnxTensor? = null
+        var srTensor: OnnxTensor? = null
         try {
+            inputTensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(input),
+                longArrayOf(1L, (CONTEXT_SIZE + WINDOW_SIZE).toLong()),
+            )
+            stateTensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(state),
+                longArrayOf(2L, 1L, 128L),
+            )
+            srTensor = OnnxTensor.createTensor(
+                env,
+                LongBuffer.wrap(longArrayOf(SAMPLE_RATE.toLong())),
+                longArrayOf(),
+            )
             var probability = 0f
             var nextState: FloatArray? = null
             sess.run(
                 mapOf(
-                    INPUT_NAME to inputTensor,
-                    STATE_NAME to stateTensor,
-                    SR_NAME to srTensor,
+                    INPUT_NAME to inputTensor!!,
+                    STATE_NAME to stateTensor!!,
+                    SR_NAME to srTensor!!,
                 ),
             ).use { results ->
                 val output = extractFloats(outputValue(results, OUTPUT_NAME))
@@ -144,9 +165,9 @@ class SileroVadEngine(context: Context) {
             System.arraycopy(input, WINDOW_SIZE, contextTail, 0, CONTEXT_SIZE)
             return probability.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
         } finally {
-            runCatching { inputTensor.close() }
-            runCatching { stateTensor.close() }
-            runCatching { srTensor.close() }
+            runCatching { inputTensor?.close() }
+            runCatching { stateTensor?.close() }
+            runCatching { srTensor?.close() }
         }
     }
 
@@ -201,14 +222,21 @@ class SileroVadEngine(context: Context) {
                         setIntraOpNumThreads(1)
                         setInterOpNumThreads(1)
                     }
-                    // onnxruntime-android 1.20.0 has no createSession(InputStream, ...)
-                    // overload; the verified byte[] overload is used instead.
-                    val modelBytes = appContext.assets.open(MODEL_ASSET).use { it.readBytes() }
-                    require(modelBytes.isNotEmpty()) { "Empty Silero model asset" }
-                    val created = env.createSession(modelBytes, options)
-                    sessionOptions = options
-                    session = created
-                    created
+                    try {
+                        // onnxruntime-android 1.20.0 has no createSession(InputStream, ...)
+                        // overload; the verified byte[] overload is used instead.
+                        val modelBytes = appContext.assets.open(MODEL_ASSET).use { it.readBytes() }
+                        require(modelBytes.isNotEmpty()) { "Empty Silero model asset" }
+                        val created = env.createSession(modelBytes, options)
+                        sessionOptions = options
+                        session = created
+                        created
+                    } catch (t: Throwable) {
+                        // SessionOptions owns native memory; close it on any
+                        // failure before it is handed to a session.
+                        runCatching { options.close() }
+                        throw t
+                    }
                 }.getOrNull()
             }
         }
@@ -221,6 +249,9 @@ class SileroVadEngine(context: Context) {
         const val WINDOW_SIZE = 512
         const val CONTEXT_SIZE = 64
         const val STATE_SIZE = 2 * 1 * 128
+
+        /** Reject absurd clips (callers pass ~12-16s chunks) instead of allocating/running unbounded windows. */
+        const val MAX_SAMPLES = 16_000 * 180
 
         private const val INPUT_NAME = "input"
         private const val STATE_NAME = "state"

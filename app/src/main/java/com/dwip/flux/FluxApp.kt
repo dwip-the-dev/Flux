@@ -35,8 +35,13 @@ class FluxApp : Application(), ImageLoaderFactory {
         CloudStreamClient.cacheDir = File(filesDir, "cloudstream_plugins")
         TorrentStreamEngine.init(cacheDir)
         prefs = Prefs(this)
-        prefs.syncSources()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            // syncSources reads the base URLs, which forces the prefs file
+            // load to complete; doing it here (instead of on the main
+            // thread in onCreate) lets that load overlap activity startup
+            // instead of blocking the first frame on it. Sources fall back
+            // to their built-in base URLs until this lands.
+            runCatching { prefs.syncSources() }
             runCatching { EpisodeReleaseNotifier.checkAndNotify(this@FluxApp, prefs) }
             // Same IO hop: initFromPrefs parses the persisted downloads JSON,
             // which must not block Application.onCreate on the main thread.
@@ -53,7 +58,17 @@ class FluxApp : Application(), ImageLoaderFactory {
                     CrashLogWriter.formatCrashReport(thread.name, error, System.currentTimeMillis())
                 )
             }
-            runCatching { TorrentStreamEngine.stop() }
+            // Bound the native-session teardown: if the libtorrent session
+            // is wedged (itself a crash suspect), stop() must not hang the
+            // crash path forever and leave a zombie process that never
+            // dies. The daemon thread is killed with the process anyway.
+            runCatching {
+                val stopper = Thread {
+                    runCatching { TorrentStreamEngine.stop() }
+                }.apply { isDaemon = true }
+                stopper.start()
+                stopper.join(750L)
+            }
             if (previous != null) {
                 previous.uncaughtException(thread, error)
             } else {

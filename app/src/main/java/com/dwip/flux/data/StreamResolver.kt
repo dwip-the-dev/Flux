@@ -350,7 +350,17 @@ class StreamResolver {
                             .take(12)
                             .forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
                         extractVideoFromHtml(page.body)?.let {
-                            addOption(options, StreamOption("Direct", it, prefersMpv = hintPrefersMpv || shouldPreferMpv(it)))
+                            // Media lifted out of a page usually sits behind
+                            // hotlink protection keyed to that page; without
+                            // the Referer the player gets a 403 on the file.
+                            addOption(
+                                options,
+                                StreamOption(
+                                    "Direct", it,
+                                    headers = mapOf("Referer" to page.url),
+                                    prefersMpv = hintPrefersMpv || shouldPreferMpv(it),
+                                ),
+                            )
                         }
                     }
                 }
@@ -379,13 +389,14 @@ class StreamResolver {
     }
 
     /**
-     * Serializes [options] as a JSON array of `{label, url, isHls, prefersMpv}`
-     * objects for [FluxLocalDb]'s stream cache. `headers` and `subtitles` are
-     * intentionally dropped: headers are hop-specific (e.g. a PixelDrain
-     * Referer) and would be stale on a cache hit, and resolved options carry
-     * no subtitles. Options with a blank url are skipped.
+     * Serializes [options] as a JSON array of `{label, url, isHls, prefersMpv,
+     * headers}` objects for [FluxLocalDb]'s stream cache. Headers ARE kept:
+     * options resolved from hotlink-protected hosts (e.g. a PixelDrain or
+     * GDFlix Referer) 403 on replay without them, and the cache TTL (30 min)
+     * bounds how stale a Referer can be. `subtitles` stay dropped (resolved
+     * options carry none). Options with a blank url are skipped.
      */
-    private fun serializeOptions(options: List<StreamOption>): String {
+    internal fun serializeOptions(options: List<StreamOption>): String {
         val array = JSONArray()
         for (option in options) {
             if (option.url.isBlank()) continue
@@ -394,6 +405,7 @@ class StreamResolver {
                 put("url", option.url)
                 put("isHls", option.isHls)
                 put("prefersMpv", option.prefersMpv)
+                put("headers", JSONObject(option.headers))
             })
         }
         return array.toString()
@@ -402,10 +414,10 @@ class StreamResolver {
     /**
      * Inverse of [serializeOptions]; tolerant of a null/blank/malformed payload
      * (returns an empty list) and skips entries with a missing/blank url.
-     * Deserialized options always have empty `headers`/`subtitles` (see
-     * [serializeOptions]).
+     * Legacy cache entries written before `headers` was serialized deserialize
+     * with empty headers. Deserialized options always have empty `subtitles`.
      */
-    private fun deserializeOptions(json: String?): List<StreamOption> {
+    internal fun deserializeOptions(json: String?): List<StreamOption> {
         if (json.isNullOrBlank()) return emptyList()
         return runCatching {
             val array = JSONArray(json)
@@ -414,11 +426,19 @@ class StreamResolver {
                 val obj = array.optJSONObject(i) ?: continue
                 val url = obj.optString("url").trim()
                 if (url.isBlank()) continue
+                val headers = mutableMapOf<String, String>()
+                obj.optJSONObject("headers")?.let { h ->
+                    h.keys().forEachRemaining { k ->
+                        val v = h.optString(k)
+                        if (v.isNotBlank()) headers[k] = v
+                    }
+                }
                 result += StreamOption(
                     label = obj.optString("label").ifBlank { labelForDirect(url) },
                     url = url,
                     isHls = obj.optBoolean("isHls", url.contains(".m3u8", ignoreCase = true)),
                     prefersMpv = obj.optBoolean("prefersMpv", false),
+                    headers = headers,
                 )
             }
             result.toList()
@@ -772,7 +792,13 @@ class StreamResolver {
                             val trimmed = body.trim()
                             if (trimmed.startsWith("http")) return trimmed
                         }
-                        if (attempt < WP_HTTP_MAX_RETRIES - 1) delay(WP_HTTP_RETRY_DELAY_MS)
+                        if (attempt < WP_HTTP_MAX_RETRIES - 1) {
+                            // Never sleep past the deadline (the loop-top check
+                            // would only fire after a full retry delay elapsed).
+                            val remainingRetryMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                            if (remainingRetryMs <= 0L) break
+                            delay(minOf(WP_HTTP_RETRY_DELAY_MS, remainingRetryMs))
+                        }
                     }
                 }
             }
@@ -801,9 +827,14 @@ class StreamResolver {
         }
         for (match in LONG_B64_RE.findAll(html)) {
             val value = match.value
-            if (value.isNotBlank()) seen.add(value)
+            // Skip mega-runs (bundled JS/CSS base64): decodeChain would burn
+            // three decode+parse attempts on megabytes of noise per candidate.
+            // Real redirector payloads are small JSONs (hundreds of chars).
+            if (value.isNotBlank() && value.length <= 8192) seen.add(value)
         }
-        return seen.toList()
+        // Bound total work: this also runs on arbitrary pages via the generic
+        // hop branch, where a JS-heavy page can carry hundreds of candidates.
+        return seen.toList().take(48)
     }
 
     internal fun extractEncryptedString(html: String): String? =

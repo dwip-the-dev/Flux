@@ -80,14 +80,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
@@ -206,7 +209,11 @@ fun DetailScreen(
         }
     }
     val detail = state.detail
-    var logoFailed by remember(item.id) { mutableStateOf(false) }
+    val logoFailedState = remember(item.id, item.logo) { mutableStateOf(false) }
+    var logoFailed by logoFailedState
+    // Coil keys its painter (and reload) on the error callback instance, so a
+    // fresh lambda per recomposition restarted the hero logo load.
+    val onLogoError = remember(item.logo) { { logoFailedState.value = true } }
     var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
     var trailerDialog by remember(item.id) { mutableStateOf<TrailerItem?>(null) }
 
@@ -228,6 +235,60 @@ fun DetailScreen(
     val visibleEpisodes = remember(allEpisodes, effectiveSeason) {
         allEpisodes.filter { it.season == effectiveSeason || (seasonList.isEmpty() && it.season >= 0) }
     }
+    val keyedVisibleEpisodes = remember(visibleEpisodes) {
+        occurrenceKeyed(visibleEpisodes) { it.id }
+    }
+    // CTA target derivation used to filter/min-scan all episodes inside the
+    // actions LazyColumn item on every recomposition (stream-state batches
+    // recompose this screen constantly while sources load).
+    val ctaEpisode = remember(allEpisodes, effectiveSeason, state.recommendedSeason, state.recommendedEpisode, item.kind) {
+        if (item.kind == MediaKind.SERIES) {
+            val inSeason = allEpisodes.filter { it.season == effectiveSeason }
+            val recommendedInSeason = if (effectiveSeason == state.recommendedSeason && state.recommendedEpisode != null) {
+                allEpisodes.firstOrNull {
+                    it.season == state.recommendedSeason && it.episode == state.recommendedEpisode
+                }
+            } else {
+                null
+            }
+            recommendedInSeason
+                ?: inSeason.minByOrNull { it.episode }
+                ?: allEpisodes.minWithOrNull(compareBy<EpisodeItem>({ it.season }, { it.episode }))
+        } else {
+            null
+        }
+    }
+    val detailRows = remember(detail, item.year) {
+        detail?.let { d ->
+            buildList {
+                d.status?.let { add("Status" to it) }
+                (d.releaseInfo ?: item.year)?.let { add("Release Info" to it) }
+                d.runtime?.let { add("Runtime" to it) }
+                d.ageRating?.let { add("Certification" to it) }
+                d.country?.let { add("Origin Country" to it) }
+                d.language?.let { add("Original Language" to it) }
+                d.awards?.let { add("Awards" to it) }
+            }
+        } ?: emptyList()
+    }
+    // Joined label strings hoisted out of the hero/meta lazy items: those items
+    // recompose on every stream-state batch for this screen, and the joins
+    // (list copy + string build) re-ran each time for stable inputs.
+    val genresLine = remember(item.genres) { item.genres.take(3).joinToString("  •  ") }
+    val directorsText = remember(detail?.directors) {
+        detail?.directors?.takeIf { it.isNotEmpty() }?.joinToString(", ")
+    }
+    val writersText = remember(detail?.writers) {
+        detail?.writers?.take(3)?.takeIf { it.isNotEmpty() }?.joinToString(", ")
+    }
+    val castMembers = detail?.castMembers.orEmpty()
+    val keyedCastMembers = remember(castMembers) {
+        occurrenceKeyed(castMembers.take(18)) { "${it.name}#${it.role.orEmpty()}" }
+    }
+    val trailers = detail?.trailers.orEmpty()
+    val keyedTrailers = remember(trailers) {
+        occurrenceKeyed(trailers.take(8)) { it.ytId }
+    }
     val heroArtworkUrl = detail?.backdrop ?: item.backdrop ?: item.poster
     val heroModel = remember(context, heroArtworkUrl) { backdropRequest(context, heroArtworkUrl) }
     LaunchedEffect(effectiveSeason) {
@@ -244,7 +305,10 @@ fun DetailScreen(
             listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 300
         }
     }
-    val stickyHeaderAlpha by animateFloatAsState(
+    // Held as a State and read only inside StickyDetailHeader (extracted leaf
+    // below): reading the delegate here recomposed this whole screen — LazyColumn
+    // DSL included — on every frame of the 220ms fade.
+    val stickyHeaderAlphaState = animateFloatAsState(
         targetValue = if (showStickyHeader) 1f else 0f,
         animationSpec = tween(220),
         label = "stickyDetailBar",
@@ -265,6 +329,7 @@ fun DetailScreen(
         ) {
             // 1. Cinematic Parallax Hero + Centered Logo + Genres (matches Nuvio hero composition)
             item(key = "detail_hero") {
+                val heroScrimBrush = remember(palette.background) { HeroScrimBrush(palette.background) }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -291,7 +356,7 @@ fun DetailScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(HeroScrimBrush(palette.background)),
+                            .background(heroScrimBrush),
                     )
 
                     Column(
@@ -313,7 +378,7 @@ fun DetailScreen(
                                 modifier = Modifier
                                     .fillMaxWidth(0.76f)
                                     .height(86.dp),
-                                onError = { logoFailed = true },
+                                onError = onLogoError,
                             )
                         } else {
                             Text(
@@ -329,7 +394,7 @@ fun DetailScreen(
                         if (item.genres.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = item.genres.take(3).joinToString("  •  "),
+                                text = genresLine,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textMuted,
                                 textAlign = TextAlign.Center,
@@ -352,21 +417,7 @@ fun DetailScreen(
                     // episode when browsing its season, else that season's first episode.
                     // Passing the episode explicitly keeps label and VM target in sync
                     // (the VM would otherwise prefer recommendedSeason over selectedSeason).
-                    val ctaEpisode = if (item.kind == MediaKind.SERIES) {
-                        val inSeason = allEpisodes.filter { it.season == effectiveSeason }
-                        val recommendedInSeason = if (effectiveSeason == state.recommendedSeason && state.recommendedEpisode != null) {
-                            allEpisodes.firstOrNull {
-                                it.season == state.recommendedSeason && it.episode == state.recommendedEpisode
-                            }
-                        } else {
-                            null
-                        }
-                        recommendedInSeason
-                            ?: inSeason.minByOrNull { it.episode }
-                            ?: allEpisodes.minWithOrNull(compareBy<EpisodeItem>({ it.season }, { it.episode }))
-                    } else {
-                        null
-                    }
+                    // ctaEpisode is hoisted/remembered above this item.
                     val resumeCta = state.isResumeMidEpisode && effectiveSeason == state.recommendedSeason
                     val primaryLabel = when {
                         item.kind == MediaKind.SERIES -> {
@@ -584,12 +635,8 @@ fun DetailScreen(
                     }
 
                     detail?.let { d ->
-                        if (d.directors.isNotEmpty()) {
-                            MetaCreditRow("Director", d.directors.joinToString(", "))
-                        }
-                        if (d.writers.isNotEmpty()) {
-                            MetaCreditRow("Writer", d.writers.take(3).joinToString(", "))
-                        }
+                        directorsText?.let { MetaCreditRow("Director", it) }
+                        writersText?.let { MetaCreditRow("Writer", it) }
                         d.synopsis?.takeIf { it.isNotBlank() }?.let { syn ->
                             Column(
                                 modifier = Modifier
@@ -644,7 +691,7 @@ fun DetailScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(seasonList) { s ->
+                            items(seasonList, key = { it }) { s ->
                                 LiquidGlassChip(
                                     label = "Season $s",
                                     selected = s == effectiveSeason,
@@ -657,8 +704,10 @@ fun DetailScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                 }
 
-                itemsIndexed(visibleEpisodes, key = { idx, ep -> "${ep.id}#$idx" }, contentType = { _, _ -> "episode_row" }) { _, ep ->
-                    val epKey = TraktClient.formatEpisodeKey(ep.season, ep.episode)
+                items(keyedVisibleEpisodes, key = { it.first }, contentType = { "episode_row" }) { (_, ep) ->
+                    val epKey = remember(ep.season, ep.episode) {
+                        TraktClient.formatEpisodeKey(ep.season, ep.episode)
+                    }
                     val epWatched = watchedEpisodes.contains(epKey)
                     val isCurrentTarget = ep.season == state.recommendedSeason && ep.episode == state.recommendedEpisode
                     EpisodeGlassRow(
@@ -677,7 +726,6 @@ fun DetailScreen(
             }
 
             // 5. Cast Portrait Carousel (matches Screenshot 2)
-            val castMembers = detail?.castMembers.orEmpty()
             if (castMembers.isNotEmpty()) {
                 item(key = "detail_cast") {
                     Spacer(modifier = Modifier.height(14.dp))
@@ -687,7 +735,7 @@ fun DetailScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        itemsIndexed(castMembers.take(18), key = { idx, member -> "${member.name}#${member.role.orEmpty()}#$idx" }) { _, member ->
+                        items(keyedCastMembers, key = { it.first }) { (_, member) ->
                             CastPortraitItem(
                                 member = member,
                                 onClick = { onCastClick(member) },
@@ -698,7 +746,6 @@ fun DetailScreen(
             }
 
             // 6. Trailers Horizontal Carousel (matches Screenshot 3)
-            val trailers = detail?.trailers.orEmpty()
             if (trailers.isNotEmpty()) {
                 item(key = "detail_trailers") {
                     Spacer(modifier = Modifier.height(22.dp))
@@ -708,7 +755,7 @@ fun DetailScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        itemsIndexed(trailers.take(8), key = { idx, tr -> "${tr.ytId}#$idx" }) { _, tr ->
+                        items(keyedTrailers, key = { it.first }) { (_, tr) ->
                             TrailerGlassCard(
                                 trailer = tr,
                                 year = item.year,
@@ -721,15 +768,6 @@ fun DetailScreen(
 
             // 7. Movie / Series Details Table (matches Screenshot 3 & 4)
             if (detail != null) {
-                val detailRows = buildList {
-                    detail.status?.let { add("Status" to it) }
-                    (detail.releaseInfo ?: item.year)?.let { add("Release Info" to it) }
-                    detail.runtime?.let { add("Runtime" to it) }
-                    detail.ageRating?.let { add("Certification" to it) }
-                    detail.country?.let { add("Origin Country" to it) }
-                    detail.language?.let { add("Original Language" to it) }
-                    detail.awards?.let { add("Awards" to it) }
-                }
                 if (detailRows.isNotEmpty()) {
                     item(key = "detail_info_table") {
                         Spacer(modifier = Modifier.height(24.dp))
@@ -787,57 +825,17 @@ fun DetailScreen(
         // Edge fades over the main scroll (audit Q4), under the sticky header.
         VerticalEdgeFades()
 
-        // Top Floating Header: Always has crisp Back Orb, fades in sticky Title + Add Orb when scrolled
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.Black.copy(alpha = 0.85f * stickyHeaderAlpha),
-                            Color.Black.copy(alpha = 0.45f * stickyHeaderAlpha),
-                            Color.Transparent,
-                        ),
-                    ),
-                )
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-        ) {
-            LiquidGlassOrb(
-                onClick = onBack,
-                backdrop = cardAmbientBackdrop,
-                modifier = Modifier.align(Alignment.CenterStart),
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
-            }
-
-            if (stickyHeaderAlpha > 0.05f) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Color.White.copy(alpha = stickyHeaderAlpha),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 60.dp),
-                )
-                LiquidGlassOrb(
-                    onClick = { onToggleWatchlist(item) },
-                    backdrop = cardAmbientBackdrop,
-                    active = inWatchlist,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .graphicsLayer { alpha = stickyHeaderAlpha },
-                ) {
-                    Icon(
-                        imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
-                        contentDescription = "Watchlist",
-                        tint = Color.White,
-                    )
-                }
-            }
-        }
+        // Top Floating Header: Always has crisp Back Orb, fades in sticky Title + Add Orb when scrolled.
+        // Extracted leaf: the animated alpha is read in ITS composition only, so the
+        // 220ms fade recomposes this small header, not the whole screen above.
+        StickyDetailHeader(
+            alphaState = stickyHeaderAlphaState,
+            title = item.title,
+            inWatchlist = inWatchlist,
+            backdrop = cardAmbientBackdrop,
+            onBack = onBack,
+            onToggleWatchlist = { onToggleWatchlist(item) },
+        )
 
         // 9. Full-Screen Nuvio-Style Streams Browser Overlay (opened on Hold Play / Sources / Episode Hold)
         AnimatedVisibility(
@@ -988,6 +986,90 @@ fun DetailScreen(
     }
 }
 
+/**
+ * Sticky top bar for [DetailScreen]. [alphaState] is read in this leaf's
+ * composition only (fade timing/visibility) and in draw phase inside the
+ * graphicsLayer blocks, so DetailScreen itself no longer recomposes per
+ * animation frame. The gradient keeps its full-strength stops and is faded
+ * by the layer alpha, which is exactly the previous per-stop alpha scaling.
+ */
+@Composable
+private fun StickyDetailHeader(
+    alphaState: State<Float>,
+    title: String,
+    inWatchlist: Boolean,
+    backdrop: Backdrop,
+    onBack: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+) {
+    val alpha = alphaState.value
+    val gradientBrush = remember {
+        Brush.verticalGradient(
+            listOf(
+                Color.Black.copy(alpha = 0.85f),
+                Color.Black.copy(alpha = 0.45f),
+                Color.Transparent,
+            ),
+        )
+    }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        // matchParentSize (not fillMaxSize): this Box wraps the content Box's
+        // height, and fillMaxSize here would stretch the gradient (and its
+        // stops) over the full incoming screen height.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { this.alpha = alphaState.value }
+                .background(gradientBrush),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            LiquidGlassOrb(
+                onClick = onBack,
+                backdrop = backdrop,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+            }
+
+            if (alpha > 0.05f) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .graphicsLayer { this.alpha = alphaState.value },
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 60.dp),
+                    )
+                    LiquidGlassOrb(
+                        onClick = onToggleWatchlist,
+                        backdrop = backdrop,
+                        active = inWatchlist,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    ) {
+                        Icon(
+                            imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
+                            contentDescription = "Watchlist",
+                            tint = Color.White,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun StreamsBrowserOverlay(
     state: DetailUiState,
@@ -1024,12 +1106,22 @@ private fun StreamsBrowserOverlay(
             val matchesInstant = !instantOnly || f.directUrl != null || !f.isTorrent
             matchesProvider && matchesInstant
         }
+        // Decorate-sort: QUALITY/SIZE keys are parsed once per file (O(n))
+        // instead of per comparison (O(n log n) lowercase/regex parses).
         when (sortOrder) {
             StreamSortOrder.BEST_MATCH -> base
             StreamSortOrder.FASTEST_SEEDS -> base.sortedByDescending { it.seeders ?: -1 }
-            StreamSortOrder.QUALITY -> base.sortedBy { Util.qualityRank(it.quality, decodes4kMain10 = true) }
+            StreamSortOrder.QUALITY -> {
+                val ranks = HashMap<FileLink, Int>(base.size)
+                base.forEach { ranks[it] = Util.qualityRank(it.quality, decodes4kMain10 = true) }
+                base.sortedBy { ranks[it] ?: 5 }
+            }
             StreamSortOrder.INSTANT_FIRST -> base.sortedBy { if (it.directUrl != null) 0 else if (!it.isTorrent) 1 else 2 }
-            StreamSortOrder.SIZE -> base.sortedByDescending { Util.sizeToBytes(it.size) ?: -1L }
+            StreamSortOrder.SIZE -> {
+                val sizes = HashMap<FileLink, Long>(base.size)
+                base.forEach { sizes[it] = Util.sizeToBytes(it.size) ?: -1L }
+                base.sortedByDescending { sizes[it] ?: -1L }
+            }
         }
     }
 
@@ -1058,20 +1150,29 @@ private fun StreamsBrowserOverlay(
     // still in flight and no files have arrived yet. One shared alpha pulse
     // keeps it cheap; a 0 animator duration scale (reduced motion) freezes
     // it to a static alpha instead of pulsing.
+    //
+    // The pulse is only created while a skeleton is actually showing, and
+    // its value is read inside the items' graphicsLayer (draw phase) below.
+    // Previously the infinite transition ran for the overlay's whole
+    // lifetime and its alpha was read during composition, recomposing the
+    // entire streams browser at 60fps even after results had loaded.
     val skeletonLoading = state.loadingStreams && state.matchedFiles.isEmpty() && state.resolvingFile == null
-    val skeletonPulse = rememberInfiniteTransition(label = "streamSkeletonPulse")
-    val skeletonAlpha by skeletonPulse.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
-        label = "streamSkeletonAlpha",
-    )
     val animationsDisabled = remember(context) {
         runCatching {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE) == 0f
         }.getOrDefault(false)
     }
-    val effectiveSkeletonAlpha = if (animationsDisabled) 0.6f else skeletonAlpha
+    val skeletonAlphaState: State<Float> = if (skeletonLoading && !animationsDisabled) {
+        val skeletonPulse = rememberInfiniteTransition(label = "streamSkeletonPulse")
+        skeletonPulse.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
+            label = "streamSkeletonAlpha",
+        )
+    } else {
+        remember { mutableFloatStateOf(0.6f) }
+    }
 
     // Same ambient treatment as DownloadSourcesOverlay (audit Q5): the
     // item's own artwork wash behind the list instead of an off-palette
@@ -1311,7 +1412,7 @@ private fun StreamsBrowserOverlay(
                 ) { idx, _ ->
                     StreamSkeletonCard(
                         modifier = Modifier
-                            .graphicsLayer { alpha = effectiveSkeletonAlpha }
+                            .graphicsLayer { alpha = skeletonAlphaState.value }
                             .then(
                                 if (idx == 0) {
                                     Modifier.semantics { contentDescription = "Loading streams" }
@@ -1324,7 +1425,7 @@ private fun StreamsBrowserOverlay(
             } else {
                 itemsIndexed(
                     items = filteredFiles,
-                    key = { idx, _ -> itemKeys[idx] },
+                    key = { idx, _ -> itemKeys.getOrNull(idx) ?: "stream_$idx" },
                     contentType = { _, _ -> "stream_card" },
                 ) { _, file ->
                     val isFastest = maxSeeders >= 10 && file.seeders == maxSeeders
@@ -1341,9 +1442,13 @@ private fun StreamsBrowserOverlay(
     }
 }
 
+private val SIZE_MB_REGEX = Regex("([0-9]+(?:\\.[0-9]+)?)")
+
 private fun parseSizeMb(size: String?): Double {
     if (size.isNullOrBlank()) return 0.0
-    val num = Regex("([0-9]+(?:\\.[0-9]+)?)").find(size)?.groupValues?.get(1)?.toDoubleOrNull() ?: return 0.0
+    // Hoisted pattern: this ran inside the download sort comparator
+    // (per comparison) and per row, compiling a fresh Regex every call.
+    val num = SIZE_MB_REGEX.find(size)?.groupValues?.get(1)?.toDoubleOrNull() ?: return 0.0
     return if (size.contains("GB", ignoreCase = true)) num * 1024.0 else num
 }
 
@@ -1499,6 +1604,9 @@ private fun TrailerGlassCard(
     }
 }
 
+private val EPISODE_AIR_DATE_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+
 // EpisodeItem.released is a date string (Cinemeta truncates to yyyy-MM-dd).
 // A future date means the episode has not aired: flag it unaired so the row
 // can show a countdown chip and dim the artwork. Past/today/unparseable
@@ -1517,7 +1625,7 @@ private fun episodeAirCountdown(released: String?): Pair<Boolean, String?> {
     )
     if (days <= 0L) return false to null
     val whenText = if (days == 1L) "Upcoming tomorrow" else "Upcoming in ${days}d"
-    val dateText = airDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US))
+    val dateText = airDate.format(EPISODE_AIR_DATE_FORMATTER)
     return true to "$whenText · $dateText"
 }
 
@@ -1538,7 +1646,7 @@ private fun EpisodeGlassRow(
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val thumbModel = remember(context, episode.thumbnail) { backdropRequest(context, episode.thumbnail) }
+    val thumbModel = remember(context, episode.thumbnail) { thumbRequest(context, episode.thumbnail) }
     val (isUnaired, countdownLabel) = remember(episode.released) { episodeAirCountdown(episode.released) }
     val rowShape = RoundedCornerShape(18.dp)
     Box(
@@ -1581,7 +1689,7 @@ private fun EpisodeGlassRow(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { alpha = if (isUnaired) 0.45f else 1f },
+                            .alpha(if (isUnaired) 0.45f else 1f),
                     )
                 } else {
                     Icon(Icons.Rounded.Movie, contentDescription = null, tint = palette.textMuted)
@@ -1787,6 +1895,9 @@ private fun FileReleaseGlassCard(
     val mediaFlags = remember(file.label, file.quality) {
         MediaFlags.parse(file.label, file.quality)
     }
+    val flagBadges = remember(mediaFlags, file.quality) {
+        mediaFlags.badgesExcluding(file.quality)
+    }
     val shape = RoundedCornerShape(18.dp)
 
     Box(
@@ -1862,7 +1973,7 @@ private fun FileReleaseGlassCard(
                 }
                 // Parsed release flags; resolution dedupes against the quality
                 // badge above, leaving codec/HDR/audio/source tags.
-                mediaFlags.badgesExcluding(file.quality).forEach { flag ->
+                flagBadges.forEach { flag ->
                     MediaFlagBadge(flag)
                 }
                 file.seeders?.let { seeds ->
@@ -1915,17 +2026,25 @@ private fun DownloadSourcesOverlay(
     var previewedFile by remember(item.id) { mutableStateOf<FileLink?>(null) }
 
     val matchingFiles = remember(state.matchedFiles, config) {
-        state.matchedFiles.sortedWith(
-            compareBy<FileLink> { file ->
+        // Decorate-sort: this remember re-runs on EVERY streamed batch while
+        // sources load, and the old comparator re-ran the resolution contains()
+        // checks plus the parseSizeMb regex per comparison (2 keys x O(n log n)).
+        // Keys are now extracted once per file and the decorated list sorted.
+        val maxMb = if (config.maxSizeGb > 0f) config.maxSizeGb * 1024.0 else Double.MAX_VALUE
+        state.matchedFiles
+            .map { file ->
                 val matchesRes = config.preferredResolution == "Auto" ||
                     file.quality.orEmpty().contains(config.preferredResolution, ignoreCase = true) ||
                     (config.preferredResolution == "2160p" && file.quality.equals("4K", ignoreCase = true))
-                if (matchesRes) 0 else 1
-            }.thenBy { file ->
-                val maxMb = if (config.maxSizeGb > 0f) config.maxSizeGb * 1024.0 else Double.MAX_VALUE
-                if (parseSizeMb(file.size) <= maxMb) 0 else 1
-            },
-        )
+                val resRank = if (matchesRes) 0 else 1
+                val sizeRank = if (parseSizeMb(file.size) <= maxMb) 0 else 1
+                Triple(resRank, sizeRank, file)
+            }
+            .sortedWith(compareBy<Triple<Int, Int, FileLink>>({ it.first }, { it.second }))
+            .map { it.third }
+    }
+    val keyedMatchingFiles = remember(matchingFiles) {
+        occurrenceKeyed(matchingFiles) { "${it.sourceLabel}_${it.url}" }
     }
 
     Box(
@@ -1994,12 +2113,27 @@ private fun DownloadSourcesOverlay(
                     )
                 }
             } else {
-                itemsIndexed(matchingFiles, key = { idx, file -> "dl_${file.sourceLabel}_${file.url}#$idx" }) { _, file ->
-                    val sizeMb = parseSizeMb(file.size)
-                    val overLimit = config.maxSizeGb > 0f && sizeMb > config.maxSizeGb * 1024.0
-                    val resMatch = config.preferredResolution == "Auto" ||
-                        file.quality.orEmpty().contains(config.preferredResolution, ignoreCase = true) ||
-                        (config.preferredResolution == "2160p" && file.quality.equals("4K", ignoreCase = true))
+                items(keyedMatchingFiles, key = { it.first }) { (_, file) ->
+                    // parseSizeMb runs a regex find over the size string; row
+                    // recompositions (batch arrivals above) re-ran it per row.
+                    val sizeMb = remember(file.size) { parseSizeMb(file.size) }
+                    val overLimit = remember(sizeMb, config.maxSizeGb) {
+                        config.maxSizeGb > 0f && sizeMb > config.maxSizeGb * 1024.0
+                    }
+                    val resMatch = remember(file.quality, config.preferredResolution) {
+                        config.preferredResolution == "Auto" ||
+                            file.quality.orEmpty().contains(config.preferredResolution, ignoreCase = true) ||
+                            (config.preferredResolution == "2160p" && file.quality.equals("4K", ignoreCase = true))
+                    }
+                    // Hoisted out of the FlowRow below: a remember wedged
+                    // between conditional FlowRow children attaches to
+                    // subcomposition slots that shift with sibling presence.
+                    val downloadFlags = remember(file.label, file.quality) {
+                        MediaFlags.parse(file.label, file.quality)
+                    }
+                    val downloadBadges = remember(downloadFlags, file.quality) {
+                        downloadFlags.badgesExcluding(file.quality)
+                    }
 
                     LiquidGlassCard(backdrop = overlayBackdrop, cornerRadius = 18.dp, lightweight = true) {
                         Column(
@@ -2021,10 +2155,7 @@ private fun DownloadSourcesOverlay(
                                 file.quality?.let { q ->
                                     SmallBadge(q, if (resMatch) Color.White else Color.White.copy(alpha = 0.16f), if (resMatch) Color.Black else Color.White)
                                 }
-                                val downloadFlags = remember(file.label, file.quality) {
-                                    MediaFlags.parse(file.label, file.quality)
-                                }
-                                downloadFlags.badgesExcluding(file.quality).forEach { flag ->
+                                downloadBadges.forEach { flag ->
                                     MediaFlagBadge(flag)
                                 }
                                 file.size?.let { sz ->
@@ -2215,6 +2346,10 @@ private fun MiniPreviewVideoBox(
                     this.player = player
                 }
             },
+            // Rebind on option change: the factory captures the first
+            // player, so without update the view keeps playing (a player
+            // DisposableEffect has already released) the previous source.
+            update = { view -> view.player = player },
             onRelease = { view -> view.player = null },
             modifier = Modifier.fillMaxSize(),
         )

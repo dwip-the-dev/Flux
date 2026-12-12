@@ -167,9 +167,12 @@ import com.dwip.flux.data.AutoSubtitlePolicy
 import com.dwip.flux.data.ChapterList
 import com.dwip.flux.data.EscalatingSkipPolicy
 import com.dwip.flux.data.EscalatingSkipTracker
+import com.dwip.flux.data.FailoverDebouncePolicy
 import com.dwip.flux.data.HoldSpeedPolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlaybackIntentPolicy
+import com.dwip.flux.data.ProgressSavePolicy
+import com.dwip.flux.data.StallProgressPolicy
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
@@ -428,11 +431,20 @@ fun PlayerScreen(
             else -> showServerPicker = false
         }
     }
-    var isBuffering by remember { mutableStateOf(true) }
+    // Keyed like tracks/chapters/scrub state: a fresh engine/source is
+    // buffering until it first reports otherwise, so the previous engine's
+    // flag must not drive the spinner or the playing-time counters
+    // (sleep timer / still-watching both gate on !isBuffering) across a switch.
+    var isBuffering by remember(currentOption.url, activeEngine) { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
     // Intended playback across engine/source switches; defaults to autoplay
     // (isPlaying starts false, so it cannot serve as the initial intent).
     var playIntent by remember { mutableStateOf(true) }
+    // Elapsed-realtime time of the last intent change; engine reports that
+    // disagree with the intent inside the confirm window are stale polls
+    // of the pre-change state and must not revert it (see
+    // PlaybackIntentPolicy.reconciledIntent).
+    var playIntentChangedAtMs by remember { mutableLongStateOf(0L) }
     var playerError by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var positionMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
@@ -470,9 +482,12 @@ fun PlayerScreen(
     var subDelaySec by remember(currentOption.url) {
         mutableStateOf(PlayerDefaultsPolicy.clampedSubDelaySec(playerDefaults?.subDelaySec ?: 0.0))
     }
-    var stillWatchingAccumMs by remember(currentOption.url) { mutableLongStateOf(0L) }
-    var stillWatchingPrompted by remember(currentOption.url) { mutableStateOf(false) }
-    var showStillWatching by remember(currentOption.url) { mutableStateOf(false) }
+    // Keyed per episode, NOT per source url: a failover mid-episode must not
+    // reset the accumulator (flaky sources would otherwise never reach the
+    // prompt threshold) or dismiss a showing prompt unanswered.
+    var stillWatchingAccumMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(0L) }
+    var stillWatchingPrompted by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    var showStillWatching by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
     var activeExternalSub by remember(currentOption.url) { mutableStateOf<SubtitleTrack?>(null) }
     var showAdvisoriesBanner by remember(session.item.id) { mutableStateOf(false) }
     var advisoriesShownOnce by remember(session.item.id) { mutableStateOf(false) }
@@ -500,6 +515,15 @@ fun PlayerScreen(
     var firedStallKey by remember { mutableStateOf<String?>(null) }
     var firedStallPosMs by remember { mutableLongStateOf(-1L) }
     var firedStallAtMs by remember { mutableLongStateOf(0L) }
+    // Consecutive reported positions (not the displayed positionMs, which
+    // is deliberately held at the resume target/scrub position while the
+    // engine catches up) drive stall-progress detection.
+    var lastReportedPosMs by remember(currentOption.url, activeEngine) { mutableStateOf<Long?>(null) }
+    // Last position actually persisted by the throttled progress save.
+    var lastSavedProgressPosMs by remember(session.item.id, session.episodeLabel) { mutableStateOf<Long?>(null) }
+    // Last automatic-failover signature/time, debouncing error flapping.
+    var lastFailoverKey by remember { mutableStateOf<String?>(null) }
+    var lastFailoverAtMs by remember { mutableLongStateOf(0L) }
 
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -529,9 +553,21 @@ fun PlayerScreen(
     // Continue) from inverting a pause the user just made.
     fun applyPausedIntent(paused: Boolean) {
         val shouldApply = PlaybackIntentPolicy.shouldApplyPaused(playIntent, paused)
-        playIntent = !paused
+        if (playIntent == paused) {
+            playIntent = !paused
+            playIntentChangedAtMs = SystemClock.elapsedRealtime()
+        }
         if (!paused) showSleepEndedChip = false
         if (shouldApply) setPausedFn(paused)
+    }
+
+    /** Records an intent-only change (engine switch/retry/replay paths that
+     *  re-create the engine with startPaused from the intent). */
+    fun markPlayIntent(playing: Boolean) {
+        if (playIntent != playing) {
+            playIntent = playing
+            playIntentChangedAtMs = SystemClock.elapsedRealtime()
+        }
     }
 
     fun togglePlayPauseIntent() = applyPausedIntent(playIntent)
@@ -558,6 +594,17 @@ fun PlayerScreen(
         latestSetSpeedFn(SeekbarTimePolicy.effectiveSpeed(latestSpeedForHold))
     }
 
+    // A hold started during buffering must survive the load completing:
+    // libmpv re-applies the base speed on FILE_LOADED (engine side), which
+    // would otherwise clobber the 2x while the HUD still shows it and the
+    // finger is still down. Re-assert the hold speed once buffering clears
+    // (idempotent when the hold simply starts while not buffering).
+    LaunchedEffect(isBuffering, holdSpeedActiveState.value) {
+        if (holdSpeedActiveState.value && !isBuffering) {
+            latestSetSpeedFn(HoldSpeedPolicy.SPEED)
+        }
+    }
+
     fun setControlsLocked(locked: Boolean) {
         controlsLocked = locked
         if (locked) {
@@ -571,6 +618,15 @@ fun PlayerScreen(
             showStreamInfo = false
             showSleepTimerPicker = false
             syncByEarOpen = false
+            if (showStillWatching) {
+                // Locking dismisses the prompt unanswered (playback stays
+                // paused by it). Reset its cycle so the prompted latch and
+                // the full accumulator do not strand it forever: once the
+                // user unlocks and resumes, the next prompt is a full
+                // threshold away instead of never (or instantly).
+                stillWatchingAccumMs = StillWatchingPolicy.accumulatedAfterPrompt()
+                stillWatchingPrompted = false
+            }
             showStillWatching = false
             showPauseCurtain = false
         } else {
@@ -596,9 +652,19 @@ fun PlayerScreen(
     val handleEngineFatalError: (String) -> Unit = { err ->
         val canFailover = session.activeIndex + 1 < session.options.size || session.sourceFiles.size > 1
         if (canFailover && !session.switchingSource) {
-            playerError = null
-            isBuffering = true
-            onTryAutoFailover(err, positionMs)
+            val nowMs = SystemClock.elapsedRealtime()
+            val key = FailoverDebouncePolicy.failureKey(currentOption.url, positionMs, err)
+            // Same failure flapping inside the debounce window (e.g. a
+            // repeated VLC EncounteredError) is swallowed instead of
+            // storming the source switcher. The stall watchdog's slower
+            // re-arm still gets through after the window.
+            if (FailoverDebouncePolicy.shouldAllow(lastFailoverKey, lastFailoverAtMs, nowMs, key)) {
+                lastFailoverKey = key
+                lastFailoverAtMs = nowMs
+                playerError = null
+                isBuffering = true
+                onTryAutoFailover(err, positionMs)
+            }
         } else {
             playerError = err
             isBuffering = false
@@ -610,6 +676,10 @@ fun PlayerScreen(
         firedStallKey = null
         firedStallPosMs = -1L
         firedStallAtMs = 0L
+        // Manual retry/engine/source switches are explicit user actions:
+        // let the next failure fail over immediately, debounce or not.
+        lastFailoverKey = null
+        lastFailoverAtMs = 0L
         lastProgressAtMs = SystemClock.elapsedRealtime()
     }
     val latestSession by rememberUpdatedState(session)
@@ -695,10 +765,7 @@ fun PlayerScreen(
     fun performEscalatingSkip(direction: Int) {
         val stepMs = escalatingSkipTracker.record(direction, SystemClock.elapsedRealtime())
         val signedStepMs = EscalatingSkipPolicy.signedStepMs(stepMs, direction)
-        val target = (positionMs + signedStepMs).coerceIn(
-            0L,
-            durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
-        )
+        val target = EscalatingSkipPolicy.clampedSeekTarget(positionMs, signedStepMs, durationMs)
         seekToFn(target)
         controlsInteractionTick++
         seekPulseLabel = EscalatingSkipPolicy.formatLabel(signedStepMs)
@@ -801,10 +868,29 @@ fun PlayerScreen(
         firedStallKey = null
         firedStallPosMs = -1L
         lastProgressAtMs = SystemClock.elapsedRealtime()
+        // The progress clock is refreshed by real position progress (in
+        // onStateUpdate), never by merely leaving the buffering+playing
+        // state: engines flap the buffering flag around cache/underrun
+        // boundaries, and resetting on every 1s sample outside the state
+        // would let a permanently stuck position ride those flaps forever
+        // without ever reaching the stall threshold. A fresh window is
+        // granted only when playback was actually paused (or at start):
+        // leaving buffering while still playing keeps the existing clock,
+        // which real progress keeps refreshing.
+        var wasStallCandidate = false
+        var stallWindowResetPending = true
         while (true) {
             delay(1_000L)
-            if (!isPlaying || !isBuffering) {
+            val stallCandidate = isPlaying && isBuffering
+            if (stallCandidate && !wasStallCandidate && stallWindowResetPending) {
                 lastProgressAtMs = SystemClock.elapsedRealtime()
+                stallWindowResetPending = false
+            }
+            if (!stallCandidate && wasStallCandidate && !isPlaying) {
+                stallWindowResetPending = true
+            }
+            wasStallCandidate = stallCandidate
+            if (!stallCandidate) {
                 continue
             }
             val nowMs = SystemClock.elapsedRealtime()
@@ -971,6 +1057,15 @@ fun PlayerScreen(
         if (isPlaying && !isBuffering && !showControls && !advisoriesShownOnce && session.advisories.isNotEmpty()) {
             advisoriesShownOnce = true
             showAdvisoriesBanner = true
+        }
+    }
+
+    // The hide timer is keyed only on the banner itself: keying the delay on
+    // the gating state above would cancel it whenever controls reappear (or
+    // the session emits) mid-banner, and advisoriesShownOnce would then block
+    // any re-arm — stranding the banner visible forever after controls hide.
+    LaunchedEffect(showAdvisoriesBanner) {
+        if (showAdvisoriesBanner) {
             delay(7_500L)
             showAdvisoriesBanner = false
         }
@@ -1095,23 +1190,29 @@ fun PlayerScreen(
                     speed = speed,
                     startPaused = !playIntent,
                     onStateUpdate = { playing, buffering, pos, buf, dur ->
-                        if (playing && pos != positionMs) {
+                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
+                        lastReportedPosMs = pos
+                        if (playing && progressed) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
                             val firedPos = firedStallPosMs
                             if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
                                 firedStallKey = null
                                 firedStallPosMs = -1L
+                                firedStallAtMs = 0L
                             }
                         }
                         isPlaying = playing
-                        playIntent = playing
+                        playIntent = PlaybackIntentPolicy.reconciledIntent(
+                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
+                        )
                         isBuffering = buffering
                         if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
                         bufferedMs = buf.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
-                        if (playing && pos > 5_000L) {
+                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
+                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
                             onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
@@ -1151,16 +1252,21 @@ fun PlayerScreen(
                     speed = speed,
                     startPaused = !playIntent,
                     onStateUpdate = { playing, buffering, pos, dur ->
-                        if (playing && pos != positionMs) {
+                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
+                        lastReportedPosMs = pos
+                        if (playing && progressed) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
                             val firedPos = firedStallPosMs
                             if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
                                 firedStallKey = null
                                 firedStallPosMs = -1L
+                                firedStallAtMs = 0L
                             }
                         }
                         isPlaying = playing
-                        playIntent = playing
+                        playIntent = PlaybackIntentPolicy.reconciledIntent(
+                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
+                        )
                         isBuffering = buffering
                         if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
                             positionMs = pos.coerceAtLeast(0L)
@@ -1170,7 +1276,8 @@ fun PlayerScreen(
                         // (e.g. ExoPlayer near-end) doesn't stay stuck on screen.
                         bufferedMs = pos.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
-                        if (playing && pos > 5_000L) {
+                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
+                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
                             onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
@@ -1196,16 +1303,21 @@ fun PlayerScreen(
                     startPaused = !playIntent,
                     activeExternalSub = activeExternalSub,
                     onStateUpdate = { playing, buffering, pos, dur ->
-                        if (playing && pos != positionMs) {
+                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
+                        lastReportedPosMs = pos
+                        if (playing && progressed) {
                             lastProgressAtMs = SystemClock.elapsedRealtime()
                             val firedPos = firedStallPosMs
                             if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
                                 firedStallKey = null
                                 firedStallPosMs = -1L
+                                firedStallAtMs = 0L
                             }
                         }
                         isPlaying = playing
-                        playIntent = playing
+                        playIntent = PlaybackIntentPolicy.reconciledIntent(
+                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
+                        )
                         isBuffering = buffering
                         if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
                             positionMs = pos.coerceAtLeast(0L)
@@ -1214,7 +1326,8 @@ fun PlayerScreen(
                         // the played position (see the libmpv note above).
                         bufferedMs = pos.coerceAtLeast(0L)
                         if (dur > 0L) durationMs = dur
-                        if (playing && pos > 5_000L) {
+                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
+                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
                             onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
                         }
                     },
@@ -1243,6 +1356,17 @@ fun PlayerScreen(
         // handler-level gate for anything that still reaches this layer.
         val latestMaxVolume by rememberUpdatedState(maxVolume)
         val latestControlsLocked by rememberUpdatedState(controlsLocked)
+        // Full-screen modals own their touches (their own handlers above this
+        // layer still fire). Without this gate, taps/drags on areas that do
+        // not consume them (sources drawer card, dim backdrop outside a
+        // panel) fall through and seek / change volume or brightness behind
+        // the modal; the error card gets the same guard. The pause curtain
+        // is deliberately excluded: it is the idle paused state (its own
+        // tap-to-resume still owns taps), not a modal the user opened.
+        val latestGesturesBlocked by rememberUpdatedState(
+            showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
+                showSleepTimerPicker || showStillWatching || playerError != null,
+        )
         var dragLeftSide by remember { mutableStateOf(true) }
         Box(
             modifier = Modifier
@@ -1265,19 +1389,19 @@ fun PlayerScreen(
                             }
                         },
                         onLongPress = {
-                            if (!latestControlsLocked) startHoldSpeed()
+                            if (!latestControlsLocked && !latestGesturesBlocked) startHoldSpeed()
                         },
                         onTap = {
                             if (latestControlsLocked) {
                                 setControlsLocked(false)
-                            } else {
+                            } else if (!latestGesturesBlocked) {
                                 showControls = !showControls
                             }
                         },
                         onDoubleTap = { offset ->
                             if (latestControlsLocked) {
                                 setControlsLocked(false)
-                            } else {
+                            } else if (!latestGesturesBlocked) {
                                 // Escalating steps (10s -> 30s -> 60s -> 180s
                                 // on rapid same-side taps) via the shared
                                 // tracker; the pulse label shows the step used.
@@ -1289,7 +1413,7 @@ fun PlayerScreen(
                 .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragStart = { startOffset ->
-                            if (!latestControlsLocked) {
+                            if (!latestControlsLocked && !latestGesturesBlocked) {
                                 // A real drag wins over a hold in progress:
                                 // end the 2x boost before brightness/volume.
                                 stopHoldSpeed()
@@ -1313,7 +1437,7 @@ fun PlayerScreen(
                             }
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            if (!latestControlsLocked) {
+                            if (!latestControlsLocked && !latestGesturesBlocked) {
                                 val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
                                 if (dragLeftSide) {
                                     val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
@@ -1595,7 +1719,7 @@ fun PlayerScreen(
                 activeSkipSegment?.let { seg ->
                     LiquidGlassButton(
                         onClick = {
-                            seekToFn((seg.endMs + 250L).coerceAtLeast(0L))
+                            seekToFn(EscalatingSkipPolicy.clampedSeekTarget(seg.endMs, 250L, durationMs))
                             controlsInteractionTick++
                         },
                         backdrop = glassBackdrop,
@@ -1608,7 +1732,7 @@ fun PlayerScreen(
                 if (showNextEpisodePill && session.nextEpisodeLabel != null) {
                     LiquidGlassButton(
                         onClick = {
-                            playIntent = true
+                            markPlayIntent(true)
                             controlsInteractionTick++
                             onNextEpisodeClick()
                         },
@@ -1918,7 +2042,7 @@ fun PlayerScreen(
 
                     LiquidGlassOrb(
                         onClick = {
-                            if (playerError != null) playIntent = true
+                            if (playerError != null) markPlayIntent(true)
                             playerError = null
                             isBuffering = true
                             resetStallWatchdog()
@@ -2131,7 +2255,7 @@ fun PlayerScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LiquidGlassButton(
                                     onClick = {
-                                        playIntent = true
+                                        markPlayIntent(true)
                                         playerError = null
                                         isBuffering = true
                                         resetStallWatchdog()
@@ -2254,11 +2378,17 @@ fun PlayerScreen(
                         Slider(
                             value = shownFraction,
                             onValueChange = { frac ->
-                                isScrubbing = true
-                                scrubFraction = frac.coerceIn(0f, 1f)
+                                // Unknown duration: the release seek below is a
+                                // no-op, so never enter the scrubbing state
+                                // (which freezes the displayed position while
+                                // the engine keeps playing) for a futile drag.
+                                if (SeekbarTimePolicy.canScrub(durationMs)) {
+                                    isScrubbing = true
+                                    scrubFraction = frac.coerceIn(0f, 1f)
+                                }
                             },
                             onValueChangeFinished = {
-                                if (durationMs > 0L) {
+                                if (SeekbarTimePolicy.canScrub(durationMs)) {
                                     val target = (scrubFraction * durationMs).toLong()
                                     positionMs = target
                                     seekToFn(target)
@@ -2714,7 +2844,10 @@ fun PlayerScreen(
                 backdrop = glassBackdrop,
                 onDismiss = { showChapters = false },
                 onSeek = { target ->
-                    seekToFn(target)
+                    // A malformed container can list a chapter starting past
+                    // the known duration; seeking there would end playback
+                    // instead of landing at the end. Clamp like the skip seek.
+                    seekToFn(EscalatingSkipPolicy.clampedSeekTarget(target, 0L, durationMs))
                     showChapters = false
                     controlsInteractionTick++
                 },

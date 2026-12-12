@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
@@ -30,6 +31,19 @@ object SimklAndListsClient {
     /** Simkl OAuth token endpoint used to exchange an authorization code for an access token. */
     const val TOKEN_ENDPOINT = "https://api.simkl.com/oauth/token"
 
+    /** Upper bound for an accepted redirect `code` (real Simkl codes are far shorter). */
+    internal const val MAX_REDIRECT_CODE_LENGTH = 512
+
+    /**
+     * Bounds server-supplied PIN lifetimes. Callers derive their poll deadline
+     * and delay directly from these values, so junk (<=0, or Int.MAX_VALUE
+     * seconds) must not end the poll instantly or hang it ~forever. Simkl
+     * issues ~900s PINs.
+     */
+    internal fun clampPinExpiresInSec(raw: Int): Int = raw.coerceIn(30, 3_600)
+
+    internal fun clampPollIntervalSec(raw: Int): Int = raw.coerceIn(3, 60)
+
     private fun encQuery(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
@@ -53,8 +67,8 @@ object SimklAndListsClient {
         SimklPinCode(
             userCode = userCode,
             verificationUrl = obj.optString("verification_url", "https://simkl.com/pin"),
-            expiresInSec = obj.optTolerantInt("expires_in", 900),
-            intervalSec = obj.optTolerantInt("interval", 5),
+            expiresInSec = clampPinExpiresInSec(obj.optTolerantInt("expires_in", 900)),
+            intervalSec = clampPollIntervalSec(obj.optTolerantInt("interval", 5)),
         )
     }
 
@@ -72,7 +86,12 @@ object SimklAndListsClient {
         } else {
             null
         }
-    }.getOrNull()
+    }.getOrElse { err ->
+        // Cancellation must propagate: runCatching would otherwise report a
+        // cancelled poll as a plain "still pending" null.
+        if (err is CancellationException) throw err
+        null
+    }
 
     /**
      * Builds the Simkl OAuth authorize URL for the authorization-code flow.
@@ -103,7 +122,9 @@ object SimklAndListsClient {
                 val encoded = part.substring(eq + 1)
                 val decoded = runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrElse { encoded }
                 val trimmed = decoded.trim()
-                if (trimmed.isNotEmpty()) return trimmed
+                // OAuth codes are short opaque strings; reject absurd values
+                // (hostile redirect URLs can carry megabytes of "code").
+                if (trimmed.isNotEmpty() && trimmed.length <= MAX_REDIRECT_CODE_LENGTH) return trimmed
             }
             return null
         }
@@ -171,6 +192,26 @@ object SimklAndListsClient {
             val wlS = watchlistShows.await()
             val pb = playbackRes.await()
 
+            // A failed (or blank-body 2xx, e.g. Http's over-cap "") watched
+            // fetch must fail the snapshot: otherwise the caller replaces its
+            // saved library with empties on a transient 401/503. 404 keeps the
+            // legacy "empty library" interpretation. Auxiliary watchlist /
+            // playback failures use the same guard as Trakt (401/429/5xx/
+            // transport/blank-2xx fail; 404/other 4xx parse as empty).
+            fun watchedFailure(code: Int, body: String): Boolean =
+                (code !in 200..299 && code != 404) || (code == 200 && body.isBlank())
+            if (watchedFailure(mDone.code, mDone.body)) {
+                error("Simkl watched movies sync failed (HTTP ${mDone.code}). Please try again.")
+            }
+            if (watchedFailure(sAll.code, sAll.body)) {
+                error("Simkl watched shows sync failed (HTTP ${sAll.code}). Please try again.")
+            }
+            val auxFailure = listOf(wlM, wlS, pb)
+                .firstOrNull { TraktClient.isSyncAuxFailure(it.code, it.body.isBlank()) }
+            if (auxFailure != null) {
+                error("Simkl sync failed (HTTP ${auxFailure.code}). Please try again.")
+            }
+
             val watchedIds = mutableSetOf<String>()
             val ratings = mutableMapOf<String, Int>()
             if (mDone.code in 200..299) {
@@ -226,7 +267,11 @@ object SimklAndListsClient {
         val endpoint = if (watched) "$SIMKL_BASE/sync/history" else "$SIMKL_BASE/sync/history/remove"
         val res = Http.request(endpoint, method = "POST", headers = simklHeaders(cid, tok), body = root.toString())
         res.code in 200..299
-    }.getOrDefault(false)
+    }.getOrElse { err ->
+        // Cancellation must propagate, not masquerade as a failed write.
+        if (err is CancellationException) throw err
+        false
+    }
 
     suspend fun setWatchlist(
         clientId: String,
@@ -250,7 +295,11 @@ object SimklAndListsClient {
         val endpoint = if (inWatchlist) "$SIMKL_BASE/sync/add-to-list" else "$SIMKL_BASE/sync/remove-from-list"
         val res = Http.request(endpoint, method = "POST", headers = simklHeaders(cid, tok), body = payload)
         res.code in 200..299
-    }.getOrDefault(false)
+    }.getOrElse { err ->
+        // Cancellation must propagate, not masquerade as a failed write.
+        if (err is CancellationException) throw err
+        false
+    }
 
     suspend fun rateItem(
         clientId: String,
@@ -273,7 +322,11 @@ object SimklAndListsClient {
         ).toString()
         val res = Http.request("$SIMKL_BASE/sync/ratings", method = "POST", headers = simklHeaders(cid, tok), body = payload)
         res.code in 200..299
-    }.getOrDefault(false)
+    }.getOrElse { err ->
+        // Cancellation must propagate, not masquerade as a failed write.
+        if (err is CancellationException) throw err
+        false
+    }
 
     suspend fun scrobblePlayback(
         clientId: String,
@@ -298,7 +351,11 @@ object SimklAndListsClient {
         val act = action.lowercase().let { if (it in setOf("start", "pause", "stop")) it else "pause" }
         val res = Http.request("$SIMKL_BASE/scrobble/$act", method = "POST", headers = simklHeaders(cid, tok), body = root.toString())
         res.code in 200..299
-    }.getOrDefault(false)
+    }.getOrElse { err ->
+        // Cancellation must propagate, not masquerade as a failed write.
+        if (err is CancellationException) throw err
+        false
+    }
 
     // -------------------------------------------------------------------------
     // Custom Lists Importer -> Home Rows (Trakt / Simkl / Letterboxd)
@@ -431,7 +488,10 @@ object SimklAndListsClient {
         candidates.firstOrNull { c ->
             year == null || c.year == year
         } ?: candidates.firstOrNull()
-    }.getOrNull()
+    }.getOrElse { err ->
+        if (err is CancellationException) throw err
+        null
+    }
 
     internal data class FilmStub(val title: String, val year: String?)
 

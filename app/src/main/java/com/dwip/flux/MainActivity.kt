@@ -34,12 +34,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
@@ -55,13 +58,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
@@ -73,6 +76,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.ui.AmbientAuroraWallpaper
 import com.dwip.flux.ui.DetailScreen
@@ -94,6 +99,7 @@ import com.dwip.flux.ui.SettingsScreen
 import com.dwip.flux.ui.UpdatePopupDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
 import com.dwip.flux.ui.WhosWatchingFullScreen
+import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
@@ -282,8 +288,11 @@ private fun FluxRoot(
 
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
-        // Netflix-style "F" zoom plays on every cold start into Home
-        // (rememberSaveable survives rotation; process death replays it).
+        // Netflix-style "F" zoom plays on the first launch only: seeded
+        // from the VM's sync-loaded seenIntro flag (previously the flag was
+        // written but never read, so the ~1.5s overlay replayed on every
+        // cold start). rememberSaveable still survives rotation; process
+        // death mid-intro replays it once.
         var showIntro by rememberSaveable { mutableStateOf(true) }
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
@@ -538,7 +547,49 @@ private fun FluxRoot(
                     }
 
                     RootLayer.TABS -> {
-                        val downloads by vm.downloadsFlow.collectAsState()
+                        // Lifecycle-gated collection: plain collectAsState
+                        // keeps collecting (and recomposing) while the
+                        // activity is STOPPED, so every download-progress
+                        // tick wakes the UI thread in the background.
+                        // Manual STARTED/STOPPED gate (same pattern as the
+                        // other lifecycle observers in this file) rather
+                        // than repeatOnLifecycle, whose artifact is not a
+                        // declared dependency here.
+                        var downloads by remember { mutableStateOf(vm.downloadsFlow.value) }
+                        val downloadsScope = rememberCoroutineScope()
+                        val collectJob = remember { mutableStateOf<Job?>(null) }
+                        DisposableEffect(context, vm.downloadsFlow) {
+                            val lifecycle = (context as? ComponentActivity)?.lifecycle
+                            fun startCollecting() {
+                                collectJob.value?.cancel()
+                                collectJob.value = downloadsScope.launch {
+                                    vm.downloadsFlow.collect { downloads = it }
+                                }
+                            }
+                            val observer = LifecycleEventObserver { _, event ->
+                                when (event) {
+                                    Lifecycle.Event.ON_START -> startCollecting()
+                                    Lifecycle.Event.ON_STOP -> {
+                                        collectJob.value?.cancel()
+                                        collectJob.value = null
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                            if (lifecycle == null) {
+                                startCollecting()
+                            } else {
+                                lifecycle.addObserver(observer)
+                                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                    startCollecting()
+                                }
+                            }
+                            onDispose {
+                                lifecycle?.removeObserver(observer)
+                                collectJob.value?.cancel()
+                                collectJob.value = null
+                            }
+                        }
                         Box(modifier = Modifier.fillMaxSize()) {
                             // Record rendered tab screens into liveContentBackdrop so FloatingGlassNavBar
                             // genuinely refracts the posters & UI scrolling directly underneath it!
@@ -975,6 +1026,85 @@ private fun FluxRoot(
                     onSuccess = vm::connectTraktFromWeb,
                     onDismiss = vm::closeTraktWebAuth,
                 )
+            }
+            // Deep-link install confirmation gate: browsable links stage
+            // here and install only on explicit confirm (host + type shown).
+            vm.pendingDeepLinkInstall?.let { pending ->
+                BackHandler { vm.dismissPendingDeepLinkInstall() }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .clickable(enabled = false) {},
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LiquidGlassCard(
+                        backdrop = ambientBackdrop,
+                        cornerRadius = 26.dp,
+                        frosted = true,
+                        modifier = Modifier.fillMaxWidth(0.86f).clickable(enabled = false) {},
+                    ) {
+                        Column(modifier = Modifier.padding(20.dp)) {
+                            Text(
+                                text = "Install from link?",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            )
+                            Text(
+                                text = if (pending.likelyPluginRepo) {
+                                    "This link points to a plugin repository at ${pending.host}. Plugins run code inside Flux when you browse streams — only install if you trust this source."
+                                } else {
+                                    "This link wants to install an add-on from ${pending.host}. Only continue if you trust this source."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFB0B3BE),
+                                modifier = Modifier.padding(bottom = 10.dp),
+                            )
+                            Text(
+                                text = pending.url,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.75f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(bottom = 16.dp),
+                            )
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(
+                                    onClick = { vm.dismissPendingDeepLinkInstall() },
+                                    backdrop = ambientBackdrop,
+                                    primaryWhite = false,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        "Cancel",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                                Box(modifier = Modifier.padding(horizontal = 5.dp))
+                                LiquidGlassButton(
+                                    onClick = { vm.confirmPendingDeepLinkInstall() },
+                                    backdrop = ambientBackdrop,
+                                    primaryWhite = false,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        "Install",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (showIntro && !startupPinHold) {
                 BackHandler {}

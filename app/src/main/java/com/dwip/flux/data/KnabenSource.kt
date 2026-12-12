@@ -32,7 +32,16 @@ object KnabenSource : Source {
 
     private val seasonEpisodeRegex = Regex("(?i)\\bS\\d{1,2}E\\d{1,2}\\b")
     private val btihRegex = Regex("(?i)(xt=urn:btih:)([a-z0-9]{32,40})")
-    private val sizeRegex = Regex("(?i)\\d+(?:\\.\\d+)?\\s*(?:TB|GB|MB|KB)(?![A-Za-z])")
+    private val sizeRegex = Regex("(?i)\\d{1,12}(?:\\.\\d{1,9})?\\s*(?:TB|GB|MB|KB)(?![A-Za-z])")
+    private val tvCategoryRegex = Regex("(?i)\\btv\\b")
+    private val whitespaceRegex = Regex("\\s+")
+    // Digit run capped + overview capped at the call site: the old
+    // `([0-9][0-9,]*)\s*seeds` is quadratic on a long digit/comma run
+    // with no "seeds" after it (measured >8s at 20k digits).
+    private val seedsCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*seeds")
+    private val leechesCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*leeches")
+    private const val MAX_HITS = 1000
+    private const val MAX_OVERVIEW_SCAN_CHARS = 4096
 
     @Volatile
     private var overrideBase: String = ""
@@ -67,7 +76,7 @@ object KnabenSource : Source {
         val hits = runCatching { JSONObject(json).optJSONArray("hits") }.getOrNull()
             ?: return emptyList()
         return buildList {
-            for (i in 0 until hits.length()) {
+            for (i in 0 until minOf(hits.length(), MAX_HITS)) {
                 val hit = hits.optJSONObject(i) ?: continue
                 val title = scalarField(hit, "title") ?: continue
                 val magnet = scalarField(hit, "magnetUrl")?.let { normalizeMagnet(it) }
@@ -125,16 +134,16 @@ object KnabenSource : Source {
 
     internal fun isChallenge(body: String): Boolean {
         if (body.isBlank()) return false
-        val lower = body.lowercase()
-        return "<title>just a moment" in lower ||
-            "attention required! | cloudflare" in lower
+        // Case-insensitive contains: no lowercase copy of an 8MB body.
+        return body.contains("<title>just a moment", ignoreCase = true) ||
+            body.contains("attention required! | cloudflare", ignoreCase = true)
     }
 
     internal fun parseHitsJson(json: String): List<MediaItem> {
         val hits = runCatching { JSONObject(json).optJSONArray("hits") }.getOrNull()
             ?: return emptyList()
         val out = mutableListOf<MediaItem>()
-        for (i in 0 until hits.length()) {
+        for (i in 0 until minOf(hits.length(), MAX_HITS)) {
             val hit = hits.optJSONObject(i) ?: continue
             toMediaItem(hit)?.let { out += it }
         }
@@ -212,7 +221,7 @@ object KnabenSource : Source {
             infoHash = Util.extractInfoHash(magnet),
             seeders = countFromOverview(item.overview, "seeds"),
             leechers = countFromOverview(item.overview, "leeches"),
-            sizeBytes = TorrentSiteParser.parseSizeBytes(item.overview),
+            sizeBytes = TorrentSiteParser.parseSizeBytes(item.overview?.take(MAX_OVERVIEW_SCAN_CHARS)),
             sizeLabel = sizeLabelFromOverview(item.overview),
         )
         return MediaDetail(
@@ -232,25 +241,27 @@ object KnabenSource : Source {
 
     private fun kindOf(title: String, category: String?): MediaKind = when {
         seasonEpisodeRegex.containsMatchIn(title) -> MediaKind.SERIES
-        category != null && Regex("(?i)\\btv\\b").containsMatchIn(category) -> MediaKind.SERIES
+        category != null && tvCategoryRegex.containsMatchIn(category) -> MediaKind.SERIES
         else -> MediaKind.UNKNOWN
     }
 
     private fun dateYear(hit: JSONObject): String? {
         val date = scalarField(hit, "date") ?: return null
         val year = date.take(4)
-        return year.takeIf { it.all { c -> c.isDigit() } }
+        return year.takeIf { it.length == 4 && it.all { c -> c.isDigit() } }
     }
 
     private fun countFromOverview(overview: String?, label: String): Int? {
         if (overview.isNullOrBlank()) return null
-        val match = Regex("(?i)([0-9][0-9,]*)\\s*$label").find(overview) ?: return null
+        val regex = if (label == "seeds") seedsCountRegex else leechesCountRegex
+        val match = regex.find(overview.take(MAX_OVERVIEW_SCAN_CHARS)) ?: return null
         return match.groupValues[1].replace(",", "").toIntOrNull()
     }
 
     private fun sizeLabelFromOverview(overview: String?): String? {
         if (overview.isNullOrBlank()) return null
-        return sizeRegex.find(overview)?.value?.replace(Regex("\\s+"), " ")?.trim()
+        return sizeRegex.find(overview.take(MAX_OVERVIEW_SCAN_CHARS))
+            ?.value?.replace(whitespaceRegex, " ")?.trim()
     }
 
     private fun scalarField(obj: JSONObject, key: String): String? =

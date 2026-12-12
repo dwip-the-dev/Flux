@@ -84,6 +84,9 @@ import com.dwip.flux.data.TraktRefreshedTokens
 import com.dwip.flux.data.TraktTokenPoll
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
+import com.dwip.flux.data.CineproSource
+import com.dwip.flux.data.CinextmaSource
+import com.dwip.flux.data.StreambertSource
 import com.dwip.flux.data.YtsSource
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -130,6 +133,18 @@ data class HomeUiState(
     val loading: Boolean = false,
     val error: String? = null,
     val visibleRows: List<CatalogRow> = homeVisibleRows(rows, filter),
+)
+
+/**
+ * A deep-link install awaiting explicit user confirmation. Deep links are
+ * browsable/exported input: nothing installs (least of all JS plugin
+ * repos, whose code later runs in QuickJS) until the user confirms the
+ * host shown in the dialog.
+ */
+data class DeepLinkInstallRequest(
+    val url: String,
+    val host: String,
+    val likelyPluginRepo: Boolean,
 )
 
 enum class SearchMode(val label: String) {
@@ -237,6 +252,159 @@ object FailoverGuard {
         // elapsed interval is unknowable, so don't block failover on it.
         if (lastKey == key && nowMs >= lastAtMs && (nowMs - lastAtMs) < minIntervalMs) return false
         return true
+    }
+}
+
+/**
+ * Pure 30s persist-throttle for playback-progress saves: the same
+ * title+episode may persist at most once per [THROTTLE_MS]. Duration-less
+ * saves (close paths) always persist, a backwards wall-clock jump never
+ * throttles forever, and a different title/episode always persists.
+ */
+object PlaybackProgressPersistPolicy {
+    const val THROTTLE_MS = 30_000L
+
+    fun isThrottled(
+        lastPersistMs: Long,
+        lastKey: String,
+        key: String,
+        nowMs: Long,
+        durationMs: Long,
+    ): Boolean {
+        if (durationMs <= 0L) return false
+        if (key != lastKey) return false
+        if (nowMs < lastPersistMs) return false
+        return nowMs - lastPersistMs < THROTTLE_MS
+    }
+}
+
+/**
+ * Pure candidate computations for optimistic library writes: the ViewModel
+ * computes the next watchlist/favourites/ratings/watched/history state from
+ * its current (main-thread, sequentially published) state — so rapid taps
+ * always see the previous tap's result and toggle direction is correct —
+ * publishes it immediately, and persists that absolute candidate list on IO
+ * (see FluxViewModel.enqueueLibraryPersist). Each function mirrors the
+ * corresponding Prefs read-modify-write exactly (front-insert toggle,
+ * 100/50/500 caps, record dedupe+sort) so state and prefs cannot diverge.
+ * [shouldPersist] guards the IO write: a job captured under a previous
+ * profile generation, or superseded by a newer already-persisted write for
+ * the same domain, must not overwrite the newer profile/value.
+ */
+object LibraryWritePolicy {
+    const val MAX_WATCHLIST = 100
+    const val MAX_HISTORY = 50
+    const val MAX_RECORDS = 500
+
+    fun shouldPersist(
+        capturedGen: Int,
+        currentGen: Int,
+        capturedSeq: Int,
+        lastPersistedSeq: Int,
+    ): Boolean = capturedGen == currentGen && capturedSeq >= lastPersistedSeq
+
+    /** Mirrors Prefs.toggleWatchlist: remove first id-match, else front-insert; capped. */
+    fun watchlistToggled(current: List<MediaItem>, item: MediaItem): List<MediaItem> {
+        val next = current.toMutableList()
+        val existingIdx = next.indexOfFirst { it.id == item.id }
+        if (existingIdx >= 0) next.removeAt(existingIdx) else next.add(0, item)
+        return next.take(MAX_WATCHLIST)
+    }
+
+    /** Mirrors Prefs.setUserRating: rating<=0 removes, otherwise clamped 1..10. */
+    fun ratingsUpdated(current: Map<String, Int>, id: String, rating10: Int): Map<String, Int> {
+        val next = current.toMutableMap()
+        if (rating10 <= 0) next.remove(id) else next[id] = rating10.coerceIn(1, 10)
+        return next
+    }
+
+    /** Mirrors Prefs.setEpisodeWatched: empty episode sets drop their series key. */
+    fun episodeWatchedUpdated(
+        current: Map<String, Set<String>>,
+        seriesId: String,
+        epKey: String,
+        watched: Boolean,
+    ): Map<String, Set<String>> {
+        val next = current.mapValuesTo(LinkedHashMap<String, MutableSet<String>>()) { LinkedHashSet(it.value) }
+        val set = next.getOrPut(seriesId) { LinkedHashSet() }
+        if (watched) set.add(epKey) else set.remove(epKey)
+        if (set.isEmpty()) next.remove(seriesId)
+        return next
+    }
+
+    /** Mirrors Prefs.setWatchedId. */
+    fun watchedIdUpdated(current: Set<String>, id: String, watched: Boolean): Set<String> {
+        val next = current.toMutableSet()
+        if (watched) next.add(id) else next.remove(id)
+        return next
+    }
+
+    /** Mirrors Prefs.saveHistoryEntry: replace same-item entry at front, capped. */
+    fun historySaved(current: List<HistoryEntry>, entry: HistoryEntry): List<HistoryEntry> {
+        val next = current.filterNot { it.item.id == entry.item.id }.toMutableList()
+        next.add(0, entry)
+        return next.take(MAX_HISTORY)
+    }
+
+    /** Mirrors Prefs.upsertWatchedRecord + saveWatchedRecords (dedupe, newest-first, capped). */
+    fun recordsUpserted(current: List<WatchedMediaRecord>, record: WatchedMediaRecord): List<WatchedMediaRecord> {
+        val key = record.item.imdbId ?: record.item.id
+        val next = current.filterNot { (it.item.imdbId ?: it.item.id) == key }.toMutableList()
+        next.add(0, record)
+        return sortedRecords(next)
+    }
+
+    /** Mirrors Prefs.removeWatchedRecord + saveWatchedRecords. */
+    fun recordsRemoved(current: List<WatchedMediaRecord>, id: String): List<WatchedMediaRecord> =
+        sortedRecords(current.filterNot { it.item.id == id || it.item.imdbId == id })
+
+    private fun sortedRecords(records: List<WatchedMediaRecord>): List<WatchedMediaRecord> =
+        records.distinctBy { it.item.imdbId ?: it.item.id }
+            .sortedByDescending { it.lastWatchedAtMs }
+            .take(MAX_RECORDS)
+}
+
+/**
+ * Pure embed/external-link policy: links that can only open in a browser
+ * (embed-player pages: directUrl == null, not a torrent, externalUrl set)
+ * are displayable in the stream sheet and resolved via the DetailScreen
+ * "Open External Link" action, never through the media resolvers. A
+ * non-http(s) external target is not openable.
+ */
+object ExternalEmbedPolicy {
+    fun openableExternalUrl(file: FileLink): String? {
+        if (!file.isExternalOnly) return null
+        val url = file.externalUrl?.trim().orEmpty()
+        return url.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+    }
+
+    fun isOpenableExternal(file: FileLink): Boolean = openableExternalUrl(file) != null
+
+    fun shouldDisplay(file: FileLink): Boolean =
+        Util.isPlayableVideoSource(file) || isOpenableExternal(file)
+}
+
+/**
+ * Pure similar-title ranking (home-row pool -> same-kind, genre-overlap
+ * order, top 12); excluded by id, imdbId and title, deduped by
+ * `imdbId ?: id`. Runs off the main thread (see FluxViewModel.buildSimilar).
+ */
+object SimilarPolicy {
+    fun rank(rows: List<CatalogRow>, current: MediaItem): List<MediaItem> {
+        val pool = rows.flatMap { it.items }
+            .filter { it.id != current.id && it.imdbId != current.imdbId && !it.title.equals(current.title, true) }
+            .distinctBy { it.imdbId ?: it.id }
+        val sameKind = pool.filter { it.kind == current.kind }.ifEmpty { pool }
+        val genreSet = current.genres.map { it.lowercase() }.toSet()
+        return if (genreSet.isEmpty()) {
+            sameKind.take(12)
+        } else {
+            sameKind.sortedByDescending { candidate ->
+                candidate.genres.count { it.lowercase() in genreSet }
+            }.take(12)
+        }
     }
 }
 
@@ -651,6 +819,20 @@ class FluxViewModel : ViewModel() {
     private var searchDebounceJob: Job? = null
     private var searchExecJob: Job? = null
     private var searchPaginationJob: Job? = null
+    // Monotonic search generation: a cancelled-but-still-returning search
+    // for the SAME query must not publish over a newer same-query search
+    // (the query-equality check alone passes for both).
+    private var searchSeq = 0
+    // Tracked full-sync jobs (cancel-and-replace): overlapping Trakt/Simkl
+    // syncs otherwise race their whole-library replaces and busy flags.
+    private var traktSyncJob: Job? = null
+    private var traktSyncSeq = 0
+    private var simklSyncJob: Job? = null
+    private var simklSyncSeq = 0
+    private var enqueueJob: Job? = null
+    private var enqueueSeq = 0
+    private var debridStreamJob: Job? = null
+    private var debridStreamSeq = 0
     private var manualStreamJob: Job? = null
     private var detailFetchJob: Job? = null
     private var personFetchJob: Job? = null
@@ -661,6 +843,37 @@ class FluxViewModel : ViewModel() {
     private var resolveSeq = 0
     private var resolveJob: Job? = null
     private val syncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    // Bumped on every profile switch: the startup snapshot and any reload
+    // captured under the previous profile must not publish over the new
+    // profile's state (their reads are scoped by the then-active profile).
+    private var profileGeneration = 0
+    private var traktPollSeq = 0
+    private var simklPollSeq = 0
+    // Separate from syncGeneration (Trakt's): disconnecting Simkl must not
+    // invalidate an in-flight Trakt sync (its drop path never clears
+    // traktSyncBusy). Bumped on profile switch + Simkl disconnect.
+    private val simklSyncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private var personFetchSeq = 0
+    private var debridVerifySeq = 0
+    private var customListSeq = 0
+    private var calendarSeq = 0
+    // Serializes switchProfile IO reloads: Dispatchers.IO is pooled, so
+    // two rapid switches could otherwise interleave their prefs reads
+    // (mixed-profile snapshot, wrong final activeProfileId in prefs).
+    // Also serializes enqueueLibraryPersist writes: generation check +
+    // prefs write stay atomic w.r.t. a profile switch's prefs rewrite.
+    private val profileReloadMutex = Mutex()
+    // Optimistic library writes: seq assigned on the main thread at call
+    // time (all enqueueLibraryPersist call sites are main-confined);
+    // last-persisted seq per domain is only touched inside
+    // profileReloadMutex, so an obsolete absolute candidate can be skipped.
+    private var libraryPersistSeq = 0
+    private val libraryPersistedSeq = mutableMapOf<String, Int>()
+    // Serializes single-item remote writes (Trakt/Simkl watchlist, watched,
+    // rating, scrobble). Jobs enter on the main dispatcher in call order
+    // and Mutex waiters are FIFO, so writes reach the servers in tap/tick
+    // order instead of racing (a slow add must not land after its remove).
+    private val remoteWriteMutex = Mutex()
     private var prefetchedNextEpisode: PrefetchedEpisodeStream? = null
     // Explicit episode target from openHistoryOrNextUp: the async detail
     // completion must not overwrite it with the history-plan episode.
@@ -673,6 +886,12 @@ class FluxViewModel : ViewModel() {
     // unguarded call scrobbled (2 HTTP calls) + rewrote prefs on every tick.
     private var lastProgressPersistMs: Long = 0L
     private var lastProgressKey: String = ""
+    // Separate 30s throttle for the history-persist block in
+    // savePlaybackProgress: the completion zone (>=80%) is exempt from the
+    // throttle above, which made every 500ms poll tick re-parse/serialize
+    // the whole history JSON on the main thread until the episode ended.
+    private var lastHistoryPersistMs: Long = 0L
+    private var lastHistoryPersistKey: String = ""
     private var lastAdvanceKey: String = ""
     private val failedFailoverKeys = mutableSetOf<String>()
 
@@ -696,19 +915,30 @@ class FluxViewModel : ViewModel() {
             return
         }
         lastCalendarRefreshMs = now
+        val mySeq = ++calendarSeq
         viewModelScope.launch {
-            val series = EpisodeReleaseNotifier.seriesCandidates(
-                baseItems = prefs.getWatchlist() + prefs.getHistory().map { it.item },
-                subscribedKeys = prefs.subscribedSeriesKeys,
-            )
+            // Watchlist/history JSON parses on the main dispatcher froze
+            // the Library tab open; read on IO. runCatching below swallows
+            // CancellationException, so check activity + seq explicitly:
+            // a cancelled/superseded refresh (newer tab visit, profile
+            // switch) must not keep fetching or publish stale refs.
+            val series = withContext(Dispatchers.IO) {
+                EpisodeReleaseNotifier.seriesCandidates(
+                    baseItems = prefs.getWatchlist() + prefs.getHistory().map { it.item },
+                    subscribedKeys = prefs.subscribedSeriesKeys,
+                )
+            }
             val refs = mutableListOf<com.dwip.flux.data.AiringRef>()
             val items = mutableMapOf<String, MediaItem>()
             for (seriesItem in series) {
+                ensureActive()
+                if (mySeq != calendarSeq) return@launch
                 val key = seriesItem.imdbId?.takeIf { it.isNotBlank() } ?: seriesItem.id
                 val detail = runCatching { CinemetaSource.detail(seriesItem) }.getOrNull() ?: continue
                 refs += EpisodeReleaseNotifier.refsFromEpisodes(key, seriesItem.title, detail.episodes)
                 items[key] = seriesItem
             }
+            if (mySeq != calendarSeq) return@launch
             calendarRefs = refs
             calendarItems = items
         }
@@ -873,6 +1103,9 @@ class FluxViewModel : ViewModel() {
             "tmdb" to prefs.tmdbSourceEnabled,
             "yts" to prefs.ytsSourceEnabled,
             "knaben" to prefs.knabenSourceEnabled,
+            "streambert" to prefs.streambertSourceEnabled,
+            "cinextma" to prefs.cinextmaSourceEnabled,
+            "cinepro" to prefs.cineproSourceEnabled,
             "episode_notifs" to prefs.episodeReleaseNotificationsEnabled,
             "app_updates" to prefs.appUpdateEnabled,
             "app_beta" to (prefs.appUpdateChannel == "beta"),
@@ -880,7 +1113,9 @@ class FluxViewModel : ViewModel() {
     )
         private set
 
-    var genericSites by mutableStateOf<List<Pair<String, String>>>(parseGenericSitesJson(prefs.genericSitesJson))
+    // Parsed inside the startup snapshot on Dispatchers.IO (see init);
+    // Settings corrects itself within a frame or two of publishing.
+    var genericSites by mutableStateOf<List<Pair<String, String>>>(emptyList())
         private set
 
     // Local torrent index (user-added magnets / .torrent files). Prefs has no
@@ -1145,6 +1380,9 @@ class FluxViewModel : ViewModel() {
     var deepLinkBanner by mutableStateOf<String?>(null)
         private set
 
+    var pendingDeepLinkInstall by mutableStateOf<DeepLinkInstallRequest?>(null)
+        private set
+
     var requestedSettingsDest by mutableStateOf<SettingsDestination?>(null)
         private set
 
@@ -1167,6 +1405,32 @@ class FluxViewModel : ViewModel() {
         val localTorrents: List<LocalTorrentEntry>,
         val profiles: List<HouseholdProfile>,
         val cachedHome: com.dwip.flux.data.Prefs.CachedHome?,
+        val genericSites: List<Pair<String, String>>,
+        val shuffleSeriesKeys: Set<String>,
+    )
+
+    /** Profile-scoped reload read on IO by [switchProfile], published atomically. */
+    private data class ProfileReloadData(
+        val switched: HouseholdProfile,
+        val profiles: List<HouseholdProfile>,
+        val watchedIds: Set<String>,
+        val watchedEpisodes: Map<String, Set<String>>,
+        val watchedRecords: List<WatchedMediaRecord>,
+        val userRatings: Map<String, Int>,
+        val watchlist: List<MediaItem>,
+        val history: List<HistoryEntry>,
+        val favorites: List<FavoritePin>,
+        val dismissedContinueWatchingKeys: Set<String>,
+        val subscribedSeriesKeys: Set<String>,
+        val smartPlaylists: List<SmartPlaylist>,
+        val shuffleSeriesKeys: Set<String>,
+        val customLists: List<CustomListConfig>,
+        val traktClientId: String,
+        val traktClientSecret: String,
+        val traktUsername: String,
+        val traktConnected: Boolean,
+        val simklClientId: String,
+        val simklConnected: Boolean,
     )
 
     init {
@@ -1196,7 +1460,7 @@ class FluxViewModel : ViewModel() {
         streamExcludeText = prefs.streamExcludeText
         safeModeEnabled = prefs.safeModeEnabled
         subscribedSeriesKeys = prefs.subscribedSeriesKeys
-        shuffleSeriesKeys = prefs.shuffleSeriesKeys
+        // shuffleSeriesKeys (JSON parse) publishes with the snapshot below.
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
         subtitleStyle = prefs.subtitleStyle
@@ -1227,6 +1491,14 @@ class FluxViewModel : ViewModel() {
         auddApiToken = prefs.auddApiToken
         downloadConfig = prefs.downloadConfig
 
+        // Warm the codec-capability lazy off the main thread: its first
+        // touch enumerates every MediaCodecList decoder, which otherwise
+        // ran synchronously inside fetchStreamsForDetail/resolveAndPlay
+        // (and DetailScreen composition) on the first stream-sheet open.
+        viewModelScope.launch(Dispatchers.Default) {
+            runCatching { DeviceCapabilities.current }
+        }
+        val startupProfileGeneration = profileGeneration
         viewModelScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
                 StartupSnapshot(
@@ -1249,7 +1521,17 @@ class FluxViewModel : ViewModel() {
                     // on IO also moves its saveProfiles write off the main thread.
                     profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles()),
                     cachedHome = prefs.getHomeCache(),
+                    genericSites = parseGenericSitesJson(prefs.genericSitesJson),
+                    shuffleSeriesKeys = prefs.shuffleSeriesKeys,
                 )
+            }
+            // A profile switch during the IO parse already published its
+            // own (new-profile) reload; this snapshot was read under the
+            // old profile's keys and must not stomp it. The switch path
+            // owns PIN/home state from here; only release the PIN hold.
+            if (startupProfileGeneration != profileGeneration) {
+                startupSnapshotReady = true
+                return@launch
             }
             // Publish on the main dispatcher (viewModelScope default).
             watchlist = snapshot.watchlist
@@ -1267,6 +1549,8 @@ class FluxViewModel : ViewModel() {
             customLists = snapshot.customLists
             smartPlaylists = snapshot.smartPlaylists
             localTorrents = snapshot.localTorrents
+            genericSites = snapshot.genericSites
+            shuffleSeriesKeys = snapshot.shuffleSeriesKeys
             profiles = snapshot.profiles
             activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
             refreshPinProtectedIds()
@@ -1285,14 +1569,25 @@ class FluxViewModel : ViewModel() {
 
             val cached = snapshot.cachedHome
             if (cached != null) {
+                // Cached rows were filtered through the profile active when
+                // they were fetched; re-filter through the current profile
+                // so a since-tightened kids/blocked-addon setting cannot
+                // flash disallowed rows before the silent reload lands.
+                val cachedBlocked = activeProfile.blockedAddonIds.toSet()
                 homeState = HomeUiState(
-                    heroItems = cached.hero,
-                    rows = cached.rows.map { r ->
-                        CatalogRow(
+                    heroItems = cached.hero.filter {
+                        Util.isAllowedForProfile(it, activeProfile, cachedBlocked)
+                    },
+                    rows = cached.rows.mapNotNull { r ->
+                        val items = r.items.filter {
+                            Util.isAllowedForProfile(it, activeProfile, cachedBlocked)
+                        }
+                        if (items.isEmpty()) null
+                        else CatalogRow(
                             id = r.id,
                             title = r.title,
                             subtitle = r.subtitle,
-                            items = r.items,
+                            items = items,
                             category = runCatching { HomeFilter.valueOf(r.category) }.getOrDefault(HomeFilter.ALL),
                         )
                     },
@@ -1469,18 +1764,23 @@ class FluxViewModel : ViewModel() {
                         .distinctBy { it.imdbId ?: it.id }
                         .take(8)
 
-                    prefs.saveHomeCache(
-                        hero = heroCandidates,
-                        rows = allRows.map {
-                            com.dwip.flux.data.Prefs.CachedRow(
-                                id = it.id,
-                                title = it.title,
-                                subtitle = it.subtitle,
-                                category = it.category.name,
-                                items = it.items,
-                            )
-                        },
-                    )
+                    // Serializing every row to JSON on the main thread
+                    // froze the frame right as the freshly loaded home
+                    // rows published; cache off-main instead.
+                    withContext(Dispatchers.IO) {
+                        prefs.saveHomeCache(
+                            hero = heroCandidates,
+                            rows = allRows.map {
+                                com.dwip.flux.data.Prefs.CachedRow(
+                                    id = it.id,
+                                    title = it.title,
+                                    subtitle = it.subtitle,
+                                    category = it.category.name,
+                                    items = it.items,
+                                )
+                            },
+                        )
+                    }
 
                     homeState = homeState.copy(
                         heroItems = heroCandidates,
@@ -1536,6 +1836,7 @@ class FluxViewModel : ViewModel() {
         searchDebounceJob?.cancel()
         val trimmed = q.trim()
         if (trimmed.isEmpty()) {
+            searchSeq++
             searchExecJob?.cancel()
             searchPaginationJob?.cancel()
             searchState = SearchUiState(query = q, mode = searchState.mode)
@@ -1564,6 +1865,8 @@ class FluxViewModel : ViewModel() {
         searchDebounceJob?.cancel()
         searchExecJob?.cancel()
         searchPaginationJob?.cancel()
+        val mySearchSeq = ++searchSeq
+        val myProfileGen = profileGeneration
         searchState = searchState.copy(
             query = q,
             items = emptyList(),
@@ -1576,6 +1879,23 @@ class FluxViewModel : ViewModel() {
             error = null,
         )
         searchExecJob = viewModelScope.launch {
+            // Same-query supersession (re-run / mode flip back) and profile
+            // switches are not covered by job cancellation alone: blocking
+            // fetches swallow it and mergeBatch publishes with only a
+            // query check, letting the older search truncate the newer's
+            // results. Every publish below re-checks seq + generation.
+            fun isCurrentSearch() =
+                mySearchSeq == searchSeq &&
+                    myProfileGen == profileGeneration &&
+                    searchState.query.trim() == q
+
+            // Profile-switch-only supersession: this search still owns the
+            // query, so clear its spinners instead of stranding them.
+            fun clearLoadingForOwnQuery() {
+                if (mySearchSeq == searchSeq && searchState.query.trim() == q) {
+                    searchState = searchState.copy(loading = false, loadingMore = false)
+                }
+            }
             try {
                 val curProfile = activeProfile
                 val blockedSet = curProfile.blockedAddonIds.toSet()
@@ -1586,10 +1906,11 @@ class FluxViewModel : ViewModel() {
 
                         suspend fun mergeBatch(batch: List<MediaItem>) {
                             if (batch.isEmpty()) return
-                            // A superseded search (query moved on while this
-                            // job was still publishing) must not overwrite
-                            // the newer query's results.
-                            if (searchState.query.trim() != q) return
+                            // A superseded search (query moved on, same-query
+                            // re-run, or profile switched while this job was
+                            // still publishing) must not overwrite the newer
+                            // search's results.
+                            if (!isCurrentSearch()) return
                             val snapshot = searchMutex.withLock {
                                 for (item in batch) {
                                     if (Util.isAllowedForProfile(item, curProfile, blockedSet)) {
@@ -1599,6 +1920,7 @@ class FluxViewModel : ViewModel() {
                                 }
                                 accumulated.values.toList()
                             }
+                            if (!isCurrentSearch()) return
                             searchState = searchState.copy(
                                 items = snapshot,
                                 loading = false,
@@ -1651,7 +1973,7 @@ class FluxViewModel : ViewModel() {
                         // runCatching, so a cancelled search can reach here;
                         // never publish its results over the newer search.
                         ensureActive()
-                        if (searchState.query.trim() == q) {
+                        if (isCurrentSearch()) {
                             searchState = searchState.copy(
                                 items = dedupedResults,
                                 loading = false,
@@ -1659,27 +1981,37 @@ class FluxViewModel : ViewModel() {
                                 canLoadMore = accumulated.isNotEmpty(),
                                 error = null,
                             )
+                        } else {
+                            clearLoadingForOwnQuery()
                         }
                     }
                     SearchMode.HDHUB4U -> {
                         val res = Hdhub4uSource.search(q).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                         ensureActive()
-                        if (searchState.query.trim() == q) {
+                        if (isCurrentSearch()) {
                             searchState = searchState.copy(items = res, loading = false, loadingMore = false, canLoadMore = false, error = null)
+                        } else {
+                            clearLoadingForOwnQuery()
                         }
                     }
                     SearchMode.FOURKHDHUB -> {
                         val res = FourKhdhubSource.search(q).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
                         ensureActive()
-                        if (searchState.query.trim() == q) {
+                        if (isCurrentSearch()) {
                             searchState = searchState.copy(items = res, loading = false, loadingMore = false, canLoadMore = false, error = null)
+                        } else {
+                            clearLoadingForOwnQuery()
                         }
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                searchState = searchState.copy(loading = false, loadingMore = false, error = e.message ?: "Search failed")
+                if (isCurrentSearch()) {
+                    searchState = searchState.copy(loading = false, loadingMore = false, error = e.message ?: "Search failed")
+                } else {
+                    clearLoadingForOwnQuery()
+                }
             }
         }
     }
@@ -1694,6 +2026,9 @@ class FluxViewModel : ViewModel() {
         val q = current.query.trim()
         if (q.length < 2) return
         val skip = current.nextSkip
+        val mySearchSeq = searchSeq
+        val myProfileGen = profileGeneration
+        val myMode = current.mode
         searchPaginationJob?.cancel()
         searchState = current.copy(loadingMore = true)
         searchPaginationJob = viewModelScope.launch {
@@ -1719,10 +2054,23 @@ class FluxViewModel : ViewModel() {
                         .distinctBy { "${it.imdbId ?: it.id}:${it.kind.name}" }
                         .filter { "${it.imdbId ?: it.id}:${it.kind.name}" !in existingKeys }
                 }
-                // Cancelled pagination (new search / cleared query) must not
-                // append this query's page onto the newer search state.
+                // Cancelled pagination (new search / cleared query / mode
+                // flip / profile switch) must not append this page onto
+                // the newer search state or items searched under the old
+                // profile.
                 ensureActive()
-                if (searchState.query.trim() != q) return@launch
+                if (mySearchSeq != searchSeq || myProfileGen != profileGeneration ||
+                    searchState.query.trim() != q || searchState.mode != myMode
+                ) {
+                    // Profile-switch-only supersession: no newer search owns
+                    // loadingMore, so clear it or pagination stays blocked.
+                    if (mySearchSeq == searchSeq && myProfileGen != profileGeneration &&
+                        searchState.query.trim() == q && searchState.mode == myMode
+                    ) {
+                        searchState = searchState.copy(loadingMore = false)
+                    }
+                    return@launch
+                }
                 searchState = searchState.copy(
                     items = searchState.items + more,
                     visibleLimit = searchState.visibleLimit + more.size.coerceAtLeast(18),
@@ -1733,7 +2081,11 @@ class FluxViewModel : ViewModel() {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
-                searchState = searchState.copy(loadingMore = false, canLoadMore = false)
+                if (mySearchSeq == searchSeq && myProfileGen == profileGeneration &&
+                    searchState.query.trim() == q && searchState.mode == myMode
+                ) {
+                    searchState = searchState.copy(loadingMore = false, canLoadMore = false)
+                }
             }
         }
     }
@@ -1891,7 +2243,7 @@ class FluxViewModel : ViewModel() {
                 recommendedEpisode = plan?.episode,
                 isResumeMidEpisode = plan?.isResumeMid ?: (movieHist != null),
                 resumeProgressPct = plan?.progressPct ?: (movieHist?.progress ?: 0f),
-                matchedFiles = cachedDetail.files.filter { Util.isPlayableVideoSource(it) },
+                matchedFiles = cachedDetail.files.filter { ExternalEmbedPolicy.shouldDisplay(it) },
                 loading = false,
             )
             refreshDetailTint(cachedDetail.backdrop ?: cachedDetail.item.backdrop ?: cachedDetail.item.poster)
@@ -1952,7 +2304,7 @@ class FluxViewModel : ViewModel() {
                     detailState = detailState.copy(
                         item = detail.item,
                         detail = detail,
-                        matchedFiles = detail.files.filter { Util.isPlayableVideoSource(it) },
+                        matchedFiles = detail.files.filter { ExternalEmbedPolicy.shouldDisplay(it) },
                         loading = false,
                     )
                     refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
@@ -2009,7 +2361,7 @@ class FluxViewModel : ViewModel() {
                 detail = cachedDetail,
                 selectedSeason = targetSeason ?: 1,
                 matchedFiles = if (episode == null || resolvedItem.source in directFileSources) {
-                    cachedDetail.files.filter { Util.isPlayableVideoSource(it) }
+                    cachedDetail.files.filter { ExternalEmbedPolicy.shouldDisplay(it) }
                 } else emptyList(),
                 loading = false,
                 streamSheetOpen = true,
@@ -2089,7 +2441,7 @@ class FluxViewModel : ViewModel() {
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
-                    val cleanFiles = detail.files.filter { Util.isPlayableVideoSource(it) }
+                    val cleanFiles = detail.files.filter { ExternalEmbedPolicy.shouldDisplay(it) }
                     detailState = detailState.copy(
                         item = detail.item,
                         detail = detail,
@@ -2115,19 +2467,12 @@ class FluxViewModel : ViewModel() {
         }
     }
 
-    private fun buildSimilar(current: MediaItem): List<MediaItem> {
-        val pool = homeState.rows.flatMap { it.items }
-            .filter { it.id != current.id && it.imdbId != current.imdbId && !it.title.equals(current.title, true) }
-            .distinctBy { it.imdbId ?: it.id }
-        val sameKind = pool.filter { it.kind == current.kind }.ifEmpty { pool }
-        val genreSet = current.genres.map { it.lowercase() }.toSet()
-        return if (genreSet.isEmpty()) {
-            sameKind.take(12)
-        } else {
-            sameKind.sortedByDescending { candidate ->
-                candidate.genres.count { it.lowercase() in genreSet }
-            }.take(12)
-        }
+    private suspend fun buildSimilar(current: MediaItem): List<MediaItem> {
+        // Snapshot the rows on the caller's dispatcher, rank on Default:
+        // the genre-overlap sort over the whole home pool ran on the main
+        // dispatcher inside every detail fetch completion.
+        val rows = homeState.rows
+        return withContext(Dispatchers.Default) { SimilarPolicy.rank(rows, current) }
     }
 
     fun selectSeason(season: Int) {
@@ -2149,6 +2494,8 @@ class FluxViewModel : ViewModel() {
         // (blocking HTTP); the seq bump + cancel drop its stale publish.
         previewJob?.cancel()
         previewSeq++
+        enqueueJob?.cancel()
+        enqueueSeq++
         detailState = DetailUiState()
     }
 
@@ -2169,7 +2516,7 @@ class FluxViewModel : ViewModel() {
             if (openSheetOnly) {
                 detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = epLabel)
             } else {
-                val top = files.firstOrNull()
+                val top = files.firstOrNull { Util.isPlayableVideoSource(it) } ?: files.firstOrNull()
                 if (top != null) resolveAndPlay(top, forceChooser = false, episodeLabel = epLabel)
                 else detailState = detailState.copy(streamSheetOpen = true, resolveError = "No links found on this page.")
             }
@@ -2195,7 +2542,9 @@ class FluxViewModel : ViewModel() {
             if (openSheetOnly) {
                 detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = null)
             } else {
-                resolveAndPlay(detailState.matchedFiles.first(), forceChooser = false, episodeLabel = null)
+                val pick = detailState.matchedFiles.firstOrNull { Util.isPlayableVideoSource(it) }
+                    ?: detailState.matchedFiles.first()
+                resolveAndPlay(pick, forceChooser = false, episodeLabel = null)
             }
             return
         }
@@ -2283,7 +2632,10 @@ class FluxViewModel : ViewModel() {
             // state publish (and autoplay kickoff) touches Main.
             val playableChunk = withContext(Dispatchers.Default) {
                 chunk.filter {
-                    Util.isPlayableVideoSource(it) &&
+                    // Embed/external-only links display too (browser-open
+                    // flow); they were filtered out here before display,
+                    // which silently swallowed whole embed sources.
+                    ExternalEmbedPolicy.shouldDisplay(it) &&
                         StreamFilterRules.matches(it, streamIncludeTerms, streamExcludeTerms)
                 }
             }
@@ -2316,7 +2668,7 @@ class FluxViewModel : ViewModel() {
                     if (cur.item.id == item.id &&
                         StreamFetchGuard.episodeMatches(capturedSeason, capturedEpisode, cur.episodeLabel)
                     ) {
-                        playerSession = cur.copy(sourceFiles = snapshot)
+                        playerSession = cur.copy(sourceFiles = snapshot.filter { !ExternalEmbedPolicy.isOpenableExternal(it) })
                     }
                 }
                 if (autoPlay && !didAutoPlay && snapshot.isNotEmpty()) {
@@ -2411,6 +2763,58 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val sbJob = async {
+                    if (prefs.streambertSourceEnabled) {
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                StreambertSource.findForMeta(
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = item.year,
+                                    season = season,
+                                    episode = episode,
+                                    tmdbIdOverride = moviedbId,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
+                val cpJob = async {
+                    if (prefs.cineproSourceEnabled) {
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                CineproSource.findForMeta(
+                                    imdbId = item.imdbId,
+                                    tmdbId = moviedbId,
+                                    title = item.title,
+                                    year = item.year,
+                                    isSeries = isSeries,
+                                    season = season,
+                                    episode = episode,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
+                val cxJob = async {
+                    if (prefs.cinextmaSourceEnabled) {
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                CinextmaSource.findForMeta(
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = item.year,
+                                    season = season,
+                                    episode = episode,
+                                    tmdbId = moviedbId,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
@@ -2418,6 +2822,9 @@ class FluxViewModel : ViewModel() {
                 kJob.await()
                 yJob.await()
                 knJob.await()
+                sbJob.await()
+                cxJob.await()
+                cpJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
@@ -2437,7 +2844,7 @@ class FluxViewModel : ViewModel() {
                         if (streamIncludeTerms.isNotEmpty() || streamExcludeTerms.isNotEmpty()) {
                             "No streams matched your stream filters. Clear the include/exclude filters in Settings → Sources and try again."
                         } else {
-                            "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, 4KHDHub, YTS, or Knaben."
+                            "No streams matched on installed Stremio addons, Nuvio plugins, HDHub4u, 4KHDHub, YTS, Knaben, Streambert, or Cinextma."
                         }
                     } else null,
                 )
@@ -2445,13 +2852,17 @@ class FluxViewModel : ViewModel() {
                     if (cur.item.id == item.id &&
                         StreamFetchGuard.episodeMatches(capturedSeason, capturedEpisode, cur.episodeLabel)
                     ) {
-                        playerSession = cur.copy(sourceFiles = finalFiles)
+                        playerSession = cur.copy(sourceFiles = finalFiles.filter { !ExternalEmbedPolicy.isOpenableExternal(it) })
                     }
                 }
 
-                if (autoPlay && !didAutoPlay && finalFiles.isNotEmpty()) {
+                // Autoplay must skip embed/external-only entries (now
+                // displayable in the sheet): a browser-only first entry
+                // must never shadow a playable later one.
+                val autoPick = finalFiles.firstOrNull { Util.isPlayableVideoSource(it) }
+                if (autoPlay && !didAutoPlay && autoPick != null) {
                     didAutoPlay = true
-                    resolveAndPlay(finalFiles.first(), forceChooser = false, episodeLabel = episodeLabel)
+                    resolveAndPlay(autoPick, forceChooser = false, episodeLabel = episodeLabel)
                 }
             }
         }
@@ -2525,7 +2936,32 @@ class FluxViewModel : ViewModel() {
             return
         }
 
-        if (file.isExternalOnly || !Util.isPlayableVideoSource(file)) {
+        if (ExternalEmbedPolicy.isOpenableExternal(file)) {
+            // An embed pick wins over any in-flight resolve (mirroring the
+            // direct branch): without the cancel/seq bump, the previous
+            // torrent/http resolve still held the current token and its
+            // late completion auto-played over this pick. The file stays
+            // in the list (other providers remain tappable); DetailScreen
+            // surfaces its "Open External Link" action for resolvingFile
+            // entries carrying an externalUrl.
+            resolveJob?.cancel()
+            resolveSeq++
+            detailState = detailState.copy(
+                streamSheetOpen = true,
+                resolvingFile = file,
+                activeEpisodeLabel = episodeLabel,
+                resolveLogs = listOf("external · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
+                resolvedOptions = emptyList(),
+                resolveError = "This source is an embed player and plays in your browser — tap Open External Link below.",
+            )
+            return
+        }
+
+        if (!Util.isPlayableVideoSource(file)) {
+            // Same invalidation as above: a removed pick must not leave a
+            // still-running resolve holding the current token.
+            resolveJob?.cancel()
+            resolveSeq++
             val cleaned = detailState.matchedFiles.filterNot { it.url == file.url }
             detailState = detailState.copy(
                 matchedFiles = cleaned,
@@ -2701,12 +3137,34 @@ class FluxViewModel : ViewModel() {
         val isLikelyNuvio = rawUri?.startsWith("nuvio://", true) == true ||
             installUrl.contains("nuvio", true) ||
             installUrl.contains("providers", true)
-        requestedSettingsDest = if (isLikelyNuvio) SettingsDestination.PLUGINS else SettingsDestination.ADDONS
+        // Confirmation gate: the link is attacker-controlled input (any
+        // browsable page can fire it). Stage it; install only after the
+        // user confirms the host/type in the dialog. A second link while
+        // one is pending replaces the staged request (latest click wins).
+        val host = runCatching { Uri.parse(installUrl).host }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: installUrl.substringAfter("://", installUrl).substringBefore('/')
+        pendingDeepLinkInstall = DeepLinkInstallRequest(
+            url = installUrl,
+            host = host,
+            likelyPluginRepo = isLikelyNuvio,
+        )
+    }
+
+    fun confirmPendingDeepLinkInstall() {
+        val pending = pendingDeepLinkInstall ?: return
+        pendingDeepLinkInstall = null
+        requestedSettingsDest = if (pending.likelyPluginRepo) SettingsDestination.PLUGINS else SettingsDestination.ADDONS
         // Don't yank the user out of playback: the switch-to-Settings effect closes the
         // player/detail. Install in the background and let the banner guide navigation.
         requestSwitchToSettings = playerSession == null
         deepLinkBanner = "Installing from link…"
-        installAddon(installUrl, navigateOnSuccess = true)
+        installAddon(pending.url, navigateOnSuccess = true)
+    }
+
+    fun dismissPendingDeepLinkInstall() {
+        pendingDeepLinkInstall = null
+        deepLinkBanner = "Install cancelled — nothing was added."
     }
 
     fun dismissStreamSheet() {
@@ -2772,7 +3230,7 @@ class FluxViewModel : ViewModel() {
             engineMode = engineMode,
             advisories = detail?.advisories.orEmpty(),
             synopsis = detail?.synopsis ?: item.overview,
-            sourceFiles = detailState.matchedFiles,
+            sourceFiles = detailState.matchedFiles.filter { !ExternalEmbedPolicy.isOpenableExternal(it) },
             activeSeason = epSeason,
             activeEpisode = epNum,
             nextEpisodeLabel = upcomingLabel,
@@ -3079,13 +3537,18 @@ class FluxViewModel : ViewModel() {
                     }
                 }
 
-                val merged = PreferredSources.boost(
-                    Util.sortStreams(
-                        Util.deduplicateStreams(aRes + nRes + csRes),
-                        DeviceCapabilities.current.decodes4kHevcMain10,
-                    ),
-                    prefs.preferredSourceLabels,
-                )
+                // Dedupe+sort of the merged candidate list: this job runs
+                // on the main dispatcher, so keep the O(n log n) pass off
+                // it (same hop publishBatch already uses).
+                val merged = withContext(Dispatchers.Default) {
+                    PreferredSources.boost(
+                        Util.sortStreams(
+                            Util.deduplicateStreams(aRes + nRes + csRes),
+                            DeviceCapabilities.current.decodes4kHevcMain10,
+                        ),
+                        prefs.preferredSourceLabels,
+                    )
+                }
                 if (merged.isEmpty()) {
                     // Failed prefetch must not block retries for this episode
                     // for the rest of the VM's life (replay reaches 85% again).
@@ -3129,6 +3592,11 @@ class FluxViewModel : ViewModel() {
                     lastPrefetchRequestedKey = null
                 }
                 if (resolvedOpts.isNotEmpty()) {
+                    // Blocking fetches above ignore cancellation until they
+                    // return, and runCatching swallows the resulting
+                    // CancellationException — don't publish a prefetch for
+                    // a job that launchPlayer/closePlayer already cancelled.
+                    ensureActive()
                     val imdb = item.imdbId ?: item.id.takeIf { it.startsWith("tt") }
                     val intro = IntroSkipClient.fetchSegments(imdb, nextEp.season, nextEp.episode)
                     prefetchedNextEpisode = PrefetchedEpisodeStream(
@@ -3258,8 +3726,17 @@ class FluxViewModel : ViewModel() {
         val progressKey = "$itemKey|$episodeLabel"
         val nowMs = System.currentTimeMillis()
         val completionZone = durationMs > 60_000L && ratio >= 0.80f
-        val throttled = !completionZone && durationMs > 0L && progressKey == lastProgressKey &&
-            nowMs >= lastProgressPersistMs && nowMs - lastProgressPersistMs < 30_000L
+        val throttled = !completionZone && PlaybackProgressPersistPolicy.isThrottled(
+            lastProgressPersistMs, lastProgressKey, progressKey, nowMs, durationMs,
+        )
+        // The completion zone (>=80%) is exempt from the throttle above so
+        // one-time watched/next-up work stays timely, but the history
+        // persist further down must not re-run (full history JSON
+        // parse+serialize on the main thread) on every 500ms poll tick
+        // for the rest of the episode.
+        val persistThrottled = PlaybackProgressPersistPolicy.isThrottled(
+            lastHistoryPersistMs, lastHistoryPersistKey, progressKey, nowMs, durationMs,
+        )
         if (!throttled) {
             lastProgressKey = progressKey
             lastProgressPersistMs = nowMs
@@ -3274,10 +3751,12 @@ class FluxViewModel : ViewModel() {
                 val epKey = TraktClient.formatEpisodeKey(parsedSeason, parsedEp)
                 val wasWatched = isEpisodeWatched(itemKey, parsedSeason, parsedEp)
                 if (!wasWatched) {
-                    watchedEpisodes = prefs.setEpisodeWatched(itemKey, epKey, true)
-                    val epCount = watchedEpisodes[itemKey]?.size ?: 1
+                    val candidateEpisodes = LibraryWritePolicy.episodeWatchedUpdated(watchedEpisodes, itemKey, epKey, true)
+                    watchedEpisodes = candidateEpisodes
+                    val epCount = candidateEpisodes[itemKey]?.size ?: 1
                     val totalEps = detailState.detail?.episodes?.size ?: 0
-                    watchedRecords = prefs.upsertWatchedRecord(
+                    val candidateRecords = LibraryWritePolicy.recordsUpserted(
+                        watchedRecords,
                         WatchedMediaRecord(
                             item = item,
                             plays = epCount,
@@ -3287,6 +3766,11 @@ class FluxViewModel : ViewModel() {
                             lastWatchedAtMs = System.currentTimeMillis(),
                         ),
                     )
+                    watchedRecords = candidateRecords
+                    enqueueLibraryPersist("episodes") {
+                        prefs.saveWatchedEpisodes(candidateEpisodes)
+                        prefs.saveWatchedRecords(candidateRecords)
+                    }
                 }
                 // This branch runs on every 500ms poll tick past 80%: advance next-up only
                 // once per episode, not once per tick (scrobbles are wasWatched-guarded).
@@ -3295,8 +3779,11 @@ class FluxViewModel : ViewModel() {
                 if (shouldAdvance) lastAdvanceKey = advanceKey
                 // This runs per 500ms tick past 80%: only launch when there's
                 // actual one-time work (first scrobble / next-up advance).
-                if (!wasWatched || shouldAdvance) viewModelScope.launch {
-                    if (!wasWatched && prefs.isTraktConnected) {
+                // Scrobbles go through the FIFO remote-write lock (a slow
+                // earlier pause must not land after this stop); the local
+                // next-up advance runs beside it, not behind its HTTP.
+                if (!wasWatched) launchRemoteWrite {
+                    if (prefs.isTraktConnected) {
                         TraktClient.scrobble(
                             clientId = prefs.traktClientId,
                             accessToken = prefs.traktAccessToken,
@@ -3310,16 +3797,20 @@ class FluxViewModel : ViewModel() {
                             onTokenRefreshed = ::onTraktTokenRefreshed,
                         )
                     }
-                    if (!wasWatched && prefs.isSimklConnected) {
+                    if (prefs.isSimklConnected) {
                         SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop", parsedSeason, parsedEp)
                     }
-                    if (shouldAdvance) advanceNextUpAfterEpisode(item, parsedSeason, parsedEp)
+                }
+                if (shouldAdvance) {
+                    viewModelScope.launch { advanceNextUpAfterEpisode(item, parsedSeason, parsedEp) }
                 }
                 return
             } else {
                 if (!isItemWatched(item)) {
-                    watchedIds = prefs.setWatchedId(itemKey, true)
-                    watchedRecords = prefs.upsertWatchedRecord(
+                    val candidateIds = LibraryWritePolicy.watchedIdUpdated(watchedIds, itemKey, true)
+                    watchedIds = candidateIds
+                    val candidateRecords = LibraryWritePolicy.recordsUpserted(
+                        watchedRecords,
                         WatchedMediaRecord(
                             item = item,
                             plays = 1,
@@ -3329,7 +3820,12 @@ class FluxViewModel : ViewModel() {
                             lastWatchedAtMs = System.currentTimeMillis(),
                         ),
                     )
-                    viewModelScope.launch {
+                    watchedRecords = candidateRecords
+                    enqueueLibraryPersist("watched") {
+                        prefs.replaceWatchedIds(candidateIds)
+                        prefs.saveWatchedRecords(candidateRecords)
+                    }
+                    launchRemoteWrite {
                         if (prefs.isTraktConnected) {
                             TraktClient.scrobble(
                                 clientId = prefs.traktClientId,
@@ -3350,7 +3846,7 @@ class FluxViewModel : ViewModel() {
             }
         } else if (!throttled && durationMs > 60_000L && ratio in 0.02f..0.79f) {
             val pct = (ratio * 100f).coerceIn(2f, 79f)
-            viewModelScope.launch {
+            launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.scrobble(
                         clientId = prefs.traktClientId,
@@ -3371,7 +3867,9 @@ class FluxViewModel : ViewModel() {
             }
         }
 
-        if (throttled) return
+        if (throttled || persistThrottled) return
+        lastHistoryPersistKey = progressKey
+        lastHistoryPersistMs = nowMs
 
         playerSession?.let { session ->
             if (session.item.id == item.id && (episodeLabel == null || episodeLabel == session.episodeLabel)) {
@@ -3404,8 +3902,13 @@ class FluxViewModel : ViewModel() {
             season = parsedSeason,
             episode = parsedEp,
         )
-        val existingHistoryUpdated = if (positionMs < 5_000L && durationMs <= 0L) history else prefs.saveHistoryEntry(currentEntry)
-        history = existingHistoryUpdated
+        // Duration-less near-zero saves (dying engines) must not erase a
+        // known resume entry; every other save persists on IO.
+        if (positionMs >= 5_000L || durationMs > 0L) {
+            val candidateHistory = LibraryWritePolicy.historySaved(history, currentEntry)
+            history = candidateHistory
+            enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
+        }
         if (detailState.item?.id == item.id) {
             detailState = detailState.copy(
                 recommendedSeason = parsedSeason ?: detailState.recommendedSeason,
@@ -3430,26 +3933,29 @@ class FluxViewModel : ViewModel() {
         }
         if (nextEp == null && eps.isNotEmpty()) {
             // Finished the entire series! Remove from Continue Watching so completed show doesn't clutter Home
-            history = prefs.removeHistory(item.id)
+            val candidateHistory = history.filterNot { it.item.id == item.id }
+            history = candidateHistory
+            enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
             return
         }
         val targetSeason = nextEp?.season ?: season
         val targetEp = nextEp?.episode ?: (episode + 1)
 
-        history = prefs.saveHistoryEntry(
-            HistoryEntry(
-                item = item,
-                positionMs = 0L,
-                durationMs = 0L,
-                updatedAt = System.currentTimeMillis(),
-                episodeLabel = "S$targetSeason E$targetEp",
-                isNextUp = true,
-                season = targetSeason,
-                episode = targetEp,
-                episodeTitle = nextEp?.title,
-                episodeThumb = nextEp?.thumbnail,
-            ),
+        val nextUpEntry = HistoryEntry(
+            item = item,
+            positionMs = 0L,
+            durationMs = 0L,
+            updatedAt = System.currentTimeMillis(),
+            episodeLabel = "S$targetSeason E$targetEp",
+            isNextUp = true,
+            season = targetSeason,
+            episode = targetEp,
+            episodeTitle = nextEp?.title,
+            episodeThumb = nextEp?.thumbnail,
         )
+        val candidateHistory = LibraryWritePolicy.historySaved(history, nextUpEntry)
+        history = candidateHistory
+        enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
         if (detailState.item?.id == item.id) {
             detailState = detailState.copy(
                 selectedSeason = targetSeason,
@@ -3528,49 +4034,94 @@ class FluxViewModel : ViewModel() {
 
     fun switchProfile(profileId: String) {
         syncGeneration.incrementAndGet()
-        val switched = prefs.switchProfile(profileId)
-        profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles())
-        activeProfile = profiles.firstOrNull { it.id == switched.id } ?: profiles.first()
-        // PIN gate: switching to a PIN-protected profile locks it for this
-        // session unless its PIN was already entered this session. The UI
-        // must show PIN entry while lockedProfileKey != null.
-        val targetHasPin = prefs.hasProfilePin(activeProfile.id)
-        if (targetHasPin && pinEnteredProfileId != activeProfile.id) {
-            lockedProfileKey = activeProfile.id
-            pinVerifiedForSession = false
-        } else {
-            lockedProfileKey = null
-            pinVerifiedForSession = true
-        }
-        profilePinMessage = null
-        top10Seq++
-        settingsPinLocked = lockSettingsWithPin && targetHasPin && pinEnteredProfileId != activeProfile.id
-        refreshPinProtectedIds()
-        watchedIds = prefs.getWatchedIds()
-        watchedEpisodes = prefs.getWatchedEpisodes()
-        watchedRecords = prefs.getWatchedRecords()
-        migrateLocalHistoryToWatchedRecords()
-        userRatings = prefs.getUserRatings()
-        watchlist = prefs.getWatchlist()
-        history = prefs.getHistory()
-        favorites = prefs.getFavoritePins()
-        dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys
-        subscribedSeriesKeys = prefs.subscribedSeriesKeys
-        smartPlaylists = prefs.getSmartPlaylists()
-        shuffleSeriesKeys = prefs.shuffleSeriesKeys
-        refreshSubscribedSeries()
-        customLists = prefs.getCustomLists()
-        traktClientId = prefs.traktClientId
-        traktClientSecret = prefs.traktClientSecret
-        traktUsername = prefs.traktUsername
-        traktConnected = prefs.isTraktConnected
-        simklClientId = prefs.simklClientId
-        simklConnected = prefs.isSimklConnected
+        simklSyncGeneration.incrementAndGet()
+        // Everything profile-scoped (profiles JSON + ~10 JSON-backed prefs
+        // reads + the legacy-PIN migration write) used to parse/serialize
+        // synchronously on the main thread inside this click handler —
+        // a visible freeze with large libraries. Read it all on IO and
+        // publish atomically; profileGeneration drops this reload if a
+        // newer switch (or the startup snapshot) supersedes it.
+        val gen = ++profileGeneration
+        calendarSeq++
         profileSwitcherOpen = false
-        if (prefs.isTraktConnected) syncTraktFull(silent = true)
-        else if (prefs.isSimklConnected) syncSimklFull(silent = true)
-        refreshCustomLists()
-        loadHome(silent = false)
+        viewModelScope.launch {
+            val data = profileReloadMutex.withLock {
+                withContext(Dispatchers.IO) {
+                val switched = prefs.switchProfile(profileId)
+                ProfileReloadData(
+                    switched = switched,
+                    profiles = sanitizeProfilesWithLegacyPinMigration(prefs.getProfiles()),
+                    watchedIds = prefs.getWatchedIds(),
+                    watchedEpisodes = prefs.getWatchedEpisodes(),
+                    watchedRecords = prefs.getWatchedRecords(),
+                    userRatings = prefs.getUserRatings(),
+                    watchlist = prefs.getWatchlist(),
+                    history = prefs.getHistory(),
+                    favorites = prefs.getFavoritePins(),
+                    dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys,
+                    subscribedSeriesKeys = prefs.subscribedSeriesKeys,
+                    smartPlaylists = prefs.getSmartPlaylists(),
+                    shuffleSeriesKeys = prefs.shuffleSeriesKeys,
+                    customLists = prefs.getCustomLists(),
+                    traktClientId = prefs.traktClientId,
+                    traktClientSecret = prefs.traktClientSecret,
+                    traktUsername = prefs.traktUsername,
+                    traktConnected = prefs.isTraktConnected,
+                    simklClientId = prefs.simklClientId,
+                    simklConnected = prefs.isSimklConnected,
+                )
+                }
+            }
+            if (gen != profileGeneration) return@launch
+            profiles = data.profiles
+            activeProfile = profiles.firstOrNull { it.id == data.switched.id } ?: profiles.first()
+            // The previous profile's cached/fetched rows must not stay
+            // visible under the new profile until loadHome lands (a kids
+            // profile flashing the prior profile's rows). The profile-
+            // scoped home cache covers cold start; this covers the switch.
+            homeState = HomeUiState(filter = homeState.filter)
+            // PIN gate: switching to a PIN-protected profile locks it for this
+            // session unless its PIN was already entered this session. The UI
+            // must show PIN entry while lockedProfileKey != null.
+            val targetHasPin = prefs.hasProfilePin(activeProfile.id)
+            if (targetHasPin && pinEnteredProfileId != activeProfile.id) {
+                lockedProfileKey = activeProfile.id
+                pinVerifiedForSession = false
+            } else {
+                lockedProfileKey = null
+                pinVerifiedForSession = true
+            }
+            profilePinMessage = null
+            top10Seq++
+            settingsPinLocked = lockSettingsWithPin && targetHasPin && pinEnteredProfileId != activeProfile.id
+            refreshPinProtectedIds()
+            watchedIds = data.watchedIds
+            watchedEpisodes = data.watchedEpisodes
+            // Single read: migrateLocalHistoryToWatchedRecords() keeps
+            // this state in sync when it persists migrated records.
+            watchedRecords = data.watchedRecords
+            migrateLocalHistoryToWatchedRecords()
+            userRatings = data.userRatings
+            watchlist = data.watchlist
+            history = data.history
+            favorites = data.favorites
+            dismissedContinueWatchingKeys = data.dismissedContinueWatchingKeys
+            subscribedSeriesKeys = data.subscribedSeriesKeys
+            smartPlaylists = data.smartPlaylists
+            shuffleSeriesKeys = data.shuffleSeriesKeys
+            refreshSubscribedSeries()
+            customLists = data.customLists
+            traktClientId = data.traktClientId
+            traktClientSecret = data.traktClientSecret
+            traktUsername = data.traktUsername
+            traktConnected = data.traktConnected
+            simklClientId = data.simklClientId
+            simklConnected = data.simklConnected
+            if (data.traktConnected) syncTraktFull(silent = true)
+            else if (data.simklConnected) syncSimklFull(silent = true)
+            refreshCustomLists()
+            loadHome(silent = false)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3795,6 +4346,16 @@ class FluxViewModel : ViewModel() {
 
     fun deleteProfile(profileId: String) {
         if (profileId == "main" || profiles.size <= 1) return
+        val deletingActive = activeProfile.id == profileId
+        if (deletingActive) {
+            // Switch away BEFORE the purge below: saveProfiles diffs the
+            // stored list and deletes the removed profile's keys; purging
+            // while it is still active lets any in-flight write recreate
+            // orphan keys that no profile owns anymore. prefs.switchProfile
+            // is a small profiles-JSON harvest + active-id write; the VM
+            // reload still runs async via switchProfile() afterwards.
+            prefs.switchProfile("main")
+        }
         val updated = profiles.filterNot { it.id == profileId }
         profiles = updated
         prefs.saveProfiles(updated)
@@ -3803,7 +4364,7 @@ class FluxViewModel : ViewModel() {
         if (pinEnteredProfileId == profileId) pinEnteredProfileId = null
         if (lockedProfileKey == profileId) lockedProfileKey = null
         refreshPinProtectedIds()
-        if (activeProfile.id == profileId) {
+        if (deletingActive) {
             switchProfile("main")
         }
     }
@@ -3820,6 +4381,11 @@ class FluxViewModel : ViewModel() {
             fallbackPhoto = member.photo,
         )
         personFetchJob?.cancel()
+        // Seq token, not just the name: re-tapping the SAME cast member
+        // cancels the old fetch, but its completion (client runCatching
+        // swallows CancellationException) still passed the name check and
+        // published a stale error/success over the new fetch.
+        val mySeq = ++personFetchSeq
         personFetchJob = viewModelScope.launch {
             runCatching {
                 TmdbPersonClient.fetchPersonDetail(
@@ -3832,11 +4398,12 @@ class FluxViewModel : ViewModel() {
             }.onSuccess { detail ->
                 // A slow fetch for a previously tapped cast member must not
                 // publish under the newly tapped member's name.
-                if (personState.queryName == member.name) {
+                if (mySeq == personFetchSeq && personState.queryName == member.name) {
                     personState = personState.copy(loading = false, person = detail, error = null)
                 }
             }.onFailure { err ->
-                if (personState.queryName == member.name) {
+                if (err is CancellationException) throw err
+                if (mySeq == personFetchSeq && personState.queryName == member.name) {
                     personState = personState.copy(loading = false, error = err.message ?: "Failed to load actor info")
                 }
             }
@@ -3844,6 +4411,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun closePersonDetail() {
+        personFetchSeq++
         personFetchJob?.cancel()
         personState = PersonUiState()
     }
@@ -3861,6 +4429,9 @@ class FluxViewModel : ViewModel() {
             "tmdb" -> prefs.tmdbSourceEnabled = enabled
             "yts" -> prefs.ytsSourceEnabled = enabled
             "knaben" -> prefs.knabenSourceEnabled = enabled
+            "streambert" -> prefs.streambertSourceEnabled = enabled
+            "cinextma" -> prefs.cinextmaSourceEnabled = enabled
+            "cinepro" -> prefs.cineproSourceEnabled = enabled
             "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
             "app_updates" -> updateAppUpdateEnabled(enabled)
             "app_beta" -> updateAppUpdateChannel(if (enabled) "beta" else "stable")
@@ -3982,11 +4553,53 @@ class FluxViewModel : ViewModel() {
     fun searchLocalTorrents(query: String): List<LocalTorrentEntry> =
         LocalTorrentIndex.search(localTorrents, query)
 
+    /**
+     * Persists an optimistic library candidate on IO. Callers (main-confined
+     * only) compute the candidate via [LibraryWritePolicy], publish it to
+     * state synchronously — rapid taps therefore toggle against the latest
+     * published candidate — and hand the absolute write here. The write
+     * runs under [profileReloadMutex] (the same lock a profile switch
+     * holds across its prefs rewrite, so the generation check and the
+     * write cannot straddle a switch) and is skipped when a newer write
+     * for [domain] already persisted, regardless of IO acquire order.
+     */
+    private fun enqueueLibraryPersist(domain: String, write: () -> Unit) {
+        val mySeq = ++libraryPersistSeq
+        val myGen = profileGeneration
+        viewModelScope.launch(Dispatchers.IO) {
+            profileReloadMutex.withLock {
+                if (!LibraryWritePolicy.shouldPersist(
+                        capturedGen = myGen,
+                        currentGen = profileGeneration,
+                        capturedSeq = mySeq,
+                        lastPersistedSeq = libraryPersistedSeq[domain] ?: 0,
+                    )
+                ) {
+                    return@withLock
+                }
+                runCatching { write() }.onSuccess {
+                    libraryPersistedSeq[domain] = mySeq
+                }
+            }
+        }
+    }
+
+    /** Serialized Trakt/Simkl single-item write; see [remoteWriteMutex]. */
+    private fun launchRemoteWrite(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            remoteWriteMutex.withLock { block() }
+        }
+    }
+
     fun toggleWatchlist(item: MediaItem) {
+        // Direction from the currently published state (this tap's
+        // predecessor is already visible), candidate persisted on IO.
         val wasIn = isInWatchlist(item.id)
-        watchlist = prefs.toggleWatchlist(item)
+        val candidate = LibraryWritePolicy.watchlistToggled(watchlist, item)
+        watchlist = candidate
+        enqueueLibraryPersist("watchlist") { prefs.replaceWatchlist(candidate) }
         if (prefs.isTraktConnected || prefs.isSimklConnected) {
-            viewModelScope.launch {
+            launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.syncWatchlist(
                         prefs.traktClientId,
@@ -4010,7 +4623,9 @@ class FluxViewModel : ViewModel() {
     /** Toggles a favourites pin (ITEM/PERSON/QUERY); newest pins land first. Distinct from the watchlist. */
     fun toggleFavorite(pin: FavoritePin) {
         if (FavoritePinPolicy.normalize(pin) == null) return
-        favorites = prefs.toggleFavoritePin(pin)
+        val candidate = FavoritePinPolicy.toggled(favorites, pin)
+        favorites = candidate
+        enqueueLibraryPersist("favorites") { prefs.saveFavoritePins(candidate) }
     }
 
     fun isFavorite(pin: FavoritePin): Boolean = FavoritePinPolicy.contains(favorites, pin)
@@ -4149,8 +4764,13 @@ class FluxViewModel : ViewModel() {
         if (added.isNotEmpty()) {
             watchedRecords = prefs.saveWatchedRecords(watchedRecords + added)
         }
-        // Ensure local ongoing series (watched episodes > 0 & not completed) always appear in Home Continue Watching
+        // Ensure local ongoing series (watched episodes > 0 & not completed) always appear in Home Continue Watching.
+        // Batched into ONE replaceHistory write: the previous per-series
+        // saveHistoryEntry loop re-parsed + re-serialized the whole
+        // history JSON on the main thread once per backfilled series
+        // (startup snapshot publish + every profile switch).
         val currentHistKeys = history.map { it.item.imdbId ?: it.item.id }.toMutableSet()
+        val backfilled = mutableListOf<HistoryEntry>()
         for (rec in watchedRecords) {
             if (rec.item.kind != MediaKind.SERIES || rec.isCompleted) continue
             val rKey = rec.item.imdbId ?: rec.item.id
@@ -4164,18 +4784,20 @@ class FluxViewModel : ViewModel() {
                 if (s != null && e != null) s to e else null
             }.maxWithOrNull(compareBy({ it.first }, { it.second })) ?: continue
             currentHistKeys += rKey
-            history = prefs.saveHistoryEntry(
-                HistoryEntry(
-                    item = rec.item,
-                    positionMs = 0L,
-                    durationMs = 0L,
-                    updatedAt = rec.lastWatchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                    episodeLabel = "S${maxPair.first} E${maxPair.second + 1}",
-                    isNextUp = true,
-                    season = maxPair.first,
-                    episode = maxPair.second + 1,
-                ),
+            backfilled += HistoryEntry(
+                item = rec.item,
+                positionMs = 0L,
+                durationMs = 0L,
+                updatedAt = rec.lastWatchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                episodeLabel = "S${maxPair.first} E${maxPair.second + 1}",
+                isNextUp = true,
+                season = maxPair.first,
+                episode = maxPair.second + 1,
             )
+        }
+        if (backfilled.isNotEmpty()) {
+            val backfillIds = backfilled.map { it.item.id }.toSet()
+            history = prefs.replaceHistory(backfilled + history.filterNot { it.item.id in backfillIds })
         }
     }
 
@@ -4187,12 +4809,14 @@ class FluxViewModel : ViewModel() {
     fun toggleWatched(item: MediaItem) {
         val key = item.imdbId ?: item.id
         val nextWatched = key !in watchedIds && item.id !in watchedIds
-        watchedIds = prefs.setWatchedId(key, nextWatched)
+        var candidateIds = LibraryWritePolicy.watchedIdUpdated(watchedIds, key, nextWatched)
         if (item.id != key && !nextWatched) {
-            watchedIds = prefs.setWatchedId(item.id, false)
+            candidateIds = LibraryWritePolicy.watchedIdUpdated(candidateIds, item.id, false)
         }
-        watchedRecords = if (nextWatched) {
-            prefs.upsertWatchedRecord(
+        watchedIds = candidateIds
+        val candidateRecords = if (nextWatched) {
+            LibraryWritePolicy.recordsUpserted(
+                watchedRecords,
                 WatchedMediaRecord(
                     item = item,
                     plays = 1,
@@ -4203,10 +4827,15 @@ class FluxViewModel : ViewModel() {
                 ),
             )
         } else {
-            prefs.removeWatchedRecord(key)
+            LibraryWritePolicy.recordsRemoved(watchedRecords, key)
+        }
+        watchedRecords = candidateRecords
+        enqueueLibraryPersist("watched") {
+            prefs.replaceWatchedIds(candidateIds)
+            prefs.saveWatchedRecords(candidateRecords)
         }
         if (prefs.isTraktConnected || prefs.isSimklConnected) {
-            viewModelScope.launch {
+            launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.syncWatched(
                         prefs.traktClientId,
@@ -4229,11 +4858,13 @@ class FluxViewModel : ViewModel() {
         val seriesKey = item.imdbId ?: item.id
         val epKey = TraktClient.formatEpisodeKey(episode.season, episode.episode)
         val nextWatched = !isEpisodeWatched(seriesKey, episode.season, episode.episode)
-        watchedEpisodes = prefs.setEpisodeWatched(seriesKey, epKey, nextWatched)
-        val epCount = watchedEpisodes[seriesKey]?.size ?: 0
+        val candidateEpisodes = LibraryWritePolicy.episodeWatchedUpdated(watchedEpisodes, seriesKey, epKey, nextWatched)
+        watchedEpisodes = candidateEpisodes
+        val epCount = candidateEpisodes[seriesKey]?.size ?: 0
         val totalEps = detailState.detail?.episodes?.size ?: 0
-        watchedRecords = if (epCount > 0) {
-            prefs.upsertWatchedRecord(
+        val candidateRecords = if (epCount > 0) {
+            LibraryWritePolicy.recordsUpserted(
+                watchedRecords,
                 WatchedMediaRecord(
                     item = item,
                     plays = epCount,
@@ -4244,7 +4875,12 @@ class FluxViewModel : ViewModel() {
                 ),
             )
         } else {
-            prefs.removeWatchedRecord(seriesKey)
+            LibraryWritePolicy.recordsRemoved(watchedRecords, seriesKey)
+        }
+        watchedRecords = candidateRecords
+        enqueueLibraryPersist("episodes") {
+            prefs.saveWatchedEpisodes(candidateEpisodes)
+            prefs.saveWatchedRecords(candidateRecords)
         }
         val planAfter = resolveTargetEpisodePlan(item, detailState.detail)
         if (detailState.item?.id == item.id && planAfter != null) {
@@ -4255,7 +4891,7 @@ class FluxViewModel : ViewModel() {
                 resumeProgressPct = planAfter.progressPct,
             )
         }
-        viewModelScope.launch {
+        launchRemoteWrite {
             if (prefs.isTraktConnected) {
                 TraktClient.syncWatched(
                     prefs.traktClientId,
@@ -4272,7 +4908,12 @@ class FluxViewModel : ViewModel() {
             if (prefs.isSimklConnected) {
                 SimklAndListsClient.markWatched(prefs.simklClientId, prefs.simklAccessToken, item, episode.season, episode.episode, watched = nextWatched)
             }
-            if (nextWatched) {
+        }
+        // Next-up advance is local-only (detail fetch + history persist);
+        // keeping it out of the remote-write lock prevents its network
+        // fetch from delaying queued Trakt/Simkl writes.
+        if (nextWatched) {
+            viewModelScope.launch {
                 advanceNextUpAfterEpisode(item, episode.season, episode.episode)
             }
         }
@@ -4286,9 +4927,11 @@ class FluxViewModel : ViewModel() {
     fun submitUserRating(item: MediaItem, stars: Int) {
         val key = item.imdbId ?: item.id
         val rating10 = if (stars <= 0) 0 else (stars * 2).coerceIn(2, 10)
-        userRatings = prefs.setUserRating(key, rating10)
+        val candidateRatings = LibraryWritePolicy.ratingsUpdated(userRatings, key, rating10)
+        userRatings = candidateRatings
+        enqueueLibraryPersist("ratings") { prefs.saveUserRatings(candidateRatings) }
         if (prefs.isTraktConnected || prefs.isSimklConnected) {
-            viewModelScope.launch {
+            launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.syncRating(
                         prefs.traktClientId,
@@ -4379,9 +5022,17 @@ class FluxViewModel : ViewModel() {
     fun installAddon(rawUrl: String, navigateOnSuccess: Boolean = false) {
         if (rawUrl.isBlank() || addonInstallState.busy) return
         addonInstallState = AddonInstallState(busy = true)
+        // A profile switch mid-install must not merge this profile's
+        // addon list into the new profile's (addons state is swapped
+        // underneath the completion); drop the publish, clear busy.
+        val myGen = profileGeneration
         viewModelScope.launch {
             StremioAddonClient.installAnyFromUrl(rawUrl)
                 .onSuccess { result ->
+                    if (myGen != profileGeneration) {
+                        addonInstallState = AddonInstallState(busy = false)
+                        return@onSuccess
+                    }
                     when (result) {
                         is StremioAddonClient.InstallResult.StremioAddon -> {
                             val newAddon = result.config
@@ -4429,6 +5080,10 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 .onFailure { err ->
+                    if (myGen != profileGeneration) {
+                        addonInstallState = AddonInstallState(busy = false)
+                        return@onFailure
+                    }
                     val msg = err.message ?: "Failed to install addon"
                     addonInstallState = AddonInstallState(busy = false, message = msg, isError = true)
                     if (navigateOnSuccess) {
@@ -4670,9 +5325,13 @@ class FluxViewModel : ViewModel() {
     }
 
     fun removeCloudStreamRepo(repoUrl: String) {
+        val removed = cloudStreamPlugins.filter { it.repoUrl.equals(repoUrl, ignoreCase = true) }
         val updated = cloudStreamPlugins.filterNot { it.repoUrl.equals(repoUrl, ignoreCase = true) }
         cloudStreamPlugins = updated
         prefs.saveCloudStreamPlugins(updated)
+        if (removed.isNotEmpty()) {
+            runCatching { CloudStreamClient.clearLoadedApisFor(removed) }
+        }
     }
 
     fun updateCloudStreamEnabled(enabled: Boolean) {
@@ -4757,6 +5416,16 @@ class FluxViewModel : ViewModel() {
         // overwrite this preview (its job is cancelled above, but its
         // completion still publishes without a token check).
         val myPreviewSeq = ++previewSeq
+        if (ExternalEmbedPolicy.isOpenableExternal(file)) {
+            // Embed pages have nothing downloadable in-app; don't run the
+            // generic resolver over the player page.
+            detailState = detailState.copy(
+                previewOption = null,
+                previewBusy = false,
+                previewError = "Embed sources play in your browser and can't be downloaded in-app.",
+            )
+            return
+        }
         if (file.directUrl != null) {
             detailState = detailState.copy(
                 previewOption = StreamOption(
@@ -4808,7 +5477,16 @@ class FluxViewModel : ViewModel() {
 
     fun enqueueDownload(file: FileLink) {
         val item = detailState.detail?.item ?: detailState.item ?: return
-        viewModelScope.launch {
+        if (ExternalEmbedPolicy.isOpenableExternal(file)) {
+            deepLinkBanner = "Embed sources play in your browser and can't be downloaded in-app."
+            return
+        }
+        // Latest pick wins: a second download pick (or closing the detail)
+        // supersedes a still-resolving enqueue, whose late completion used
+        // to enqueue the stale file and close the NEW detail's sheet.
+        enqueueJob?.cancel()
+        val mySeq = ++enqueueSeq
+        enqueueJob = viewModelScope.launch {
             var direct = file.directUrl
             var headers = file.directHeaders
             var isTorrent = file.isTorrent
@@ -4823,11 +5501,14 @@ class FluxViewModel : ViewModel() {
                         }
                     }
                     is ResolveResult.Failure -> {
-                        deepLinkBanner = "Could not resolve download URL: ${res.message}"
+                        if (mySeq == enqueueSeq) {
+                            deepLinkBanner = "Could not resolve download URL: ${res.message}"
+                        }
                         return@launch
                     }
                 }
             }
+            if (mySeq != enqueueSeq) return@launch
             val task = DownloadTask(
                 id = "${item.id}_${file.url.hashCode()}",
                 item = item,
@@ -4841,7 +5522,9 @@ class FluxViewModel : ViewModel() {
                 headers = headers,
             )
             DownloadService.enqueue(FluxApp.instance, task)
-            detailState = detailState.copy(downloadSheetOpen = false, previewOption = null)
+            if (detailState.item?.id == item.id) {
+                detailState = detailState.copy(downloadSheetOpen = false, previewOption = null)
+            }
             deepLinkBanner = "Downloading ${item.title} in background…"
         }
     }
@@ -4911,9 +5594,14 @@ class FluxViewModel : ViewModel() {
         traktClientSecret = prefs.traktClientSecret
         traktSyncBusy = true
         traktStatusMessage = "Requesting Trakt activation code…"
+        // Seq token: requestDeviceCode wraps its body in runCatching, so a
+        // cancelled attempt completes as Result.failure(CancellationException)
+        // and its onFailure used to clobber the newer attempt's busy/status.
+        val mySeq = ++traktPollSeq
         traktPollJob = viewModelScope.launch {
             TraktClient.requestDeviceCode(traktClientId)
                 .onSuccess { code ->
+                    if (mySeq != traktPollSeq) return@onSuccess
                     traktDeviceCode = code
                     traktSyncBusy = false
                     traktStatusMessage = "Enter ${code.userCode} at ${code.verificationUrl}"
@@ -4922,6 +5610,7 @@ class FluxViewModel : ViewModel() {
                         delay(code.intervalSec * 1000L)
                         when (val poll = TraktClient.pollDeviceToken(traktClientId, traktClientSecret, code.deviceCode)) {
                             is TraktTokenPoll.Success -> {
+                                if (mySeq != traktPollSeq) return@onSuccess
                                 prefs.traktAccessToken = poll.accessToken
                                 if (poll.refreshToken.isNotBlank()) prefs.traktRefreshToken = poll.refreshToken
                                 poll.username?.takeIf { it.isNotBlank() }?.let { prefs.traktUsername = it }
@@ -4933,14 +5622,26 @@ class FluxViewModel : ViewModel() {
                             }
                             TraktTokenPoll.Pending -> Unit
                             is TraktTokenPoll.Failed -> {
+                                if (mySeq != traktPollSeq) return@onSuccess
                                 traktDeviceCode = null
                                 traktStatusMessage = poll.reason
                                 break
                             }
                         }
                     }
+                    // Deadline expiry used to exit silently: the expired
+                    // code and the "Enter CODE…" prompt stayed on screen
+                    // forever. Success/Failed above clear the code (and a
+                    // disconnect/new attempt bumps the seq), so still
+                    // holding THIS code here means the deadline passed.
+                    if (mySeq == traktPollSeq && traktDeviceCode == code) {
+                        traktDeviceCode = null
+                        traktStatusMessage = "Trakt activation code expired. Request a new code and try again."
+                    }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (mySeq != traktPollSeq) return@onFailure
                     traktSyncBusy = false
                     traktStatusMessage = err.message ?: "Failed to request Trakt code"
                 }
@@ -4948,6 +5649,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun connectTraktWithToken(clientId: String, clientSecret: String, accessToken: String) {
+        traktPollSeq++
         traktPollJob?.cancel()
         prefs.traktClientId = clientId
         prefs.traktClientSecret = clientSecret
@@ -4970,11 +5672,16 @@ class FluxViewModel : ViewModel() {
     fun syncTraktFull(silent: Boolean = false, force: Boolean = !silent) {
         if (!prefs.isTraktConnected) return
         val gen = syncGeneration.get()
-        viewModelScope.launch {
-            if (!silent) {
-                traktSyncBusy = true
-                traktStatusMessage = "Syncing Trakt library & progress…"
-            }
+        // Cancel-and-replace: an overlapping sync (startup + manual tap,
+        // reconnect during a silent sync) must not race its replace or
+        // clear the newer sync's busy flag from a late completion.
+        traktSyncJob?.cancel()
+        val mySeq = ++traktSyncSeq
+        traktSyncBusy = !silent
+        if (!silent) {
+            traktStatusMessage = "Syncing Trakt library & progress…"
+        }
+        traktSyncJob = viewModelScope.launch {
             // NuvioTV last_activities fast-path: skip full paged sync during silent startup if nothing changed on Trakt
             val hasIncompleteSeriesCache = watchedRecords.any { it.item.kind == MediaKind.SERIES && it.watchedEpisodesCount == 0 && it.plays > 0 }
             val hasMissingOngoingSeeds = watchedRecords.any { it.item.kind == MediaKind.SERIES && !it.isCompleted } && history.none { it.isNextUp }
@@ -4988,6 +5695,7 @@ class FluxViewModel : ViewModel() {
                 )
                 val cachedSig = prefs.traktLastActivitiesSig
                 if (!remoteSig.isNullOrBlank() && remoteSig == cachedSig && (watchedRecords.isNotEmpty() || history.isNotEmpty())) {
+                    if (mySeq == traktSyncSeq) traktSyncBusy = false
                     return@launch
                 }
             }
@@ -4999,7 +5707,7 @@ class FluxViewModel : ViewModel() {
                 onTokenRefreshed = ::onTraktTokenRefreshed,
             )
                 .onSuccess { snap ->
-                    if (gen != syncGeneration.get()) return@onSuccess
+                    if (gen != syncGeneration.get() || mySeq != traktSyncSeq) return@onSuccess
                     snap.username?.takeIf { it.isNotBlank() }?.let { prefs.traktUsername = it }
                     if (snap.activitiesSig.isNotBlank()) {
                         prefs.traktLastActivitiesSig = snap.activitiesSig
@@ -5018,7 +5726,8 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 .onFailure { err ->
-                    if (gen != syncGeneration.get()) return@onFailure
+                    if (err is CancellationException) throw err
+                    if (gen != syncGeneration.get() || mySeq != traktSyncSeq) return@onFailure
                     traktSyncBusy = false
                     if (!silent) traktStatusMessage = err.message ?: "Trakt sync failed"
                 }
@@ -5040,6 +5749,7 @@ class FluxViewModel : ViewModel() {
         refreshToken: String,
         username: String?,
     ) {
+        traktPollSeq++
         traktPollJob?.cancel()
         val previousClientId = prefs.traktClientId
         prefs.traktClientId = clientId
@@ -5079,6 +5789,7 @@ class FluxViewModel : ViewModel() {
             return null
         }
         val (cleanId, cleanSecret) = resolved
+        traktPollSeq++
         traktPollJob?.cancel()
         prefs.traktClientId = cleanId
         prefs.traktClientSecret = cleanSecret
@@ -5191,6 +5902,7 @@ class FluxViewModel : ViewModel() {
         val verifier = prefs.traktCodeVerifier.takeIf { it.isNotBlank() }
         pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
         traktPollJob?.cancel()
+        val mySeq = ++traktPollSeq
         traktSyncBusy = true
         traktStatusMessage = "Completing Trakt sign-in…"
         traktPollJob = viewModelScope.launch {
@@ -5204,6 +5916,7 @@ class FluxViewModel : ViewModel() {
             }
             when (val tok = TraktClient.exchangeAuthorizationCode(clientId, clientSecret, code, codeVerifier = verifier)) {
                 is TraktTokenPoll.Success -> {
+                    if (mySeq != traktPollSeq) return@launch
                     prefs.traktAccessToken = tok.accessToken
                     if (tok.refreshToken.isNotBlank()) prefs.traktRefreshToken = tok.refreshToken
                     tok.username?.takeIf { it.isNotBlank() }?.let { prefs.traktUsername = it }
@@ -5213,10 +5926,12 @@ class FluxViewModel : ViewModel() {
                     syncTraktFull(silent = false)
                 }
                 is TraktTokenPoll.Failed -> {
+                    if (mySeq != traktPollSeq) return@launch
                     traktSyncBusy = false
                     traktStatusMessage = "Trakt sign-in failed: ${tok.reason}"
                 }
                 TraktTokenPoll.Pending -> {
+                    if (mySeq != traktPollSeq) return@launch
                     traktSyncBusy = false
                     traktStatusMessage = "Trakt sign-in is still pending; try again from Settings."
                 }
@@ -5237,26 +5952,31 @@ class FluxViewModel : ViewModel() {
 
     fun checkForAppUpdate(force: Boolean = false) {
         if (!appUpdateEnabled && !force) return
-        val nowMs = System.currentTimeMillis()
-        val lastCheck = prefs.appUpdateLastCheckAtMs
-        val currentAtCheck = currentAppVersion()
-        // A new app build must check on first launch even if the previous
-        // version checked <24h ago — otherwise a fresh release's popup is
-        // suppressed until the throttle expires.
-        val versionChanged = prefs.appUpdateLastCheckedVersion != currentAtCheck
-        // A future last-check (clock moved backwards / restored backup)
-        // must not suppress checks for up to a day repeatedly.
-        if (!force && !versionChanged && lastCheck in 1L..nowMs && nowMs - lastCheck < 24L * 60L * 60L * 1000L) return
         if (!force && appUpdateChecking) return
         // A forced check supersedes an in-flight one (e.g. the user just
         // switched channel while a check for the old channel was running):
         // cancel it and let the seq guard drop any late publish from it.
         updateCheckJob?.cancel()
         val mySeq = ++updateCheckSeq
-        val channel = prefs.appUpdateChannel
         appUpdateChecking = true
         updateCheckJob = viewModelScope.launch {
             try {
+                // PackageManager.getPackageInfo is a synchronous binder
+                // call; it used to run on the calling (main) thread on
+                // every check — including throttled/in-flight ones that
+                // then returned without launching anything.
+                val currentAtCheck = withContext(Dispatchers.IO) { currentAppVersion() }
+                if (mySeq != updateCheckSeq) return@launch
+                val nowMs = System.currentTimeMillis()
+                val lastCheck = prefs.appUpdateLastCheckAtMs
+                // A new app build must check on first launch even if the previous
+                // version checked <24h ago — otherwise a fresh release's popup is
+                // suppressed until the throttle expires.
+                val versionChanged = prefs.appUpdateLastCheckedVersion != currentAtCheck
+                // A future last-check (clock moved backwards / restored backup)
+                // must not suppress checks for up to a day repeatedly.
+                if (!force && !versionChanged && lastCheck in 1L..nowMs && nowMs - lastCheck < 24L * 60L * 60L * 1000L) return@launch
+                val channel = prefs.appUpdateChannel
                 val rel = AppUpdater.fetchLatest(channel)
                 if (mySeq != updateCheckSeq) return@launch
                 prefs.appUpdateLastCheckAtMs = System.currentTimeMillis()
@@ -5356,17 +6076,20 @@ class FluxViewModel : ViewModel() {
             try {
                 val file = withContext(Dispatchers.IO) {
                     val dir = File(FluxApp.instance.cacheDir, "updates").apply { mkdirs() }
-                    val target = File(
-                        dir,
-                        "flux-${rel.versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")}.apk",
-                    )
+                    val target = File(dir, AppUpdater.updateApkFileName(rel.versionName))
                     val ok = AppUpdater.downloadApk(
                         apkUrl,
                         target,
                         onProgress = { fraction ->
                             if (mySeq == updateDownloadSeq) updateDownloadProgress = fraction
                         },
-                        shouldAbort = { updateDownloadJob?.isActive != true },
+                        expectedSha256 = rel.apkSha256,
+                        // Seq token, not job identity: the field is
+                        // reassigned to the replacement job, whose
+                        // isActive==true would tell this (cancelled)
+                        // download to keep writing the same target file
+                        // alongside its replacement, corrupting the APK.
+                        shouldAbort = { mySeq != updateDownloadSeq },
                     )
                     if (ok) target else null
                 }
@@ -5516,6 +6239,9 @@ class FluxViewModel : ViewModel() {
 
     fun disconnectTrakt() {
         syncGeneration.incrementAndGet()
+        traktSyncSeq++
+        traktSyncJob?.cancel()
+        traktPollSeq++
         traktPollJob?.cancel()
         prefs.traktAccessToken = ""
         prefs.traktRefreshToken = ""
@@ -5539,9 +6265,14 @@ class FluxViewModel : ViewModel() {
         simklClientId = prefs.simklClientId
         simklSyncBusy = true
         simklStatusMessage = "Requesting Simkl PIN…"
+        // Seq token, mirroring the Trakt poll: requestPinCode's runCatching
+        // turns a cancelled attempt into Result.failure(CancellationException),
+        // whose onFailure clobbered the newer attempt's status/busy.
+        val mySeq = ++simklPollSeq
         simklPollJob = viewModelScope.launch {
             SimklAndListsClient.requestPinCode(simklClientId)
                 .onSuccess { pin ->
+                    if (mySeq != simklPollSeq) return@onSuccess
                     simklPinCode = pin
                     simklSyncBusy = false
                     simklStatusMessage = "Enter ${pin.userCode} at ${pin.verificationUrl}"
@@ -5550,6 +6281,7 @@ class FluxViewModel : ViewModel() {
                         delay((pin.intervalSec.coerceAtLeast(3)) * 1000L)
                         val tok = SimklAndListsClient.pollPinToken(simklClientId, pin.userCode)
                         if (!tok.isNullOrBlank()) {
+                            if (mySeq != simklPollSeq) return@onSuccess
                             prefs.simklAccessToken = tok
                             simklConnected = true
                             simklPinCode = null
@@ -5557,8 +6289,16 @@ class FluxViewModel : ViewModel() {
                             break
                         }
                     }
+                    // Same silent deadline exit as the Trakt poll: still
+                    // holding THIS pin here means it expired unused.
+                    if (mySeq == simklPollSeq && simklPinCode == pin) {
+                        simklPinCode = null
+                        simklStatusMessage = "Simkl PIN expired. Request a new PIN and try again."
+                    }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (mySeq != simklPollSeq) return@onFailure
                     simklSyncBusy = false
                     simklStatusMessage = err.message ?: "Failed to request Simkl PIN"
                 }
@@ -5566,6 +6306,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun connectSimklToken(clientId: String, accessToken: String) {
+        simklPollSeq++
         simklPollJob?.cancel()
         prefs.simklClientId = clientId
         prefs.simklAccessToken = accessToken
@@ -5580,13 +6321,22 @@ class FluxViewModel : ViewModel() {
 
     fun syncSimklFull(silent: Boolean = false) {
         if (!prefs.isSimklConnected) return
-        viewModelScope.launch {
-            if (!silent) {
-                simklSyncBusy = true
-                simklStatusMessage = "Syncing Simkl library…"
-            }
+        // Generation guard mirroring syncTraktFull: without it, a sync
+        // started under the previous profile publishes its snapshot into
+        // the NEW profile's prefs (pKey resolves at completion time),
+        // and a sync finishing after disconnect resurrects the lists.
+        val gen = simklSyncGeneration.get()
+        // Cancel-and-replace, mirroring syncTraktFull.
+        simklSyncJob?.cancel()
+        val mySeq = ++simklSyncSeq
+        simklSyncBusy = !silent
+        if (!silent) {
+            simklStatusMessage = "Syncing Simkl library…"
+        }
+        simklSyncJob = viewModelScope.launch {
             SimklAndListsClient.fetchLibrarySnapshot(prefs.simklClientId, prefs.simklAccessToken)
                 .onSuccess { snap ->
+                    if (gen != simklSyncGeneration.get() || mySeq != simklSyncSeq) return@onSuccess
                     watchedIds = prefs.replaceWatchedIds(snap.watchedIds)
                     watchedEpisodes = snap.watchedEpisodes.also { prefs.saveWatchedEpisodes(it) }
                     userRatings = snap.ratings.also { prefs.saveUserRatings(it) }
@@ -5599,6 +6349,8 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (gen != simklSyncGeneration.get() || mySeq != simklSyncSeq) return@onFailure
                     simklSyncBusy = false
                     if (!silent) simklStatusMessage = err.message ?: "Simkl sync failed"
                 }
@@ -5606,7 +6358,12 @@ class FluxViewModel : ViewModel() {
     }
 
     fun disconnectSimkl() {
+        simklPollSeq++
+        simklSyncSeq++
+        simklSyncJob?.cancel()
+        simklSyncGeneration.incrementAndGet()
         simklPollJob?.cancel()
+        simklSyncBusy = false
         prefs.simklAccessToken = ""
         simklConnected = false
         simklPinCode = null
@@ -5766,8 +6523,14 @@ class FluxViewModel : ViewModel() {
             if (prefs.stremioCoreAuthKey != authKey) return@launch
             val synced = StremioCoreSync.parseAddonCollection(resp.body)
             if (synced.isEmpty()) return@launch
+            // Normalized merge key: scheme/casing/trailing-slash variants
+            // of one addon (incl. a legacy manually-installed http://
+            // public addon vs its https:// synced copy) must collapse to
+            // a single key, or the same addon persists twice.
             fun keyOf(config: com.dwip.flux.data.StremioAddonConfig): String =
-                config.baseUrl.trim().trimEnd('/').removeSuffix("/manifest.json").lowercase()
+                (StremioAddonClient.normalizeAddonBaseUrl(config.baseUrl)
+                    ?: config.baseUrl.trim().trimEnd('/').removeSuffix("/manifest.json"))
+                    .trimEnd('/').lowercase()
             val incomingByKey = synced.associateBy { keyOf(it) }
             var updated = 0
             val merged = addons.map { existing ->
@@ -5777,6 +6540,9 @@ class FluxViewModel : ViewModel() {
                 } else {
                     updated++
                     existing.copy(
+                        // Adopt the normalized (https-upgraded) base so a
+                        // legacy cleartext entry is upgraded in place.
+                        baseUrl = incoming.baseUrl.ifBlank { existing.baseUrl },
                         name = incoming.name,
                         description = incoming.description.ifBlank { existing.description },
                         logo = incoming.logo ?: existing.logo,
@@ -5817,6 +6583,10 @@ class FluxViewModel : ViewModel() {
             return
         }
         debridVerifyJob?.cancel()
+        // Seq token: the cancelled attempt's blocking HTTP can still
+        // return and publish/persist its (stale) key or clear the newer
+        // attempt's busy spinner from its finally block.
+        val mySeq = ++debridVerifySeq
         debridVerifyBusy = true
         debridVerifyMessage = "Checking $label key…"
         debridVerifyJob = viewModelScope.launch {
@@ -5831,6 +6601,7 @@ class FluxViewModel : ViewModel() {
                 }
                 result
                     .onSuccess { resp ->
+                        if (mySeq != debridVerifySeq) return@onSuccess
                         val ok = resp.code in 200..299 && when (normalized) {
                             "torbox" -> ServiceLogin.parseTorBoxUser(resp.body)
                             "alldebrid" -> ServiceLogin.parseAllDebridPing(resp.body)
@@ -5861,11 +6632,12 @@ class FluxViewModel : ViewModel() {
                     }
                     .onFailure { err ->
                         if (err is CancellationException) throw err
+                        if (mySeq != debridVerifySeq) return@onFailure
                         debridVerifyMessage =
                             "$label key check failed: ${err.message ?: "network error"}"
                     }
             } finally {
-                debridVerifyBusy = false
+                if (mySeq == debridVerifySeq) debridVerifyBusy = false
             }
         }
     }
@@ -5912,6 +6684,10 @@ class FluxViewModel : ViewModel() {
 
     fun refreshCustomLists() {
         val active = customLists.filter { it.enabled }
+        // Seq token: two overlapping refreshes (startup + user refresh)
+        // share the same `active` list, so the equality check below alone
+        // let the OLDER fetch overwrite the newer one's rows.
+        val mySeq = ++customListSeq
         if (active.isEmpty()) {
             customListRows = emptyList()
             return
@@ -5935,7 +6711,7 @@ class FluxViewModel : ViewModel() {
             }.map { it.await() }
             // A list deleted/disabled (or a profile switched) while this
             // untracked fetch was in flight must not resurrect its rows.
-            if (customLists.filter { it.enabled } != active) return@launch
+            if (mySeq != customListSeq || customLists.filter { it.enabled } != active) return@launch
             customListRows = loaded
         }
     }
@@ -5951,8 +6727,10 @@ class FluxViewModel : ViewModel() {
             debridCloudError = "Add a Real-Debrid, TorBox, or AllDebrid API key in Settings -> Debrid."
             return
         }
+        // Captured synchronously, not inside the launch: the token must
+        // invalidate superseded fetches at call time, before scheduling.
+        val myCloudSeq = ++debridCloudSeq
         viewModelScope.launch {
-            val myCloudSeq = ++debridCloudSeq
             debridCloudLoading = true
             debridCloudError = null
             runCatching {
@@ -5976,10 +6754,16 @@ class FluxViewModel : ViewModel() {
     }
 
     fun streamDebridCloudFile(file: DebridCloudFile) {
-        viewModelScope.launch {
+        // Latest tap wins: without tracking, two rapid taps on different
+        // cloud files launched the player for whichever unrestrict
+        // finished last, not the file tapped last.
+        debridStreamJob?.cancel()
+        val mySeq = ++debridStreamSeq
+        debridStreamJob = viewModelScope.launch {
             debridCloudError = null
             DebridResolver.unrestrictCloudFile(file, prefs.debridConfig())
                 .onSuccess { opt ->
+                    if (mySeq != debridStreamSeq) return@onSuccess
                     val pseudoItem = MediaItem(
                         id = "debrid:${file.provider.key}:${file.id}",
                         title = file.name,
@@ -5991,6 +6775,7 @@ class FluxViewModel : ViewModel() {
                     launchPlayer(pseudoItem, listOf(opt), 0, episodeLabel = null)
                 }
                 .onFailure { err ->
+                    if (mySeq != debridStreamSeq) return@onFailure
                     debridCloudError = err.message ?: "Could not unrestrict file."
                 }
         }
@@ -6000,6 +6785,9 @@ class FluxViewModel : ViewModel() {
         viewModelScope.launch {
             val ok = DebridResolver.deleteCloudFile(file, prefs.debridConfig())
             if (ok) {
+                // Invalidate any refresh still in flight: its older
+                // listing would otherwise resurrect the deleted file.
+                debridCloudSeq++
                 debridCloudFiles = debridCloudFiles.filterNot { it.id == file.id && it.provider == file.provider && it.kind == file.kind }
             } else {
                 debridCloudError = "Delete failed for ${file.name}."
@@ -6046,7 +6834,7 @@ class FluxViewModel : ViewModel() {
                     push("HDHub4u detail -> ${detail.files.size} links")
                     detail.files.firstOrNull()?.let { f ->
                         when (val res = resolver.resolve(f.url, detail.item.id)) {
-                            is ResolveResult.Success -> push("HDHub4u resolve -> OK (${res.options.first().label})")
+                            is ResolveResult.Success -> push("HDHub4u resolve -> OK (${res.options.firstOrNull()?.label ?: "no options"})")
                             is ResolveResult.Failure -> push("HDHub4u resolve -> FAIL (${res.message})")
                         }
                     }
@@ -6062,7 +6850,7 @@ class FluxViewModel : ViewModel() {
                     push("4KHDHub detail -> ${detail.files.size} links")
                     detail.files.firstOrNull()?.let { f ->
                         when (val res = resolver.resolve(f.url, detail.item.id)) {
-                            is ResolveResult.Success -> push("4KHDHub resolve -> OK (${res.options.first().label})")
+                            is ResolveResult.Success -> push("4KHDHub resolve -> OK (${res.options.firstOrNull()?.label ?: "no options"})")
                             is ResolveResult.Failure -> push("4KHDHub resolve -> FAIL (${res.message})")
                         }
                     }

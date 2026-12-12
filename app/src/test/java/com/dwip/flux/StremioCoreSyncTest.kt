@@ -586,6 +586,231 @@ class StremioCoreSyncTest {
         assertTrue(StremioCoreSync.parseAddonCollection("""{"result":{}}""").isEmpty())
     }
 
+    @Test
+    fun `link read response accepts string error codes`() {
+        // Android optInt does not coerce numeric strings: "101" pending must
+        // stay Pending instead of falling through to Failed.
+        assertTrue(
+            StremioCoreSync.parseLinkReadResponse("""{"error":{"code":"101","message":"Invalid or expired token"}}""")
+                is StremioCoreSync.LinkReadResult.Pending,
+        )
+        val failed = StremioCoreSync.parseLinkReadResponse("""{"error":{"code":"400","message":"bad code"}}""")
+        assertTrue(failed is StremioCoreSync.LinkReadResult.Failed)
+        assertEquals("bad code", (failed as StremioCoreSync.LinkReadResult.Failed).message)
+    }
+
+    @Test
+    fun `session extraction survives deeply nested blobs without throwing`() {
+        // 2,000-deep nesting: the JSON parser and/or the bounded search must
+        // terminate (StackOverflowError must never escape as an Error).
+        val deepNoAuth = buildString {
+            repeat(2_000) { append("{\"a\":") }
+            append("1")
+            repeat(2_000) { append("}") }
+        }
+        assertNull(StremioCoreSync.extractSessionFromStoredText(deepNoAuth))
+
+        // With an authKey at the bottom the depth-bounded walk may miss it,
+        // but the raw-text regex fallback must still surface it.
+        val deepWithAuth = buildString {
+            repeat(2_000) { append("{\"a\":") }
+            append("{\"authKey\":\"DEEPKEY1\"}")
+            repeat(2_000) { append("}") }
+        }
+        assertEquals("DEEPKEY1", StremioCoreSync.extractSessionFromStoredText(deepWithAuth)?.authKey)
+    }
+
+    @Test
+    fun `session extraction rejects oversized stored text`() {
+        val oversized = " ".repeat(StremioCoreSync.MAX_STORED_TEXT_CHARS) + """{"authKey":"TOOLATE1"}"""
+        assertNull(StremioCoreSync.extractSessionFromStoredText(oversized))
+        assertNull(StremioCoreSync.parseStoredLocalStorageDump(oversized))
+        // Shallow, small blobs are unaffected.
+        assertEquals(
+            "SMALLKEY1",
+            StremioCoreSync.extractSessionFromStoredText("""{"authKey":"SMALLKEY1"}""")?.authKey,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Round 2 (deep): epoch edges, datastore round-trips, collection merge
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `parseDatastoreItems maps zero negative and saturated epochs to null`() {
+        val json = """
+            {"result":[
+              {"_id":"tt0","state":{"lastWatched":0,"timeOffset":100,"duration":200}},
+              {"_id":"ttneg","state":{"lastWatched":-1700000000,"timeOffset":-500,"duration":-1}},
+              {"_id":"tthuge","state":{"lastWatched":"99999999999999999999","timeOffset":"NaN","duration":"Infinity"}},
+              {"_id":"ttok","state":{"lastWatched":1700000000,"timeOffset":"3600000","duration":8520000.9}},
+              {"_id":"ttfallback","state":{"lastWatched":"abc","timeOffset":"abc"},"timeOffset":42000,"duration":1000}
+            ]}
+        """.trimIndent()
+        val items = StremioCoreSync.parseDatastoreItems(json).associateBy { it.id }
+        assertEquals(5, items.size)
+
+        // Epoch 0 / negative are "never watched", not timestamps.
+        assertNull(items.getValue("tt0").lastWatchedMs)
+        assertEquals(100L, items.getValue("tt0").progressMs)
+        assertNull(items.getValue("ttneg").lastWatchedMs)
+        // Negative progress/duration are junk, not resume positions.
+        assertNull(items.getValue("ttneg").progressMs)
+        assertNull(items.getValue("ttneg").durationMs)
+        // Saturated junk strings must not become Long.MAX timestamps that
+        // would round-trip back to the server.
+        assertNull(items.getValue("tthuge").lastWatchedMs)
+        assertNull(items.getValue("tthuge").progressMs)
+        assertNull(items.getValue("tthuge").durationMs)
+
+        val ok = items.getValue("ttok")
+        assertEquals(1_700_000_000_000L, ok.lastWatchedMs)
+        assertEquals(3_600_000L, ok.progressMs)
+        assertEquals(8_520_000L, ok.durationMs)
+
+        // Junk nested values fall back to valid top-level fields.
+        val fb = items.getValue("ttfallback")
+        assertNull(fb.lastWatchedMs)
+        assertEquals(42_000L, fb.progressMs)
+        assertEquals(1_000L, fb.durationMs)
+    }
+
+    @Test
+    fun `datastorePutPayload drops implausible magnitudes and dedupes ids`() {
+        val payload = StremioCoreSync.datastorePutPayload(
+            authKey = "k",
+            collection = "libraryItem",
+            changes = listOf(
+                CoreLibraryItem(
+                    id = "tt1", removed = false,
+                    progressMs = Long.MAX_VALUE, durationMs = -1L, lastWatchedMs = Long.MAX_VALUE,
+                ),
+                CoreLibraryItem(id = "tt2", removed = false, progressMs = 1_000L),
+                CoreLibraryItem(id = " tt2 ", removed = true, progressMs = 2_000L, lastWatchedMs = 1_700_000_000_123L),
+            ),
+        )
+        val changes = JSONObject(payload).optJSONArray("changes")
+        assertEquals(2, changes?.length())
+
+        val first = changes?.optJSONObject(0)
+        assertEquals("tt1", first?.optString("_id"))
+        assertFalse(first?.has("state") ?: true)
+
+        val second = changes?.optJSONObject(1)
+        assertEquals("tt2", second?.optString("_id"))
+        assertTrue(second?.optBoolean("removed") ?: false)
+        val state = second?.optJSONObject("state")
+        assertEquals(2_000L, state?.optLong("timeOffset"))
+        assertEquals(1_700_000_000L, state?.optLong("lastWatched"))
+    }
+
+    @Test
+    fun `datastoreGetPayload trims and dedupes ids`() {
+        val body = JSONObject(
+            StremioCoreSync.datastoreGetPayload(
+                authKey = "k",
+                collection = "libraryItem",
+                keys = listOf(" tt1 ", "tt1", "", "tt2", "tt2"),
+            ),
+        )
+        assertEquals(listOf("tt1", "tt2"), body.optJSONArray("ids")?.toStringList())
+    }
+
+    @Test
+    fun `parseDatastoreItems dedupes by id keeping last and caps huge arrays`() {
+        val dup = """
+            {"result":[
+              {"_id":"tt1","removed":false,"state":{"timeOffset":100}},
+              {"_id":"tt1","removed":true,"state":{"timeOffset":200}}
+            ]}
+        """.trimIndent()
+        val items = StremioCoreSync.parseDatastoreItems(dup)
+        assertEquals(1, items.size)
+        assertTrue(items[0].removed)
+        assertEquals(200L, items[0].progressMs)
+
+        val huge = buildString {
+            append("{\"result\":[")
+            repeat(10_500) { i ->
+                if (i > 0) append(',')
+                append("{\"_id\":\"tt").append(i).append("\"}")
+            }
+            append("]}")
+        }
+        assertEquals(StremioCoreSync.MAX_LIBRARY_ITEMS, StremioCoreSync.parseDatastoreItems(huge).size)
+    }
+
+    @Test
+    fun `parseAddonCollection normalizes transport urls and dedupes variants`() {
+        val json = """{"result":{"addons":[
+            {"transportUrl":"HTTPS://Example.COM/Manifest.JSON?token=SECRET","manifest":{"id":"a.one","name":"One","resources":["stream"]}},
+            {"transportUrl":"https://example.com/","manifest":{"id":"a.one","name":"One Dup","resources":["stream"]}},
+            {"transportUrl":"https://other.example/manifest.json/","manifest":{"id":"b.two","name":"Two","resources":"stream","types":"movie","idPrefixes":"tt"}},
+            {"transportUrl":"https:///manifest.json","manifest":{"id":"broken","name":"Broken"}}
+        ]}}"""
+        val addons = StremioCoreSync.parseAddonCollection(json)
+        assertEquals(2, addons.size)
+
+        val one = addons.first { it.id == "a.one" }
+        assertEquals("https://Example.COM", one.baseUrl)
+        assertEquals("?token=SECRET", one.querySuffix)
+        assertEquals("https://Example.COM/stream/movie/tt1.json?token=SECRET", one.buildEndpointUrl("/stream/movie/tt1.json"))
+
+        val two = addons.first { it.id == "b.two" }
+        assertEquals("https://other.example", two.baseUrl)
+        assertTrue(two.supportsStreams)
+        assertEquals(listOf("movie"), two.streamTypes)
+        assertEquals(listOf("tt"), two.streamIdPrefixes)
+    }
+
+    @Test
+    fun `parseAddonCollection unions multiple stream resources and single-string forms`() {
+        val json = """{"result":{"addons":[
+            {"transportUrl":"https://multi.example/manifest.json",
+             "manifest":{"id":"multi","name":"Multi",
+               "resources":[
+                 {"name":"stream","types":["movie"],"idPrefixes":["tt"]},
+                 {"name":" Stream ","types":"series","idPrefixes":"kitsu"},
+                 {"name":"META"}
+               ],
+               "catalogs":[{"type":"movie","id":"top","extra":{"name":"search"}}]}},
+            {"transportUrl":"https://single.example/manifest.json",
+             "manifest":{"id":"single","name":"Single",
+               "resources":{"name":"stream","types":["anime"]},
+               "catalogs":[{"type":"movie","id":"c1","extra":"search"}]}}
+        ]}}"""
+        val addons = StremioCoreSync.parseAddonCollection(json)
+        assertEquals(2, addons.size)
+
+        val multi = addons.first { it.id == "multi" }
+        assertTrue(multi.supportsStreams)
+        assertTrue(multi.supportsMeta)
+        assertEquals(listOf("movie", "series"), multi.streamTypes)
+        assertEquals(listOf("tt", "kitsu"), multi.streamIdPrefixes)
+        assertTrue(multi.catalogs[0].supportsSearch)
+
+        val single = addons.first { it.id == "single" }
+        assertTrue(single.supportsStreams)
+        assertEquals(listOf("anime"), single.streamTypes)
+        assertTrue(single.catalogs[0].supportsSearch)
+    }
+
+    @Test
+    fun `datastore and collection parsers survive deeply nested payloads`() {
+        val deep = buildString {
+            append("{\"result\":")
+            repeat(500) { append("{\"a\":") }
+            append("1")
+            repeat(500) { append("}") }
+            append("}")
+        }
+        assertTrue(StremioCoreSync.parseAddonCollection(deep).isEmpty())
+        assertTrue(StremioCoreSync.parseDatastoreItems(deep).isEmpty())
+        assertFalse(StremioCoreSync.parseDatastorePutResult(deep))
+        assertNull(StremioCoreSync.parseAuthResponse(deep))
+        assertTrue(StremioCoreSync.parseLinkReadResponse(deep) is StremioCoreSync.LinkReadResult.Pending)
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).map { optString(it) }
 }

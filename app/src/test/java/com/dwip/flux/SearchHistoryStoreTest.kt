@@ -1,6 +1,8 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.ProfileKeyPolicy
 import com.dwip.flux.data.SearchHistoryLogic
+import com.dwip.flux.data.SearchHistoryStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,6 +83,22 @@ class SearchHistoryStoreTest {
     fun `deserialize trims entries`() {
         val raw = """["  Dune  ", " Inception"]"""
         assertEquals(listOf("Dune", "Inception"), SearchHistoryLogic.deserialize(raw))
+    }
+
+    @Test
+    fun `history key is profile-scoped with legacy main key preserved`() {
+        assertEquals(
+            SearchHistoryStore.KEY,
+            ProfileKeyPolicy.scopedKey("main", SearchHistoryStore.KEY),
+        )
+        assertEquals(
+            SearchHistoryStore.KEY,
+            ProfileKeyPolicy.scopedKey(null, SearchHistoryStore.KEY),
+        )
+        assertEquals(
+            "p_kids_${SearchHistoryStore.KEY}",
+            ProfileKeyPolicy.scopedKey("kids", SearchHistoryStore.KEY),
+        )
     }
 
     @Test

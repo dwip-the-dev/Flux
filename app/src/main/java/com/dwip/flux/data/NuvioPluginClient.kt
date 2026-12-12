@@ -1,16 +1,18 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 
 data class NuvioPluginConfig(
     val id: String,
@@ -72,12 +74,36 @@ data class NuvioPluginConfig(
 }
 
 object NuvioPluginClient {
-    private val scriptMemoryCache = ConcurrentHashMap<String, String>()
+    private const val MAX_CACHED_SCRIPTS = 16
+    private const val MAX_SCRIPT_CHARS = 4_000_000
+    private const val MAX_SCRIPT_BYTES = 4_000_000L
+    private const val MAX_MANIFEST_PLUGINS = 1_000
+    private const val MAX_RAW_STREAMS_CHARS = 4_000_000
+
+    // Bounded LRU: previously an unbounded ConcurrentHashMap retained every
+    // script ever fetched (each up to Http's 8MB body cap) for the process
+    // lifetime unless the plugin was explicitly removed.
+    private val scriptMemoryCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>): Boolean =
+            size > MAX_CACHED_SCRIPTS
+    }
+
+    private fun cacheGet(scriptUrl: String): String? =
+        synchronized(scriptMemoryCache) { scriptMemoryCache[scriptUrl] }
+
+    private fun cachePut(scriptUrl: String, script: String) {
+        synchronized(scriptMemoryCache) { scriptMemoryCache[scriptUrl] = script }
+    }
+
+    private fun cacheRemove(scriptUrl: String) {
+        synchronized(scriptMemoryCache) { scriptMemoryCache.remove(scriptUrl) }
+    }
+
     var cacheDir: File? = null
 
     fun clearCacheFor(plugins: List<NuvioPluginConfig>) {
         for (p in plugins) {
-            scriptMemoryCache.remove(p.scriptUrl)
+            cacheRemove(p.scriptUrl)
             val safeName = p.scriptUrl.hashCode().toString() + ".js"
             cacheDir?.let { File(it, safeName).delete() }
         }
@@ -104,7 +130,8 @@ object NuvioPluginClient {
         }
 
         val plugins = mutableListOf<NuvioPluginConfig>()
-        for (i in 0 until arr.length()) {
+        var enabledCount = 0
+        for (i in 0 until minOf(arr.length(), MAX_MANIFEST_PLUGINS)) {
             val item = arr.optJSONObject(i) ?: continue
             val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
             val filename = item.optString("filename")
@@ -121,7 +148,8 @@ object NuvioPluginClient {
                 (0 until tArr.length()).mapNotNull { tArr.optString(it).takeIf { s -> s.isNotBlank() } }
             }?.ifEmpty { listOf("movie", "tv") } ?: listOf("movie", "tv")
 
-            val defaultEnabled = item.optBoolean("enabled", true) && plugins.count { it.enabled } < 6
+            val defaultEnabled = item.optBoolean("enabled", true) && enabledCount < 6
+            if (defaultEnabled) enabledCount++
 
             plugins += NuvioPluginConfig(
                 id = "${baseHttp?.host.orEmpty()}:$id",
@@ -138,25 +166,29 @@ object NuvioPluginClient {
         return repoName to plugins
     }
 
-    private suspend fun loadScript(plugin: NuvioPluginConfig): String? {
-        scriptMemoryCache[plugin.scriptUrl]?.let { return it }
+    // Disk reads/writes run on IO here: callers invoke this from scopes that
+    // may be on Main, and reading/writing multi-MB scripts there freezes UI.
+    private suspend fun loadScript(plugin: NuvioPluginConfig): String? = withContext(Dispatchers.IO) {
+        cacheGet(plugin.scriptUrl)?.let { return@withContext it }
         val safeName = plugin.scriptUrl.hashCode().toString() + ".js"
         val cachedFile = cacheDir?.let { File(it, safeName) }
-        if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 50) {
+        if (cachedFile != null && cachedFile.exists() &&
+            cachedFile.length() in 51..MAX_SCRIPT_BYTES
+        ) {
             val disk = runCatching { cachedFile.readText() }.getOrNull()
-            if (!disk.isNullOrBlank()) {
-                scriptMemoryCache[plugin.scriptUrl] = disk
-                return disk
+            if (!disk.isNullOrBlank() && disk.length <= MAX_SCRIPT_CHARS) {
+                cachePut(plugin.scriptUrl, disk)
+                return@withContext disk
             }
         }
-        val res = runCatching { Http.get(plugin.scriptUrl) }.getOrNull() ?: return null
-        if (res.code in 200..299 && res.body.isNotBlank()) {
-            scriptMemoryCache[plugin.scriptUrl] = res.body
+        val res = runCatching { Http.get(plugin.scriptUrl) }.getOrNull() ?: return@withContext null
+        if (res.code in 200..299 && res.body.isNotBlank() && res.body.length <= MAX_SCRIPT_CHARS) {
+            cachePut(plugin.scriptUrl, res.body)
             cachedFile?.parentFile?.mkdirs()
             runCatching { cachedFile?.writeText(res.body) }
-            return res.body
+            return@withContext res.body
         }
-        return null
+        return@withContext null
     }
 
     suspend fun fetchPluginStreams(
@@ -194,22 +226,33 @@ object NuvioPluginClient {
         }
         if (active.isEmpty()) return@coroutineScope
 
-        active.map { plugin ->
+        // Bound concurrent plugin executions so a long enabled-plugin list
+        // cannot pin unlimited JS/IO threads at once (the engine also caps
+        // executions globally). The permit is taken before onBatch so a slow
+        // batch consumer does not block other plugins.
+        val pluginSemaphore = Semaphore(4)
+        active.distinctBy { it.scriptUrl }.map { plugin ->
             async {
-                val script = loadScript(plugin) ?: return@async
-                val rawStreamsJson = withTimeoutOrNull(14_000L) {
-                    runCatching {
-                        NuvioPluginEngine.executeGetStreams(
-                            script = script,
-                            tmdbId = numericTmdb,
-                            mediaType = mediaType,
-                            season = season,
-                            episode = episode,
-                        )
-                    }.getOrNull()
-                } ?: return@async
-                val parsed = withContext(Dispatchers.Default) {
-                    parsePluginStreamsJson(rawStreamsJson, plugin.name)
+                val parsed = pluginSemaphore.withPermit {
+                    val script = loadScript(plugin) ?: return@withPermit emptyList<FileLink>()
+                    val rawStreamsJson = withTimeoutOrNull(14_000L) {
+                        try {
+                            NuvioPluginEngine.executeGetStreams(
+                                script = script,
+                                tmdbId = numericTmdb,
+                                mediaType = mediaType,
+                                season = season,
+                                episode = episode,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
+                    } ?: return@withPermit emptyList<FileLink>()
+                    withContext(Dispatchers.Default) {
+                        parsePluginStreamsJson(rawStreamsJson, plugin.name)
+                    }
                 }
                 if (parsed.isNotEmpty()) onBatch(parsed)
             }
@@ -220,6 +263,7 @@ object NuvioPluginClient {
         rawJson: String,
         pluginName: String,
     ): List<FileLink> {
+        if (rawJson.length > MAX_RAW_STREAMS_CHARS) return emptyList()
         val trimmed = rawJson.trim()
         if (trimmed.isBlank() || trimmed == "null") return emptyList()
         return runCatching {

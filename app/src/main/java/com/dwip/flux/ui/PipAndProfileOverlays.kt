@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -70,6 +72,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.dwip.flux.data.HouseholdProfile
@@ -97,10 +102,15 @@ fun InAppPipMiniPlayer(
     playbackReady: Boolean = true,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = context as? LifecycleOwner
     val option = session.options.getOrNull(session.activeIndex) ?: return
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
     var isPlaying by remember { mutableStateOf(true) }
+    // Manual pause (HUD button) vs lifecycle pause (app backgrounded): only
+    // the latter auto-resumes, so a user pause survives backgrounding.
+    var userPaused by remember { mutableStateOf(false) }
+    var pausedByLifecycle by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var currentPosMs by remember(option.url) { mutableLongStateOf(session.resumePositionMs) }
     var playerError by remember(option.url, option.headers) { mutableStateOf<PlaybackException?>(null) }
@@ -144,7 +154,9 @@ fun InAppPipMiniPlayer(
     // session.resumePositionMs after that, e.g. the exiting fullscreen player's
     // dispose-save). With an ExoPlayer the poll below owns it.
     SideEffect {
-        if (exo == null) currentPosMs = session.resumePositionMs
+        if (exo == null && currentPosMs != session.resumePositionMs) {
+            currentPosMs = session.resumePositionMs
+        }
     }
 
     DisposableEffect(exo) {
@@ -168,21 +180,76 @@ fun InAppPipMiniPlayer(
         }
     }
 
-    LaunchedEffect(exo) {
+    // Pause on backgrounding (same idiom as PlayerScreen's observer): the
+    // mini player previously kept decoding/networking in the background —
+    // including audio — while the app was stopped. The observer is removed
+    // on dispose. A manual HUD pause (userPaused) is never auto-resumed.
+    DisposableEffect(exo, lifecycleOwner) {
+        val player = exo
+        val observer = LifecycleEventObserver { _, event ->
+            val p = player ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (p.playWhenReady && !userPaused) {
+                        pausedByLifecycle = true
+                        p.pause()
+                    } else {
+                        pausedByLifecycle = false
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (pausedByLifecycle && !userPaused) p.play()
+                    pausedByLifecycle = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    LaunchedEffect(exo, lifecycleOwner) {
         val player = exo ?: return@LaunchedEffect
         while (true) {
-            currentPosMs = player.currentPosition
+            // While backgrounded the poll wakes every 500ms for nothing;
+            // skip the position read (playback is lifecycle-paused above).
+            val state = lifecycleOwner?.lifecycle?.currentState
+            if (state == null || state.isAtLeast(Lifecycle.State.STARTED)) {
+                currentPosMs = player.currentPosition
+            }
             delay(500L)
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .navigationBarsPadding()
             .padding(end = 14.dp, bottom = 92.dp),
         contentAlignment = Alignment.BottomEnd,
     ) {
+        // Drag bounds: keep at least 48dp of the mini player on-screen on any
+        // edge. The offsets previously accumulated unbounded (offsetX += drag.x
+        // with no clamp), so one fling could park the player fully off-screen
+        // — still playing, with its expand/close controls unreachable.
+        val density = LocalDensity.current
+        val minVisiblePx = with(density) { 48.dp.toPx() }
+        val miniWidthPx = with(density) { 216.dp.toPx() }
+        val miniHeightPx = with(density) { 122.dp.toPx() }
+        val containerWidthPx = with(density) { maxWidth.toPx() }
+        val containerHeightPx = with(density) { maxHeight.toPx() }
+        val minOffsetX = -(containerWidthPx - minVisiblePx).coerceAtLeast(0f)
+        val maxOffsetX = (miniWidthPx - minVisiblePx).coerceAtLeast(0f)
+        val minOffsetY = -(containerHeightPx - minVisiblePx).coerceAtLeast(0f)
+        val maxOffsetY = (miniHeightPx - minVisiblePx).coerceAtLeast(0f)
+        // Re-clamp after rotation/resize shrinks the container under an
+        // already-dragged offset.
+        SideEffect {
+            val clampedX = offsetX.coerceIn(minOffsetX, maxOffsetX)
+            if (clampedX != offsetX) offsetX = clampedX
+            val clampedY = offsetY.coerceIn(minOffsetY, maxOffsetY)
+            if (clampedY != offsetY) offsetY = clampedY
+        }
         Box(
             modifier = Modifier
                 .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
@@ -191,11 +258,14 @@ fun InAppPipMiniPlayer(
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color.Black)
                 .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
-                .pointerInput(Unit) {
+                // Keyed on the bounds so a rotation/resize restarts the
+                // detector with fresh clamps instead of the stale captured
+                // values a Unit key would keep forever.
+                .pointerInput(minOffsetX, maxOffsetX, minOffsetY, maxOffsetY) {
                     detectDragGestures { change, drag ->
                         change.consume()
-                        offsetX += drag.x
-                        offsetY += drag.y
+                        offsetX = (offsetX + drag.x).coerceIn(minOffsetX, maxOffsetX)
+                        offsetY = (offsetY + drag.y).coerceIn(minOffsetY, maxOffsetY)
                     }
                 }
                 .clickable { showHud = !showHud },
@@ -251,6 +321,10 @@ fun InAppPipMiniPlayer(
                         }
                     },
                     update = { pv -> if (pv.player !== player) pv.player = player },
+                    // Detach the surface when the view leaves composition so
+                    // the PlayerView cannot hold a surface/player that the
+                    // DisposableEffect above is concurrently releasing.
+                    onRelease = { pv -> if (pv.player === player) pv.player = null },
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -356,7 +430,13 @@ fun InAppPipMiniPlayer(
                                     .size(48.dp)
                                     .clip(CircleShape)
                                     .clickable {
-                                        if (player.isPlaying) player.pause() else player.play()
+                                        if (player.isPlaying) {
+                                            userPaused = true
+                                            player.pause()
+                                        } else {
+                                            userPaused = false
+                                            player.play()
+                                        }
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -557,7 +637,7 @@ fun ProfileSwitcherOverlay(
                     )
                     OutlinedTextField(
                         value = newName,
-                        onValueChange = { newName = it },
+                        onValueChange = { newName = it.take(64) },
                         label = { Text("Profile Name (e.g. Partner)") },
                         singleLine = true,
                         colors = fieldColors,
