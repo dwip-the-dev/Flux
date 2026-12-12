@@ -54,6 +54,10 @@ object ExternalPlayerIntents {
     /** VLC String extra carrying the subtitle location to load. */
     const val VLC_SUBTITLES_LOCATION_KEY = "subtitles_location"
 
+    const val MAX_TITLE_CHARS = 256
+    const val MAX_SUBTITLE_URL_CHARS = 4096
+    const val MAX_SUBTITLE_LANGUAGE_CHARS = 64
+
     /**
      * A pure intent specification: the package to target (null for the
      * system chooser) and the string extras to `putExtra` on the intent.
@@ -91,7 +95,7 @@ object ExternalPlayerIntents {
         outroStartMs: Long? = null,
         outroEndMs: Long? = null,
     ): Spec {
-        val sub = trimmedOrNull(subtitleUrl)
+        val sub = usableSubtitleUrl(subtitleUrl)
         val extras = playbackExtras(title, startMs).toMutableMap().apply {
             if (sub != null) put(VLC_SUBTITLES_LOCATION_KEY, sub)
         }
@@ -197,8 +201,8 @@ object ExternalPlayerIntents {
         return Spec(
             packageName = packageName,
             extras = extras,
-            subtitleUrl = trimmedOrNull(subtitleUrl),
-            subtitleLanguage = trimmedOrNull(subtitleLanguage),
+            subtitleUrl = usableSubtitleUrl(subtitleUrl),
+            subtitleLanguage = trimmedOrNull(subtitleLanguage)?.take(MAX_SUBTITLE_LANGUAGE_CHARS),
             introStartMs = intro?.first,
             introEndMs = intro?.second,
             outroStartMs = outro?.first,
@@ -213,11 +217,32 @@ object ExternalPlayerIntents {
         return if (end > start) start to end else null
     }
 
+    /**
+     * A subtitle location is forwarded (as VLC's `subtitles_location` String
+     * extra or an MX/mpv Uri-array extra) for a *different* app to open, and
+     * its value originates from addon/source metadata. Only remote http(s)
+     * URLs are forwarded: a file:, content:, intent:, javascript: or other
+     * scheme would make the external player open a device-local or
+     * handler-dispatched target the user never picked. Oversized values are
+     * dropped rather than risking binder limits. Pure string checks only.
+     */
+    private fun usableSubtitleUrl(value: String?): String? {
+        val trimmed = value?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_SUBTITLE_URL_CHARS }
+            ?: return null
+        return trimmed.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+    }
+
     private fun trimmedOrNull(value: String?): String? =
         value?.trim()?.takeIf { it.isNotEmpty() }
 
+    // Titles/languages here come from media metadata (potentially
+    // addon-supplied). Cap them so a hostile multi-megabyte string cannot
+    // blow the Intent binder transaction limit when the caller puts them in
+    // extras.
     private fun trimmedTitleOrNull(title: String?): String? =
-        title?.trim()?.takeIf { it.isNotEmpty() }
+        title?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_TITLE_CHARS)
 
     private fun playbackExtras(title: String?, startMs: Long): Map<String, String> {
         val trimmed = trimmedTitleOrNull(title)

@@ -12,10 +12,12 @@ enum class SourceId(val key: String, val label: String) {
     KNABEN("knaben", "Knaben"),
     ARCHIVE_ORG("archive", "Internet Archive"),
     TMDB("tmdb", "TMDB"),
+    CINEXTMA("cinextma", "Cinextma"),
     GENERIC_WP("generic_wp", "Custom Site"),
     PEERTUBE("peertube", "PeerTube"),
     WIKIMEDIA("wikimedia", "Wikimedia Commons"),
-    PDREVIEW("pdreview", "Public Domain Review");
+    PDREVIEW("pdreview", "Public Domain Review"),
+    STREAMBERT("streambert", "Streambert");
 
     companion object {
         fun from(key: String?): SourceId = entries.firstOrNull { it.key == key } ?: CINEMETA

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Pre-API-31 backup rules (fullBackupContent): keep flux_prefs.xml (tokens/history) out of backups. -->
+<!-- Pre-API-31 backup rules (fullBackupContent): keep prefs (tokens/history), local-torrent entries and the stream-cache DB out of backups. -->
 <full-backup-content>
     <exclude domain="sharedpref" path="flux_prefs.xml" />
+    <exclude domain="sharedpref" path="flux_local_torrents.xml" />
+    <exclude domain="database" path="flux.db" />
+    <exclude domain="database" path="flux.db-wal" />
+    <exclude domain="database" path="flux.db-shm" />
+    <exclude domain="database" path="flux.db-journal" />
 </full-backup-content>

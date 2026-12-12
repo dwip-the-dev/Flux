@@ -48,7 +48,9 @@ object SubtitleSpeechAligner {
         return if (sorted.size % 2 == 1) {
             sorted[mid]
         } else {
-            (sorted[mid - 1] + sorted[mid]) / 2.0
+            // Halve before adding so extreme finite offsets cannot overflow
+            // to Infinity (contract: result is always finite when non-null).
+            sorted[mid - 1] / 2.0 + sorted[mid] / 2.0
         }
     }
 }

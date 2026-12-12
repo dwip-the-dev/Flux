@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -50,6 +51,15 @@ object WpSiteParser {
 
     private val posterBadTokens = listOf("placeholder", "blank.gif", "loader")
 
+    private const val MAX_CARDS_SCANNED = 2000
+    private const val MAX_DETAIL_CONTAINERS = 1000
+    private const val MAX_SCAN_CHARS = 8192
+    private const val MAX_LABEL_CHARS = 1024
+    private const val MAX_TITLE_CHARS = 1024
+    private const val MAX_URL_CHARS = 8192
+    private const val MAX_SYNOPSIS_CHARS = 8192
+    private val schemeRegex = Regex("[A-Za-z][A-Za-z0-9+.-]*")
+
     /**
      * Parses listing cards from a home/search [doc].
      *
@@ -71,10 +81,14 @@ object WpSiteParser {
      * Year/quality/kind come from the whole card text (falling back to the
      * resolved title, which may only exist as image alt text).
      * Cards with a blank href or title are skipped; hrefs are de-duplicated,
-     * keeping the first card seen for a given href.
+     * keeping the first card seen for a given href. Only strict http(s)
+     * hrefs on the [baseUrl] site host become items (see parseCards body).
      */
     fun parseCards(doc: Document, baseUrl: String, config: WpSiteConfig, source: SourceId): List<MediaItem> {
-        val elements = runCatching { doc.select(config.cardSelector) }.getOrNull() ?: return emptyList()
+        // Bound work on a huge page (the default selector includes bare
+        // `article`, and a hostile/templated page can carry thousands).
+        val elements = runCatching { doc.select(config.cardSelector).take(MAX_CARDS_SCANNED) }.getOrNull()
+            ?: return emptyList()
         val seen = HashSet<String>()
         val items = mutableListOf<MediaItem>()
 
@@ -84,20 +98,28 @@ object WpSiteParser {
                 ?: continue
 
             val rawHref = anchor.attr("href").trim()
-            if (rawHref.isBlank() || isNonPageHref(rawHref)) continue
+            if (rawHref.isBlank() || !isUsablePageHref(rawHref)) continue
             val href = resolveUrl(anchor, "href", baseUrl)
-            if (href.isBlank()) continue
+            if (href.isBlank() || !isStrictHttpUrl(href)) continue
             // A card whose first anchor is a magnet/data link resolves to a
             // non-http href: it is not a detail page Http.get could fetch, so
             // it must not become a MediaItem (mirrors Hdhub4uSource.parseCards).
-            if (!href.startsWith("http", ignoreCase = true)) continue
+            // Cards are also pinned to the listing site host (www/subdomain
+            // variants): a cross-host card would make detail() fetch a page
+            // the user never configured, from a document `<base>` or a
+            // credential/backslash trick included.
+            if (baseUrl.toHttpUrlOrNull()?.host.isNullOrBlank().not() &&
+                !isSameSiteUrl(href, baseUrl)
+            ) {
+                continue
+            }
 
             val img = element.selectFirst("img") ?: anchor.selectFirst("img")
             val title = resolveTitle(element, anchor, img, config)
             if (title.isBlank()) continue
             if (!seen.add(href)) continue
 
-            val cardText = element.text()
+            val cardText = element.text().take(MAX_SCAN_CHARS)
             items += MediaItem(
                 id = href,
                 title = title,
@@ -143,27 +165,32 @@ object WpSiteParser {
             doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }
                 ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.takeIf { it.isNotBlank() }
                 ?: item.title,
-        ).ifBlank { item.title }
+        ).take(MAX_TITLE_CHARS).ifBlank { item.title.take(MAX_TITLE_CHARS) }
 
         val ogImage = doc.selectFirst("meta[property=og:image]")?.let { meta ->
             resolveUrl(meta, "content", baseUrl)
-                .takeIf { it.startsWith("http", ignoreCase = true) && isUsablePoster(it) }
+                .takeIf { isStrictHttpUrl(it) && isUsablePoster(it) }
         }
         val poster = ogImage ?: item.poster
 
-        val paragraphs = doc.select("p").map { it.text().trim() }
-        val synopsis = paragraphs.firstOrNull { it.length > 40 }
+        val paragraphs = doc.select("p").take(1000)
+            .map { it.text().trim().take(MAX_SCAN_CHARS) }
+        val synopsis = (paragraphs.firstOrNull { it.length > 40 }
             ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
-            ?: paragraphs.firstOrNull { it.isNotBlank() }
+            ?: paragraphs.firstOrNull { it.isNotBlank() })?.take(MAX_SYNOPSIS_CHARS)
 
         val needles = config.detailLinkContains.map { it.trim() }.filter { it.isNotEmpty() }
         val seen = HashSet<String>()
         val files = mutableListOf<FileLink>()
 
-        val containers = runCatching { doc.select(config.fileItemSelector) }.getOrNull().orEmpty()
+        val containers = runCatching { doc.select(config.fileItemSelector).take(MAX_DETAIL_CONTAINERS) }
+            .getOrNull().orEmpty()
         for (container in containers) {
-            val containerText = container.text()
+            val containerText = container.text().take(MAX_SCAN_CHARS)
+            // Computed once per container (was re-cleaned and re-scanned
+            // for every anchor in the container).
+            val containerLabel = Util.cleanLabel(containerText)
             val anchors = mutableListOf<Element>()
             if (container.tagName().equals("a", ignoreCase = true) && container.hasAttr("href")) {
                 anchors += container
@@ -172,11 +199,11 @@ object WpSiteParser {
 
             for (anchor in anchors) {
                 val rawHref = anchor.attr("href").trim()
-                if (rawHref.isBlank() || isNonPageHref(rawHref)) continue
+                if (rawHref.isBlank() || !isUsablePageHref(rawHref)) continue
                 val href = resolveUrl(anchor, "href", baseUrl)
-                if (href.isBlank() || !href.startsWith("http", ignoreCase = true)) continue
+                if (href.isBlank() || !isStrictHttpUrl(href)) continue
 
-                val anchorText = Util.cleanLabel(anchor.text())
+                val anchorText = Util.cleanLabel(anchor.text().take(MAX_SCAN_CHARS))
                 if (isSocialAnchor(href, anchorText)) continue
 
                 val accepted = if (needles.isEmpty()) {
@@ -187,15 +214,18 @@ object WpSiteParser {
                 if (!accepted) continue
                 if (!seen.add(href)) continue
 
-                val labelText = Util.cleanLabel(containerText).ifBlank { anchorText }
-                val combinedText = "$labelText $containerText $anchorText"
+                val labelText = containerLabel.ifBlank { anchorText }.take(MAX_LABEL_CHARS)
+                // Capped scan text: building/scanning the full container
+                // text per anchor is quadratic on a container holding
+                // many anchors under a huge subtree.
+                val combinedText = "$labelText ${containerText.take(MAX_SCAN_CHARS)} $anchorText"
                 val quality = Util.qualityOf(combinedText)
                 val label = labelText.ifBlank { quality ?: Util.hostOf(href).ifBlank { "File" } }
 
                 files += FileLink(
                     label = label,
                     url = href,
-                    size = Util.sizeOf(combinedText),
+                    size = Util.sizeOf(combinedText)?.take(32),
                     quality = quality,
                     host = Util.hostOf(href),
                     sourceLabel = item.source.label.ifBlank { "Custom Site" },
@@ -204,7 +234,7 @@ object WpSiteParser {
             }
         }
 
-        val sorted = files.sortedWith(Util.fileComparator(decodes4kMain10 = true))
+        val sorted = Util.sortStreams(files, decodes4kMain10 = true)
 
         return MediaDetail(
             item = item.copy(
@@ -233,9 +263,9 @@ object WpSiteParser {
     // embed challenge scripts, so only a real interstitial <title> counts.
     internal fun isChallengePage(body: String): Boolean {
         if (body.isBlank()) return false
-        val lower = body.lowercase()
-        return "<title>just a moment" in lower ||
-            "attention required! | cloudflare" in lower
+        // Case-insensitive contains: no lowercase copy of an 8MB body.
+        return body.contains("<title>just a moment", ignoreCase = true) ||
+            body.contains("attention required! | cloudflare", ignoreCase = true)
     }
 
     private fun resolveTitle(
@@ -279,7 +309,7 @@ object WpSiteParser {
             ?: imgTitle
             ?: elementTitle
 
-        return Util.cleanTitle(rawTitle.orEmpty())
+        return Util.cleanTitle(rawTitle.orEmpty()).take(MAX_TITLE_CHARS)
     }
 
     private fun posterFromImg(img: Element?, baseUrl: String, config: WpSiteConfig): String? {
@@ -287,29 +317,168 @@ object WpSiteParser {
         for (attr in config.posterAttrs) {
             if (attr.isBlank()) continue
             // Check the raw attribute first so an empty src="" cannot
-            // resolve to the base URL itself.
+            // resolve to the base URL itself. Only the validated resolved
+            // form is returned: a raw `startsWith("http")` fallback would
+            // resurrect backslash/credential/odd-scheme values that
+            // resolveUrl just rejected and that OkHttp-based loaders
+            // downstream would reinterpret differently.
             val raw = img.attr(attr).trim()
             if (!isUsablePoster(raw)) continue
             val resolved = resolveUrl(img, attr, baseUrl)
-            if (isUsablePoster(resolved) && resolved.startsWith("http", ignoreCase = true)) return resolved
-            if (raw.startsWith("http", ignoreCase = true)) return raw
+            if (isUsablePoster(resolved) && isStrictHttpUrl(resolved)) return resolved
         }
         return null
     }
 
     private fun isUsablePoster(value: String): Boolean {
-        if (value.isBlank()) return false
+        if (value.isBlank() || value.length > MAX_URL_CHARS) return false
+        if (containsForbiddenUrlChars(value)) return false
         val lower = value.lowercase()
         if (lower.startsWith("data:")) return false
         return posterBadTokens.none { lower.contains(it) }
     }
 
-    private fun isNonPageHref(rawHref: String): Boolean {
-        val lower = rawHref.trim().lowercase()
-        return lower.startsWith("#") ||
-            lower.startsWith("javascript:") ||
-            lower.startsWith("mailto:") ||
-            lower.startsWith("tel:")
+    /**
+     * A raw href that could be a page/file link: relative (incl.
+     * protocol-relative) or absolute http(s) with `//`, never a fragment,
+     * magnet, other scheme (`javascript:`, `data:`, `file:`, `intent:`, …),
+     * credential-bearing authority, or a value carrying control chars /
+     * backslashes (downstream OkHttp/WebView/Intent parsers strip
+     * tabs/newlines and treat `\` as `/`, changing the meaning of values
+     * that pass a naive prefix check here).
+     */
+    private fun isUsablePageHref(rawHref: String): Boolean {
+        val href = rawHref.trim()
+        if (href.isBlank() || href.length > MAX_URL_CHARS) return false
+        if (containsForbiddenUrlChars(href)) return false
+        if (href.startsWith("#")) return false
+        if (href.startsWith("magnet:", ignoreCase = true)) return false
+        if (rawAuthorityHasUserInfo(href)) return false
+        val colon = href.indexOf(':')
+        val firstDelim = href.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        if (colon > 0 && (firstDelim == -1 || colon < firstDelim)) {
+            val scheme = href.substring(0, colon)
+            if (!schemeRegex.matches(scheme)) return false
+            if (!scheme.equals("http", ignoreCase = true) &&
+                !scheme.equals("https", ignoreCase = true)
+            ) {
+                return false
+            }
+            return href.substring(colon + 1).startsWith("//")
+        }
+        return true
+    }
+
+    private fun isStrictHttpUrl(value: String): Boolean =
+        value.startsWith("http://", ignoreCase = true) ||
+            value.startsWith("https://", ignoreCase = true)
+
+    private fun containsForbiddenUrlChars(value: String): Boolean =
+        value.any { it < ' ' || it == '\u007F' || it == '\\' }
+
+    /** True when an absolute/protocol-relative raw value embeds `user@`/`user:pass@` authority. */
+    private fun rawAuthorityHasUserInfo(raw: String): Boolean {
+        val start = when {
+            raw.startsWith("//") -> 2
+            else -> {
+                val schemeEnd = raw.indexOf("://")
+                if (schemeEnd >= 0) schemeEnd + 3 else return false
+            }
+        }
+        val authority = raw.substring(start).takeWhile { it != '/' && it != '?' && it != '#' }
+        return authority.contains('@')
+    }
+
+    private fun canonicalHost(host: String): String =
+        host.lowercase().trim().trimEnd('.').trimStart('[').trimEnd(']').removePrefix("www.")
+
+    private fun isIpLiteralHost(host: String): Boolean =
+        host.contains(':') || host.split('.').size == 4 && host.all { it.isDigit() || it == '.' }
+
+    /** www-insensitive equal-host or parent/subdomain relationship (IPs: exact only). */
+    private fun sameSiteHosts(a: String, b: String): Boolean {
+        val ca = canonicalHost(a)
+        val cb = canonicalHost(b)
+        if (ca.isBlank() || cb.isBlank()) return false
+        if (ca == cb) return true
+        if (isIpLiteralHost(ca) || isIpLiteralHost(cb)) return false
+        return ca.endsWith(".$cb") || cb.endsWith(".$ca")
+    }
+
+    /** True when two URL strings share a site host (see [sameSiteHosts]); blank/invalid hosts never match. */
+    internal fun isSameSiteUrl(url: String, base: String): Boolean {
+        val a = url.toHttpUrlOrNull()?.host.orEmpty()
+        val b = base.toHttpUrlOrNull()?.host.orEmpty()
+        return sameSiteHosts(a, b)
+    }
+
+    /**
+     * Literal non-public host (OkHttp-canonical: decimal/octal/hex/short
+     * IPv4 forms already folded to dotted quad, unicode folded to
+     * punycode). DNS names are not resolved in a pure parser.
+     */
+    private fun isNonPublicHost(rawHost: String): Boolean {
+        val host = rawHost.lowercase().trim().trimEnd('.').trimStart('[').trimEnd(']')
+        if (host == "localhost" || host.endsWith(".localhost")) return true
+        if (host.contains(':')) {
+            if (host == "::1" || host == "::") return true
+            if (host.startsWith("::ffff:")) {
+                val rest = host.removePrefix("::ffff:")
+                if (isNonPublicIpv4(rest)) return true
+                val parts = rest.split(':')
+                if (parts.size == 2) {
+                    val hi = parts[0].toIntOrNull(16)
+                    val lo = parts[1].toIntOrNull(16)
+                    if (hi != null && lo != null) {
+                        val mapped = "${hi shr 8}.${hi and 0xFF}.${lo shr 8}.${lo and 0xFF}"
+                        if (isNonPublicIpv4(mapped)) return true
+                    }
+                }
+                return false
+            }
+            val first = host.substringBefore(':').toIntOrNull(16)
+            return first != null && (first in 0xFE80..0xFEBF || first in 0xFC00..0xFDFF)
+        }
+        return isNonPublicIpv4(host)
+    }
+
+    private fun isNonPublicIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val n = parts.map { it.toIntOrNull() ?: return false }
+        if (n.any { it !in 0..255 }) return false
+        val (a, b, c) = Triple(n[0], n[1], n[2])
+        return a == 0 || a == 10 || a == 127 || a >= 224 ||
+            (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+            (a == 169 && b == 254) || (a == 100 && b in 64..127) ||
+            (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19))
+    }
+
+    /**
+     * Final gate for a resolved URL: strict http(s), bounded,
+     * control/backslash-free, OkHttp-parseable, no credential authority
+     * in the raw value (userinfo inherited from resolving a relative
+     * value against the trusted base is kept only on that same site),
+     * and never a literal non-public host unless it is the trusted base
+     * host itself. Cross-host public hosts remain allowed here — file
+     * and poster hosts are cross-host by design; cards/detail add their
+     * own same-site requirement on top.
+     */
+    private fun validateHttpUrl(candidate: String, trustedBase: String, raw: String): String? {
+        if (candidate.isBlank() || candidate.length > MAX_URL_CHARS) return null
+        if (containsForbiddenUrlChars(candidate)) return null
+        if (!isStrictHttpUrl(candidate)) return null
+        val parsed = candidate.toHttpUrlOrNull() ?: return null
+        val host = parsed.host
+        if (host.isBlank()) return null
+        val baseHost = trustedBase.toHttpUrlOrNull()?.host.orEmpty()
+        if (parsed.username.isNotEmpty() &&
+            (rawAuthorityHasUserInfo(raw) || !sameSiteHosts(host, baseHost))
+        ) {
+            return null
+        }
+        if (isNonPublicHost(host) && !sameSiteHosts(host, baseHost)) return null
+        return candidate
     }
 
     /** Telegram/WhatsApp anchors are community links, never playable files. */
@@ -332,25 +501,52 @@ object WpSiteParser {
      * Absolute URL for [attr] on [element]: the document-resolved URL when
      * the document has a base, else the raw absolute value, else [raw]
      * resolved against [baseUrl]. Blank attributes stay blank (they must
-     * never resolve to the base URL itself).
+     * never resolve to the base URL itself). The chosen candidate must
+     * pass [validateHttpUrl]; values with control chars, backslashes or a
+     * credential-bearing raw authority, and non-http(s) schemes, yield "".
+     * (The previous loose `startsWith("http")` fallback let odd schemes
+     * such as `httpx:`/`http-evil:` through to FileLink.url/MediaItem.id,
+     * where OkHttp-based sinks parse them differently.)
      */
     private fun resolveUrl(element: Element, attr: String, baseUrl: String): String {
         val raw = element.attr(attr).trim()
-        if (raw.isBlank()) return ""
+        if (raw.isBlank() || raw.length > MAX_URL_CHARS) return ""
+        if (containsForbiddenUrlChars(raw) || rawAuthorityHasUserInfo(raw)) return ""
+        val trustedBase = baseUrl.trim()
+            .ifBlank { runCatching { element.baseUri().trim() }.getOrDefault("") }
         val abs = runCatching { element.absUrl(attr).trim() }.getOrDefault("")
-        if (abs.startsWith("http://", ignoreCase = true) || abs.startsWith("https://", ignoreCase = true)) {
-            return abs
-        }
-        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            return raw
-        }
-        val base = baseUrl.trim().ifBlank { runCatching { element.baseUri().trim() }.getOrDefault("") }
-        if (base.isNotBlank()) {
-            runCatching { URI(base).resolve(raw).toString() }.getOrNull()?.let { resolved ->
-                if (resolved.startsWith("http", ignoreCase = true)) return resolved
+        val candidate = when {
+            isStrictHttpUrl(abs) -> abs
+            isStrictHttpUrl(raw) -> raw
+            trustedBase.isNotBlank() -> {
+                runCatching { URI(trustedBase).resolve(raw).toString() }.getOrNull()
+                    ?.takeIf { isStrictHttpUrl(it) } ?: abs.ifBlank { raw }
             }
+            else -> abs.ifBlank { raw }
         }
-        return abs.ifBlank { raw }
+        return validateHttpUrl(candidate, trustedBase, raw).orEmpty()
+    }
+
+    /**
+     * Whether [url] may be fetched as a detail page for a source bound to
+     * [baseUrl]: strict http(s), bounded, control/backslash-free, no
+     * credential authority, OkHttp-parseable site host (www/subdomain
+     * variants of the base host accepted). A blank base host allows any
+     * public host (literal non-public hosts still rejected).
+     */
+    internal fun isSafeDetailUrl(url: String, baseUrl: String): Boolean {
+        val value = url.trim()
+        if (value.isBlank() || value.length > MAX_URL_CHARS) return false
+        if (containsForbiddenUrlChars(value) || !isStrictHttpUrl(value)) return false
+        if (rawAuthorityHasUserInfo(value)) return false
+        val parsed = value.toHttpUrlOrNull() ?: return false
+        if (parsed.host.isBlank() || parsed.username.isNotEmpty()) return false
+        val baseHost = baseUrl.trim().toHttpUrlOrNull()?.host.orEmpty()
+        return if (baseHost.isNotBlank()) {
+            sameSiteHosts(parsed.host, baseHost)
+        } else {
+            !isNonPublicHost(parsed.host)
+        }
     }
 }
 
@@ -398,12 +594,24 @@ class GenericWordPressSource(
     }
 
     override suspend fun detail(item: MediaItem): MediaDetail {
+        // Never fetch an item URL that is not a strict http(s) page on this
+        // site's host: MediaItem.id can arrive from routing that string-
+        // matches the base (`https://example.com@evil…` prefix), from a
+        // document `<base>`, or from an externally built item.
+        if (!WpSiteParser.isSafeDetailUrl(item.id, baseUrl)) return fallbackDetail(item)
         val page = runCatching { Http.get(item.id, referer = "$baseUrl/") }.getOrNull()
             ?: return fallbackDetail(item)
         if (page.code !in 200..299 || page.body.isBlank() || WpSiteParser.isChallengePage(page.body)) {
             return fallbackDetail(item)
         }
         val effectiveBase = page.url.ifBlank { item.id }
+        // A redirect off this site's host (wrong mirror) must not supply
+        // the detail's files/poster under this source's identity.
+        if (baseUrl.toHttpUrlOrNull()?.host.isNullOrBlank().not() &&
+            !WpSiteParser.isSameSiteUrl(effectiveBase, baseUrl)
+        ) {
+            return fallbackDetail(item)
+        }
         val doc = Jsoup.parse(page.body, effectiveBase)
         return WpSiteParser.parseDetail(doc, item, effectiveBase, config)
     }

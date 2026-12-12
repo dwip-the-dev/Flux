@@ -89,6 +89,16 @@ object StremioCoreSync {
     /** Values below this are treated as epoch seconds, not milliseconds. */
     private const val EPOCH_SECONDS_THRESHOLD = 100_000_000_000L
 
+    /** Latest plausible `lastWatched` epoch-ms (9999-12-31T23:59:59.999Z). */
+    private const val MAX_EPOCH_MS = 253_402_300_799_999L
+
+    /** Generous cap (~100 years of ms) for progress/duration state fields. */
+    private const val MAX_STATE_TIME_MS = 3_155_760_000_000L
+
+    internal const val MAX_COLLECTION_ADDONS = 10_000
+    internal const val MAX_LIBRARY_ITEMS = 10_000
+    internal const val MAX_NESTED_ENTRIES = 1_000
+
     // ------------------------------------------------------------------
     // Auth payloads / parsing
     // ------------------------------------------------------------------
@@ -127,7 +137,7 @@ object StremioCoreSync {
      * tolerantly and stay null when absent.
      */
     fun parseAuthResponse(json: String): CoreSession? = try {
-        if (json.isBlank()) {
+        if (json.isBlank() || hasExcessiveJsonDepth(json)) {
             null
         } else {
             val root = JSONObject(json)
@@ -154,7 +164,7 @@ object StremioCoreSync {
      * the server's reason instead of a bare HTTP code.
      */
     fun parseAuthError(json: String): String? = try {
-        if (json.isBlank()) {
+        if (json.isBlank() || hasExcessiveJsonDepth(json)) {
             null
         } else {
             val root = JSONObject(json)
@@ -181,7 +191,7 @@ object StremioCoreSync {
      * WebView sign-in fallback. Tolerates a wrapped `{"user": {...}}`.
      */
     fun parseStoredUserJson(json: String?): CoreSession? = try {
-        if (json.isNullOrBlank()) {
+        if (json.isNullOrBlank() || hasExcessiveJsonDepth(json)) {
             null
         } else {
             val root = JSONObject(json)
@@ -228,6 +238,21 @@ object StremioCoreSync {
     private val emailInTextRegex = Regex("\"email\"\\s*:\\s*\"([^\"]+@[^\"]+)\"")
 
     /**
+     * Hard cap on stored-text/blob size accepted by the session extractors.
+     * These inputs originate from WebView localStorage dumps; unbounded blobs
+     * (multi-MB dumps, deeply nested junk) must not turn a login capture into
+     * an unbounded parse/search on the caller's thread. Real profile blobs
+     * are a few KB.
+     */
+    internal const val MAX_STORED_TEXT_CHARS = 1_000_000
+
+    /** Max nesting depth walked by [searchSession] (real profile blobs are <10 deep). */
+    internal const val MAX_SESSION_SEARCH_DEPTH = 32
+
+    /** Max nodes visited by one [searchSession] walk. */
+    internal const val MAX_SESSION_SEARCH_NODES = 10_000
+
+    /**
      * Extracts a session from an arbitrary stored JSON blob. Current
      * stremio-core web builds persist the whole profile (including auth)
      * as one nested localStorage value rather than flat `user`/`authKey`
@@ -236,15 +261,24 @@ object StremioCoreSync {
      * Falls back to scanning the raw text for truncated/non-JSON values.
      */
     fun extractSessionFromStoredText(text: String?): CoreSession? {
+        if (text != null && text.length > MAX_STORED_TEXT_CHARS) return null
         val trimmed = text?.trim().orEmpty()
         if (trimmed.isBlank()) return null
         val parsed = try {
             when {
+                // Skip the recursive JSON parser on absurd nesting; the
+                // raw-text regex fallback below still runs (deep authKey case).
+                hasExcessiveJsonDepth(trimmed) -> null
                 trimmed.startsWith("{") -> searchSession(JSONObject(trimmed))
                 trimmed.startsWith("[") -> searchSession(JSONArray(trimmed))
                 else -> null
             }
         } catch (_: Exception) {
+            null
+        } catch (_: StackOverflowError) {
+            // JSONObject's own recursive parser can overflow on adversarial
+            // nesting before searchSession's depth cap ever runs; the regex
+            // fallback below still gets its chance on the raw text.
             null
         }
         if (parsed != null) return parsed
@@ -267,8 +301,9 @@ object StremioCoreSync {
      * looks like a signed-in session (e.g. guest mode).
      */
     fun parseStoredLocalStorageDump(dumpJson: String?): CoreSession? {
+        if (dumpJson != null && dumpJson.length > MAX_STORED_TEXT_CHARS) return null
         val root = try {
-            if (dumpJson.isNullOrBlank()) null else JSONObject(dumpJson)
+            if (dumpJson.isNullOrBlank() || hasExcessiveJsonDepth(dumpJson)) null else JSONObject(dumpJson)
         } catch (_: Exception) {
             null
         } ?: return extractSessionFromStoredText(dumpJson)
@@ -288,7 +323,17 @@ object StremioCoreSync {
         return null
     }
 
-    private fun searchSession(node: Any?): CoreSession? {
+    private fun searchSession(root: Any?): CoreSession? =
+        searchSession(root, depth = 0, budget = intArrayOf(MAX_SESSION_SEARCH_NODES))
+
+    /**
+     * Depth- and budget-bounded walk: stored blobs are attacker/page-shaped
+     * data, so a deeply nested or simply huge dump must terminate quickly
+     * instead of overflowing the stack (StackOverflowError is an Error the
+     * callers' Exception catches never saw) or scanning unbounded nodes.
+     */
+    private fun searchSession(node: Any?, depth: Int, budget: IntArray): CoreSession? {
+        if (depth > MAX_SESSION_SEARCH_DEPTH || budget[0]-- <= 0) return null
         return when (node) {
             is JSONObject -> {
                 // stremio-web profile shape: {"auth": {"key": "...", "user": {...}}}
@@ -312,13 +357,13 @@ object StremioCoreSync {
                     )
                 }
                 for (name in node.keys()) {
-                    searchSession(node.opt(name))?.let { return it }
+                    searchSession(node.opt(name), depth + 1, budget)?.let { return it }
                 }
                 null
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    searchSession(node.opt(i))?.let { return it }
+                    searchSession(node.opt(i), depth + 1, budget)?.let { return it }
                 }
                 null
             }
@@ -350,7 +395,7 @@ object StremioCoreSync {
     }
 
     fun parseLinkCodeResponse(json: String?): LinkCode? = try {
-        if (json.isNullOrBlank()) {
+        if (json.isNullOrBlank() || hasExcessiveJsonDepth(json)) {
             null
         } else {
             val root = JSONObject(json)
@@ -364,7 +409,7 @@ object StremioCoreSync {
     }
 
     fun parseLinkReadResponse(json: String?): LinkReadResult {
-        if (json.isNullOrBlank()) return LinkReadResult.Pending
+        if (json.isNullOrBlank() || hasExcessiveJsonDepth(json)) return LinkReadResult.Pending
         return try {
             val root = JSONObject(json)
             val result = root.optJSONObject("result")
@@ -373,7 +418,9 @@ object StremioCoreSync {
                 LinkReadResult.Success(authKey)
             } else {
                 val error = root.optJSONObject("error")
-                val code = error?.optInt("code", -1) ?: -1
+                // optInt does not coerce numeric strings on Android; a string
+                // "101" pending code must not fall through to Failed.
+                val code = error?.let { optLongFlexible(it, "code") }?.toInt() ?: -1
                 if (code == 101) {
                     LinkReadResult.Pending
                 } else {
@@ -407,18 +454,29 @@ object StremioCoreSync {
      * `manifest.catalogs`. Junk entries are skipped; never throws.
      */
     fun parseAddonCollection(json: String?): List<StremioAddonConfig> = try {
-        if (json.isNullOrBlank()) {
+        if (json.isNullOrBlank() || hasExcessiveJsonDepth(json)) {
             emptyList()
         } else {
             val root = JSONObject(json)
             val addons = (root.optJSONObject("result") ?: root).optJSONArray("addons") ?: return emptyList()
             val out = mutableListOf<StremioAddonConfig>()
-            for (i in 0 until addons.length()) {
+            for (i in 0 until minOf(addons.length(), MAX_COLLECTION_ADDONS)) {
                 val obj = addons.optJSONObject(i) ?: continue
                 val transportUrl = flexibleString(obj, "transportUrl")?.trim()?.takeIf { it.isNotBlank() } ?: continue
                 val manifest = obj.optJSONObject("manifest")
-                val baseUrl = transportUrl.removeSuffix("/manifest.json").trimEnd('/')
-                if (baseUrl.isBlank()) continue
+                // Normalize exactly like a manual install: strip a trailing
+                // `/manifest.json` (any case, repeated, trailing slashes),
+                // drop any fragment, and split a `?token=...` suffix into
+                // querySuffix instead of leaving it glue-bound inside
+                // baseUrl (which produced `.../manifest.json?token/catalog/...`
+                // endpoint URLs that 404 for configured addons). Public
+                // http:// transport URLs are upgraded to https (see
+                // StremioAddonClient.normalizeAddonUrl).
+                val norm = StremioAddonClient.normalizeAddonUrl(transportUrl)
+                val baseUrl = norm?.baseUrl
+                    ?: stripManifestJsonSuffixes(transportUrl.substringBefore('#').substringBefore('?'))
+                if (baseUrl.isBlank() || hostOfAddonUrl(baseUrl) == null) continue
+                val querySuffix = norm?.querySuffix
                 val id = flexibleString(manifest, "id")?.takeIf { it.isNotBlank() }
                     ?: flexibleString(obj, "transportName")?.takeIf { it.isNotBlank() }
                     ?: baseUrl
@@ -426,67 +484,115 @@ object StremioCoreSync {
                     ?: flexibleString(obj, "transportName")?.takeIf { it.isNotBlank() }
                     ?: id
                 val resourceNames = mutableSetOf<String>()
-                var streamTypes: List<String> = emptyList()
-                var streamIdPrefixes: List<String> = emptyList()
-                val resources = manifest?.optJSONArray("resources")
-                if (resources != null) {
-                    for (j in 0 until resources.length()) {
-                        val entry = resources.opt(j)
-                        when (entry) {
-                            is String -> resourceNames += entry
-                            is JSONObject -> {
-                                val resName = flexibleString(entry, "name") ?: continue
+                val streamTypesAcc = linkedSetOf<String>()
+                val streamPrefixesAcc = linkedSetOf<String>()
+                val topTypes = stringListOrSingle(manifest, "types")
+                val topPrefixes = stringListOrSingle(manifest, "idPrefixes")
+                // Resources arrive as an array in the spec, but sloppy
+                // addons send a bare string or a single resource object;
+                // both were read as "no resources" (addon permanently
+                // disabled for streams/meta). Multiple stream resources
+                // must UNION: overwriting per entry kept only the last
+                // one's types/prefixes, so e.g. a movie-only first entry
+                // followed by a series-only second made movie streams
+                // unreachable (pickStreamTypeAndId returned null).
+                val resourceEntries: List<Any> = when (val r = manifest?.opt("resources")) {
+                    is JSONArray -> (0 until minOf(r.length(), MAX_NESTED_ENTRIES)).mapNotNull { r.opt(it) }
+                    is String, is JSONObject -> listOf(r)
+                    else -> emptyList()
+                }
+                for (entry in resourceEntries) {
+                    when (entry) {
+                        is String -> {
+                            val resName = entry.trim().lowercase().takeIf { it.isNotBlank() }
+                            if (resName != null) {
                                 resourceNames += resName
                                 if (resName == "stream") {
-                                    streamTypes = stringList(entry.optJSONArray("types"))
-                                    streamIdPrefixes = stringList(entry.optJSONArray("idPrefixes"))
+                                    streamTypesAcc += topTypes
+                                    streamPrefixesAcc += topPrefixes
                                 }
+                            }
+                        }
+                        is JSONObject -> {
+                            val resName = flexibleString(entry, "name")?.trim()?.lowercase() ?: continue
+                            resourceNames += resName
+                            if (resName == "stream") {
+                                streamTypesAcc += stringListOrSingle(entry, "types").ifEmpty { topTypes }
+                                streamPrefixesAcc += stringListOrSingle(entry, "idPrefixes").ifEmpty { topPrefixes }
                             }
                         }
                     }
                 }
                 val catalogs = mutableListOf<StremioCatalogRef>()
-                val catalogArr = manifest?.optJSONArray("catalogs")
-                if (catalogArr != null) {
-                    for (j in 0 until catalogArr.length()) {
-                        val cat = catalogArr.optJSONObject(j) ?: continue
-                        val type = flexibleString(cat, "type") ?: continue
-                        val catId = flexibleString(cat, "id") ?: continue
-                        val extraNames = stringList(cat.optJSONArray("extra").let { arr ->
-                            // extra entries are objects like {"name":"search",...} or plain strings.
-                            if (arr == null) null else JSONArray().apply {
-                                for (k in 0 until arr.length()) {
-                                    val e = arr.opt(k)
-                                    when (e) {
-                                        is String -> put(e)
-                                        is JSONObject -> flexibleString(e, "name")?.let { put(it) }
-                                    }
-                                }
-                            }
-                        })
-                        catalogs += StremioCatalogRef(
-                            type = type,
-                            id = catId,
-                            name = flexibleString(cat, "name") ?: catId,
-                            supportsSearch = extraNames.any { it.equals("search", ignoreCase = true) },
-                        )
-                    }
+                val seenCatalogs = mutableSetOf<String>()
+                val catalogEntries: List<Any> = when (val c = manifest?.opt("catalogs")) {
+                    is JSONArray -> (0 until minOf(c.length(), MAX_NESTED_ENTRIES)).mapNotNull { c.opt(it) }
+                    is JSONObject -> listOf(c)
+                    else -> emptyList()
                 }
-                out += StremioAddonConfig(
+                for (entry in catalogEntries) {
+                    val cat = entry as? JSONObject ?: continue
+                    val type = flexibleString(cat, "type") ?: continue
+                    val catId = flexibleString(cat, "id") ?: continue
+                    if (!seenCatalogs.add(type.lowercase() + "\n" + catId)) continue
+                    // extra entries are objects like {"name":"search",...}
+                    // or plain strings; extra itself may be a single
+                    // object/string instead of an array.
+                    val extraEntries: List<Any> = when (val e = cat.opt("extra")) {
+                        is JSONArray -> (0 until minOf(e.length(), MAX_NESTED_ENTRIES)).mapNotNull { e.opt(it) }
+                        is String, is JSONObject -> listOf(e)
+                        else -> emptyList()
+                    }
+                    val extraNames = extraEntries.mapNotNull { e ->
+                        when (e) {
+                            is String -> e.trim().takeIf { it.isNotBlank() }
+                            is JSONObject -> flexibleString(e, "name")
+                            else -> null
+                        }
+                    }
+                    catalogs += StremioCatalogRef(
+                        type = type,
+                        id = catId,
+                        name = flexibleString(cat, "name") ?: catId,
+                        supportsSearch = extraNames.any { it.equals("search", ignoreCase = true) },
+                    )
+                }
+                val config = StremioAddonConfig(
                     id = id,
                     name = name,
                     baseUrl = baseUrl,
                     description = flexibleString(manifest, "description").orEmpty(),
-                    logo = flexibleString(manifest, "logo"),
+                    logo = flexibleString(manifest, "logo")?.takeIf { it.startsWith("http", ignoreCase = true) },
                     enabled = true,
                     builtIn = false,
                     supportsMeta = "meta" in resourceNames,
                     supportsStreams = "stream" in resourceNames,
                     supportsSubtitles = "subtitles" in resourceNames,
-                    streamTypes = streamTypes,
-                    streamIdPrefixes = streamIdPrefixes,
+                    querySuffix = querySuffix,
+                    streamTypes = streamTypesAcc.toList(),
+                    streamIdPrefixes = streamPrefixesAcc.toList(),
                     catalogs = catalogs,
                 )
+                // The account collection can repeat one addon under
+                // transportUrl variants (host casing, trailing slash,
+                // `/manifest.json?token` vs bare). The sync merge keys
+                // addons by lowercase baseUrl, but duplicates inside
+                // `synced` itself survived the merge filter (it only
+                // checked pre-existing keys) and were persisted twice.
+                // Collapse here, preferring a variant that carries a
+                // query suffix or actual capabilities/catalogs.
+                val dupKey = baseUrl.lowercase()
+                val dupIdx = out.indexOfFirst { it.baseUrl.lowercase() == dupKey }
+                if (dupIdx < 0) {
+                    out += config
+                } else {
+                    val existing = out[dupIdx]
+                    fun useful(c: StremioAddonConfig) =
+                        c.supportsMeta || c.supportsStreams || c.supportsSubtitles || c.catalogs.isNotEmpty()
+                    val preferNew = (!config.querySuffix.isNullOrBlank() && existing.querySuffix.isNullOrBlank()) ||
+                        (!useful(existing) && useful(config))
+                    if (preferNew) out[dupIdx] = config
+                }
             }
             out
         }
@@ -496,8 +602,18 @@ object StremioCoreSync {
 
     private fun stringList(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
-        return (0 until arr.length()).mapNotNull { i ->
+        return (0 until minOf(arr.length(), MAX_NESTED_ENTRIES)).mapNotNull { i ->
             (arr.opt(i) as? String)?.trim()?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    /** Array form, or a bare-string single value (`"types": "movie"`). */
+    private fun stringListOrSingle(obj: JSONObject?, key: String): List<String> {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return emptyList()
+        return when (val v = obj.opt(key)) {
+            is JSONArray -> stringList(v)
+            is String -> v.trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }?.let { listOf(it) } ?: emptyList()
+            else -> emptyList()
         }
     }
 
@@ -517,7 +633,9 @@ object StremioCoreSync {
             authKey.trim().takeIf { it.isNotBlank() }?.let { put("authKey", it) }
             put("collection", collection.trim().ifBlank { LIBRARY_COLLECTION })
             put("ids", JSONArray().apply {
-                keys.forEach { key -> if (key.isNotBlank()) put(key) }
+                // Trim + dedupe: an untrimmed " tt0111161 " id silently
+                // missed on the server, and duplicate ids only repeated work.
+                keys.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { put(it) }
             })
         }.toString()
 
@@ -535,16 +653,25 @@ object StremioCoreSync {
         changes: List<CoreLibraryItem>,
     ): String {
         val changesArr = JSONArray()
+        // Collapse duplicate ids (last change wins) so one put cannot
+        // carry contradictory states for the same item. Implausible
+        // magnitudes (Long.MAX from a saturated junk parse, far-future
+        // epochs) are dropped instead of being written back to the
+        // server, where they would poison the item on every device.
+        val byId = LinkedHashMap<String, CoreLibraryItem>()
         changes.forEach { item ->
             val id = item.id.trim()
-            if (id.isBlank()) return@forEach
+            if (id.isNotBlank()) byId[id] = item
+        }
+        byId.values.forEach { item ->
+            val id = item.id.trim()
             val change = JSONObject().apply {
                 put("_id", id)
                 put("removed", item.removed)
                 val state = JSONObject().apply {
-                    item.progressMs?.takeIf { it >= 0L }?.let { put("timeOffset", it) }
-                    item.durationMs?.takeIf { it >= 0L }?.let { put("duration", it) }
-                    item.lastWatchedMs?.takeIf { it > 0L }?.let { put("lastWatched", it / 1000L) }
+                    item.progressMs?.takeIf { it in 0L..MAX_STATE_TIME_MS }?.let { put("timeOffset", it) }
+                    item.durationMs?.takeIf { it in 0L..MAX_STATE_TIME_MS }?.let { put("duration", it) }
+                    item.lastWatchedMs?.takeIf { it in 1L..MAX_EPOCH_MS }?.let { put("lastWatched", it / 1000L) }
                 }
                 if (state.length() > 0) put("state", state)
             }
@@ -571,7 +698,7 @@ object StremioCoreSync {
      */
     fun parseDatastoreItems(json: String): List<CoreLibraryItem> = try {
         val trimmed = json.trim()
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || hasExcessiveJsonDepth(trimmed)) {
             emptyList()
         } else {
             val arr: JSONArray? = if (trimmed.startsWith("[")) {
@@ -583,9 +710,15 @@ object StremioCoreSync {
             if (arr == null) {
                 emptyList()
             } else {
-                (0 until arr.length()).mapNotNull { i ->
-                    arr.optJSONObject(i)?.let(::parseLibraryItem)
+                // Bounded + deduped by id (last entry wins): a hostile or
+                // duplicated page must not hand the caller the same item
+                // twice with contradictory removed/progress state.
+                val byId = LinkedHashMap<String, CoreLibraryItem>()
+                for (i in 0 until minOf(arr.length(), MAX_LIBRARY_ITEMS)) {
+                    val item = arr.optJSONObject(i)?.let(::parseLibraryItem) ?: continue
+                    byId[item.id] = item
                 }
+                byId.values.toList()
             }
         }
     } catch (_: Exception) {
@@ -602,7 +735,7 @@ object StremioCoreSync {
     fun parseDatastorePutResult(json: String): Boolean = try {
         val trimmed = json.trim()
         when {
-            trimmed.isEmpty() -> false
+            trimmed.isEmpty() || hasExcessiveJsonDepth(trimmed) -> false
             trimmed.equals("true", ignoreCase = true) -> true
             else -> {
                 val root = JSONObject(trimmed)
@@ -640,10 +773,10 @@ object StremioCoreSync {
             poster = flexibleString(obj, "poster"),
             year = flexibleYear(obj),
             lastWatchedMs = epochToMs(lastWatchedRaw),
-            progressMs = optLongFlexible(state, "timeOffset")
-                ?: optLongFlexible(obj, "timeOffset"),
-            durationMs = optLongFlexible(state, "duration")
-                ?: optLongFlexible(obj, "duration"),
+            progressMs = optLongSane(state, "timeOffset")
+                ?: optLongSane(obj, "timeOffset"),
+            durationMs = optLongSane(state, "duration")
+                ?: optLongSane(obj, "duration"),
             videoId = flexibleString(state, "video_id")
                 ?: flexibleString(state, "videoId")
                 ?: flexibleString(obj, "video_id")
@@ -651,11 +784,22 @@ object StremioCoreSync {
         )
     }
 
-    /** Epoch seconds -> ms below the threshold; at/above it, already ms. */
+    /** Epoch seconds -> ms below the threshold; at/above it, already ms.
+     *  Non-positive and absurd values (saturated junk strings such as
+     *  "99999999999999999999" became Long.MAX via toDouble) yield null
+     *  instead of a far-future timestamp that would round-trip back to
+     *  the server and poison the item everywhere. */
     private fun epochToMs(raw: Long?): Long? {
         if (raw == null || raw <= 0L) return null
-        return if (raw < EPOCH_SECONDS_THRESHOLD) raw * 1000L else raw
+        val ms = if (raw < EPOCH_SECONDS_THRESHOLD) raw * 1000L else raw
+        return ms.takeIf { it in 1L..MAX_EPOCH_MS }
     }
+
+    /** Non-negative, plausibly-sized state time; negative/huge junk -> null
+     *  (so a valid top-level fallback field can still win over a junk
+     *  nested one). */
+    private fun optLongSane(obj: JSONObject?, key: String): Long? =
+        optLongFlexible(obj, key)?.takeIf { it in 0L..MAX_STATE_TIME_MS }
 
     /** `year` as a string (numbers are stringified), else the first
      *  4-digit year found in `releaseInfo`, else null. */
@@ -685,10 +829,17 @@ object StremioCoreSync {
     private fun optLongFlexible(obj: JSONObject?, key: String): Long? {
         if (obj == null || !obj.has(key) || obj.isNull(key)) return null
         return when (val value = obj.opt(key)) {
-            is Number -> value.toLong()
+            is Number -> when (value) {
+                is Double -> if (value.isFinite()) value.toLong() else null
+                is Float -> if (value.isFinite()) value.toLong() else null
+                else -> value.toLong()
+            }
             is String -> {
                 val cleaned = value.trim()
-                cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()?.toLong()
+                // toDoubleOrNull() accepts "NaN"/"Infinity", whose toLong()
+                // saturates to 0/Long.MAX; reject non-finite text.
+                cleaned.toLongOrNull()
+                    ?: cleaned.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
             }
             else -> null
         }
@@ -707,4 +858,62 @@ object StremioCoreSync {
             else -> fallback
         }
     }
+}
+
+/**
+ * True when [text] nests objects/arrays deeper than any real Stremio
+ * payload (profile blobs, manifests, datastore items are <20 deep).
+ * The recursive-descent org.json parser can throw StackOverflowError
+ * (an Error most `catch (Exception)` blocks never see) on adversarial
+ * nesting before any app-level depth cap runs; scanning the raw text
+ * first (string/escape-aware) lets callers degrade deterministically.
+ */
+internal fun hasExcessiveJsonDepth(text: CharSequence?, maxDepth: Int = 100): Boolean {
+    if (text.isNullOrEmpty()) return false
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (ch in text) {
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                ch == '\\' -> escaped = true
+                ch == '"' -> inString = false
+            }
+            continue
+        }
+        when (ch) {
+            '"' -> inString = true
+            '{', '[' -> {
+                depth++
+                if (depth > maxDepth) return true
+            }
+            '}', ']' -> if (depth > 0) depth--
+        }
+    }
+    return false
+}
+
+/** Strips trailing slashes and repeated trailing `/manifest.json`
+ *  segments (any case) from an addon base URL. */
+internal fun stripManifestJsonSuffixes(raw: String): String {
+    var b = raw.trim().trimEnd('/')
+    while (b.endsWith("/manifest.json", ignoreCase = true)) {
+        b = b.dropLast("/manifest.json".length).trimEnd('/')
+    }
+    return b
+}
+
+/** Host portion of an absolute URL (userinfo/port/brackets handled), or
+ *  null when there is no `scheme://authority` with a non-blank host. */
+internal fun hostOfAddonUrl(raw: String): String? {
+    val sep = raw.indexOf("://")
+    if (sep < 0) return null
+    val authority = raw.substring(sep + 3).takeWhile { it != '/' && it != '?' && it != '#' }
+    val hostPort = authority.substringAfterLast('@')
+    val host = when {
+        hostPort.startsWith("[") -> hostPort.substringBefore(']')?.removePrefix("[")
+        else -> hostPort.substringBefore(':')
+    } ?: return null
+    return host.trim().takeIf { it.isNotBlank() && it.none { ch -> ch.isWhitespace() || ch == '/' } }
 }

@@ -1,6 +1,8 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -10,6 +12,142 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
+
+// ---------------------------------------------------------------------------
+// Tolerant field reads for untrusted addon/server JSON.
+//
+// org.json's optString() coerces numbers, booleans, objects and arrays to
+// strings ("123", "true", "{}", "[]") and renders JSON null as the literal
+// "null" on Android, so a sloppy addon could put an object where a title
+// belongs and the app happily displayed "{}". These helpers accept only
+// real strings (plus numbers where a numeric value is a legitimate variant,
+// e.g. ratings/ids), trim them, and map blank / "null"-literal to null.
+// ---------------------------------------------------------------------------
+
+private fun jsonNumberText(value: Number): String = when (value) {
+    is Double, is Float -> {
+        val d = value.toDouble()
+        if (d.isFinite() && d % 1.0 == 0.0) d.toLong().toString() else value.toString()
+    }
+    else -> value.toString()
+}
+
+/** String field (numbers stringified when [allowNumber]); object/array/
+ *  boolean/null-literal/blank values yield null instead of "{}"/"null". */
+private fun JSONObject.optJsonText(key: String, allowNumber: Boolean = true): String? {
+    if (!has(key) || isNull(key)) return null
+    val text = when (val v = opt(key)) {
+        is String -> v
+        is Number -> if (allowNumber) jsonNumberText(v) else return null
+        else -> return null
+    }.trim()
+    return text.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+}
+
+private fun JSONObject.optJsonBool(key: String, fallback: Boolean): Boolean {
+    if (!has(key) || isNull(key)) return fallback
+    return when (val v = opt(key)) {
+        is Boolean -> v
+        is String -> when (v.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> fallback
+        }
+        is Number -> v.toDouble() != 0.0
+        else -> fallback
+    }
+}
+
+/** String/number elements only (object/array/boolean elements dropped),
+ *  trimmed, blank/"null" filtered, bounded length. */
+private fun JSONArray.optJsonTextList(maxItems: Int = 1_000): List<String> =
+    (0 until minOf(length(), maxItems)).mapNotNull { i ->
+        val text = when (val v = opt(i)) {
+            is String -> v.trim()
+            is Number -> jsonNumberText(v)
+            else -> return@mapNotNull null
+        }
+        text.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+    }
+
+/** List field that may be an array, a bare single string/number, or an
+ *  array-like single value in the wild (`"types": "movie"`). */
+private fun JSONObject.optJsonTextListField(key: String): List<String> {
+    if (!has(key) || isNull(key)) return emptyList()
+    return when (val v = opt(key)) {
+        is JSONArray -> v.optJsonTextList()
+        is String -> v.trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }?.let { listOf(it) } ?: emptyList()
+        is Number -> listOf(jsonNumberText(v))
+        else -> emptyList()
+    }
+}
+
+/** Entries of a field that may be an array or a single wrapped value. */
+private fun JSONObject.jsonEntries(key: String, maxItems: Int = 1_000): List<Any> {
+    if (!has(key) || isNull(key)) return emptyList()
+    return when (val v = opt(key)) {
+        is JSONArray -> (0 until minOf(v.length(), maxItems)).mapNotNull { v.opt(it) }
+        is String, is JSONObject -> listOf(v)
+        else -> emptyList()
+    }
+}
+
+/** Trimmed http(s) URL text with no control characters, or null. Unlike
+ *  `startsWith("http")`, this rejects "httpevil" and accepts "HTTPS://". */
+private fun httpUrlTextOrNull(raw: String?): String? {
+    val t = raw?.trim() ?: return null
+    if (!(t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true))) return null
+    if (t.any { it.isISOControl() }) return null
+    return t
+}
+
+/** Lowercases the scheme (`HTTPS://` -> `https://`), rest untouched. */
+internal fun canonicalHttpScheme(raw: String): String {
+    val sep = raw.indexOf("://")
+    if (sep <= 0) return raw
+    val scheme = raw.substring(0, sep).lowercase()
+    return if (scheme == "http" || scheme == "https") scheme + raw.substring(sep) else raw
+}
+
+/** True for loopback / private-LAN / single-label hosts, where plaintext
+ *  http is the only option and no credential crosses a public network. */
+internal fun isLocalOrPrivateAddonHost(host: String): Boolean {
+    val h = host.trim().lowercase().trim('[', ']')
+    if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+        h == "::1" || h == "0.0.0.0"
+    ) return true
+    if (!h.contains('.') && !h.contains(':')) return true
+    val parts = h.split('.')
+    if (parts.size == 4 && parts.all { it.toIntOrNull() != null }) {
+        val nums = parts.map { it.toInt() }
+        return nums[0] == 10 || nums[0] == 127 || nums[0] == 0 ||
+            (nums[0] == 192 && nums[1] == 168) ||
+            (nums[0] == 172 && nums[1] in 16..31)
+    }
+    return false
+}
+
+/** Upgrades a public http:// addon URL to https://. A pasted
+ *  `http://public-host/manifest.json?apiKey=...` otherwise sent the token
+ *  in plaintext and let any on-path attacker substitute the manifest.
+ *  Loopback/LAN hosts keep http (they cannot terminate TLS here). */
+internal fun upgradePublicHttpScheme(raw: String): String {
+    val canon = canonicalHttpScheme(raw)
+    if (!canon.startsWith("http://")) return canon
+    val host = hostOfAddonUrl(canon) ?: return canon
+    if (isLocalOrPrivateAddonHost(host)) return canon
+    return "https://" + canon.substring("http://".length)
+}
+
+/** Normalizes a persisted/fetched query suffix: null for blank, "?" alone
+ *  and the literal "null"; otherwise exactly one leading '?'. */
+internal fun normalizePersistedQuerySuffix(raw: String?): String? {
+    val t = raw?.trim().orEmpty()
+    if (t.isBlank() || t == "?" || t.equals("?null", ignoreCase = true) ||
+        t.equals("null", ignoreCase = true)
+    ) return null
+    return if (t.startsWith("?")) t else "?$t"
+}
 
 data class StremioCatalogRef(
     val type: String,
@@ -26,10 +164,13 @@ data class StremioCatalogRef(
 
     companion object {
         fun fromJson(o: JSONObject): StremioCatalogRef? {
-            val type = o.optString("type").takeIf { it.isNotBlank() } ?: return null
-            val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
-            val name = o.optString("name").ifBlank { id }
-            return StremioCatalogRef(type, id, name, o.optBoolean("supportsSearch", false))
+            // Strict strings + trimmed: an object-typed name previously
+            // became the literal catalog title "{}", and a JSON-null name
+            // became "null" (optString renders null as that text on Android).
+            val type = o.optJsonText("type", allowNumber = false) ?: return null
+            val id = o.optJsonText("id") ?: return null
+            val name = o.optJsonText("name", allowNumber = false) ?: id
+            return StremioCatalogRef(type, id, name, o.optJsonBool("supportsSearch", false))
         }
     }
 }
@@ -77,7 +218,7 @@ data class StremioAddonConfig(
     fun buildEndpointUrl(path: String): String {
         val cleanBase = baseUrl.trimEnd('/')
         val cleanPath = if (path.startsWith("/")) path else "/$path"
-        val suffix = querySuffix?.takeIf { it.isNotBlank() }?.let { if (it.startsWith("?")) it else "?$it" }.orEmpty()
+        val suffix = normalizePersistedQuerySuffix(querySuffix).orEmpty()
         return "$cleanBase$cleanPath$suffix"
     }
 
@@ -100,41 +241,68 @@ data class StremioAddonConfig(
 
     companion object {
         fun fromJson(o: JSONObject): StremioAddonConfig? {
-            val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
-            val base = o.optString("baseUrl").takeIf { it.startsWith("http") } ?: return null
-            val catsArr = o.optJSONArray("catalogs") ?: JSONArray()
-            val cats = (0 until catsArr.length()).mapNotNull {
-                catsArr.optJSONObject(it)?.let(StremioCatalogRef::fromJson)
+            val id = o.optJsonText("id") ?: return null
+            val baseRaw = o.optJsonText("baseUrl", allowNumber = false) ?: return null
+            // A stored baseUrl may still carry a trailing `/manifest.json`
+            // (older builds / hand-edited backups) and/or an embedded
+            // `?token` instead of the separate querySuffix field; clean
+            // both so endpoint building does not produce
+            // `.../manifest.json?token/catalog/...`.
+            val baseNoFrag = baseRaw.substringBefore('#')
+            val qIdx = baseNoFrag.indexOf('?')
+            val embeddedQuery = if (qIdx >= 0) baseNoFrag.substring(qIdx) else null
+            var base = canonicalHttpScheme(stripManifestJsonSuffixes(if (qIdx >= 0) baseNoFrag.substring(0, qIdx) else baseNoFrag))
+            val sep = base.indexOf("://")
+            if (sep < 0) return null
+            val scheme = base.substring(0, sep)
+            if (scheme != "http" && scheme != "https") return null
+            if (hostOfAddonUrl(base) == null) return null
+            base = upgradePublicHttpScheme(base)
+            val cats = mutableListOf<StremioCatalogRef>()
+            val seenCats = mutableSetOf<String>()
+            for (entry in o.jsonEntries("catalogs")) {
+                val cat = (entry as? JSONObject)?.let(StremioCatalogRef::fromJson) ?: continue
+                if (seenCats.add(cat.type.lowercase() + "\n" + cat.id)) cats += cat
             }
-            val sTypes = o.optJSONArray("streamTypes")?.let { arr ->
-                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
-            }.orEmpty()
-            val sPrefixes = o.optJSONArray("streamIdPrefixes")?.let { arr ->
-                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
-            }.orEmpty()
             return StremioAddonConfig(
                 id = id,
-                name = o.optString("name", id),
-                baseUrl = base.trimEnd('/'),
-                description = o.optString("description", ""),
-                logo = o.optString("logo").takeIf { it.startsWith("http") },
-                enabled = o.optBoolean("enabled", true),
-                builtIn = o.optBoolean("builtIn", false),
-                supportsMeta = o.optBoolean("supportsMeta", true),
-                supportsStreams = o.optBoolean("supportsStreams", false),
-                supportsSubtitles = o.optBoolean("supportsSubtitles", false),
-                querySuffix = o.optString("querySuffix").takeIf { it.isNotBlank() && it != "null" },
-                streamTypes = sTypes,
-                streamIdPrefixes = sPrefixes,
+                name = o.optJsonText("name", allowNumber = false) ?: id,
+                baseUrl = base,
+                description = o.optJsonText("description", allowNumber = false).orEmpty(),
+                logo = httpUrlTextOrNull(o.optJsonText("logo", allowNumber = false)),
+                enabled = o.optJsonBool("enabled", true),
+                builtIn = o.optJsonBool("builtIn", false),
+                supportsMeta = o.optJsonBool("supportsMeta", true),
+                supportsStreams = o.optJsonBool("supportsStreams", false),
+                supportsSubtitles = o.optJsonBool("supportsSubtitles", false),
+                querySuffix = normalizePersistedQuerySuffix(o.optJsonText("querySuffix", allowNumber = false))
+                    ?: normalizePersistedQuerySuffix(embeddedQuery),
+                streamTypes = o.optJsonTextListField("streamTypes"),
+                streamIdPrefixes = o.optJsonTextListField("streamIdPrefixes"),
                 catalogs = cats,
             )
         }
 
         fun listFromJson(raw: String?): List<StremioAddonConfig> {
-            if (raw.isNullOrBlank()) return emptyList()
+            if (raw.isNullOrBlank() || hasExcessiveJsonDepth(raw)) return emptyList()
             return runCatching {
-                val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::fromJson) }
+                val trimmed = raw.trim()
+                val entries: List<Any> = when {
+                    trimmed.startsWith("[") -> {
+                        val arr = JSONArray(trimmed)
+                        (0 until minOf(arr.length(), 1_000)).mapNotNull { arr.opt(it) }
+                    }
+                    trimmed.startsWith("{") -> listOf(JSONObject(trimmed))
+                    else -> emptyList()
+                }
+                val out = mutableListOf<StremioAddonConfig>()
+                val seen = mutableSetOf<String>()
+                for (entry in entries) {
+                    val cfg = (entry as? JSONObject)?.let(::fromJson) ?: continue
+                    // Collapse exact re-saves/duplicated backup rows by id+base.
+                    if (seen.add(cfg.id + "\n" + cfg.baseUrl.lowercase())) out += cfg
+                }
+                out
             }.getOrDefault(emptyList())
         }
 
@@ -162,6 +330,14 @@ object StremioAddonClient {
     const val COMET = "https://comet.elfhosted.com"
     const val MEDIAFUSION = "https://mediafusion.elfhosted.com"
     const val YORU_NUVIO_REPO = "https://raw.githubusercontent.com/tapframe/nuvio-providers/main/manifest.json"
+
+    // Bounds for untrusted addon payloads (mirrors CinemetaSource's caps):
+    // a hostile/broken addon returning a multi-MB array of junk entries
+    // must not freeze the UI thread parsing or hand it 100k rows.
+    private const val MAX_CATALOG_ITEMS = 1_000
+    private const val MAX_STREAMS = 5_000
+    private const val MAX_SUBTITLES = 1_000
+    private const val MAX_HEADERS = 64
 
     data class SuggestedAddon(
         val name: String,
@@ -355,20 +531,30 @@ object StremioAddonClient {
     fun normalizeAddonUrl(raw: String): NormalizedAddonUrl? {
         var s = raw.trim()
         if (s.isBlank()) return null
-        if (s.startsWith("stremio://", ignoreCase = true)) {
-            s = "https://" + s.substring("stremio://".length)
-        } else if (!s.startsWith("http://", ignoreCase = true) && !s.startsWith("https://", ignoreCase = true)) {
-            s = "https://$s"
+        when {
+            s.startsWith("//") -> s = "https:$s"
+            s.startsWith("stremio://", ignoreCase = true) ->
+                s = "https://" + s.substring("stremio://".length).trimStart('/')
+            s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true) -> Unit
+            s.contains("://") -> return null // explicit non-http(s) scheme
+            else -> s = "https://$s"
         }
+        // A fragment is never sent to a server; drop it before splitting
+        // the query (a '?' inside a fragment is not a query delimiter).
+        s = s.substringBefore('#')
         val queryIdx = s.indexOf('?')
-        val pathPart = (if (queryIdx >= 0) s.substring(0, queryIdx) else s).trimEnd('/')
-        val queryPart = if (queryIdx >= 0) s.substring(queryIdx) else null
-        val base = if (pathPart.endsWith("/manifest.json", ignoreCase = true)) {
-            pathPart.dropLast("/manifest.json".length)
-        } else {
-            pathPart
-        }
-        if (!base.startsWith("http")) return null
+        val queryPart = normalizePersistedQuerySuffix(if (queryIdx >= 0) s.substring(queryIdx) else null)
+        var base = canonicalHttpScheme(
+            stripManifestJsonSuffixes(if (queryIdx >= 0) s.substring(0, queryIdx) else s),
+        )
+        val sep = base.indexOf("://")
+        if (sep < 0) return null
+        val scheme = base.substring(0, sep)
+        if (scheme != "http" && scheme != "https") return null
+        // Rejects "https:///manifest.json", "https://" and other
+        // host-less strings that previously passed startsWith("http").
+        if (hostOfAddonUrl(base) == null) return null
+        base = upgradePublicHttpScheme(base)
         val manifestUrl = "$base/manifest.json${queryPart.orEmpty()}"
         return NormalizedAddonUrl(baseUrl = base, querySuffix = queryPart, fullManifestUrl = manifestUrl)
     }
@@ -397,18 +583,22 @@ object StremioAddonClient {
                             java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
                         }.getOrDefault(pair.substring(eq + 1))
                         if (decoded.startsWith("http", true) || decoded.startsWith("stremio://", true)) {
-                            return normalizeAddonUrl(decoded)?.fullManifestUrl ?: decoded
+                            // No raw fallback: an un-normalizable value
+                            // (host-less, bad scheme) must fail closed
+                            // instead of reaching the installer verbatim.
+                            val normalized = normalizeAddonUrl(decoded)?.fullManifestUrl
+                            if (normalized != null) return normalized
                         }
                     }
                 }
             }
             val afterScheme = trimmed.substringAfter("://").trimStart('/')
             if (afterScheme.startsWith("http://", true) || afterScheme.startsWith("https://", true)) {
-                return normalizeAddonUrl(afterScheme)?.fullManifestUrl ?: afterScheme
+                return normalizeAddonUrl(afterScheme)?.fullManifestUrl
             }
             if (afterScheme.isNotBlank() && !afterScheme.startsWith("install", true) && !afterScheme.startsWith("addon", true)) {
                 val asHttps = "https://$afterScheme"
-                return normalizeAddonUrl(asHttps)?.fullManifestUrl ?: asHttps
+                return normalizeAddonUrl(asHttps)?.fullManifestUrl
             }
             return null
         }
@@ -431,12 +621,18 @@ object StremioAddonClient {
 
         val norm = normalizeAddonUrl(trimmedRaw) ?: error("Invalid addon URL")
         val targetManifest = if (trimmedRaw.endsWith(".json", ignoreCase = true)) {
-            trimmedRaw.let {
-                when {
-                    it.startsWith("stremio://", true) -> "https://" + it.substring("stremio://".length)
-                    !it.startsWith("http", true) -> "https://$it"
-                    else -> it
+            // Custom .json manifests (e.g. Nuvio repos) keep their exact
+            // path, but still get the public http->https upgrade and
+            // fragment drop that normalizeAddonUrl applies.
+            trimmedRaw.substringBefore('#').let {
+                val schemed = when {
+                    it.startsWith("stremio://", true) -> "https://" + it.substring("stremio://".length).trimStart('/')
+                    it.startsWith("//") -> "https:$it"
+                    it.startsWith("http://", true) || it.startsWith("https://", true) -> it
+                    it.contains("://") -> "https://" + it.substringAfter("://")
+                    else -> "https://$it"
                 }
+                upgradePublicHttpScheme(schemed)
             }
         } else {
             norm.fullManifestUrl
@@ -447,6 +643,7 @@ object StremioAddonClient {
             error("HTTP ${page.code} loading manifest.json")
         }
         val body = page.body.trim()
+        if (hasExcessiveJsonDepth(body)) error("Manifest response is nested too deeply")
 
         if (CloudStreamClient.looksLikeCloudStreamRepo(body, page.url)) {
             val (rName, plugs) = CloudStreamClient.installFromUrl(page.url).getOrThrow()
@@ -479,65 +676,76 @@ object StremioAddonClient {
         baseUrl: String,
         querySuffix: String? = null,
     ): StremioAddonConfig {
-        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: error("Manifest missing addon id")
-        val name = obj.optString("name").ifBlank { id }
-        val desc = obj.optString("description", "")
-        val logo = obj.optString("logo").takeIf { it.startsWith("http") }
+        val id = obj.optJsonText("id") ?: error("Manifest missing addon id")
+        val name = obj.optJsonText("name", allowNumber = false) ?: id
+        val desc = obj.optJsonText("description", allowNumber = false).orEmpty()
+        val logo = httpUrlTextOrNull(obj.optJsonText("logo", allowNumber = false))
 
-        val topTypes = obj.optJSONArray("types")?.toStringList().orEmpty()
-        val topPrefixes = obj.optJSONArray("idPrefixes")?.toStringList().orEmpty()
+        val topTypes = obj.optJsonTextListField("types")
+        val topPrefixes = obj.optJsonTextListField("idPrefixes")
 
-        val resources = obj.optJSONArray("resources")
         var supportsMeta = false
         var supportsStreams = false
         var supportsSubtitles = false
         val streamTypes = mutableListOf<String>()
         val streamPrefixes = mutableListOf<String>()
 
-        if (resources != null) {
-            for (i in 0 until resources.length()) {
-                when (val r = resources.opt(i)) {
-                    is String -> {
-                        if (r.equals("meta", true)) supportsMeta = true
-                        if (r.equals("subtitles", true)) supportsSubtitles = true
-                        if (r.equals("stream", true)) {
-                            supportsStreams = true
-                            streamTypes += topTypes
-                            streamPrefixes += topPrefixes
-                        }
+        // Resources may be the spec array, a bare string ("stream"), or a
+        // single resource object; the latter two previously read as "no
+        // resources" and permanently disabled the addon.
+        for (entry in obj.jsonEntries("resources")) {
+            when (entry) {
+                is String -> {
+                    val rName = entry.trim()
+                    if (rName.equals("meta", true)) supportsMeta = true
+                    if (rName.equals("subtitles", true)) supportsSubtitles = true
+                    if (rName.equals("stream", true)) {
+                        supportsStreams = true
+                        streamTypes += topTypes
+                        streamPrefixes += topPrefixes
                     }
-                    is JSONObject -> {
-                        val rName = r.optString("name")
-                        if (rName.equals("meta", true)) supportsMeta = true
-                        if (rName.equals("subtitles", true)) supportsSubtitles = true
-                        if (rName.equals("stream", true)) {
-                            supportsStreams = true
-                            val rTypes = r.optJSONArray("types")?.toStringList().orEmpty()
-                            val rPrefixes = r.optJSONArray("idPrefixes")?.toStringList().orEmpty()
-                            streamTypes += rTypes.ifEmpty { topTypes }
-                            streamPrefixes += rPrefixes.ifEmpty { topPrefixes }
-                        }
+                }
+                is JSONObject -> {
+                    val rName = entry.optJsonText("name", allowNumber = false)
+                    if (rName.equals("meta", true)) supportsMeta = true
+                    if (rName.equals("subtitles", true)) supportsSubtitles = true
+                    if (rName.equals("stream", true)) {
+                        supportsStreams = true
+                        val rTypes = entry.optJsonTextListField("types")
+                        val rPrefixes = entry.optJsonTextListField("idPrefixes")
+                        streamTypes += rTypes.ifEmpty { topTypes }
+                        streamPrefixes += rPrefixes.ifEmpty { topPrefixes }
                     }
                 }
             }
         }
 
-        val catArr = obj.optJSONArray("catalogs") ?: JSONArray()
         val cats = mutableListOf<StremioCatalogRef>()
-        for (i in 0 until catArr.length()) {
-            val c = catArr.optJSONObject(i) ?: continue
-            val cType = c.optString("type").takeIf { it.isNotBlank() } ?: continue
-            val cId = c.optString("id").takeIf { it.isNotBlank() } ?: continue
-            val cName = c.optString("name").ifBlank { "$name · ${cType.replaceFirstChar(Char::uppercase)}" }
-            val extraArr = c.optJSONArray("extra")
+        val seenCats = mutableSetOf<String>()
+        for (entry in obj.jsonEntries("catalogs")) {
+            val c = entry as? JSONObject ?: continue
+            val cType = c.optJsonText("type", allowNumber = false) ?: continue
+            val cId = c.optJsonText("id") ?: continue
+            if (!seenCats.add(cType.lowercase() + "\n" + cId)) continue
+            val cName = c.optJsonText("name", allowNumber = false)
+                ?: "$name · ${cType.replaceFirstChar(Char::uppercase)}"
             var hasSearch = false
             var requiresExtra = false
-            if (extraArr != null) {
-                for (j in 0 until extraArr.length()) {
-                    val ex = extraArr.optJSONObject(j) ?: continue
-                    if (ex.optString("name").equals("search", true)) hasSearch = true
-                    if (ex.optBoolean("isRequired", false)) requiresExtra = true
-                }
+            // Extra entries may be objects ({name,isRequired,options}) or
+            // plain strings ("search"); extra may also be a single
+            // object/string instead of an array.
+            for (exEntry in c.jsonEntries("extra", maxItems = 100)) {
+                val exName: String? = when (exEntry) {
+                    is String -> exEntry.trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    is JSONObject -> exEntry.optJsonText("name", allowNumber = false)
+                    else -> null
+                } ?: continue
+                if (exName.equals("search", true)) hasSearch = true
+                val exRequired = (exEntry as? JSONObject)?.optJsonBool("isRequired", false) ?: false
+                // A required `skip` is paging, not a user-supplied filter:
+                // fetchCatalog handles skip itself (default page omits
+                // it), so it must not make the whole catalog vanish.
+                if (exRequired && !exName.equals("skip", true)) requiresExtra = true
             }
             if (!requiresExtra || hasSearch) {
                 cats += StremioCatalogRef(type = cType, id = cId, name = cName, supportsSearch = hasSearch)
@@ -547,7 +755,7 @@ object StremioAddonClient {
         return StremioAddonConfig(
             id = id,
             name = name,
-            baseUrl = baseUrl.trimEnd('/'),
+            baseUrl = stripManifestJsonSuffixes(baseUrl),
             description = desc,
             logo = logo,
             enabled = true,
@@ -555,7 +763,7 @@ object StremioAddonClient {
             supportsMeta = supportsMeta,
             supportsStreams = supportsStreams,
             supportsSubtitles = supportsSubtitles,
-            querySuffix = querySuffix,
+            querySuffix = normalizePersistedQuerySuffix(querySuffix),
             streamTypes = streamTypes.distinct(),
             streamIdPrefixes = streamPrefixes.distinct(),
             catalogs = cats,
@@ -566,23 +774,32 @@ object StremioAddonClient {
     // manifest/catalog/meta JSON formats.
 
     fun parseCatalogInfos(manifestJson: JSONObject): List<StremioCatalogInfo> = runCatching {
-        val catArr = manifestJson.optJSONArray("catalogs") ?: return@runCatching emptyList()
         val out = mutableListOf<StremioCatalogInfo>()
-        for (i in 0 until catArr.length()) {
-            val c = catArr.optJSONObject(i) ?: continue
-            val id = c.optString("id").takeIf { it.isNotBlank() } ?: continue
-            val type = c.optString("type").takeIf { it.isNotBlank() } ?: continue
-            val name = c.optString("name").takeIf { it.isNotBlank() && it != "null" }
+        val seen = mutableSetOf<String>()
+        for (entry in manifestJson.jsonEntries("catalogs", maxItems = MAX_CATALOG_ITEMS)) {
+            val c = entry as? JSONObject ?: continue
+            val id = c.optJsonText("id") ?: continue
+            val type = c.optJsonText("type", allowNumber = false) ?: continue
+            if (!seen.add(type.lowercase() + "\n" + id)) continue
+            val name = c.optJsonText("name", allowNumber = false)
             val extras = mutableListOf<CatalogExtra>()
-            c.optJSONArray("extra")?.let { extraArr ->
-                for (j in 0 until extraArr.length()) {
-                    val e = extraArr.optJSONObject(j) ?: continue
-                    val eName = e.optString("name").takeIf { it.isNotBlank() } ?: continue
-                    extras += CatalogExtra(
-                        name = eName,
-                        isRequired = e.optBoolean("isRequired", false),
-                        options = e.optJSONArray("options")?.toStringList().orEmpty(),
-                    )
+            // Extra may be string entries ("search") or a single
+            // object/string instead of an array; string extras were
+            // previously skipped, losing search/genre capability.
+            for (exEntry in c.jsonEntries("extra", maxItems = 100)) {
+                when (exEntry) {
+                    is String -> {
+                        val eName = exEntry.trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                        if (eName != null) extras += CatalogExtra(name = eName)
+                    }
+                    is JSONObject -> {
+                        val eName = exEntry.optJsonText("name", allowNumber = false) ?: continue
+                        extras += CatalogExtra(
+                            name = eName,
+                            isRequired = exEntry.optJsonBool("isRequired", false),
+                            options = exEntry.optJsonTextListField("options"),
+                        )
+                    }
                 }
             }
             out += StremioCatalogInfo(id = id, type = type, name = name, extra = extras)
@@ -600,10 +817,10 @@ object StremioAddonClient {
         catalogId: String,
         extra: Map<String, String> = emptyMap(),
     ): String {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = stripManifestJsonSuffixes(baseUrl.substringBefore('#').substringBefore('?'))
         val segments = mutableListOf(
-            encodeCatalogSegment(catalogType),
-            encodeCatalogSegment(catalogId),
+            encodeCatalogSegment(catalogType.trim()),
+            encodeCatalogSegment(catalogId.trim()),
         )
         extra.forEach { (key, value) ->
             val k = key.trim()
@@ -612,42 +829,92 @@ object StremioAddonClient {
             // "=" is the literal key/value joiner; key and value are encoded separately.
             segments += "${encodeCatalogSegment(k)}=${encodeCatalogSegment(v)}"
         }
-        val suffix = querySuffix.takeIf { it.isNotBlank() }
-            ?.let { if (it.startsWith("?")) it else "?$it" }.orEmpty()
+        val suffix = normalizePersistedQuerySuffix(querySuffix).orEmpty()
         return "$cleanBase/catalog/${segments.joinToString("/")}.json$suffix"
     }
 
     private fun encodeCatalogSegment(raw: String): String =
         URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
 
+    /**
+     * Encodes a meta/stream/subtitle id for use as ONE path segment while
+     * preserving ':' literals. Media ids are colon-structured
+     * (`tt123:1:2`, `tmdb:27205`, `kitsu:123`, `pp-live:42`) and stream
+     * addons route on the literal-colon form (see fetchAddonStreams'
+     * encoded fallback for the fully-encoded variant), but a '/' (or
+     * '?'/'#'/space) inside an id must not split the route or inject a
+     * query — it becomes %2F/%3F/%23/%20.
+     */
+    private fun encodeIdSegmentPreservingColon(raw: String): String =
+        URLEncoder.encode(raw.trim(), "UTF-8").replace("+", "%20").replace("%3A", ":")
+
+    private fun buildMetaUrl(baseUrl: String, type: String, id: String): String {
+        val cleanBase = stripManifestJsonSuffixes(baseUrl.substringBefore('#').substringBefore('?'))
+        return "$cleanBase/meta/${encodeCatalogSegment(type.trim())}/${encodeIdSegmentPreservingColon(id)}.json"
+    }
+
+    private val ttIdRegex = Regex("^tt\\d+$", RegexOption.IGNORE_CASE)
+
+    /** Genuine IMDb ids only (`tt` + digits), lowercased. The previous
+     *  `startsWith("tt")` test promoted ids like "tt" or "ttbogus" to
+     *  imdbId, generating metahub artwork and Cinemeta meta fetches for
+     *  ids that do not exist. */
+    private fun validImdbId(raw: String?): String? {
+        val t = raw?.trim() ?: return null
+        return t.takeIf { it.length in 3..12 && ttIdRegex.matches(it) }?.lowercase()
+    }
+
+    /** First usable trailer source in a catalog meta: trailers[0] being
+     *  garbage previously dropped the trailer even when trailers[1] was
+     *  valid. Entries may be objects ({source} / {ytId}) or bare strings. */
+    private fun firstTrailerSource(m: JSONObject): String? {
+        for (entry in m.jsonEntries("trailers", maxItems = 100)) {
+            val found = when (entry) {
+                is String -> entry.trim()
+                is JSONObject -> entry.optJsonText("source", allowNumber = false)
+                    ?: entry.optJsonText("ytId", allowNumber = false)
+                else -> null
+            } ?: continue
+            val clean = found.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) } ?: continue
+            return clean
+        }
+        return null
+    }
+
     fun parseMetaLinks(metaJson: JSONObject): List<MetaLink> = runCatching {
         // Accept a meta response ({ "meta": { "links": [...] } }) or the meta object directly.
         val meta = metaJson.optJSONObject("meta") ?: metaJson
-        val arr = meta.optJSONArray("links") ?: return@runCatching emptyList()
-        (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            fun field(key: String): String? =
-                o.optString(key).takeIf { it.isNotBlank() && it != "null" }
+        val out = mutableListOf<MetaLink>()
+        val seen = mutableSetOf<MetaLink>()
+        for (entry in meta.jsonEntries("links", maxItems = MAX_CATALOG_ITEMS)) {
+            val o = entry as? JSONObject ?: continue
             val link = MetaLink(
-                name = field("name"),
-                type = field("type"),
-                category = field("category"),
-                url = field("url"),
-                id = field("id"),
+                name = o.optJsonText("name", allowNumber = false),
+                type = o.optJsonText("type", allowNumber = false),
+                category = o.optJsonText("category", allowNumber = false),
+                url = o.optJsonText("url", allowNumber = false),
+                id = o.optJsonText("id"),
             )
-            link.takeIf {
-                it.name != null || it.type != null || it.category != null ||
-                    it.url != null || it.id != null
-            }
+            if (link.name == null && link.type == null && link.category == null &&
+                link.url == null && link.id == null
+            ) continue
+            if (seen.add(link)) out += link
         }
+        out
     }.getOrDefault(emptyList())
 
     fun parseConfigurable(manifestJson: JSONObject): Boolean = runCatching {
-        manifestJson.optJSONObject("behaviorHints")?.optBoolean("configurable", false) ?: false
+        manifestJson.optJSONObject("behaviorHints")?.optJsonBool("configurable", false) ?: false
     }.getOrDefault(false)
 
-    /** Addon landing/config convention: `<baseUrl>/configure`. */
-    fun configUrlFor(baseUrl: String): String = baseUrl.trimEnd('/') + "/configure"
+    /** Addon landing/config convention: `<baseUrl>/configure`, keeping any
+     *  configured query suffix at the very end. */
+    fun configUrlFor(baseUrl: String): String {
+        val noFrag = baseUrl.trim().substringBefore('#')
+        val suffix = normalizePersistedQuerySuffix(noFrag.substringAfter('?', missingDelimiterValue = "")).orEmpty()
+        val clean = stripManifestJsonSuffixes(noFrag.substringBefore('?'))
+        return "$clean/configure$suffix"
+    }
 
     fun genreOptionsOf(manifestJson: JSONObject, catalogId: String): List<String> =
         catalogExtrasOf(manifestJson, catalogId)
@@ -670,19 +937,26 @@ object StremioAddonClient {
         // Encode type/id path segments like buildCatalogUrl does: a manifest
         // catalog id containing spaces or '/' previously produced a malformed
         // URL (wrong route / 404) instead of the encoded segment.
-        val encType = encodeCatalogSegment(catalog.type)
-        val encId = encodeCatalogSegment(catalog.id)
+        val encType = encodeCatalogSegment(catalog.type.trim())
+        val encId = encodeCatalogSegment(catalog.id.trim())
+        val safeSkip = skip.coerceAtLeast(0)
         val url = when {
-            !searchQuery.isNullOrBlank() && skip > 0 -> {
+            !searchQuery.isNullOrBlank() && safeSkip > 0 -> {
                 val enc = URLEncoder.encode(searchQuery.trim(), "UTF-8").replace("+", "%20")
-                addon.buildEndpointUrl("/catalog/$encType/$encId/search=$enc&skip=$skip.json")
+                // Catalog extras are slash-separated path segments
+                // (`search=q/skip=20.json`, as buildCatalogUrl emits).
+                // The previous `search=q&skip=20.json` made spec addons
+                // read the whole segment as the search text, so every
+                // "load more" page re-queried page 1 and pagination
+                // could never advance past the first search results.
+                addon.buildEndpointUrl("/catalog/$encType/$encId/search=$enc/skip=$safeSkip.json")
             }
             !searchQuery.isNullOrBlank() -> {
                 val enc = URLEncoder.encode(searchQuery.trim(), "UTF-8").replace("+", "%20")
                 addon.buildEndpointUrl("/catalog/$encType/$encId/search=$enc.json")
             }
-            skip > 0 -> {
-                addon.buildEndpointUrl("/catalog/$encType/$encId/skip=$skip.json")
+            safeSkip > 0 -> {
+                addon.buildEndpointUrl("/catalog/$encType/$encId/skip=$safeSkip.json")
             }
             else -> {
                 addon.buildEndpointUrl("/catalog/$encType/$encId.json")
@@ -699,44 +973,53 @@ object StremioAddonClient {
         defaultType: String,
     ): List<MediaItem> {
         val out = mutableListOf<MediaItem>()
+        if (hasExcessiveJsonDepth(rawJson)) return out
         runCatching {
             val metas = JSONObject(rawJson).optJSONArray("metas") ?: return@runCatching
-            for (i in 0 until metas.length()) {
+            val seenIds = mutableSetOf<String>()
+            for (i in 0 until minOf(metas.length(), MAX_CATALOG_ITEMS)) {
                 val m = metas.optJSONObject(i) ?: continue
-                // optString() renders an explicit JSON null as the string "null",
-                // which passed isNotBlank before and surfaced items literally
-                // titled/id'd "null" from sloppy addons.
-                val rawId = m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                val imdb = m.optString("imdb_id").takeIf { it.startsWith("tt") }
-                    ?: rawId.takeIf { it.startsWith("tt") }
-                val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                val typeStr = m.optString("type").ifBlank { defaultType }
+                // Strict reads: optString() renders JSON null as "null" and
+                // objects/arrays as their JSON text, which previously
+                // surfaced items literally titled/id'd "null"/"{}".
+                // Some catalogs key metas by imdb_id instead of id.
+                val rawId = m.optJsonText("id") ?: m.optJsonText("imdb_id") ?: continue
+                val name = m.optJsonText("name", allowNumber = false)?.take(1_000) ?: continue
+                // Duplicate ids inside one page (broken/overlapping addon
+                // pages) are shown once; cross-page duplicates are also
+                // filtered by the caller, which stops paging when a page
+                // adds nothing new. Checked after the name gate so an
+                // invalid first entry cannot shadow a valid later one.
+                if (!seenIds.add(rawId)) continue
+                val imdb = validImdbId(m.optJsonText("imdb_id", allowNumber = false)) ?: validImdbId(rawId)
+                val typeStr = m.optJsonText("type", allowNumber = false) ?: defaultType.trim()
                 val kind = when {
                     typeStr.equals("series", true) -> MediaKind.SERIES
                     typeStr.equals("anime", true) -> MediaKind.SERIES
                     typeStr.equals("movie", true) -> MediaKind.MOVIE
                     else -> if (defaultType.equals("movie", true)) MediaKind.MOVIE else MediaKind.SERIES
                 }
-                val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
+                val releaseInfo = m.optJsonText("releaseInfo")
                 val year = Util.yearOf(releaseInfo.orEmpty())
                     ?: releaseInfo?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
-                val poster = m.optString("poster").takeIf { it.startsWith("http") }
+                val poster = httpUrlTextOrNull(m.optJsonText("poster", allowNumber = false))?.take(4_096)
                     ?: imdb?.let { "https://images.metahub.space/poster/medium/$it/img" }
-                val backdrop = m.optString("background").takeIf { it.startsWith("http") }
+                val backdrop = httpUrlTextOrNull(m.optJsonText("background", allowNumber = false))?.take(4_096)
                     ?: imdb?.let { "https://images.metahub.space/background/medium/$it/img" }
                     ?: poster
-                val logo = m.optString("logo").takeIf { it.startsWith("http") }
+                val logo = httpUrlTextOrNull(m.optJsonText("logo", allowNumber = false))?.take(4_096)
                     ?: imdb?.let { "https://images.metahub.space/logo/medium/$it/img" }
-                val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" }
-                val genres = m.optJSONArray("genres")?.toStringList()
-                    ?: m.optJSONArray("genre")?.toStringList()
-                    ?: emptyList()
-                val overview = m.optString("description").takeIf { it.isNotBlank() && it != "null" }
-                val trailer = m.optJSONArray("trailers")?.optJSONObject(0)?.optString("source")
-                    ?.takeIf { it.isNotBlank() && it != "null" }
-                val runtimeStr = m.optString("runtime").takeIf { it.isNotBlank() && it != "null" }
-                val cert = m.optString("certification").ifBlank { m.optString("ageRating") }
-                    .takeIf { it.isNotBlank() && it != "null" }
+                val rating = m.optJsonText("imdbRating")
+                // Fall back to `genre` when `genres` is present but empty/
+                // all-junk (a non-null empty list previously blocked it).
+                val genres = m.optJsonTextListField("genres").ifEmpty { m.optJsonTextListField("genre") }
+                val overview = m.optJsonText("description", allowNumber = false)?.take(10_000)
+                val trailer = firstTrailerSource(m)
+                val runtimeStr = m.optJsonText("runtime")
+                // certification present-but-null/garbage must still fall
+                // back to ageRating (optString "null" blocked the ifBlank).
+                val cert = m.optJsonText("certification", allowNumber = false)
+                    ?: m.optJsonText("ageRating", allowNumber = false)
 
                 out += MediaItem(
                     id = rawId,
@@ -764,10 +1047,19 @@ object StremioAddonClient {
     }
 
     suspend fun fetchDetail(item: MediaItem): MediaDetail {
-        val rawType = item.rawType ?: if (item.kind == MediaKind.SERIES) "series" else "movie"
-        val base = item.addonBaseUrl?.takeIf { it.startsWith("http") } ?: CINEMETA_META
+        val rawType = item.rawType?.trim()?.lowercase()
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?: if (item.kind == MediaKind.SERIES) "series" else "movie"
+        val base = item.addonBaseUrl?.trim()
+            ?.let { httpUrlTextOrNull(it.substringBefore('#').substringBefore('?')) }
+            ?.let { stripManifestJsonSuffixes(it) }
+            ?: CINEMETA_META
         val primary = runCatching {
-            val page = Http.get("$base/meta/$rawType/${item.id}.json", acceptJson = true)
+            // Encoded segments: an id/type containing '/' previously split
+            // the route (`/meta/movie/kitsu:1/extra.json`) and one with
+            // '?'/'#' injected a query/fragment, instead of addressing
+            // the meta resource the catalog actually advertised.
+            val page = Http.get(buildMetaUrl(base, rawType, item.id), acceptJson = true)
             if (page.code in 200..299 && page.body.isNotBlank()) {
                 CinemetaSource.parseMetaJson(page.body, item)
             } else {
@@ -779,9 +1071,9 @@ object StremioAddonClient {
         val cmType = if (item.kind == MediaKind.MOVIE) "movie" else "series"
 
         // Merge Cinemeta when primary addon lacks episodes/awards/logo/moviedbId (e.g. TMDB or Kitsu)
-        val withCinemeta = if (base != CINEMETA_META && imdb != null && (primary == null || primary.episodes.isEmpty() || primary.cast.isEmpty() || primary.awards == null || primary.moviedbId == null)) {
+        val withCinemeta = if (!base.equals(CINEMETA_META, ignoreCase = true) && imdb != null && (primary == null || primary.episodes.isEmpty() || primary.cast.isEmpty() || primary.awards == null || primary.moviedbId == null)) {
             val cm = runCatching {
-                val p = Http.get("$CINEMETA_META/meta/$cmType/$imdb.json", acceptJson = true)
+                val p = Http.get(buildMetaUrl(CINEMETA_META, cmType, imdb), acceptJson = true)
                 if (p.code in 200..299 && p.body.isNotBlank()) CinemetaSource.parseMetaJson(p.body, item) else null
             }.getOrNull()
             when {
@@ -820,17 +1112,20 @@ object StremioAddonClient {
 
         return coroutineScope {
             val advisoriesDeferred = async {
-                effectiveImdb?.takeIf { it.startsWith("tt") }?.let { id ->
+                validImdbId(effectiveImdb)?.let { id ->
                     withTimeoutOrNull(8_000L) { fetchContentAdvisories(id) }.orEmpty()
                 }.orEmpty()
             }
 
             // Enrich cast headshots & ageRating from TMDB Addon when moviedbId is known
-            val tmdbId = resolved.moviedbId
-            val tmdbEnriched = if (!tmdbId.isNullOrBlank() && resolved.castMembers.none { it.photo != null }) {
+            val tmdbIdRaw = resolved.moviedbId?.trim()
+            val tmdbId = tmdbIdRaw?.let {
+                if (it.startsWith("tmdb:", ignoreCase = true)) it.substring("tmdb:".length).trim() else it
+            }?.takeIf { it.isNotBlank() && it != "0" }
+            val tmdbEnriched = if (tmdbId != null && resolved.castMembers.none { it.photo != null }) {
                 val tmdbType = if (resolved.item.kind == MediaKind.MOVIE) "movie" else "series"
                 val tmdbMeta = runCatching {
-                    val tp = Http.get("$TMDB_ADDON/meta/$tmdbType/tmdb:$tmdbId.json", acceptJson = true)
+                    val tp = Http.get(buildMetaUrl(TMDB_ADDON, tmdbType, "tmdb:$tmdbId"), acceptJson = true)
                     if (tp.code in 200..299 && tp.body.isNotBlank()) CinemetaSource.parseMetaJson(tp.body, resolved.item) else null
                 }.getOrNull()
                 if (tmdbMeta != null) {
@@ -882,29 +1177,42 @@ object StremioAddonClient {
             else -> "series"
         }
         val stType = when {
-            allowedTypes.isEmpty() -> if (rawKindType == "anime" && item.imdbId != null) "series" else rawKindType
+            // Live-TV style types ("tv" with pp-live:/channel ids, e.g. PenguPlay)
+            // must be requested under their own type; mapping them to "series"
+            // hits a route the addon does not serve for those ids.
+            item.rawType.equals("tv", true) && allowedTypes.any { it.equals("tv", true) } ->
+                allowedTypes.first { it.equals("tv", true) }
+            allowedTypes.isEmpty() -> if (rawKindType == "anime" && validImdbId(item.imdbId) != null) "series" else rawKindType
             allowedTypes.any { it.equals(rawKindType, true) } -> allowedTypes.first { it.equals(rawKindType, true) }
             rawKindType == "anime" && allowedTypes.any { it.equals("series", true) } -> "series"
             rawKindType == "series" && allowedTypes.any { it.equals("anime", true) } -> "anime"
             else -> return null
-        }
+        }.trim().lowercase()
 
         val candidates = buildList {
-            item.imdbId?.takeIf { it.isNotBlank() }?.let { add(it) }
-            if (item.id.isNotBlank() && !contains(item.id)) add(item.id)
-            moviedbId?.takeIf { it.isNotBlank() }?.let { tmdb ->
-                val tag = "tmdb:$tmdb"
+            validImdbId(item.imdbId)?.let { add(it) }
+            val rawItemId = item.id.trim()
+            if (rawItemId.isNotBlank() && !contains(rawItemId)) add(rawItemId)
+            val tmdbClean = moviedbId?.trim()?.let {
+                if (it.startsWith("tmdb:", ignoreCase = true)) it.substring("tmdb:".length).trim() else it
+            }?.takeIf { it.isNotBlank() && it != "0" }
+            if (tmdbClean != null) {
+                val tag = "tmdb:$tmdbClean"
                 if (!contains(tag)) add(tag)
             }
         }
         val prefixes = addon.streamIdPrefixes
         val chosenBaseId = if (prefixes.isEmpty()) {
-            candidates.firstOrNull { it.startsWith("tt") } ?: candidates.firstOrNull()
+            candidates.firstOrNull { validImdbId(it) != null } ?: candidates.firstOrNull()
         } else {
             candidates.firstOrNull { cid -> prefixes.any { p -> cid.startsWith(p, ignoreCase = true) } }
         } ?: return null
 
-        val fullId = if (season != null && episode != null) "$chosenBaseId:$season:$episode" else chosenBaseId
+        val fullId = if (season != null && episode != null && season > 0 && episode > 0) {
+            "$chosenBaseId:$season:$episode"
+        } else {
+            chosenBaseId
+        }
         return stType to fullId
     }
 
@@ -936,9 +1244,19 @@ object StremioAddonClient {
         streamAddons.map { addon ->
             async {
                 val target = pickStreamTypeAndId(addon, item, moviedbId, season, episode) ?: return@async
-                val encId = target.second.replace(":", "%3A")
-                val urlPrimary = addon.buildEndpointUrl("/stream/${target.first}/${target.second}.json")
-                val urlEncoded = addon.buildEndpointUrl("/stream/${target.first}/$encId.json")
+                // Primary keeps literal ':' (colon-structured ids route
+                // that way on most addons) but encodes '/'/'?'/'#'/spaces;
+                // the fallback fully encodes the id (%3A included) for
+                // addons whose router only matches the encoded form.
+                // The old fallback only replaced ':' — an id containing
+                // '/' broke BOTH attempts by splitting the route.
+                val encType = encodeCatalogSegment(target.first)
+                val urlPrimary = addon.buildEndpointUrl(
+                    "/stream/$encType/${encodeIdSegmentPreservingColon(target.second)}.json",
+                )
+                val urlEncoded = addon.buildEndpointUrl(
+                    "/stream/$encType/${encodeCatalogSegment(target.second)}.json",
+                )
                 val body = withTimeoutOrNull(12_000L) {
                     val p1 = runCatching { Http.get(urlPrimary, acceptJson = true) }.getOrNull()
                     if (p1 != null && p1.code in 200..299 && p1.body.contains("streams")) {
@@ -970,23 +1288,58 @@ object StremioAddonClient {
         // network call. See SubdlSubsSource.
         subdlApiKey: String = "",
     ): List<SubtitleTrack> = coroutineScope {
-        val imdb = item.imdbId?.takeIf { it.startsWith("tt") } ?: item.id.takeIf { it.startsWith("tt") }
+        val imdb = validImdbId(item.imdbId) ?: validImdbId(item.id)
         val stType = if (item.kind == MediaKind.MOVIE && season == null) "movie" else "series"
-        val subId = if (imdb != null && season != null && episode != null) "$imdb:$season:$episode" else imdb
+        val validSeason = season?.takeIf { it > 0 }
+        val validEpisode = episode?.takeIf { it > 0 }
+        val subId = if (imdb != null && validSeason != null && validEpisode != null) {
+            "$imdb:$validSeason:$validEpisode"
+        } else {
+            imdb
+        }
+        val encSubId = subId?.let { encodeIdSegmentPreservingColon(it) }
 
-        val targets = if (imdb != null) {
+        // Build full endpoint URLs per addon so a configured addon's
+        // querySuffix token is actually sent (the previous code used
+        // bare baseUrl, so token-gated subtitle addons always 401'd),
+        // and dedupe targets whose endpoint differs only by host/scheme
+        // casing (same addon listed twice under casing variants fetched
+        // twice). The suffix after `.json` stays exact/case-sensitive.
+        val targets: List<Pair<String, String>> = if (encSubId != null) {
             (
-                addons.filter { it.enabled && it.supportsSubtitles }.map { it.name to it.baseUrl.trimEnd('/') } +
-                    listOf("OpenSubtitles v3" to "https://opensubtitles-v3.strem.io")
-                ).distinctBy { it.second }
+                addons.filter { it.enabled && it.supportsSubtitles }
+                    .map { addon ->
+                        addon.name to addon.buildEndpointUrl("/subtitles/$stType/$encSubId.json")
+                    } +
+                    listOf(
+                        "OpenSubtitles v3" to
+                            "https://opensubtitles-v3.strem.io/subtitles/$stType/$encSubId.json",
+                    )
+                ).distinctBy { (_, url) ->
+                val jsonIdx = url.indexOf(".json", ignoreCase = true)
+                if (jsonIdx >= 0) url.substring(0, jsonIdx).lowercase() + url.substring(jsonIdx) else url.lowercase()
+            }
         } else {
             emptyList()
         }
 
-        val addonDeferreds = targets.map { (srcName, baseUrl) ->
+        // Per-target 7s budget that actually bounds the RETURN: Http.get
+        // is a blocking OkHttp execute(), so withTimeoutOrNull around it
+        // cannot interrupt it — the call previously waited for the slowest
+        // target's full HTTP call timeout (60s) despite the 7s budget.
+        // Run the fetch in a detached IO scope and abandon its result on
+        // timeout; the orphaned call still ends at Http's own call
+        // timeout and its result is simply discarded.
+        val detachedScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        suspend fun <T> boundedFetch(block: suspend () -> T): T? {
+            val raw = detachedScope.async { runCatching { block() }.getOrNull() }
+            return withTimeoutOrNull(7_000L) { raw.await() }
+        }
+
+        val addonDeferreds = targets.map { (srcName, url) ->
             async {
-                withTimeoutOrNull(7_000L) {
-                    val res = runCatching { Http.get("$baseUrl/subtitles/$stType/$subId.json", acceptJson = true) }.getOrNull()
+                boundedFetch {
+                    val res = runCatching { Http.get(url, acceptJson = true) }.getOrNull()
                     if (res != null && res.code in 200..299 && res.body.contains("subtitles")) {
                         parseSubtitlesJson(res.body, srcName)
                     } else {
@@ -999,7 +1352,7 @@ object StremioAddonClient {
         // ordering convention); its own 7s budget matches the others and
         // a blank key short-circuits inside fetchSubtitles.
         val subdlDeferred = async {
-            withTimeoutOrNull(7_000L) {
+            boundedFetch {
                 SubdlSubsSource.fetchSubtitles(item, season, episode, subdlApiKey)
             }.orEmpty()
         }
@@ -1008,18 +1361,36 @@ object StremioAddonClient {
 
     internal fun parseSubtitlesJson(rawJson: String, sourceLabel: String): List<SubtitleTrack> {
         val out = mutableListOf<SubtitleTrack>()
+        if (hasExcessiveJsonDepth(rawJson)) return out
         runCatching {
             val arr = JSONObject(rawJson).optJSONArray("subtitles") ?: return@runCatching
-            for (i in 0 until arr.length()) {
+            val seenUrls = mutableSetOf<String>()
+            for (i in 0 until minOf(arr.length(), MAX_SUBTITLES)) {
                 val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url").takeIf { it.startsWith("http") } ?: continue
-                val lang = o.optString("lang").takeIf { it.isNotBlank() && it != "null" } ?: "eng"
-                val id = o.optString("id").takeIf { it.isNotBlank() }
+                val url = httpUrlTextOrNull(o.optJsonText("url", allowNumber = false)) ?: continue
+                if (!seenUrls.add(url)) continue
+                val lang = normalizeSubtitleLang(
+                    o.optJsonText("lang", allowNumber = false) ?: o.optJsonText("language", allowNumber = false),
+                )
+                val id = o.optJsonText("id")
                 out += SubtitleTrack(url = url, lang = lang, id = id, source = sourceLabel)
             }
         }
         return out
     }
+
+    /** Lowercases/trims a subtitle language; blank, non-string and every
+     *  casing of the "null" literal become "eng". Full names ("English")
+     *  and regional forms ("en-US") are preserved (lowercased) — the
+     *  player's preference matching canonicalizes them downstream —
+     *  while object/number values previously surfaced as "{}"/"123". */
+    private fun normalizeSubtitleLang(raw: String?): String =
+        raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" } ?: "eng"
+
+    // Hoisted out of parseStreamsJson's per-stream loop (were recompiled per entry).
+    private val infoHashHexRegex = Regex("^[a-fA-F0-9]{40}$")
+    private val infoHashBase32Regex = Regex("^[a-zA-Z2-7]{32}$")
+    private val magnetTrackerRegex = Regex("(?i)[?&]tr=([^&]+)")
 
     private val advisoryCache = java.util.concurrent.ConcurrentHashMap<String, List<ContentAdvisory>>()
 
@@ -1104,18 +1475,26 @@ object StremioAddonClient {
         addonName: String,
     ): List<FileLink> {
         val results = mutableListOf<FileLink>()
+        if (hasExcessiveJsonDepth(rawJson)) return results
         runCatching {
             val arr = JSONObject(rawJson).optJSONArray("streams") ?: return@runCatching
-            for (i in 0 until arr.length()) {
+            val seenStreams = mutableSetOf<String>()
+            for (i in 0 until minOf(arr.length(), MAX_STREAMS)) {
                 val s = arr.optJSONObject(i) ?: continue
-                val direct = s.optString("url").takeIf {
-                    it.startsWith("http://", true) || it.startsWith("https://", true)
-                }
+                val rawUrl = s.optJsonText("url", allowNumber = false).orEmpty()
+                val direct = httpUrlTextOrNull(rawUrl)
                 // Accept only real infoHashes: 40-char hex or 32-char base32 (length>=32 alone
                 // admitted garbage like \"zzzz…\"), normalized lowercase for dedup/resolvers.
-                val infoHash = s.optString("infoHash").trim().takeIf {
-                    it.matches(Regex("^[a-fA-F0-9]{40}$")) || it.matches(Regex("^[a-zA-Z2-7]{32}$"))
+                // Sloppy addons also stash the hash inside a magnet URI — either in the
+                // infoHash field itself or as the whole url value — so fall back to
+                // btih extraction before dropping the stream.
+                val rawInfoHash = s.optJsonText("infoHash", allowNumber = false).orEmpty()
+                val strictHash = rawInfoHash.takeIf {
+                    it.matches(infoHashHexRegex) || it.matches(infoHashBase32Regex)
                 }?.lowercase()
+                val infoHash = strictHash
+                    ?: Util.extractInfoHash(rawInfoHash)
+                    ?: Util.extractInfoHash(rawUrl.takeIf { it.startsWith("magnet:", true) })
                 // Tolerant read: Android org.json optInt does not coerce numeric
                 // strings, so a string-typed "2" collapsed to 0 (wrong file)
                 // on-device while desktop tests passed. Junk now yields null
@@ -1126,11 +1505,18 @@ object StremioAddonClient {
                 if (direct == null && infoHash == null) continue
 
                 val behavior = s.optJSONObject("behaviorHints")
-                val fileName = behavior?.optString("filename")?.takeIf { it.isNotBlank() && it != "null" }
-                val videoBytes = (behavior?.optTolerantLong("videoSize", 0L) ?: 0L).coerceAtLeast(0L)
+                val fileName = behavior?.optJsonText("filename", allowNumber = false)?.take(1_024)
+                // Spec-canonical behaviorHints.videoSize first; some addons put the
+                // byte count (or a unit string like "1.4 GB") in a top-level field.
+                val videoBytes = streamVideoBytes(s, behavior)
 
-                val namePart = s.optString("name").replace("\n", " ").trim()
-                val descPart = s.optString("description").ifBlank { s.optString("title") }.trim()
+                // Strict strings (object/array values previously became "{}"
+                // labels) and bounded lengths: quality/size/seeder regexes
+                // run over combinedMeta, so a multi-MB description field
+                // must not turn parsing into an unbounded scan.
+                val namePart = s.optJsonText("name", allowNumber = false).orEmpty().replace("\n", " ").trim().take(4_096)
+                val descPart = (s.optJsonText("description", allowNumber = false)
+                    ?: s.optJsonText("title", allowNumber = false)).orEmpty().trim().take(4_096)
                 val combinedMeta = listOf(namePart, descPart, fileName.orEmpty()).joinToString(" ")
                 val titleFirstLine = descPart.lineSequence()
                     .map { it.trim() }
@@ -1145,40 +1531,78 @@ object StremioAddonClient {
                     .take(110)
 
                 val headers = mutableMapOf<String, String>()
-                behavior?.optJSONObject("proxyHeaders")?.optJSONObject("request")?.let { reqH ->
-                    reqH.keys().forEachRemaining { k ->
-                        val v = reqH.optString(k)
-                        if (v.isNotBlank()) headers[k] = v
+                fun mergeHeaders(o: JSONObject?) {
+                    o ?: return
+                    // String values only, sane keys, bounded count: values
+                    // are forwarded to the player as request headers, so an
+                    // object value ("{}") or a CRLF-bearing value/key from a
+                    // hostile addon must never reach the HTTP layer.
+                    for (k in o.keys()) {
+                        if (headers.size >= MAX_HEADERS) break
+                        val key = k.trim()
+                        if (key.isBlank() || key.any { it.isISOControl() || it == ' ' || it == ':' }) continue
+                        val v = o.opt(k) as? String ?: continue
+                        if (v.isBlank() || v.any { it == '\r' || it == '\n' || it.isISOControl() }) continue
+                        headers[key] = v
                     }
                 }
-                s.optJSONObject("headers")?.let { topH ->
-                    topH.keys().forEachRemaining { k ->
-                        val v = topH.optString(k)
-                        if (v.isNotBlank()) headers[k] = v
-                    }
-                }
+                // Canonical shape is behaviorHints.proxyHeaders.request; later
+                // variants (behaviorHints.requestHeaders/headers, stream-level
+                // requestHeaders/headers) override it on key conflicts.
+                mergeHeaders(behavior?.optJSONObject("proxyHeaders")?.optJSONObject("request"))
+                mergeHeaders(behavior?.optJSONObject("requestHeaders"))
+                mergeHeaders(behavior?.optJSONObject("headers"))
+                mergeHeaders(s.optJSONObject("requestHeaders"))
+                mergeHeaders(s.optJSONObject("headers"))
 
-                val trackers = s.optJSONArray("sources")?.let { srcArr ->
-                    (0 until srcArr.length()).mapNotNull { idx ->
-                        srcArr.optString(idx).takeIf { it.isNotBlank() }
+                // String elements only: optString turned object/number
+                // elements into "{}"/"123" tracker URLs fed to the magnet.
+                val sourceTrackers = s.optJSONArray("sources")?.let { srcArr ->
+                    (0 until minOf(srcArr.length(), MAX_SUBTITLES)).mapNotNull { idx ->
+                        (srcArr.opt(idx) as? String)?.trim()?.takeIf { it.isNotBlank() }
                     }
                 }.orEmpty()
+                // Magnet-in-url streams carry their trackers as tr= params instead
+                // of a sources array; recover them so the torrent engine can swarm.
+                val magnetTrackers = if (rawUrl.startsWith("magnet:", true)) {
+                    magnetTrackerRegex.findAll(rawUrl).mapNotNull { m ->
+                        runCatching { java.net.URLDecoder.decode(m.groupValues[1], "UTF-8") }
+                            .getOrNull()?.takeIf { it.isNotBlank() }
+                    }.toList()
+                } else {
+                    emptyList()
+                }
+                val trackers = (sourceTrackers + magnetTrackers).distinct()
 
                 val subs = s.optJSONArray("subtitles")?.let { subArr ->
-                    (0 until subArr.length()).mapNotNull { idx ->
+                    (0 until minOf(subArr.length(), 100)).mapNotNull { idx ->
                         val sub = subArr.optJSONObject(idx) ?: return@mapNotNull null
-                        val subUrl = sub.optString("url").takeIf { it.startsWith("http") } ?: return@mapNotNull null
-                        val subLang = sub.optString("lang").takeIf { it.isNotBlank() && it != "null" } ?: "eng"
-                        val subId = sub.optString("id").takeIf { it.isNotBlank() }
+                        val subUrl = httpUrlTextOrNull(sub.optJsonText("url", allowNumber = false))
+                            ?: return@mapNotNull null
+                        val subLang = normalizeSubtitleLang(
+                            sub.optJsonText("lang", allowNumber = false)
+                                ?: sub.optJsonText("language", allowNumber = false),
+                        )
+                        val subId = sub.optJsonText("id")
                         SubtitleTrack(url = subUrl, lang = subLang, id = subId)
-                    }
+                    }.distinctBy { it.url }
                 }.orEmpty()
 
                 val resolvedMagnet = infoHash?.let {
                     Util.buildMagnetUri(it, fileName ?: titleFirstLine, trackers)
                 }
                 val uniqueUrl = direct ?: resolvedMagnet ?: continue
-                val sizeStr = Util.sizeOf(combinedMeta) ?: Util.formatBytes(videoBytes)
+                // Exact duplicate entries (same resolved URL + file index)
+                // from sloppy addons showed up as identical rows. Keying on
+                // the hash alone would wrongly collapse distinct entries
+                // that merely carry the same hash in different fields.
+                val dedupeKey = "$uniqueUrl|${fileIdx ?: -1}"
+                if (!seenStreams.add(dedupeKey)) continue
+                // Authoritative byte count (behaviorHints.videoSize) wins over
+                // regex-scraped text: descriptions also carry bitrates like
+                // "8.1 Mbps", which a size regex can misread as a tiny "8.1 MB"
+                // file size when the real size is several GB.
+                val sizeStr = Util.formatBytes(videoBytes) ?: Util.sizeOf(combinedMeta)
 
                 val seeders = Util.parseSeeders(combinedMeta)
                 val leechers = Util.parseLeechers(combinedMeta)
@@ -1194,7 +1618,14 @@ object StremioAddonClient {
                     likelyHevc10Bit = Util.isLikelyHevc10Bit(combinedMeta),
                     directUrl = direct,
                     directHeaders = headers,
-                    directIsHls = direct?.contains(".m3u8", ignoreCase = true) == true,
+                    // HLS either by URL or because the stream metadata declares
+                    // the HLS format as a standalone token. Redirecting proxy
+                    // URLs (e.g. Pengu's /play/<token> -> .../playlist/<base64>)
+                    // carry no ".m3u8" in the URL we see, but ExoPlayer still
+                    // needs the HLS demuxer for them; an MKV proxy declares
+                    // "MKV" instead and stays on the progressive path.
+                    directIsHls = direct?.contains(".m3u8", ignoreCase = true) == true ||
+                        (direct != null && Util.hasStandaloneHlsToken(combinedMeta)),
                     infoHash = infoHash,
                     fileIdx = fileIdx,
                     trackers = trackers,
@@ -1212,8 +1643,42 @@ object StremioAddonClient {
         return results
     }
 
-    private fun JSONArray.toStringList(): List<String> =
-        (0 until length()).mapNotNull { optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }
+    /**
+     * Byte size for a stream from the first positive numeric field among
+     * behaviorHints.videoSize, then top-level videoSize/size/fileSize. String
+     * values may be raw byte counts ("5400921375", tolerant on Android where
+     * org.json does not coerce) or unit strings ("1.4 GB", via [Util.sizeToBytes]).
+     */
+    private fun streamVideoBytes(s: JSONObject, behavior: JSONObject?): Long {
+        fun bytesOf(obj: JSONObject?, key: String): Long {
+            val raw = obj?.opt(key) ?: return 0L
+            if (raw === JSONObject.NULL) return 0L
+            if (raw is Number) {
+                // Non-finite doubles (1e999) saturate to Long.MAX via
+                // toLong(); treat them as unknown instead of a petabyte file.
+                val d = raw.toDouble()
+                return if (d.isFinite()) raw.toLong().coerceAtLeast(0L) else 0L
+            }
+            if (raw !is String) return 0L
+            val text = raw.trim()
+            if (text.isEmpty()) return 0L
+            // "Infinity"/"NaN" parse as doubles but are not byte counts;
+            // Util.sizeToBytes would also turn them into Long.MAX/0, so
+            // only delegate unit strings ("1.4 GB") to it.
+            val asDouble = text.toDoubleOrNull()
+            val viaUnit = if (asDouble != null) null else Util.sizeToBytes(text)
+            return (text.toLongOrNull()
+                ?: asDouble?.takeIf { it.isFinite() }?.toLong()
+                ?: viaUnit
+                ?: 0L).coerceAtLeast(0L)
+        }
+        return listOf(
+            bytesOf(behavior, "videoSize"),
+            bytesOf(s, "videoSize"),
+            bytesOf(s, "size"),
+            bytesOf(s, "fileSize"),
+        ).firstOrNull { it > 0L } ?: 0L
+    }
 
     /**
      * Tolerant numeric reads for addon stream payloads (same rationale as
@@ -1224,11 +1689,18 @@ object StremioAddonClient {
     private fun JSONObject.optTolerantLong(key: String, defaultValue: Long = 0L): Long {
         val raw = opt(key) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
+        if (raw is Boolean || raw is JSONObject || raw is JSONArray) return defaultValue
         val text = raw.toString().trim()
-        return text.toLongOrNull() ?: text.toDoubleOrNull()?.toLong() ?: defaultValue
+        return text.toLongOrNull()
+            ?: text.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+            ?: defaultValue
     }
 
-    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int =
-        optTolerantLong(key, defaultValue.toLong())
-            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    // Out-of-Int-range values yield the default rather than clamping: a
+    // fileIdx of 9999999999 previously became Int.MAX_VALUE (a file that
+    // cannot exist) instead of "unknown, let the provider pick".
+    private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int {
+        val v = optTolerantLong(key, defaultValue.toLong())
+        return if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else defaultValue
+    }
 }

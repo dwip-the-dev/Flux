@@ -150,40 +150,311 @@ data class ProfilePinRecord(
     val hashHex: String,
 )
 
+/**
+ * Pure coercion policy for type-mismatched `SharedPreferences` values.
+ *
+ * A stored value whose runtime type differs from what a [Prefs] getter
+ * requests (older app version wrote the key with another type, a backup
+ * restore carried a different tag for the key, an OS restore raced a
+ * downgrade, ...) makes the typed `get*` call throw [ClassCastException]
+ * on EVERY read: with startup reads on the first frame that is an
+ * unrecoverable crash loop, because Settings is unreachable to fix the
+ * key by hand. [Prefs]' safe getters catch that exception, consult this
+ * policy on the raw stored value, and heal storage: a safely coercible
+ * value (numeric widening/narrowing within range, numeric/boolean
+ * strings, a lone string where a string set is expected) is rewritten
+ * under the requested type, anything else deletes the key so the
+ * caller's default applies from then on. Pure JVM so it is unit-testable
+ * without Android stubs.
+ */
+object PrefsTypeCoercion {
+
+    /** Strings only: a number/boolean under a string key is meaningless as text. */
+    fun toStringOrNull(raw: Any?): String? = raw as? String
+
+    /** Booleans, `"true"/"false"` strings, and exact numeric 1/0. */
+    fun toBooleanOrNull(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is String -> when (raw.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+        is Number -> when (raw.toDouble()) {
+            1.0 -> true
+            0.0 -> false
+            else -> null
+        }
+        else -> null
+    }
+
+    /** In-range numbers (Long/Float/Double are range-checked, never wrapped/truncated to garbage) and numeric strings. */
+    fun toIntOrNull(raw: Any?): Int? = when (raw) {
+        is Int -> raw
+        is Long -> raw.toInt().takeIf { it.toLong() == raw }
+        is Float -> if (raw.isFinite()) doubleToInt(raw.toDouble()) else null
+        is Double -> doubleToInt(raw)
+        is String -> raw.trim().toIntOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToInt(it) }
+        else -> null
+    }
+
+    /** Numbers within Long range and numeric strings. */
+    fun toLongOrNull(raw: Any?): Long? = when (raw) {
+        is Long -> raw
+        is Int -> raw.toLong()
+        is Float -> if (raw.isFinite()) doubleToLong(raw.toDouble()) else null
+        is Double -> doubleToLong(raw)
+        is String -> raw.trim().toLongOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToLong(it) }
+        else -> null
+    }
+
+    /** Finite numbers and numeric strings (NaN/Infinity are rejected). */
+    fun toFloatOrNull(raw: Any?): Float? = when (raw) {
+        is Float -> raw.takeIf { it.isFinite() }
+        is Int -> raw.toFloat()
+        is Long -> raw.toFloat().takeIf { it.isFinite() }
+        is Double -> raw.toFloat().takeIf { it.isFinite() }
+        is String -> raw.trim().toDoubleOrNull()?.toFloat()?.takeIf { it.isFinite() }
+        else -> null
+    }
+
+    /**
+     * Sets/lists of strings (non-string elements filtered out) and a lone
+     * string read as a singleton set (blank string reads as the empty set,
+     * matching an unset key). Anything else is uncoercible.
+     */
+    fun toStringSetOrNull(raw: Any?): Set<String>? = when (raw) {
+        is Set<*> -> raw.filterIsInstance<String>().toSet()
+        is List<*> -> raw.filterIsInstance<String>().toSet()
+        is String -> if (raw.isBlank()) emptySet() else setOf(raw)
+        else -> null
+    }
+
+    private fun doubleToInt(value: Double): Int? =
+        if (value.isFinite() && value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()) {
+            value.toInt()
+        } else {
+            null
+        }
+
+    private fun doubleToLong(value: Double): Long? =
+        // Upper bound is exclusive 2^63: Long.MAX_VALUE.toDouble() rounds UP
+        // to 2^63, which toLong() would saturate/overflow, so exclude it.
+        if (value.isFinite() && value >= Long.MIN_VALUE.toDouble() && value < 9223372036854775808.0) {
+            value.toLong()
+        } else {
+            null
+        }
+}
+
+/**
+ * Pure key derivation for profile-scoped prefs. The main profile keeps the
+ * bare legacy key (so existing installs migrate in place); every other
+ * profile lives under `p_<id>_<base>`. PIN keys sanitize the id, so ids
+ * that differ only by a sanitized-away character (`a/b` vs `a_b`) would
+ * collide on one verifier — those get a short hash suffix of the raw id;
+ * ids already in the safe alphabet (every VM-generated id, `main`, `kids`)
+ * keep their historical key unchanged.
+ */
+object ProfileKeyPolicy {
+
+    fun scopedKey(profileId: String?, base: String): String =
+        if (profileId.isNullOrBlank() || profileId == "main") base else "p_${profileId}_$base"
+
+    fun pinKey(profileId: String, prefix: String): String? {
+        val clean = profileId.trim()
+        if (clean.isBlank()) return null
+        val safe = clean.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        if (safe == clean) return prefix + safe
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(clean.toByteArray(Charsets.UTF_8))
+        val suffix = digest.take(4).joinToString("") { "%02x".format(it) }
+        return "$prefix${safe}_$suffix"
+    }
+
+    /** Every preference key owned by [profileId]: scoped bases plus its PIN verifier. */
+    fun keysForProfile(
+        profileId: String,
+        scopedBases: Collection<String>,
+        pinPrefix: String,
+    ): List<String> =
+        scopedBases.map { scopedKey(profileId, it) } + listOfNotNull(pinKey(profileId, pinPrefix))
+}
+
+/**
+ * One-entry memo for a JSON-backed list in [Prefs]: keeps the last raw
+ * stored string and its parsed list, returning a shallow copy on a hit.
+ * Keyed on the raw string itself, so writes from any [Prefs] instance
+ * (or a backup restore) that change the stored value naturally miss the
+ * cache; equal raw content parses to an equal list, so a hit under a
+ * different profile key is still correct. The (raw, parsed) pair is
+ * published as a single volatile reference so concurrent readers on the
+ * main and IO threads can never observe a mismatched pair. Callers get a
+ * copy, so mutating the returned list cannot poison the cache.
+ */
+private class ParsedJsonListCache<T>(private val parse: (String?) -> List<T>) {
+    @Volatile
+    private var entry: Pair<String?, List<T>>? = null
+
+    fun get(raw: String?): List<T> {
+        val hit = entry
+        if (hit != null && hit.first == raw) return hit.second.toList()
+        val parsed = parse(raw)
+        entry = raw to parsed
+        return parsed.toList()
+    }
+}
+
 class Prefs(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
 
+    // Parsed-list memos for the hot read-modify-write paths (watchlist
+    // toggles, playback history saves, watched-record upserts): without
+    // them every main-thread tap re-parsed and re-allocated the whole
+    // stored JSON list. See ParsedJsonListCache for invalidation rules.
+    private val watchlistCache = ParsedJsonListCache { raw -> MediaItem.listFromJson(raw) }
+    private val historyCache = ParsedJsonListCache { raw -> HistoryEntry.listFromJson(raw) }
+    private val watchedRecordsCache = ParsedJsonListCache { raw -> WatchedMediaRecord.listFromJson(raw) }
+    private val favoritePinsCache = ParsedJsonListCache { raw -> FavoritePin.listFromJson(raw) }
+
+    // Same raw-keyed memo for the watched-episodes JSON map (parsed on
+    // every episode-watched toggle / playback completion before this).
+    @Volatile
+    private var watchedEpisodesEntry: Pair<String?, Map<String, Set<String>>>? = null
+
+    private fun rawStoredValue(key: String): Any? = runCatching { prefs.all[key] }.getOrNull()
+
+    private fun healRemove(key: String) {
+        runCatching { prefs.edit().remove(key).apply() }
+    }
+
+    /**
+     * Type-safe `getString`: on a type mismatch (see [PrefsTypeCoercion])
+     * the typed call throws [ClassCastException]; heal storage (rewrite
+     * the coerced value, or remove the key) and return the default
+     * instead of crashing every launch on that key.
+     */
+    private fun safeGetString(key: String, defValue: String?): String? {
+        try {
+            return prefs.getString(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toStringOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putString(key, coerced).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
+    private fun safeGetBoolean(key: String, defValue: Boolean): Boolean {
+        try {
+            return prefs.getBoolean(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toBooleanOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putBoolean(key, coerced).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
+    private fun safeGetInt(key: String, defValue: Int): Int {
+        try {
+            return prefs.getInt(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toIntOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putInt(key, coerced).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
+    private fun safeGetLong(key: String, defValue: Long): Long {
+        try {
+            return prefs.getLong(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toLongOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putLong(key, coerced).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
+    private fun safeGetFloat(key: String, defValue: Float): Float {
+        try {
+            return prefs.getFloat(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toFloatOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putFloat(key, coerced).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
+    private fun safeGetStringSet(key: String, defValue: Set<String>?): Set<String>? {
+        try {
+            return prefs.getStringSet(key, defValue)
+        } catch (e: ClassCastException) {
+            // fall through to coercion/heal below
+        }
+        val coerced = PrefsTypeCoercion.toStringSetOrNull(rawStoredValue(key))
+        if (coerced != null) {
+            runCatching { prefs.edit().putStringSet(key, coerced.toMutableSet()).apply() }
+            return coerced
+        }
+        healRemove(key)
+        return defValue
+    }
+
     var hdhubBaseUrl: String
-        get() = prefs.getString(KEY_HDHUB_BASE, "").orEmpty()
+        get() = safeGetString(KEY_HDHUB_BASE, "").orEmpty()
         set(value) {
             prefs.edit().putString(KEY_HDHUB_BASE, normalizeBase(value)).apply()
             Hdhub4uSource.setOverrideBase(normalizeBase(value))
         }
 
     var fourKBaseUrl: String
-        get() = prefs.getString(KEY_FOURK_BASE, "").orEmpty()
+        get() = safeGetString(KEY_FOURK_BASE, "").orEmpty()
         set(value) {
             prefs.edit().putString(KEY_FOURK_BASE, normalizeBase(value)).apply()
             FourKhdhubSource.setOverrideBase(normalizeBase(value))
         }
 
     var ytsBaseUrl: String
-        get() = prefs.getString(KEY_YTS_BASE, "").orEmpty()
+        get() = safeGetString(KEY_YTS_BASE, "").orEmpty()
         set(value) {
             prefs.edit().putString(KEY_YTS_BASE, normalizeBase(value)).apply()
             YtsSource.setOverrideBase(normalizeBase(value))
         }
 
     var knabenBaseUrl: String
-        get() = prefs.getString(KEY_KNABEN_BASE, "").orEmpty()
+        get() = safeGetString(KEY_KNABEN_BASE, "").orEmpty()
         set(value) {
             prefs.edit().putString(KEY_KNABEN_BASE, normalizeBase(value)).apply()
             KnabenSource.setOverrideBase(normalizeBase(value))
         }
 
     var autoPlayBest: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
+        get() = safeGetBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
 
     /**
@@ -193,12 +464,12 @@ class Prefs(context: Context) {
      * is no resolved option yet it still falls back to manual selection.
      */
     var autoPlayNextEpisode: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, false)
+        get() = safeGetBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, false)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, value).apply()
 
     /** Ask for the active profile's PIN on app launch (default off). */
     var requirePinOnLaunch: Boolean
-        get() = prefs.getBoolean(KEY_REQUIRE_PIN_ON_LAUNCH, false)
+        get() = safeGetBoolean(KEY_REQUIRE_PIN_ON_LAUNCH, false)
         set(value) = prefs.edit().putBoolean(KEY_REQUIRE_PIN_ON_LAUNCH, value).apply()
 
     /**
@@ -206,7 +477,7 @@ class Prefs(context: Context) {
      * only meaningful while the active profile has a PIN set).
      */
     var lockSettingsWithPin: Boolean
-        get() = prefs.getBoolean(KEY_LOCK_SETTINGS_WITH_PIN, false)
+        get() = safeGetBoolean(KEY_LOCK_SETTINGS_WITH_PIN, false)
         set(value) = prefs.edit().putBoolean(KEY_LOCK_SETTINGS_WITH_PIN, value).apply()
 
     /**
@@ -216,7 +487,7 @@ class Prefs(context: Context) {
      * case-insensitive and per "·"-separated segment of a merged label.
      */
     var preferredSourceLabels: Set<String>
-        get() = prefs.getStringSet(KEY_PREFERRED_SOURCE_LABELS, emptySet())
+        get() = safeGetStringSet(KEY_PREFERRED_SOURCE_LABELS, emptySet())
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
             ?.toSet() ?: emptySet()
@@ -229,7 +500,7 @@ class Prefs(context: Context) {
 
     /** Preferred subtitle language code (default "en"); blank resets to "en". */
     var preferredSubtitleLanguage: String
-        get() = prefs.getString(KEY_PREFERRED_SUBTITLE_LANG, "en").orEmpty()
+        get() = safeGetString(KEY_PREFERRED_SUBTITLE_LANG, "en").orEmpty()
             .trim().lowercase().ifBlank { "en" }
         set(value) = prefs.edit()
             .putString(KEY_PREFERRED_SUBTITLE_LANG, value.trim().lowercase().ifBlank { "en" })
@@ -242,11 +513,11 @@ class Prefs(context: Context) {
      * exclude term. Stored verbatim apart from outer trimming.
      */
     var streamIncludeText: String
-        get() = prefs.getString(KEY_STREAM_INCLUDE_TEXT, "").orEmpty()
+        get() = safeGetString(KEY_STREAM_INCLUDE_TEXT, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_STREAM_INCLUDE_TEXT, value.trim()).apply()
 
     var streamExcludeText: String
-        get() = prefs.getString(KEY_STREAM_EXCLUDE_TEXT, "").orEmpty()
+        get() = safeGetString(KEY_STREAM_EXCLUDE_TEXT, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_STREAM_EXCLUDE_TEXT, value.trim()).apply()
 
     /**
@@ -254,15 +525,15 @@ class Prefs(context: Context) {
      * jobs during stream fetches; addons, indexers and direct sources still run.
      */
     var safeModeEnabled: Boolean
-        get() = prefs.getBoolean(KEY_SAFE_MODE_ENABLED, false)
+        get() = safeGetBoolean(KEY_SAFE_MODE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, value).apply()
 
     var appUpdateEnabled: Boolean
-        get() = prefs.getBoolean(KEY_APP_UPDATE_ENABLED, true)
+        get() = safeGetBoolean(KEY_APP_UPDATE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_APP_UPDATE_ENABLED, value).apply()
 
     var appUpdateChannel: String
-        get() = prefs.getString(KEY_APP_UPDATE_CHANNEL, "stable").orEmpty().trim().lowercase()
+        get() = safeGetString(KEY_APP_UPDATE_CHANNEL, "stable").orEmpty().trim().lowercase()
             .takeIf { it == "beta" } ?: "stable"
         set(value) {
             val normalized = value.trim().lowercase().takeIf { it == "beta" } ?: "stable"
@@ -270,47 +541,50 @@ class Prefs(context: Context) {
         }
 
     var appUpdateDismissedVersion: String
-        get() = prefs.getString(KEY_APP_UPDATE_DISMISSED_VERSION, "").orEmpty()
+        get() = safeGetString(KEY_APP_UPDATE_DISMISSED_VERSION, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_APP_UPDATE_DISMISSED_VERSION, value.trim()).apply()
 
     var appUpdateLastCheckAtMs: Long
-        get() = prefs.getLong(KEY_APP_UPDATE_LAST_CHECK_AT, 0L)
+        get() = safeGetLong(KEY_APP_UPDATE_LAST_CHECK_AT, 0L)
         set(value) = prefs.edit().putLong(KEY_APP_UPDATE_LAST_CHECK_AT, value).apply()
 
     /** App version the last update check ran for; a version change bypasses the 24h throttle. */
     var appUpdateLastCheckedVersion: String
-        get() = prefs.getString(KEY_APP_UPDATE_LAST_CHECKED_VERSION, "").orEmpty()
+        get() = safeGetString(KEY_APP_UPDATE_LAST_CHECKED_VERSION, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_APP_UPDATE_LAST_CHECKED_VERSION, value).apply()
 
     var episodeReleaseNotificationsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED, true)
+        get() = safeGetBoolean(KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED, value).apply()
 
+    // Profile-scoped: notified keys and the check throttle derive from the
+    // active profile's subscribed/watchlist series, so a global set let one
+    // profile suppress (or throttle-stamp) another profile's notifications.
     var episodeNotifiedKeys: MutableSet<String>
-        get() = prefs.getStringSet(KEY_EPISODE_NOTIFIED_KEYS, emptySet())?.toMutableSet() ?: mutableSetOf()
-        set(value) = prefs.edit().putStringSet(KEY_EPISODE_NOTIFIED_KEYS, value.toMutableSet()).apply()
+        get() = safeGetStringSet(pKey(KEY_EPISODE_NOTIFIED_KEYS), emptySet())?.toMutableSet() ?: mutableSetOf()
+        set(value) = prefs.edit().putStringSet(pKey(KEY_EPISODE_NOTIFIED_KEYS), value.toMutableSet()).apply()
 
     var episodeLastCheckAtMs: Long
-        get() = prefs.getLong(KEY_EPISODE_LAST_CHECK_AT, 0L)
-        set(value) = prefs.edit().putLong(KEY_EPISODE_LAST_CHECK_AT, value).apply()
+        get() = safeGetLong(pKey(KEY_EPISODE_LAST_CHECK_AT), 0L)
+        set(value) = prefs.edit().putLong(pKey(KEY_EPISODE_LAST_CHECK_AT), value).apply()
 
     var engineMode: PlaybackEngineMode
-        get() = PlaybackEngineMode.from(prefs.getString(KEY_ENGINE_MODE, null))
+        get() = PlaybackEngineMode.from(safeGetString(KEY_ENGINE_MODE, null))
         set(value) = prefs.edit().putString(KEY_ENGINE_MODE, value.key).apply()
 
     var themePreset: FluxThemePreset
-        get() = FluxThemePreset.from(prefs.getString(KEY_THEME_PRESET, null))
+        get() = FluxThemePreset.from(safeGetString(KEY_THEME_PRESET, null))
         set(value) = prefs.edit().putString(KEY_THEME_PRESET, value.key).apply()
 
     var subtitleStyle: SubtitleStyleConfig
         get() = SubtitleStyleConfig(
-            fontSizeSp = prefs.getFloat(KEY_SUB_FONT_SIZE, 20f).coerceIn(14f, 34f),
-            textColorHex = prefs.getLong(KEY_SUB_COLOR, 0xFFFFFFFFL),
-            backgroundOpacity = prefs.getFloat(KEY_SUB_BG_ALPHA, 0.45f).coerceIn(0f, 0.85f),
-            edgeStyle = SubtitleEdgeStyle.from(prefs.getString(KEY_SUB_EDGE, null)),
-            fontStyle = SubtitleFontStyle.from(prefs.getString(KEY_SUB_FONT, null)),
-            bottomPaddingDp = prefs.getFloat(KEY_SUB_BOTTOM_PAD, 32f).coerceIn(12f, 76f),
-            bold = prefs.getBoolean(KEY_SUB_BOLD, false),
+            fontSizeSp = safeGetFloat(KEY_SUB_FONT_SIZE, 20f).coerceIn(14f, 34f),
+            textColorHex = safeGetLong(KEY_SUB_COLOR, 0xFFFFFFFFL),
+            backgroundOpacity = safeGetFloat(KEY_SUB_BG_ALPHA, 0.45f).coerceIn(0f, 0.85f),
+            edgeStyle = SubtitleEdgeStyle.from(safeGetString(KEY_SUB_EDGE, null)),
+            fontStyle = SubtitleFontStyle.from(safeGetString(KEY_SUB_FONT, null)),
+            bottomPaddingDp = safeGetFloat(KEY_SUB_BOTTOM_PAD, 32f).coerceIn(12f, 76f),
+            bold = safeGetBoolean(KEY_SUB_BOLD, false),
         )
         set(value) = prefs.edit()
             .putFloat(KEY_SUB_FONT_SIZE, value.fontSizeSp.coerceIn(14f, 34f))
@@ -324,35 +598,61 @@ class Prefs(context: Context) {
 
     var playerAudioConfig: PlayerAudioConfig
         get() = PlayerAudioConfig(
-            delayMs = prefs.getInt(KEY_PLAYER_AUDIO_DELAY_MS, 0),
-            nightMode = prefs.getBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, false),
+            delayMs = safeGetInt(KEY_PLAYER_AUDIO_DELAY_MS, 0),
+            nightMode = safeGetBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, false),
         )
         set(value) = prefs.edit()
             .putInt(KEY_PLAYER_AUDIO_DELAY_MS, value.delayMs)
             .putBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, value.nightMode)
             .apply()
 
-    private fun pKey(base: String): String =
-        if (activeProfileId == "main" || activeProfileId.isBlank()) base else "p_${activeProfileId}_$base"
+    private fun pKey(base: String): String = ProfileKeyPolicy.scopedKey(activeProfileId, base)
 
     var activeProfileId: String
-        get() = prefs.getString(KEY_ACTIVE_PROFILE, "main").orEmpty().ifBlank { "main" }
+        get() = safeGetString(KEY_ACTIVE_PROFILE, "main").orEmpty().ifBlank { "main" }
         set(value) = prefs.edit().putString(KEY_ACTIVE_PROFILE, value.trim().ifBlank { "main" }).apply()
 
     fun getProfiles(): List<HouseholdProfile> =
-        HouseholdProfile.listFromJson(prefs.getString(KEY_PROFILES, null))
+        HouseholdProfile.listFromJson(safeGetString(KEY_PROFILES, null))
 
     fun saveProfiles(list: List<HouseholdProfile>) {
         val nonEmpty = list.ifEmpty { HouseholdProfile.defaultProfiles() }
         val json = HouseholdProfile.listToJson(nonEmpty)
         // Only-if-changed: profile switches re-save the list with refreshed
         // credentials even when nothing actually changed.
-        if (prefs.getString(KEY_PROFILES, null) == json) return
-        prefs.edit().putString(KEY_PROFILES, json).apply()
+        val previousRaw = safeGetString(KEY_PROFILES, null)
+        if (previousRaw == json) return
+        // Deleting a profile must delete its scoped data too: without this,
+        // `p_<id>_*` keys (watchlist/history, Trakt/Simkl tokens, PIN hash)
+        // orphaned forever and kept leaking into every backup export. The
+        // diff is computed against the ALREADY-STORED list only (a blank
+        // stored value means defaults were synthesized, never a deletion),
+        // and purge keys are built per known scoped base — never by raw
+        // prefix, which would match a longer sibling id (`kids` vs `kids_2`).
+        val removedIds = if (previousRaw.isNullOrBlank()) {
+            emptySet()
+        } else {
+            HouseholdProfile.listFromJson(previousRaw).map { it.id }.toSet() -
+                nonEmpty.map { it.id }.toSet()
+        }
+        val editor = prefs.edit().putString(KEY_PROFILES, json)
+        removedIds.forEach { removedId ->
+            ProfileKeyPolicy.keysForProfile(removedId, SCOPED_BASE_KEYS, KEY_PROFILE_PIN_PREFIX)
+                .forEach { editor.remove(it) }
+        }
+        editor.apply()
     }
 
     val activeProfile: HouseholdProfile
-        get() = getProfiles().firstOrNull { it.id == activeProfileId } ?: getProfiles().first()
+        get() {
+            // Single parse (this getter used to parse the profiles JSON
+            // twice) and no first() crash if a future listFromJson ever
+            // returns empty for corrupt input.
+            val profiles = getProfiles()
+            return profiles.firstOrNull { it.id == activeProfileId }
+                ?: profiles.firstOrNull()
+                ?: HouseholdProfile.defaultProfiles().first()
+        }
 
     /**
      * Per-profile PIN verifier storage (salt + SHA-256 digest, never the
@@ -362,12 +662,8 @@ class Prefs(context: Context) {
      * on purpose so BackupRestore.sensitiveKeys() flags these entries.
      * Stored value is `"<saltHex>:<hashHex>"`.
      */
-    private fun profilePinKey(profileId: String): String? {
-        val clean = profileId.trim()
-        if (clean.isBlank()) return null
-        val safe = clean.replace(Regex("[^A-Za-z0-9_.-]"), "_")
-        return KEY_PROFILE_PIN_PREFIX + safe
-    }
+    private fun profilePinKey(profileId: String): String? =
+        ProfileKeyPolicy.pinKey(profileId, KEY_PROFILE_PIN_PREFIX)
 
     /** Hashes [pin] (trimmed, no format check — callers validate) with a fresh salt and stores it for [profileId]. */
     fun saveProfilePinHash(profileId: String, pin: String): Boolean {
@@ -382,7 +678,7 @@ class Prefs(context: Context) {
 
     fun getProfilePinRecord(profileId: String): ProfilePinRecord? {
         val key = profilePinKey(profileId) ?: return null
-        val raw = prefs.getString(key, null)?.trim().orEmpty()
+        val raw = safeGetString(key, null)?.trim().orEmpty()
         if (raw.isBlank()) return null
         val parts = raw.split(":", limit = 2)
         if (parts.size != 2) return null
@@ -427,7 +723,7 @@ class Prefs(context: Context) {
     }
 
     var hasCompletedOnboarding: Boolean
-        get() = prefs.getBoolean(KEY_ONBOARDED, false)
+        get() = safeGetBoolean(KEY_ONBOARDED, false)
         set(value) = prefs.edit().putBoolean(KEY_ONBOARDED, value).apply()
 
     /**
@@ -437,59 +733,87 @@ class Prefs(context: Context) {
      * MainActivity can skip the intro on subsequent launches.
      */
     var seenIntro: Boolean
-        get() = prefs.getBoolean(KEY_SEEN_INTRO, false)
+        get() = safeGetBoolean(KEY_SEEN_INTRO, false)
         set(value) = prefs.edit().putBoolean(KEY_SEEN_INTRO, value).apply()
 
     fun getWatchedRecords(): List<WatchedMediaRecord> =
-        WatchedMediaRecord.listFromJson(prefs.getString(pKey(KEY_WATCHED_RECORDS), null))
+        getWatchedRecordsForKey(pKey(KEY_WATCHED_RECORDS))
+
+    private fun getWatchedRecordsForKey(key: String): List<WatchedMediaRecord> =
+        watchedRecordsCache.get(safeGetString(key, null))
             .sortedByDescending { it.lastWatchedAtMs }
 
-    fun saveWatchedRecords(records: List<WatchedMediaRecord>): List<WatchedMediaRecord> {
+    fun saveWatchedRecords(records: List<WatchedMediaRecord>): List<WatchedMediaRecord> =
+        saveWatchedRecordsForKey(pKey(KEY_WATCHED_RECORDS), records)
+
+    private fun saveWatchedRecordsForKey(
+        key: String,
+        records: List<WatchedMediaRecord>,
+    ): List<WatchedMediaRecord> {
         val sorted = records.distinctBy { it.item.imdbId ?: it.item.id }
             .sortedByDescending { it.lastWatchedAtMs }
             .take(500)
-        prefs.edit().putString(pKey(KEY_WATCHED_RECORDS), WatchedMediaRecord.listToJson(sorted)).apply()
+        prefs.edit().putString(key, WatchedMediaRecord.listToJson(sorted)).apply()
         return sorted
     }
 
+    // Read-modify-writes below capture the scoped key ONCE: evaluating pKey
+    // again at write time let a profile switch landing between the read and
+    // the write persist the OLD profile's mutated list under the NEW
+    // profile's key (cross-profile corruption). Capturing first makes the
+    // pair land entirely in the profile it started under.
     fun upsertWatchedRecord(record: WatchedMediaRecord): List<WatchedMediaRecord> {
+        val scopedKey = pKey(KEY_WATCHED_RECORDS)
         val key = record.item.imdbId ?: record.item.id
-        val current = getWatchedRecords().filterNot { (it.item.imdbId ?: it.item.id) == key }.toMutableList()
+        val current = getWatchedRecordsForKey(scopedKey).filterNot { (it.item.imdbId ?: it.item.id) == key }.toMutableList()
         current.add(0, record)
-        return saveWatchedRecords(current)
+        return saveWatchedRecordsForKey(scopedKey, current)
     }
 
     fun removeWatchedRecord(id: String): List<WatchedMediaRecord> {
-        val updated = getWatchedRecords().filterNot { it.item.id == id || it.item.imdbId == id }
-        return saveWatchedRecords(updated)
+        val scopedKey = pKey(KEY_WATCHED_RECORDS)
+        val updated = getWatchedRecordsForKey(scopedKey).filterNot { it.item.id == id || it.item.imdbId == id }
+        return saveWatchedRecordsForKey(scopedKey, updated)
     }
 
     var tmdbApiKey: String
-        get() = prefs.getString(KEY_TMDB_API_KEY, "").orEmpty()
+        get() = safeGetString(KEY_TMDB_API_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TMDB_API_KEY, value.trim()).apply()
 
     var archiveSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ARCHIVE_SOURCE_ENABLED, true)
+        get() = safeGetBoolean(KEY_ARCHIVE_SOURCE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_ARCHIVE_SOURCE_ENABLED, value).apply()
 
     var tmdbSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TMDB_SOURCE_ENABLED, false)
+        get() = safeGetBoolean(KEY_TMDB_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_TMDB_SOURCE_ENABLED, value).apply()
 
     var ytsSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_YTS_SOURCE_ENABLED, false)
+        get() = safeGetBoolean(KEY_YTS_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_YTS_SOURCE_ENABLED, value).apply()
 
     var knabenSourceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_KNABEN_SOURCE_ENABLED, false)
+        get() = safeGetBoolean(KEY_KNABEN_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_KNABEN_SOURCE_ENABLED, value).apply()
 
+    var streambertSourceEnabled: Boolean
+        get() = safeGetBoolean(KEY_STREAMBERT_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_STREAMBERT_SOURCE_ENABLED, value).apply()
+
+    var cinextmaSourceEnabled: Boolean
+        get() = safeGetBoolean(KEY_CINEXTMA_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_CINEXTMA_SOURCE_ENABLED, value).apply()
+
+    var cineproSourceEnabled: Boolean
+        get() = safeGetBoolean(KEY_CINEPRO_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_CINEPRO_SOURCE_ENABLED, value).apply()
+
     var genericSitesJson: String
-        get() = prefs.getString(KEY_GENERIC_SITES_JSON, "").orEmpty()
+        get() = safeGetString(KEY_GENERIC_SITES_JSON, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_GENERIC_SITES_JSON, value).apply()
 
     var auddApiToken: String
-        get() = prefs.getString(KEY_AUDD_API_TOKEN, "").orEmpty()
+        get() = safeGetString(KEY_AUDD_API_TOKEN, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_AUDD_API_TOKEN, value.trim()).apply()
 
     fun syncSources() {
@@ -500,10 +824,11 @@ class Prefs(context: Context) {
     }
 
     fun getWatchlist(): List<MediaItem> =
-        MediaItem.listFromJson(prefs.getString(pKey(KEY_WATCHLIST), null))
+        watchlistCache.get(safeGetString(pKey(KEY_WATCHLIST), null))
 
     fun toggleWatchlist(item: MediaItem): List<MediaItem> {
-        val current = getWatchlist().toMutableList()
+        val scopedKey = pKey(KEY_WATCHLIST)
+        val current = watchlistCache.get(safeGetString(scopedKey, null)).toMutableList()
         val existingIdx = current.indexOfFirst { it.id == item.id }
         if (existingIdx >= 0) {
             current.removeAt(existingIdx)
@@ -511,7 +836,7 @@ class Prefs(context: Context) {
             current.add(0, item)
         }
         val trimmed = current.take(100)
-        prefs.edit().putString(pKey(KEY_WATCHLIST), MediaItem.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, MediaItem.listToJson(trimmed)).apply()
         return trimmed
     }
 
@@ -523,7 +848,7 @@ class Prefs(context: Context) {
 
     /** Mixed-type favourites (ITEM/PERSON/QUERY pins), profile-scoped like the watchlist. */
     fun getFavoritePins(): List<FavoritePin> =
-        FavoritePin.listFromJson(prefs.getString(pKey(KEY_FAVORITE_PINS), null))
+        favoritePinsCache.get(safeGetString(pKey(KEY_FAVORITE_PINS), null))
 
     fun saveFavoritePins(pins: List<FavoritePin>): List<FavoritePin> {
         val trimmed = pins.mapNotNull { FavoritePinPolicy.normalize(it) }
@@ -534,8 +859,10 @@ class Prefs(context: Context) {
     }
 
     fun toggleFavoritePin(pin: FavoritePin): List<FavoritePin> {
-        val next = FavoritePinPolicy.toggled(getFavoritePins(), pin)
-        prefs.edit().putString(pKey(KEY_FAVORITE_PINS), FavoritePin.listToJson(next)).apply()
+        val scopedKey = pKey(KEY_FAVORITE_PINS)
+        val current = favoritePinsCache.get(safeGetString(scopedKey, null))
+        val next = FavoritePinPolicy.toggled(current, pin)
+        prefs.edit().putString(scopedKey, FavoritePin.listToJson(next)).apply()
         return next
     }
 
@@ -550,7 +877,7 @@ class Prefs(context: Context) {
      * (see EpisodeReleaseNotifier). Profile-scoped like watchlist/history.
      */
     var subscribedSeriesKeys: Set<String>
-        get() = prefs.getStringSet(pKey(KEY_SUBSCRIBED_SERIES), emptySet())
+        get() = safeGetStringSet(pKey(KEY_SUBSCRIBED_SERIES), emptySet())
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
             ?.toSet() ?: emptySet()
@@ -563,7 +890,7 @@ class Prefs(context: Context) {
 
     /** User-defined smart playlists (Kodi-style rule groups), profile-scoped like the watchlist. */
     fun getSmartPlaylists(): List<SmartPlaylist> =
-        SmartPlaylist.listFromJson(prefs.getString(pKey(KEY_SMART_PLAYLISTS), null))
+        SmartPlaylist.listFromJson(safeGetString(pKey(KEY_SMART_PLAYLISTS), null))
 
     fun saveSmartPlaylists(list: List<SmartPlaylist>): List<SmartPlaylist> {
         prefs.edit().putString(pKey(KEY_SMART_PLAYLISTS), SmartPlaylist.listToJson(list)).apply()
@@ -580,7 +907,7 @@ class Prefs(context: Context) {
      */
     var shuffleSeriesKeys: Set<String>
         get() {
-            val raw = prefs.getString(pKey(KEY_SHUFFLE_SERIES), null) ?: return emptySet()
+            val raw = safeGetString(pKey(KEY_SHUFFLE_SERIES), null) ?: return emptySet()
             return runCatching {
                 val arr = org.json.JSONArray(raw)
                 (0 until arr.length())
@@ -596,13 +923,16 @@ class Prefs(context: Context) {
             prefs.edit().putString(pKey(KEY_SHUFFLE_SERIES), arr.toString()).apply()
         }
 
-    fun getWatchedIds(): Set<String> =
-        prefs.getStringSet(pKey(KEY_WATCHED_IDS), emptySet())?.toSet() ?: emptySet()
+    fun getWatchedIds(): Set<String> = getWatchedIdsForKey(pKey(KEY_WATCHED_IDS))
+
+    private fun getWatchedIdsForKey(key: String): Set<String> =
+        safeGetStringSet(key, emptySet())?.toSet() ?: emptySet()
 
     fun setWatchedId(id: String, watched: Boolean): Set<String> {
-        val next = getWatchedIds().toMutableSet()
+        val scopedKey = pKey(KEY_WATCHED_IDS)
+        val next = getWatchedIdsForKey(scopedKey).toMutableSet()
         if (watched) next.add(id) else next.remove(id)
-        prefs.edit().putStringSet(pKey(KEY_WATCHED_IDS), next).apply()
+        prefs.edit().putStringSet(scopedKey, next).apply()
         return next
     }
 
@@ -611,8 +941,27 @@ class Prefs(context: Context) {
         return ids
     }
 
-    fun getWatchedEpisodes(): Map<String, Set<String>> {
-        val raw = prefs.getString(pKey(KEY_WATCHED_EPISODES), null) ?: return emptyMap()
+    fun getWatchedEpisodes(): Map<String, Set<String>> =
+        getWatchedEpisodesForKey(pKey(KEY_WATCHED_EPISODES))
+
+    private fun getWatchedEpisodesForKey(scopedKey: String): Map<String, Set<String>> {
+        val raw = safeGetString(scopedKey, null)
+        val hit = watchedEpisodesEntry
+        val parsed = if (hit != null && hit.first == raw) {
+            hit.second
+        } else {
+            val fresh = parseWatchedEpisodesJson(raw)
+            watchedEpisodesEntry = raw to fresh
+            fresh
+        }
+        // Copy (map and sets) so callers cannot mutate the cached parse.
+        val out = LinkedHashMap<String, Set<String>>(parsed.size)
+        parsed.forEach { (seriesId, episodes) -> out[seriesId] = LinkedHashSet(episodes) }
+        return out
+    }
+
+    private fun parseWatchedEpisodesJson(raw: String?): Map<String, Set<String>> {
+        if (raw.isNullOrBlank()) return emptyMap()
         return runCatching {
             val obj = org.json.JSONObject(raw)
             buildMap {
@@ -626,23 +975,30 @@ class Prefs(context: Context) {
     }
 
     fun setEpisodeWatched(seriesId: String, epKey: String, watched: Boolean): Map<String, Set<String>> {
-        val next = getWatchedEpisodes().mapValues { it.value.toMutableSet() }.toMutableMap()
+        val scopedKey = pKey(KEY_WATCHED_EPISODES)
+        val next = getWatchedEpisodesForKey(scopedKey).mapValues { it.value.toMutableSet() }.toMutableMap()
         val set = next.getOrPut(seriesId) { mutableSetOf() }
         if (watched) set.add(epKey) else set.remove(epKey)
         if (set.isEmpty()) next.remove(seriesId)
         val out = next.mapValues { it.value.toSet() }
-        saveWatchedEpisodes(out)
+        saveWatchedEpisodesForKey(scopedKey, out)
         return out
     }
 
     fun saveWatchedEpisodes(map: Map<String, Set<String>>) {
-        val root = org.json.JSONObject()
-        map.forEach { (k, v) -> root.put(k, org.json.JSONArray(v.toList())) }
-        prefs.edit().putString(pKey(KEY_WATCHED_EPISODES), root.toString()).apply()
+        saveWatchedEpisodesForKey(pKey(KEY_WATCHED_EPISODES), map)
     }
 
-    fun getUserRatings(): Map<String, Int> {
-        val raw = prefs.getString(pKey(KEY_USER_RATINGS), null) ?: return emptyMap()
+    private fun saveWatchedEpisodesForKey(scopedKey: String, map: Map<String, Set<String>>) {
+        val root = org.json.JSONObject()
+        map.forEach { (k, v) -> root.put(k, org.json.JSONArray(v.toList())) }
+        prefs.edit().putString(scopedKey, root.toString()).apply()
+    }
+
+    fun getUserRatings(): Map<String, Int> = getUserRatingsForKey(pKey(KEY_USER_RATINGS))
+
+    private fun getUserRatingsForKey(scopedKey: String): Map<String, Int> {
+        val raw = safeGetString(scopedKey, null) ?: return emptyMap()
         return runCatching {
             val obj = org.json.JSONObject(raw)
             buildMap {
@@ -655,28 +1011,36 @@ class Prefs(context: Context) {
     }
 
     fun setUserRating(id: String, rating10: Int): Map<String, Int> {
-        val next = getUserRatings().toMutableMap()
+        val scopedKey = pKey(KEY_USER_RATINGS)
+        val next = getUserRatingsForKey(scopedKey).toMutableMap()
         if (rating10 <= 0) next.remove(id) else next[id] = rating10.coerceIn(1, 10)
-        saveUserRatings(next)
+        saveUserRatingsForKey(scopedKey, next)
         return next
     }
 
     fun saveUserRatings(map: Map<String, Int>) {
-        val obj = org.json.JSONObject()
-        map.forEach { (k, v) -> obj.put(k, v) }
-        prefs.edit().putString(pKey(KEY_USER_RATINGS), obj.toString()).apply()
+        saveUserRatingsForKey(pKey(KEY_USER_RATINGS), map)
     }
 
-    fun getHistory(): List<HistoryEntry> =
-        HistoryEntry.listFromJson(prefs.getString(pKey(KEY_HISTORY), null))
+    private fun saveUserRatingsForKey(scopedKey: String, map: Map<String, Int>) {
+        val obj = org.json.JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString(scopedKey, obj.toString()).apply()
+    }
+
+    fun getHistory(): List<HistoryEntry> = getHistoryForKey(pKey(KEY_HISTORY))
+
+    private fun getHistoryForKey(scopedKey: String): List<HistoryEntry> =
+        historyCache.get(safeGetString(scopedKey, null))
             .sortedByDescending { it.updatedAt }
 
     fun saveHistoryEntry(entry: HistoryEntry): List<HistoryEntry> {
-        val current = getHistory().toMutableList()
+        val scopedKey = pKey(KEY_HISTORY)
+        val current = getHistoryForKey(scopedKey).toMutableList()
         current.removeAll { it.item.id == entry.item.id }
         current.add(0, entry)
         val trimmed = current.take(50)
-        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(trimmed)).apply()
         return trimmed
     }
 
@@ -692,8 +1056,9 @@ class Prefs(context: Context) {
         durationMs: Long,
         episodeLabel: String? = null,
     ): List<HistoryEntry> {
-        if (positionMs < 5_000L && durationMs <= 0L) return getHistory()
-        val current = getHistory().toMutableList()
+        val scopedKey = pKey(KEY_HISTORY)
+        if (positionMs < 5_000L && durationMs <= 0L) return getHistoryForKey(scopedKey)
+        val current = getHistoryForKey(scopedKey).toMutableList()
         current.removeAll { it.item.id == item.id }
         current.add(
             0,
@@ -706,13 +1071,14 @@ class Prefs(context: Context) {
             ),
         )
         val trimmed = current.take(50)
-        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(trimmed)).apply()
         return trimmed
     }
 
     fun removeHistory(itemId: String): List<HistoryEntry> {
-        val updated = getHistory().filterNot { it.item.id == itemId }
-        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(updated)).apply()
+        val scopedKey = pKey(KEY_HISTORY)
+        val updated = getHistoryForKey(scopedKey).filterNot { it.item.id == itemId }
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(updated)).apply()
         return updated
     }
 
@@ -722,13 +1088,14 @@ class Prefs(context: Context) {
      * shape still gets removed.
      */
     fun removeHistoryForKeys(keys: Set<String>): List<HistoryEntry> {
+        val scopedKey = pKey(KEY_HISTORY)
         val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
-        if (clean.isEmpty()) return getHistory()
-        val updated = getHistory().filterNot { entry ->
+        if (clean.isEmpty()) return getHistoryForKey(scopedKey)
+        val updated = getHistoryForKey(scopedKey).filterNot { entry ->
             val entryKey = entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: entry.item.id
             entry.item.id in clean || entryKey in clean
         }
-        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(updated)).apply()
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(updated)).apply()
         return updated
     }
 
@@ -738,7 +1105,7 @@ class Prefs(context: Context) {
      * only the Continue Watching derivation filters these keys out.
      */
     var dismissedContinueWatchingKeys: Set<String>
-        get() = prefs.getStringSet(pKey(KEY_DISMISSED_CONTINUE_WATCHING), emptySet())
+        get() = safeGetStringSet(pKey(KEY_DISMISSED_CONTINUE_WATCHING), emptySet())
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
             ?.toSet() ?: emptySet()
@@ -794,12 +1161,16 @@ class Prefs(context: Context) {
                     },
                 )
             }
-            prefs.edit().putString(KEY_HOME_CACHE, root.toString()).apply()
+            // Per-profile: cached rows were fetched through the profile's
+            // blocked-addon/kids filtering, so a global cache flashed the
+            // previous profile's (possibly unfiltered) rows after a switch
+            // or cold start under a restricted profile.
+            prefs.edit().putString(pKey(KEY_HOME_CACHE), root.toString()).apply()
         }
     }
 
     fun getHomeCache(): CachedHome? {
-        val raw = prefs.getString(KEY_HOME_CACHE, null) ?: return null
+        val raw = safeGetString(pKey(KEY_HOME_CACHE), null) ?: return null
         return runCatching {
             val root = org.json.JSONObject(raw)
             val heroArr = root.optJSONArray("hero") ?: org.json.JSONArray()
@@ -827,12 +1198,12 @@ class Prefs(context: Context) {
     }
 
     fun getAddons(): List<StremioAddonConfig> {
-        val rawV3 = prefs.getString(KEY_ADDONS, null)
+        val rawV3 = safeGetString(KEY_ADDONS, null)
         val parsedV3 = StremioAddonConfig.listFromJson(rawV3)
         if (parsedV3.isNotEmpty()) return parsedV3
 
         // Migrate any user addons from v2 and ensure Torrentio default is present
-        val oldV2 = StremioAddonConfig.listFromJson(prefs.getString(KEY_ADDONS_V2, null))
+        val oldV2 = StremioAddonConfig.listFromJson(safeGetString(KEY_ADDONS_V2, null))
         val defaults = StremioAddonClient.defaultAddons()
         val merged = if (oldV2.isNotEmpty()) {
             val existingIds = oldV2.map { it.id }.toSet()
@@ -849,117 +1220,117 @@ class Prefs(context: Context) {
     }
 
     fun getNuvioPlugins(): List<NuvioPluginConfig> =
-        NuvioPluginConfig.listFromJson(prefs.getString(KEY_NUVIO_PLUGINS, null))
+        NuvioPluginConfig.listFromJson(safeGetString(KEY_NUVIO_PLUGINS, null))
 
     fun saveNuvioPlugins(plugins: List<NuvioPluginConfig>) {
         prefs.edit().putString(KEY_NUVIO_PLUGINS, NuvioPluginConfig.listToJson(plugins)).apply()
     }
 
     var nuvioPluginsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_NUVIO_ENABLED, true)
+        get() = safeGetBoolean(KEY_NUVIO_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_NUVIO_ENABLED, value).apply()
 
     var nuvioGroupByRepo: Boolean
-        get() = prefs.getBoolean(KEY_NUVIO_GROUP_BY_REPO, false)
+        get() = safeGetBoolean(KEY_NUVIO_GROUP_BY_REPO, false)
         set(value) = prefs.edit().putBoolean(KEY_NUVIO_GROUP_BY_REPO, value).apply()
 
     var torrServeUrl: String
-        get() = prefs.getString(KEY_TORRSERVE_URL, "").orEmpty()
+        get() = safeGetString(KEY_TORRSERVE_URL, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TORRSERVE_URL, normalizeBase(value)).apply()
 
     var realDebridKey: String
-        get() = prefs.getString(KEY_RD_KEY, "").orEmpty()
+        get() = safeGetString(KEY_RD_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_RD_KEY, value.trim()).apply()
 
     var torBoxKey: String
-        get() = prefs.getString(KEY_TORBOX_KEY, "").orEmpty()
+        get() = safeGetString(KEY_TORBOX_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TORBOX_KEY, value.trim()).apply()
 
     var allDebridKey: String
-        get() = prefs.getString(KEY_AD_KEY, "").orEmpty()
+        get() = safeGetString(KEY_AD_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_AD_KEY, value.trim()).apply()
 
     var premiumizeKey: String
-        get() = prefs.getString(KEY_PREMIUMIZE_KEY, "").orEmpty()
+        get() = safeGetString(KEY_PREMIUMIZE_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_PREMIUMIZE_KEY, value.trim()).apply()
 
     var subdlApiKey: String
-        get() = prefs.getString(KEY_SUBDL_API_KEY, "").orEmpty()
+        get() = safeGetString(KEY_SUBDL_API_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_SUBDL_API_KEY, value.trim()).apply()
 
     // Player "set as default for all videos" (PlayerDefaultsKeys in PlayerExtras).
     var playerDefaultAudioLangHint: String?
-        get() = prefs.getString(PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
+        get() = safeGetString(PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
         set(value) = prefs.edit().putString(PlayerDefaultsKeys.KEY_AUDIO_LANG_HINT, value.orEmpty()).apply()
 
     var playerDefaultSubLangHint: String?
-        get() = prefs.getString(PlayerDefaultsKeys.KEY_SUB_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
+        get() = safeGetString(PlayerDefaultsKeys.KEY_SUB_LANG_HINT, "").orEmpty().takeIf { it.isNotBlank() }
         set(value) = prefs.edit().putString(PlayerDefaultsKeys.KEY_SUB_LANG_HINT, value.orEmpty()).apply()
 
     var playerDefaultSubDelaySec: Double
-        get() = prefs.getFloat(PlayerDefaultsKeys.KEY_SUB_DELAY_SEC, 0f).toDouble()
+        get() = safeGetFloat(PlayerDefaultsKeys.KEY_SUB_DELAY_SEC, 0f).toDouble()
         set(value) = prefs.edit().putFloat(PlayerDefaultsKeys.KEY_SUB_DELAY_SEC, value.toFloat()).apply()
 
     var playerDefaultAudioDelayMs: Int
-        get() = prefs.getInt(PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS, 0)
+        get() = safeGetInt(PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS, 0)
         set(value) = prefs.edit().putInt(PlayerDefaultsKeys.KEY_AUDIO_DELAY_MS, value).apply()
 
     var traktClientId: String
-        get() = prefs.getString(pKey(KEY_TRAKT_CLIENT_ID), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_CLIENT_ID), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_CLIENT_ID), value.trim()).apply()
 
     var traktClientSecret: String
-        get() = prefs.getString(pKey(KEY_TRAKT_CLIENT_SECRET), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_CLIENT_SECRET), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_CLIENT_SECRET), value.trim()).apply()
 
     var traktAccessToken: String
-        get() = prefs.getString(pKey(KEY_TRAKT_ACCESS_TOKEN), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_ACCESS_TOKEN), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_ACCESS_TOKEN), value.trim()).apply()
 
     var traktRefreshToken: String
-        get() = prefs.getString(pKey(KEY_TRAKT_REFRESH_TOKEN), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_REFRESH_TOKEN), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_REFRESH_TOKEN), value.trim()).apply()
 
     var traktUsername: String
-        get() = prefs.getString(pKey(KEY_TRAKT_USERNAME), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_USERNAME), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_USERNAME), value.trim()).apply()
 
     var traktOAuthState: String
-        get() = prefs.getString(KEY_TRAKT_OAUTH_STATE, "").orEmpty()
+        get() = safeGetString(KEY_TRAKT_OAUTH_STATE, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TRAKT_OAUTH_STATE, value.trim()).apply()
 
     var traktCodeVerifier: String
-        get() = prefs.getString(KEY_TRAKT_CODE_VERIFIER, "").orEmpty()
+        get() = safeGetString(KEY_TRAKT_CODE_VERIFIER, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_TRAKT_CODE_VERIFIER, value.trim()).apply()
 
     var traktLastActivitiesSig: String
-        get() = prefs.getString(pKey(KEY_TRAKT_LAST_SIG), "").orEmpty()
+        get() = safeGetString(pKey(KEY_TRAKT_LAST_SIG), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_LAST_SIG), value.trim()).apply()
 
     val isTraktConnected: Boolean
         get() = traktAccessToken.isNotBlank() && traktClientId.isNotBlank()
 
     var simklClientId: String
-        get() = prefs.getString(pKey(KEY_SIMKL_CLIENT_ID), "").orEmpty()
+        get() = safeGetString(pKey(KEY_SIMKL_CLIENT_ID), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_SIMKL_CLIENT_ID), value.trim()).apply()
 
     var simklAccessToken: String
-        get() = prefs.getString(pKey(KEY_SIMKL_ACCESS_TOKEN), "").orEmpty()
+        get() = safeGetString(pKey(KEY_SIMKL_ACCESS_TOKEN), "").orEmpty()
         set(value) = prefs.edit().putString(pKey(KEY_SIMKL_ACCESS_TOKEN), value.trim()).apply()
 
     val isSimklConnected: Boolean
         get() = simklAccessToken.isNotBlank() && simklClientId.isNotBlank()
 
     var stremioCoreAuthKey: String
-        get() = prefs.getString(KEY_STREMIO_CORE_AUTH_KEY, "").orEmpty()
+        get() = safeGetString(KEY_STREMIO_CORE_AUTH_KEY, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_STREMIO_CORE_AUTH_KEY, value.trim()).apply()
 
     var stremioCoreEmail: String
-        get() = prefs.getString(KEY_STREMIO_CORE_EMAIL, "").orEmpty()
+        get() = safeGetString(KEY_STREMIO_CORE_EMAIL, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_STREMIO_CORE_EMAIL, value.trim()).apply()
 
     var anilistAccessToken: String
-        get() = prefs.getString(KEY_ANILIST_ACCESS_TOKEN, "").orEmpty()
+        get() = safeGetString(KEY_ANILIST_ACCESS_TOKEN, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_ANILIST_ACCESS_TOKEN, value.trim()).apply()
 
     val isStremioCoreConnected: Boolean
@@ -969,7 +1340,7 @@ class Prefs(context: Context) {
         get() = anilistAccessToken.isNotBlank()
 
     fun getCustomLists(): List<CustomListConfig> =
-        CustomListConfig.listFromJson(prefs.getString(pKey(KEY_CUSTOM_LISTS), null))
+        CustomListConfig.listFromJson(safeGetString(pKey(KEY_CUSTOM_LISTS), null))
 
     fun saveCustomLists(list: List<CustomListConfig>) {
         prefs.edit().putString(pKey(KEY_CUSTOM_LISTS), CustomListConfig.listToJson(list)).apply()
@@ -977,11 +1348,11 @@ class Prefs(context: Context) {
 
     var downloadConfig: DownloadConfig
         get() = DownloadConfig(
-            downloadTreeUri = prefs.getString(KEY_DL_TREE_URI, "").orEmpty(),
-            directoryLabel = prefs.getString(KEY_DL_DIR_LABEL, "").orEmpty(),
-            preferredResolution = prefs.getString(KEY_DL_RES, "Auto").orEmpty().ifBlank { "Auto" },
-            maxSizeGb = prefs.getFloat(KEY_DL_MAX_GB, 0f),
-            wifiOnly = prefs.getBoolean(KEY_DL_WIFI_ONLY, false),
+            downloadTreeUri = safeGetString(KEY_DL_TREE_URI, "").orEmpty(),
+            directoryLabel = safeGetString(KEY_DL_DIR_LABEL, "").orEmpty(),
+            preferredResolution = safeGetString(KEY_DL_RES, "Auto").orEmpty().ifBlank { "Auto" },
+            maxSizeGb = safeGetFloat(KEY_DL_MAX_GB, 0f),
+            wifiOnly = safeGetBoolean(KEY_DL_WIFI_ONLY, false),
         )
         set(value) = prefs.edit()
             .putString(KEY_DL_TREE_URI, value.downloadTreeUri)
@@ -994,8 +1365,12 @@ class Prefs(context: Context) {
     // Persisted order is authoritative: DownloadService prepends new tasks
     // and saves the flow in queue order, so re-sorting by addedAt here would
     // silently discard an explicit reorder (moveDownloadTask) on restart.
+    // Deliberately NOT profile-scoped: the single DownloadService owns one
+    // device-level queue (and one SAF tree); see the audit report — scoping
+    // this key without partitioning the service's in-memory flow would
+    // persist one profile's queue under another after a mid-download switch.
     fun getDownloads(): List<DownloadTask> =
-        DownloadTask.listFromJson(prefs.getString(KEY_DOWNLOADS, null))
+        DownloadTask.listFromJson(safeGetString(KEY_DOWNLOADS, null))
 
     fun saveDownloads(list: List<DownloadTask>) {
         prefs.edit().putString(KEY_DOWNLOADS, DownloadTask.listToJson(list)).apply()
@@ -1036,10 +1411,11 @@ class Prefs(context: Context) {
      * handling is done here; failures propagate to the caller.
      *
      * @return number of entries actually put on the editor (attempted
-     * writes). The `commit()` result is deliberately not surfaced: if
-     * `commit()` returns `false`, this count is still returned, so callers
-     * needing persistence confirmation should verify storage afterwards
-     * (e.g. via [exportAllEntries]) rather than trusting this count alone.
+     * writes), only when [SharedPreferences.Editor.commit] persisted them.
+     * @throws java.io.IOException when `commit()` returns `false` (disk
+     * full/cancelled): the in-memory map has already been replaced, so
+     * without this the caller reports a successful restore, exits, and the
+     * restart silently resurrects the pre-restore file.
      */
     fun importAllEntries(entries: Map<String, Any?>): Int {
         val editor = prefs.edit()
@@ -1057,7 +1433,7 @@ class Prefs(context: Context) {
             }
             written++
         }
-        editor.commit()
+        if (!editor.commit()) throw java.io.IOException("Failed to persist restored preferences")
         return written
     }
 
@@ -1071,14 +1447,14 @@ class Prefs(context: Context) {
     fun clearAllEntries(): Boolean = prefs.edit().clear().commit()
 
     fun getCloudStreamPlugins(): List<CloudStreamPluginConfig> =
-        CloudStreamPluginConfig.listFromJson(prefs.getString(KEY_CLOUDSTREAM_PLUGINS, null))
+        CloudStreamPluginConfig.listFromJson(safeGetString(KEY_CLOUDSTREAM_PLUGINS, null))
 
     fun saveCloudStreamPlugins(list: List<CloudStreamPluginConfig>) {
         prefs.edit().putString(KEY_CLOUDSTREAM_PLUGINS, CloudStreamPluginConfig.listToJson(list)).apply()
     }
 
     var cloudStreamEnabled: Boolean
-        get() = prefs.getBoolean(KEY_CLOUDSTREAM_ENABLED, true)
+        get() = safeGetBoolean(KEY_CLOUDSTREAM_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_CLOUDSTREAM_ENABLED, value).apply()
 
     fun debridConfig(): DebridResolver.Config = DebridResolver.Config(
@@ -1178,6 +1554,9 @@ class Prefs(context: Context) {
         private const val KEY_TMDB_SOURCE_ENABLED = "tmdb_source_enabled"
         private const val KEY_YTS_SOURCE_ENABLED = "yts_source_enabled"
         private const val KEY_KNABEN_SOURCE_ENABLED = "knaben_source_enabled"
+        private const val KEY_STREAMBERT_SOURCE_ENABLED = "streambert_source_enabled"
+        private const val KEY_CINEXTMA_SOURCE_ENABLED = "cinextma_source_enabled"
+        private const val KEY_CINEPRO_SOURCE_ENABLED = "cinepro_source_enabled"
         private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"
         private const val KEY_EPISODE_RELEASE_NOTIFICATIONS_ENABLED = "episode_release_notifications_enabled"
@@ -1189,5 +1568,40 @@ class Prefs(context: Context) {
         private const val KEY_PROFILE_PIN_PREFIX = "profile_password_pin_v1_"
         private const val KEY_FAVORITE_PINS = "favorite_pins_v1"
         private const val KEY_DISMISSED_CONTINUE_WATCHING = "dismissed_continue_watching_v1"
+
+        /**
+         * Every base key stored through [pKey]. [saveProfiles] purges exactly
+         * these (+ the PIN verifier) for a removed profile; adding a new
+         * profile-scoped key REQUIRES adding its base here, or deleted
+         * profiles will orphan it. Device-level keys (downloads queue,
+         * debrid/addon credentials, home-feed device prefs, updater state)
+         * are deliberately absent: they are shared by design.
+         */
+        private val SCOPED_BASE_KEYS = listOf(
+            KEY_WATCHED_RECORDS,
+            KEY_WATCHLIST,
+            KEY_FAVORITE_PINS,
+            KEY_SUBSCRIBED_SERIES,
+            KEY_SMART_PLAYLISTS,
+            KEY_SHUFFLE_SERIES,
+            KEY_WATCHED_IDS,
+            KEY_WATCHED_EPISODES,
+            KEY_USER_RATINGS,
+            KEY_HISTORY,
+            KEY_DISMISSED_CONTINUE_WATCHING,
+            KEY_TRAKT_CLIENT_ID,
+            KEY_TRAKT_CLIENT_SECRET,
+            KEY_TRAKT_ACCESS_TOKEN,
+            KEY_TRAKT_REFRESH_TOKEN,
+            KEY_TRAKT_USERNAME,
+            KEY_TRAKT_LAST_SIG,
+            KEY_SIMKL_CLIENT_ID,
+            KEY_SIMKL_ACCESS_TOKEN,
+            KEY_CUSTOM_LISTS,
+            KEY_HOME_CACHE,
+            KEY_EPISODE_NOTIFIED_KEYS,
+            KEY_EPISODE_LAST_CHECK_AT,
+            SearchHistoryStore.KEY,
+        )
     }
 }

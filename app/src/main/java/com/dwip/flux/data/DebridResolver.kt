@@ -3,7 +3,9 @@ package com.dwip.flux.data
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -46,6 +48,24 @@ object DebridResolver {
      */
     internal fun torrServeIndex(fileIdx: Int?): Int = (fileIdx ?: 0).coerceAtLeast(0) + 1
 
+    private val hexInfoHashRegex = Regex("^[a-f0-9]{40}$")
+    private val base32InfoHashRegex = Regex("^[a-z2-7]{32}$")
+
+    /**
+     * Validates the torrent hash before it reaches buildMagnetUri/providers/P2P.
+     * A blank or garbage infoHash used to flow straight into a magnet with an
+     * empty/invalid btih, failing every cloud resolver opaquely and burning the
+     * full P2P metadata timeout ladder (~95s of blocked attempts). Falls back to
+     * extracting the hash from the stream URL when the field is missing/invalid.
+     */
+    internal fun normalizeTorrentHash(infoHash: String?, url: String?): String? {
+        val fromField = infoHash?.trim()?.lowercase()
+            ?.takeIf { it.matches(hexInfoHashRegex) || it.matches(base32InfoHashRegex) }
+        if (fromField != null) return fromField
+        return Util.extractInfoHash(url)?.trim()?.lowercase()
+            ?.takeIf { it.matches(hexInfoHashRegex) || it.matches(base32InfoHashRegex) }
+    }
+
     suspend fun resolveTorrent(
         file: FileLink,
         config: Config,
@@ -55,8 +75,8 @@ object DebridResolver {
         allowP2PFallback: Boolean = true,
         onLog: (String) -> Unit = {},
     ): ResolveResult {
-        val hash = file.infoHash?.trim()?.lowercase()
-            ?: return ResolveResult.Failure("Missing infoHash on torrent stream.", emptyList())
+        val hash = normalizeTorrentHash(file.infoHash, file.url)
+            ?: return ResolveResult.Failure("Missing or invalid infoHash on torrent stream.", emptyList())
         val magnet = Util.buildMagnetUri(hash, file.label, file.trackers)
         val log = mutableListOf<String>()
         fun note(msg: String) {
@@ -174,16 +194,26 @@ object DebridResolver {
         if (addRes.code !in 200..299) {
             return ResolveResult.Failure("Real-Debrid addMagnet failed (HTTP ${addRes.code}).", log)
         }
-        val torrentId = JSONObject(addRes.body).optString("id")
+        val torrentId = JSONObject(addRes.body).optString("id").trim()
         if (torrentId.isBlank()) {
             return ResolveResult.Failure("Real-Debrid returned empty torrent id.", log)
         }
 
         var infoJson = JSONObject()
+        // Wall-clock cap on the poll phase: each Http.request may itself take up
+        // to its 120s call timeout, so the attempt count alone allowed ~12 min
+        // of polling before giving up (and before caller cancellation, which
+        // cannot interrupt an in-flight blocking execute, was ever noticed).
+        val pollDeadlineMs = System.currentTimeMillis() + 60_000L
         for (attempt in 0 until 6) {
+            currentCoroutineContext().ensureActive()
+            if (System.currentTimeMillis() > pollDeadlineMs) break
             val infoRes = Http.request("https://api.real-debrid.com/rest/1.0/torrents/info/$torrentId", headers = auth)
             if (infoRes.code in 200..299) {
-                infoJson = JSONObject(infoRes.body)
+                // One malformed info body must not abort the whole resolve (the
+                // outer runCatching turned it into a terminal Failure): keep the
+                // last good parse and let the next poll retry.
+                runCatching { JSONObject(infoRes.body) }.getOrNull()?.let { infoJson = it }
                 val status = infoJson.optString("status")
                 if (status == "waiting_files_selection") {
                     val files = infoJson.optJSONArray("files") ?: JSONArray()
@@ -205,7 +235,7 @@ object DebridResolver {
         }
 
         val links = infoJson.optJSONArray("links") ?: JSONArray()
-        val firstLink = (0 until links.length()).mapNotNull { links.optString(it).takeIf { s -> s.startsWith("http") } }.firstOrNull()
+        val firstLink = (0 until links.length()).mapNotNull { links.optString(it).trim().takeIf { s -> s.startsWith("http") } }.firstOrNull()
             ?: return ResolveResult.Failure("Real-Debrid torrent is not cached yet (downloading in cloud).", log)
 
         note("real-debrid · unrestricting CDN link")
@@ -218,7 +248,7 @@ object DebridResolver {
         if (unRes.code !in 200..299) {
             return ResolveResult.Failure("Real-Debrid unrestrict failed (HTTP ${unRes.code}).", log)
         }
-        val downloadUrl = JSONObject(unRes.body).optString("download").takeIf { it.startsWith("http") }
+        val downloadUrl = JSONObject(unRes.body).optString("download").trim().takeIf { it.startsWith("http") }
             ?: return ResolveResult.Failure("Real-Debrid returned no playable URL.", log)
 
         ResolveResult.Success(
@@ -292,7 +322,10 @@ object DebridResolver {
         // caching server-side (HTTP 200 with no data link): poll a few times
         // like the Real-Debrid path instead of failing the whole resolve.
         var dlUrl: String? = null
+        val pollDeadlineMs = System.currentTimeMillis() + 45_000L
         for (attempt in 0 until 4) {
+            currentCoroutineContext().ensureActive()
+            if (System.currentTimeMillis() > pollDeadlineMs) break
             val dlRes = Http.request(
                 // Bearer header in `auth` carries the credential; never put the token in the URL (logs/proxies).
                 url = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=$torrentId&file_id=$fileId&zip_link=false",
@@ -348,37 +381,42 @@ object DebridResolver {
         // so a single status read returned no links and failed resolvable
         // magnets straight into the Premiumize/P2P fallthrough.
         var linksArr = JSONArray()
+        val pollDeadlineMs = System.currentTimeMillis() + 45_000L
         for (attempt in 0 until 4) {
+            currentCoroutineContext().ensureActive()
+            if (System.currentTimeMillis() > pollDeadlineMs) break
             val statusRes = Http.request(
                 url = "https://api.alldebrid.com/v4/magnet/status?agent=Flux&id=$magnetId",
                 headers = auth,
             )
-            linksArr = JSONObject(statusRes.body)
-                .optJSONObject("data")
-                ?.optJSONObject("magnets")
-                ?.optJSONArray("links")
-                ?: JSONArray()
+            // A malformed/non-2xx body on one poll must not abort the resolve via
+            // the outer runCatching: treat it as "no links yet" and keep polling
+            // (the old bare JSONObject(...) threw straight to a terminal Failure).
+            linksArr = runCatching {
+                JSONObject(statusRes.body)
+                    .optJSONObject("data")
+                    ?.optJSONObject("magnets")
+                    ?.optJSONArray("links")
+            }.getOrNull() ?: JSONArray()
             val hasLink = (0 until linksArr.length()).any { idx ->
-                linksArr.optJSONObject(idx)?.optString("link")?.startsWith("http") == true
+                linksArr.optJSONObject(idx)?.optString("link")?.trim()?.startsWith("http") == true
             }
             if (hasLink) break
             if (attempt < 3) delay(1500L)
         }
-        val chosenIdx = (file.fileIdx ?: 0).coerceIn(0, (linksArr.length() - 1).coerceAtLeast(0))
-        val lockedLink = linksArr.optJSONObject(chosenIdx)?.optString("link")?.takeIf { it.startsWith("http") }
-            // Same http filter on the fallback: a blank/non-http first link used
-            // to win here and poison the unlock call with an empty link.
-            ?: (0 until linksArr.length()).mapNotNull {
-                linksArr.optJSONObject(it)?.optString("link")?.takeIf { s -> s.startsWith("http") }
-            }.firstOrNull()
-            ?: return ResolveResult.Failure("AllDebrid magnet not cached yet.", log)
+        val chosenIdx = pickAllDebridLinkIndex(linksArr, file.fileIdx)
+        val lockedLink = if (chosenIdx >= 0) {
+            linksArr.optJSONObject(chosenIdx)?.optString("link")?.trim()?.takeIf { it.startsWith("http") }
+        } else {
+            null
+        } ?: return ResolveResult.Failure("AllDebrid magnet not cached yet.", log)
 
         note("alldebrid · unlocking link")
         val unlockRes = Http.request(
             url = "https://api.alldebrid.com/v4/link/unlock?agent=Flux&link=${URLEncoder.encode(lockedLink, "UTF-8")}",
             headers = auth,
         )
-        val directUrl = JSONObject(unlockRes.body).optJSONObject("data")?.optString("link")?.takeIf { it.startsWith("http") }
+        val directUrl = JSONObject(unlockRes.body).optJSONObject("data")?.optString("link")?.trim()?.takeIf { it.startsWith("http") }
             ?: return ResolveResult.Failure("AllDebrid unlock failed.", log)
 
         ResolveResult.Success(
@@ -481,7 +519,10 @@ object DebridResolver {
         var fileId: String? = null
         var folderId: String? = null
         var finished = false
+        val pollDeadlineMs = System.currentTimeMillis() + 90_000L
         for (attempt in 0 until 10) {
+            currentCoroutineContext().ensureActive()
+            if (System.currentTimeMillis() > pollDeadlineMs) break
             val listRes = Http.request(
                 url = "https://www.premiumize.me/api/transfer/list",
                 headers = auth,
@@ -564,7 +605,7 @@ object DebridResolver {
             val link = e.optString("link").trim().takeIf { it.startsWith("http") } ?: return@mapNotNull null
             PremiumizeEntry(
                 path = e.optString("path").trim(),
-                size = e.optTolerantLong("size", 0L),
+                size = e.optTolerantLong("size", 0L).coerceAtLeast(0L),
                 link = link,
             )
         }
@@ -607,7 +648,7 @@ object DebridResolver {
             val link = e.optString("link").trim().takeIf { it.startsWith("http") } ?: return@mapNotNull null
             PremiumizeEntry(
                 path = e.optString("name").trim(),
-                size = e.optTolerantLong("size", 0L),
+                size = e.optTolerantLong("size", 0L).coerceAtLeast(0L),
                 link = link,
             )
         }
@@ -627,8 +668,47 @@ object DebridResolver {
             ?: entries.maxByOrNull { it.size }
     }
 
+    /**
+     * Index of the AllDebrid `links[]` entry to unlock. The desired file index
+     * wins when it is in range and http; otherwise (null/out-of-range, the
+     * sibling resolvers' fallback) the largest video link wins instead of
+     * blindly taking entry 0, which in a pack is frequently a sample. -1 when
+     * no http link exists.
+     */
+    internal fun pickAllDebridLinkIndex(links: JSONArray, desiredIdx: Int?): Int {
+        fun httpLinkAt(i: Int): String? =
+            links.optJSONObject(i)?.optString("link")?.trim()?.takeIf { it.startsWith("http") }
+
+        if (desiredIdx != null && desiredIdx in 0 until links.length() && httpLinkAt(desiredIdx) != null) {
+            return desiredIdx
+        }
+        val videoExt = listOf(".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts")
+        var bestIdx = -1
+        var bestIsVideo = false
+        var bestSize = Long.MIN_VALUE
+        for (i in 0 until links.length()) {
+            val entry = links.optJSONObject(i) ?: continue
+            if (httpLinkAt(i) == null) continue
+            val fname = entry.optString("filename").trim().lowercase()
+            val fsize = entry.optTolerantLong("size", 0L).coerceAtLeast(0L)
+            val isVideo = videoExt.any { fname.endsWith(it) }
+            if (bestIdx == -1 || (isVideo && !bestIsVideo) || (isVideo == bestIsVideo && fsize > bestSize)) {
+                bestIdx = i
+                bestIsVideo = isVideo
+                bestSize = fsize
+            }
+        }
+        return bestIdx
+    }
+
     internal fun parseTorBoxDirectLink(json: String): String? = runCatching {
-        JSONObject(json).optString("data").takeIf { it.startsWith("http") }
+        val obj = JSONObject(json)
+        // An explicit failure envelope must not yield a link even if a stray
+        // http string sits in `data` (Premiumize checks its envelope likewise).
+        if (obj.opt("success")?.toString()?.equals("false", ignoreCase = true) == true) {
+            return@runCatching null
+        }
+        obj.optString("data").trim().takeIf { it.startsWith("http") }
     }.getOrNull()
 
     // -------------------------------------------------------------------------
@@ -700,7 +780,7 @@ object DebridResolver {
                     headers = mapOf("Authorization" to "Bearer $token"),
                     body = "link=${URLEncoder.encode(locked, "UTF-8")}",
                 )
-                val dl = JSONObject(res.body).optString("download").takeIf { it.startsWith("http") }
+                val dl = JSONObject(res.body).optString("download").trim().takeIf { it.startsWith("http") }
                     ?: error("Real-Debrid unrestrict failed (HTTP ${res.code})")
                 StreamOption(
                     label = "RD · ${file.name}",
@@ -731,7 +811,7 @@ object DebridResolver {
                     url = "https://api.alldebrid.com/v4/link/unlock?agent=Flux&link=${URLEncoder.encode(locked, "UTF-8")}",
                     headers = mapOf("Authorization" to "Bearer $token"),
                 )
-                val dl = JSONObject(res.body).optJSONObject("data")?.optString("link")?.takeIf { it.startsWith("http") }
+                val dl = JSONObject(res.body).optJSONObject("data")?.optString("link")?.trim()?.takeIf { it.startsWith("http") }
                     ?: error("AllDebrid unlock failed (HTTP ${res.code})")
                 StreamOption(
                     label = "AllDebrid · ${file.name}",
@@ -794,7 +874,15 @@ object DebridResolver {
         val raw = opt(key) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
         val text = raw.toString().trim()
-        return text.toLongOrNull() ?: text.toDoubleOrNull()?.toLong() ?: defaultValue
+        text.toLongOrNull()?.let { return it }
+        // "NaN"/"Infinity" parse as doubles: NaN.toLong() is 0 (a phantom id 0
+        // passing >= 0 checks) and saturating conversions turn overflow junk
+        // like "1e100" into Long.MAX_VALUE (wins every largest-file pick).
+        val d = text.toDoubleOrNull() ?: return defaultValue
+        if (!d.isFinite() || d < Long.MIN_VALUE.toDouble() || d > Long.MAX_VALUE.toDouble()) {
+            return defaultValue
+        }
+        return d.toLong()
     }
 
     private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int =
@@ -832,7 +920,7 @@ object DebridResolver {
                 provider = DebridProvider.REAL_DEBRID,
                 kind = DebridItemKind.TORRENT,
                 name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
-                bytes = o.optTolerantLong("bytes", 0L),
+                bytes = o.optTolerantLong("bytes", 0L).coerceAtLeast(0L),
                 status = o.optCloudStatus("status", "unknown"),
                 addedIso = o.optString("added").takeIf { it.isNotBlank() },
                 lockedLink = lockedLink,
@@ -851,10 +939,10 @@ object DebridResolver {
                 provider = DebridProvider.REAL_DEBRID,
                 kind = DebridItemKind.DOWNLOAD,
                 name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
-                bytes = o.optTolerantLong("filesize", 0L),
+                bytes = o.optTolerantLong("filesize", 0L).coerceAtLeast(0L),
                 status = "ready",
                 addedIso = o.optString("generated").takeIf { it.isNotBlank() },
-                directUrl = o.optString("download").takeIf { it.startsWith("http") },
+                directUrl = o.optString("download").trim().takeIf { it.startsWith("http") },
             )
         }
     }
@@ -867,16 +955,23 @@ object DebridResolver {
             val id = o.optTolerantLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
             val files = o.optJSONArray("files")
             var chosenFileId = 0
-            var bestSize = -1L
+            var bestIsVideo = false
+            var bestSize = Long.MIN_VALUE
+            var hasCandidate = false
             if (files != null) {
                 for (j in 0 until files.length()) {
                     val f = files.optJSONObject(j) ?: continue
                     val fname = f.optString("name").trim().lowercase()
                     val fsize = f.optTolerantLong("size", 0L)
                     val isVideo = videoExts.any { fname.endsWith(it) }
-                    val score = if (isVideo) fsize + 1_000_000_000_000L else fsize
-                    if (score > bestSize) {
-                        bestSize = score
+                    // Lexicographic (isVideo, size): the old `size + 1e12` video
+                    // bonus overflowed to negative for sizes near Long.MAX_VALUE.
+                    if (!hasCandidate || (isVideo && !bestIsVideo) ||
+                        (isVideo == bestIsVideo && fsize > bestSize)
+                    ) {
+                        hasCandidate = true
+                        bestIsVideo = isVideo
+                        bestSize = fsize
                         chosenFileId = f.optTolerantInt("id", j)
                     }
                 }
@@ -886,7 +981,7 @@ object DebridResolver {
                 provider = DebridProvider.TORBOX,
                 kind = DebridItemKind.TORRENT,
                 name = o.optString("name").trim().takeIf { it.isNotBlank() } ?: id,
-                bytes = o.optTolerantLong("size", 0L),
+                bytes = o.optTolerantLong("size", 0L).coerceAtLeast(0L),
                 status = o.optCloudStatus("download_state", "cached"),
                 addedIso = o.optString("updated_at").takeIf { it.isNotBlank() },
                 infoHash = o.optString("hash").takeIf { it.isNotBlank() },
@@ -905,16 +1000,24 @@ object DebridResolver {
             val id = o.optTolerantLong("id", -1L).takeIf { it >= 0L }?.toString() ?: return@mapNotNull null
             val links = o.optJSONArray("links")
             var bestLink: String? = null
-            var bestScore = -1L
+            var bestIsVideo = false
+            var bestSize = Long.MIN_VALUE
+            var hasCandidate = false
             if (links != null) {
                 for (j in 0 until links.length()) {
                     val l = links.optJSONObject(j) ?: continue
                     val url = l.optString("link").trim().takeIf { it.startsWith("http") } ?: continue
                     val fname = l.optString("filename").trim().lowercase()
                     val fsize = l.optTolerantLong("size", 0L)
-                    val score = if (videoExts.any { fname.endsWith(it) }) fsize + 1_000_000_000_000L else fsize
-                    if (score > bestScore) {
-                        bestScore = score
+                    val isVideo = videoExts.any { fname.endsWith(it) }
+                    // Lexicographic (isVideo, size): avoids the old `size + 1e12`
+                    // bonus overflowing near Long.MAX_VALUE.
+                    if (!hasCandidate || (isVideo && !bestIsVideo) ||
+                        (isVideo == bestIsVideo && fsize > bestSize)
+                    ) {
+                        hasCandidate = true
+                        bestIsVideo = isVideo
+                        bestSize = fsize
                         bestLink = url
                     }
                 }
@@ -924,7 +1027,7 @@ object DebridResolver {
                 provider = DebridProvider.ALLDEBRID,
                 kind = DebridItemKind.TORRENT,
                 name = o.optString("filename").trim().takeIf { it.isNotBlank() } ?: id,
-                bytes = o.optTolerantLong("size", 0L),
+                bytes = o.optTolerantLong("size", 0L).coerceAtLeast(0L),
                 status = o.optCloudStatus("status", "Ready"),
                 addedIso = o.optString("completionDate").takeIf { it.isNotBlank() },
                 lockedLink = bestLink,

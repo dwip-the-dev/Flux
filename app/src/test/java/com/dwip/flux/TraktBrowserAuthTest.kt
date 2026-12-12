@@ -1,8 +1,11 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.Http
+import com.dwip.flux.data.SimklAndListsClient
 import com.dwip.flux.data.TraktClient
+import com.dwip.flux.ui.isSimklHost
 import com.dwip.flux.ui.isTraktHost
+import com.dwip.flux.ui.sanitizeBridgeToken
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -256,6 +259,106 @@ class TraktBrowserAuthTest {
         assertFalse(isTraktHost("trakt.tv/login"))
         assertFalse(isTraktHost(""))
         assertFalse(isTraktHost(null))
+    }
+
+    @Test
+    fun `device code expiry and interval are clamped to sane poll bounds`() {
+        // VM derives its poll deadline as expiresInSec * 1000L: junk server
+        // values must neither expire the poll instantly nor hang it ~forever.
+        assertEquals(30, TraktClient.clampDeviceExpiresInSec(0))
+        assertEquals(30, TraktClient.clampDeviceExpiresInSec(-42))
+        assertEquals(600, TraktClient.clampDeviceExpiresInSec(600))
+        assertEquals(3_600, TraktClient.clampDeviceExpiresInSec(Int.MAX_VALUE))
+        assertEquals(3, TraktClient.clampPollIntervalSec(0))
+        assertEquals(5, TraktClient.clampPollIntervalSec(5))
+        assertEquals(60, TraktClient.clampPollIntervalSec(100_000))
+
+        assertEquals(30, SimklAndListsClient.clampPinExpiresInSec(0))
+        assertEquals(900, SimklAndListsClient.clampPinExpiresInSec(900))
+        assertEquals(3_600, SimklAndListsClient.clampPinExpiresInSec(Int.MAX_VALUE))
+        assertEquals(3, SimklAndListsClient.clampPollIntervalSec(1))
+        assertEquals(60, SimklAndListsClient.clampPollIntervalSec(Int.MAX_VALUE))
+    }
+
+    @Test
+    fun `retry backoff honours retry-after caps at 30s and jitters`() {
+        assertEquals(2_000L, TraktClient.parseRetryAfterMs(mapOf("Retry-After" to "2")))
+        assertEquals(2_000L, TraktClient.parseRetryAfterMs(mapOf("retry-after" to " 2 ")))
+        assertEquals(30_000L, TraktClient.parseRetryAfterMs(mapOf("Retry-After" to "999")))
+        assertNull(TraktClient.parseRetryAfterMs(mapOf("Retry-After" to "soon")))
+        assertNull(TraktClient.parseRetryAfterMs(mapOf("Retry-After" to "-5")))
+        assertNull(TraktClient.parseRetryAfterMs(emptyMap()))
+
+        // Base values plus up to 500ms jitter (range assertions only).
+        assertTrue(TraktClient.retryBackoffMs(503, 0) in 1_800L..2_301L)
+        assertTrue(TraktClient.retryBackoffMs(503, 1) in 3_600L..4_101L)
+        assertTrue(TraktClient.retryBackoffMs(429, 0, null) in 4_000L..4_501L)
+        assertTrue(TraktClient.retryBackoffMs(429, 2, 5_000L) in 5_000L..5_501L)
+    }
+
+    @Test
+    fun `sync aux failure classification gates snapshot wiping`() {
+        assertTrue(TraktClient.isSyncAuxFailure(401))
+        assertTrue(TraktClient.isSyncAuxFailure(429))
+        assertTrue(TraktClient.isSyncAuxFailure(503))
+        assertTrue(TraktClient.isSyncAuxFailure(599))
+        assertTrue(TraktClient.isSyncAuxFailure(0))
+        // Blank 2xx body (Http over-cap "") is a failure; real "[]" is not blank.
+        assertTrue(TraktClient.isSyncAuxFailure(200, bodyBlank = true))
+        assertFalse(TraktClient.isSyncAuxFailure(200, bodyBlank = false))
+        assertFalse(TraktClient.isSyncAuxFailure(404))
+        assertFalse(TraktClient.isSyncAuxFailure(403))
+    }
+
+    @Test
+    fun `repeated page detection requires same length and hash`() {
+        val body = "[{\"a\":1}]"
+        assertTrue(TraktClient.isRepeatedPage(body, body.length, body.hashCode()))
+        assertFalse(TraktClient.isRepeatedPage("[{\"a\":2}]", body.length, body.hashCode()))
+        assertFalse(TraktClient.isRepeatedPage(body, body.length + 1, body.hashCode()))
+        // No previous page yet.
+        assertFalse(TraktClient.isRepeatedPage(body, -1, 0))
+    }
+
+    @Test
+    fun `bridge token sanitizer rejects null blank oversized and control values`() {
+        assertNull(sanitizeBridgeToken(null))
+        assertNull(sanitizeBridgeToken(""))
+        assertNull(sanitizeBridgeToken("   "))
+        assertEquals("tok123", sanitizeBridgeToken("  tok123  "))
+        assertNull(sanitizeBridgeToken("has space"))
+        assertNull(sanitizeBridgeToken("has\ttab"))
+        assertNull(sanitizeBridgeToken("ctrl\u0001char"))
+        assertNull(sanitizeBridgeToken("x".repeat(513)))
+        assertEquals(512, sanitizeBridgeToken("x".repeat(512))?.length)
+        assertNull(sanitizeBridgeToken("x".repeat(257), maxLength = 256))
+        assertEquals("abcDEF123-_", sanitizeBridgeToken("abcDEF123-_"))
+    }
+
+    @Test
+    fun `isSimklHost accepts only https simkl hosts`() {
+        assertTrue(isSimklHost("https://simkl.com/oauth/authorize/?client_id=x"))
+        assertTrue(isSimklHost("https://www.simkl.com/pin"))
+        assertTrue(isSimklHost("HTTPS://SIMKL.COM:443/callback"))
+        assertFalse(isSimklHost("http://simkl.com/oauth/authorize/"))
+        assertFalse(isSimklHost("https://simkl.com@evil.example/"))
+        assertFalse(isSimklHost("https://simkl.com.evil.example/"))
+        assertFalse(isSimklHost("https://evilsimkl.com/"))
+        assertFalse(isSimklHost("https://[::1]/"))
+        assertFalse(isSimklHost("simkl.com/oauth"))
+        assertFalse(isSimklHost(""))
+        assertFalse(isSimklHost(null))
+    }
+
+    @Test
+    fun `simkl redirect code rejects absurd lengths`() {
+        val atCap = "a".repeat(SimklAndListsClient.MAX_REDIRECT_CODE_LENGTH)
+        assertEquals(atCap, SimklAndListsClient.parseRedirectCode("flux://simkl-auth?code=$atCap"))
+        assertNull(
+            SimklAndListsClient.parseRedirectCode(
+                "flux://simkl-auth?code=" + "a".repeat(SimklAndListsClient.MAX_REDIRECT_CODE_LENGTH + 1),
+            ),
+        )
     }
 
     @Test

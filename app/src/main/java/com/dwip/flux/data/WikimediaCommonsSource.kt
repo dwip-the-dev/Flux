@@ -28,8 +28,9 @@ object WikimediaCommonsSource : Source {
     private const val THUMB_WIDTH = 640
     private const val MAX_DERIVATIVE_WIDTH = 1920
     private const val FILE_PREFIX = "File:"
-    private val TAG_REGEX = Regex("<[^>]+>")
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private const val MAX_PAGES = 1000
+    private const val MAX_INFOS = 1000
 
     override suspend fun home(): List<MediaItem> = fetchSearch(homeQuery(), HOME_LIMIT)
 
@@ -110,6 +111,7 @@ object WikimediaCommonsSource : Source {
             while (keys.hasNext()) {
                 val page = pages.optJSONObject(keys.next()) ?: continue
                 entries += (page.optTolerantInt("index", Int.MAX_VALUE) to page)
+                if (entries.size >= MAX_PAGES) break
             }
             for ((_, page) in entries.sortedBy { it.first }) {
                 if (page.optBoolean("missing", false)) continue
@@ -118,7 +120,7 @@ object WikimediaCommonsSource : Source {
                 val infos = page.optJSONArray("imageinfo") ?: continue
                 var chosenInfo: JSONObject? = null
                 var chosenUrl: String? = null
-                for (i in 0 until infos.length()) {
+                for (i in 0 until minOf(infos.length(), MAX_INFOS)) {
                     val info = infos.optJSONObject(i) ?: continue
                     val url = info.optString("url").trim()
                         .takeIf { it.startsWith("http", ignoreCase = true) } ?: continue
@@ -170,7 +172,7 @@ object WikimediaCommonsSource : Source {
         val candidates = mutableListOf<DerivativePick>()
         val derivatives = imageinfo.optJSONArray("derivatives")
         if (derivatives != null) {
-            for (i in 0 until derivatives.length()) {
+            for (i in 0 until minOf(derivatives.length(), MAX_INFOS)) {
                 val d = derivatives.optJSONObject(i) ?: continue
                 var src = d.optString("src").trim()
                 if (src.isBlank()) src = d.optString("url").trim()
@@ -220,8 +222,10 @@ object WikimediaCommonsSource : Source {
 
         var page: JSONObject? = null
         val keys = pages.keys()
+        var scanned = 0
         while (keys.hasNext()) {
             val candidate = pages.optJSONObject(keys.next()) ?: continue
+            if (++scanned > MAX_PAGES) break
             if (candidate.optBoolean("missing", false)) continue
             if (page == null) page = candidate
             if (candidate.optJSONArray("imageinfo") != null) {
@@ -298,7 +302,7 @@ object WikimediaCommonsSource : Source {
         if (html.isNullOrBlank()) return null
         // Strip tags first (to spaces) so escaped &lt;...&gt; stays text, then
         // unescape the basic entities; &amp; goes last to avoid double-unescaping.
-        val unescaped = TAG_REGEX.replace(html, " ")
+        val unescaped = stripHtmlTags(html)
             .replace("&nbsp;", " ")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
@@ -309,6 +313,33 @@ object WikimediaCommonsSource : Source {
             .replace("&amp;", "&")
         val cleaned = WHITESPACE_REGEX.replace(unescaped, " ").trim()
         return cleaned.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Linear tag strip with the same semantics as the old
+     * `<[^>]+>` regex (a tag is `<`, at least one non-`>` char, then
+     * `>`; replaced by one space), without the regex backtracking: on
+     * repeated unclosed `<` segments the regex rescans to end-of-text
+     * per `<`, which is quadratic on adversarial descriptions.
+     */
+    private fun stripHtmlTags(html: String): String {
+        val out = StringBuilder()
+        var i = 0
+        while (i < html.length) {
+            val c = html[i]
+            if (c == '<') {
+                val end = html.indexOf('>', i + 1)
+                if (end > i + 1) {
+                    out.append(' ')
+                    i = end + 1
+                    continue
+                }
+                // "<>" (empty) or unclosed "<": not a tag match; keep literal.
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
     }
 
     internal fun filenameOf(url: String): String {

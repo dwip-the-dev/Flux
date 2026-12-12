@@ -18,9 +18,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.dwip.flux.data.Http
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.SubtitleTrack
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -86,6 +88,10 @@ internal fun VlcEngineView(
     // not be overwritten by the initial resume seek on Playing.
     var userSeekedBeforePlay by remember(url) { mutableStateOf(false) }
     var tracksSent by remember(url) { mutableStateOf(false) }
+    // Signature (id/audio/selected per track) of the last list sent to the
+    // parent, so the poll can re-report when late ES tracks appear or a
+    // selection settles, instead of the one-shot latch losing them.
+    var trackSignature by remember(url) { mutableStateOf("") }
     // Playback intent mirror: true from play() until an explicit pause or
     // end-of-stream. expectingPlay ignores the stale Stopped event of the
     // previous media while a new load is in flight.
@@ -93,6 +99,12 @@ internal fun VlcEngineView(
     var ended by remember { mutableStateOf(false) }
     var expectingPlay by remember { mutableStateOf(false) }
     var currentMedia by remember { mutableStateOf<Media?>(null) }
+    // Set first thing on dispose (both effects below). libVLC delivers
+    // events on its own event thread, so a callback already in flight can
+    // overlap the main-thread release sequence; every entry point checks
+    // this before touching mediaPlayer so nothing runs against a
+    // released native player (parent-held control bindings included).
+    val vlcDisposed = remember { AtomicBoolean(false) }
 
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
@@ -147,12 +159,13 @@ internal fun VlcEngineView(
     }
 
     fun reportVlcState(actualBuffering: Boolean, posOverride: Long? = null) {
+        if (vlcDisposed.get()) return
         val intended = playIntent && !ended
         latestOnStateUpdate(
             intended,
             intended && actualBuffering,
-            (posOverride ?: mediaPlayer.time).coerceAtLeast(0L),
-            mediaPlayer.length.coerceAtLeast(0L),
+            EnginePlaybackPolicy.clampReportedMs(posOverride ?: mediaPlayer.time),
+            EnginePlaybackPolicy.clampReportedMs(mediaPlayer.length),
         )
     }
 
@@ -182,6 +195,25 @@ internal fun VlcEngineView(
         list
     }.getOrDefault(emptyList())
 
+    // Sends [list] to the parent only when it actually changed since the
+    // last send: libVLC populates ES tracks asynchronously (an audio-only
+    // first report is possible while a subtitle slave is still being
+    // added), and the old one-shot latch lost every later track for the
+    // whole session. The signature also covers selection settling after
+    // setAudioTrack/setSpuTrack, which the immediate post-pick read can
+    // miss. Empty lists never latch (see the original poll comment).
+    fun reportTracks(list: List<PlayerTrackInfo>) {
+        if (list.isEmpty()) return
+        val signature = list.joinToString(",") { "${it.id}:${it.isAudio}:${it.selected}" }
+        if (signature == trackSignature) return
+        trackSignature = signature
+        if (!tracksSent) {
+            tracksSent = true
+            latestOnChaptersChanged(emptyList())
+        }
+        latestOnTracksChanged(list)
+    }
+
     // Attach the surface before any playback starts (effect order matters),
     // and release everything on dispose.
     DisposableEffect(surfaceView) {
@@ -190,18 +222,23 @@ internal fun VlcEngineView(
             mediaPlayer.vlcVout.attachViews()
         }
         onDispose {
+            vlcDisposed.set(true)
             abandonAudioFocus()
             runCatching { mediaPlayer.vlcVout.detachViews() }
             runCatching { mediaPlayer.stop() }
             runCatching { mediaPlayer.release() }
-            runCatching { libVlc.release() }
+            // Media belongs to the LibVLC instance: release it before the
+            // instance itself (releasing a Media after its LibVLC is gone
+            // touches freed native state).
             runCatching { currentMedia?.release() }
+            runCatching { libVlc.release() }
         }
     }
 
     DisposableEffect(mediaPlayer) {
         val listener = object : MediaPlayer.EventListener {
             override fun onEvent(event: MediaPlayer.Event) {
+                if (vlcDisposed.get()) return
                 when (event.type) {
                     MediaPlayer.Event.Playing -> {
                         // The user may have paused while the media was still
@@ -221,11 +258,14 @@ internal fun VlcEngineView(
                         if (!seekedInitial && latestResumePositionMs > 5_000L) {
                             seekedInitial = true
                             if (!userSeekedBeforePlay) {
-                                runCatching { mediaPlayer.setTime(latestResumePositionMs) }
+                                runCatching {
+                                    val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
+                                    mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(latestResumePositionMs, durMs))
+                                }
                             }
                         }
-                        if (latestSpeed > 0f) {
-                            runCatching { mediaPlayer.setRate(latestSpeed) }
+                        EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safeSpeed ->
+                            runCatching { mediaPlayer.setRate(safeSpeed) }
                         }
                         reportVlcState(false)
                     }
@@ -248,7 +288,10 @@ internal fun VlcEngineView(
             }
         }
         runCatching { mediaPlayer.setEventListener(listener) }
-        onDispose { runCatching { mediaPlayer.setEventListener(null) } }
+        onDispose {
+            vlcDisposed.set(true)
+            runCatching { mediaPlayer.setEventListener(null) }
+        }
     }
 
     LaunchedEffect(url) {
@@ -261,9 +304,16 @@ internal fun VlcEngineView(
         val media = runCatching {
             val m = Media(libVlc, Uri.parse(url))
             m.addOption(":network-caching=1500")
-            headers["User-Agent"]?.let { m.addOption(":http-user-agent=$it") }
-            headers["Referer"]?.let { m.addOption(":http-referrer=$it") }
-            headers["Cookie"]?.let { m.addOption(":http-cookie=$it") }
+            // Header keys arrive verbatim from addon/resolver JSON and are
+            // not case-normalized (the MPV engine already looks its
+            // User-Agent up case-insensitively); an exact-case lookup here
+            // silently dropped e.g. "user-agent" and left libVLC's default
+            // UA to be 403'd. Fall back to Http.UA like Exo/MPV do.
+            fun headerValue(name: String): String? =
+                headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            m.addOption(":http-user-agent=${headerValue("User-Agent") ?: Http.UA}")
+            headerValue("Referer")?.let { m.addOption(":http-referrer=$it") }
+            headerValue("Cookie")?.let { m.addOption(":http-cookie=$it") }
             // External subs cannot be switched after load in v1 (libVLC
             // 3.7's slave API is unusable here); pass the active/first
             // external sub as a load-time media option instead.
@@ -276,7 +326,12 @@ internal fun VlcEngineView(
             currentMedia = media
             runCatching { previousMedia?.release() }
         }
-        if (media == null || (!latestStartPaused && !runCatching { mediaPlayer.play() }.isSuccess)) {
+        // play() returns Boolean: Result.isSuccess only reports "no
+        // exception", so a play() that returns false (failed to start)
+        // must be checked as a value or the failure surfaces only via the
+        // stall watchdog 20s later.
+        val playStarted = latestStartPaused || runCatching { mediaPlayer.play() }.getOrDefault(false)
+        if (media == null || !playStarted) {
             latestOnFatalError("libVLC playback error")
         }
     }
@@ -284,8 +339,9 @@ internal fun VlcEngineView(
     LaunchedEffect(mediaPlayer) {
         while (true) {
             delay(500L)
+            if (vlcDisposed.get()) continue
             runCatching {
-                val dur = mediaPlayer.length.coerceAtLeast(0L)
+                val dur = EnginePlaybackPolicy.clampReportedMs(mediaPlayer.length)
                 // Before the initial resume seek lands, time reads 0; report
                 // the resume target instead of regressing the position to 0.
                 // Once the user has scrubbed pre-play, their target wins.
@@ -302,36 +358,42 @@ internal fun VlcEngineView(
                 // until the stall watchdog fails over at the end of the
                 // movie. Detect EOF from the position/length the poll
                 // already reads (only when a play was actually requested).
-                if (playIntent && !ended && !expectingPlay && dur > 0L && mediaPlayer.time >= dur) {
+                // ...but only once actually stopped: at a live edge (or
+                // the final frame before EndReached is processed) time can
+                // momentarily reach dur while isPlaying is still true, and
+                // latching ended there is sticky (only a Playing event
+                // clears it), stranding the HUD in "not playing" while
+                // playback continues.
+                if (playIntent && !ended && !expectingPlay && !mediaPlayer.isPlaying && dur > 0L && mediaPlayer.time >= dur) {
                     ended = true
                 }
                 reportVlcState(!mediaPlayer.isPlaying, posOverride)
                 // Tracks are populated once playback starts even when the
                 // container reports no duration (length stays 0), so don't
-                // gate the one-shot track report on dur alone.
-                if (!tracksSent && (dur > 0L || mediaPlayer.isPlaying)) {
-                    // Only latch once tracks are actually populated: a
-                    // one-shot empty report at load would leave the picker
-                    // empty for the whole session (tracksSent never reset).
-                    val reportedTracks = readTracks()
-                    if (reportedTracks.isNotEmpty()) {
-                        tracksSent = true
-                        latestOnTracksChanged(reportedTracks)
-                        latestOnChaptersChanged(emptyList())
-                    }
+                // gate the track report on dur alone. reportTracks only
+                // sends once tracks are actually populated and only again
+                // when the track signature changes, so late ES tracks and
+                // settled selections still reach the picker without
+                // spamming the parent every poll.
+                if (dur > 0L || mediaPlayer.isPlaying) {
+                    reportTracks(readTracks())
                 }
             }
         }
     }
 
     LaunchedEffect(speed) {
-        if (speed > 0f) runCatching { mediaPlayer.setRate(speed) }
+        if (!vlcDisposed.get()) {
+            EnginePlaybackPolicy.sanitizeSpeed(speed)?.let { safeSpeed ->
+                runCatching { mediaPlayer.setRate(safeSpeed) }
+            }
+        }
     }
 
     LaunchedEffect(mediaPlayer) {
         latestOnBindControls(
             {
-                if (playIntent && !ended) {
+                if (vlcDisposed.get()) Unit else if (playIntent && !ended) {
                     playIntent = false
                     expectingPlay = false
                     runCatching { mediaPlayer.pause() }
@@ -343,22 +405,35 @@ internal fun VlcEngineView(
                 }
             },
             { pos ->
-                if (!seekedInitial) userSeekedBeforePlay = true
-                runCatching { mediaPlayer.setTime(pos.coerceAtLeast(0L)) }
-            },
-            { spd -> if (spd > 0f) runCatching { mediaPlayer.setRate(spd) } },
-            { track, isAudio ->
-                if (track == null) {
-                    if (!isAudio) runCatching { mediaPlayer.setSpuTrack(-1) }
-                } else {
-                    val tid = track.id.toIntOrNull()
-                    if (tid != null) {
-                        runCatching {
-                            if (isAudio) mediaPlayer.setAudioTrack(tid) else mediaPlayer.setSpuTrack(tid)
-                        }
+                if (!vlcDisposed.get()) {
+                    if (!seekedInitial) userSeekedBeforePlay = true
+                    val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
+                    runCatching {
+                        mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(pos, durMs))
                     }
                 }
-                latestOnTracksChanged(readTracks())
+            },
+            { spd ->
+                if (!vlcDisposed.get()) {
+                    EnginePlaybackPolicy.sanitizeSpeed(spd)?.let { safeSpeed ->
+                        runCatching { mediaPlayer.setRate(safeSpeed) }
+                    }
+                }
+            },
+            { track, isAudio ->
+                if (!vlcDisposed.get()) {
+                    if (track == null) {
+                        if (!isAudio) runCatching { mediaPlayer.setSpuTrack(-1) }
+                    } else {
+                        val tid = track.id.toIntOrNull()
+                        if (tid != null) {
+                            runCatching {
+                                if (isAudio) mediaPlayer.setAudioTrack(tid) else mediaPlayer.setSpuTrack(tid)
+                            }
+                        }
+                    }
+                    reportTracks(readTracks())
+                }
             },
             { _ ->
                 // External subs are a load-time ":sub-file" option in v1;
@@ -369,18 +444,20 @@ internal fun VlcEngineView(
                 // pause when intended-playing, only play when intended-paused
                 // or ended (replay), so a late automatic pause can never
                 // resume playback the user just paused (and vice versa).
-                if (paused) {
-                    if (playIntent && !ended) {
-                        playIntent = false
-                        expectingPlay = false
-                        runCatching { mediaPlayer.pause() }
-                    }
-                } else {
-                    if (!playIntent || ended) {
-                        playIntent = true
-                        ended = false
-                        expectingPlay = true
-                        runCatching { mediaPlayer.play() }
+                if (!vlcDisposed.get()) {
+                    if (paused) {
+                        if (playIntent && !ended) {
+                            playIntent = false
+                            expectingPlay = false
+                            runCatching { mediaPlayer.pause() }
+                        }
+                    } else {
+                        if (!playIntent || ended) {
+                            playIntent = true
+                            ended = false
+                            expectingPlay = true
+                            runCatching { mediaPlayer.play() }
+                        }
                     }
                 }
             },

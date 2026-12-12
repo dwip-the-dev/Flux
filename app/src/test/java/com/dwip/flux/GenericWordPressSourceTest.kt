@@ -319,6 +319,164 @@ class GenericWordPressSourceTest {
     }
 
     @Test
+    fun `parseCards pins items to the listing site host`() {
+        val html = """
+            <html><body>
+              <article class="movie-card"><a href="/real/"><h3>Real Movie</h3></a></article>
+              <article class="movie-card"><a href="https://www.example.com/www-movie/"><h3>Www Movie</h3></a></article>
+              <article class="movie-card"><a href="https://other.example/cross/"><h3>Cross Movie</h3></a></article>
+              <article class="movie-card"><a href="//other.example/proto/"><h3>Proto Movie</h3></a></article>
+              <article class="movie-card"><a href="https://example.com@other.example/cred/"><h3>Cred Movie</h3></a></article>
+              <article class="movie-card"><a href="https:\other.example\backslash"><h3>Backslash Movie</h3></a></article>
+              <article class="movie-card"><a href="http://2130706433/loopback/"><h3>Loopback Movie</h3></a></article>
+              <article class="movie-card"><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"><h3>Magnet Movie</h3></a></article>
+            </body></html>
+        """.trimIndent()
+
+        val items = WpSiteParser.parseCards(
+            Jsoup.parse(html, "$base/"),
+            base,
+            WpSiteConfig(),
+            SourceId.GENERIC_WP,
+        )
+
+        assertEquals(listOf("Real Movie", "Www Movie"), items.map { it.title })
+        assertEquals("$base/real/", items[0].id)
+        assertEquals("https://www.example.com/www-movie/", items[1].id)
+    }
+
+    @Test
+    fun `parseDetail rejects backslash credential private odd scheme and data file links`() {
+        val html = """
+            <html><body>
+              <h1>Alpha Movie (2024)</h1>
+              <p>Alpha Movie follows a daring explorer on a journey across a fictional
+                 landscape to recover a lost family heirloom.</p>
+              <div class="download-item">
+                <span>Legit 1080p 1.4 GB</span>
+                <a href="https://hubcloud.example/drive/legit">Download Legit</a>
+              </div>
+              <div class="download-item">
+                <span>Backslash 1080p</span>
+                <a href="https:\hubcloud.example\drive\backslash">Download Backslash</a>
+              </div>
+              <div class="download-item">
+                <span>Credential 1080p</span>
+                <a href="https://user:pass@hubcloud.example/drive/cred">Download Cred</a>
+              </div>
+              <div class="download-item">
+                <span>Private 1080p</span>
+                <a href="http://192.168.1.5/movie.mp4">Download Private</a>
+              </div>
+              <div class="download-item">
+                <span>Loopback 1080p</span>
+                <a href="http://2130706433/movie.mp4">Download Loopback</a>
+              </div>
+              <div class="download-item">
+                <span>Odd Scheme 1080p</span>
+                <a href="httpxyz://hubcloud.example/drive/odd.mp4">Download Odd</a>
+              </div>
+              <div class="download-item">
+                <span>Data 1080p</span>
+                <a href="data:text/html;base64,AAAA.mp4">Download Data</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val detail = WpSiteParser.parseDetail(
+            Jsoup.parse(html, "$base/alpha-movie-2024/"),
+            detailItem(),
+            base,
+            WpSiteConfig(),
+        )
+
+        assertEquals(1, detail.files.size)
+        assertEquals("https://hubcloud.example/drive/legit", detail.files[0].url)
+    }
+
+    @Test
+    fun `parseCards rejects backslash and private posters`() {
+        val html = """
+            <html><body>
+              <article class="movie-card">
+                <a href="/bp/"><img src="https:\cdn.example\poster.jpg" alt="Backslash Poster" /><h3>Backslash Poster</h3></a>
+              </article>
+              <article class="movie-card">
+                <a href="/pp/"><img src="http://192.168.1.5/poster.jpg" alt="Private Poster" /><h3>Private Poster</h3></a>
+              </article>
+              <article class="movie-card">
+                <a href="/gp/"><img src="https://cdn.example/poster.jpg" alt="Good Poster" /><h3>Good Poster</h3></a>
+              </article>
+            </body></html>
+        """.trimIndent()
+
+        val items = WpSiteParser.parseCards(
+            Jsoup.parse(html, "$base/"),
+            base,
+            WpSiteConfig(),
+            SourceId.GENERIC_WP,
+        )
+
+        assertEquals(3, items.size)
+        assertNull(items[0].poster)
+        assertNull(items[1].poster)
+        assertEquals("https://cdn.example/poster.jpg", items[2].poster)
+    }
+
+    @Test
+    fun `detail url guard folds host tricks and allows a configured lan host`() {
+        assertTrue(WpSiteParser.isSafeDetailUrl("https://example.com/movie/", base))
+        assertTrue(WpSiteParser.isSafeDetailUrl("https://www.example.com/movie/", base))
+        assertTrue(WpSiteParser.isSafeDetailUrl("http://192.168.1.5/post", "http://192.168.1.5"))
+        assertFalse(WpSiteParser.isSafeDetailUrl("https://example.com@other.example/movie/", base))
+        assertFalse(WpSiteParser.isSafeDetailUrl("https://other.example/movie/", base))
+        assertFalse(WpSiteParser.isSafeDetailUrl("http://2130706433/movie/", base))
+        assertFalse(WpSiteParser.isSafeDetailUrl("https:\\example.com\\movie", base))
+        assertFalse(WpSiteParser.isSafeDetailUrl("java\tscript:alert(1)", base))
+        assertFalse(WpSiteParser.isSafeDetailUrl("data:text/html;base64,AAAA", base))
+    }
+
+    @Test
+    fun `huge titles and synopsis are capped deep nesting parses and custom entities stay inert`() {
+        val deepHtml = "<html><body>" + "<div>".repeat(2000) +
+            "<article class=\"movie-card\"><a href=\"/deep/\"><h3>Deep Movie</h3></a></article>" +
+            "</div>".repeat(2000) + "</body></html>"
+        val deepItems = WpSiteParser.parseCards(
+            Jsoup.parse(deepHtml, "$base/"),
+            base,
+            WpSiteConfig(),
+            SourceId.GENERIC_WP,
+        )
+        assertEquals(1, deepItems.size)
+        assertEquals("Deep Movie", deepItems[0].title)
+
+        val hugeTitleHtml = """
+            <html><body>
+              <article class="movie-card"><a href="/huge/"><h3>${"B".repeat(5000)}</h3></a></article>
+            </body></html>
+        """.trimIndent()
+        val hugeItems = WpSiteParser.parseCards(
+            Jsoup.parse(hugeTitleHtml, "$base/"),
+            base,
+            WpSiteConfig(),
+            SourceId.GENERIC_WP,
+        )
+        assertEquals(1, hugeItems.size)
+        assertEquals(1024, hugeItems[0].title.length)
+
+        val detailHtml = "<html><body><h1>Alpha Movie</h1>" +
+            "<p>Synopsis &xxe; " + "a".repeat(20000) + "</p></body></html>"
+        val detail = WpSiteParser.parseDetail(
+            Jsoup.parse(detailHtml, "$base/alpha-movie-2024/"),
+            detailItem(),
+            base,
+            WpSiteConfig(),
+        )
+        assertEquals(8192, detail.synopsis?.length)
+        assertFalse(detail.synopsis.orEmpty().contains("root:"))
+    }
+
+    @Test
     fun `source normalizes base url and preset pins the wordpress defaults`() {
         val source = GenericWordPressSource(" $base/ ", WpSiteConfig())
         assertEquals(base, source.baseUrl)

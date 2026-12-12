@@ -162,8 +162,25 @@ fun LibraryScreen(
         watchedRecords.filter { it.item.kind != com.dwip.flux.data.MediaKind.SERIES || it.isCompleted }
     }
     val hasFollowedSeries = remember(watchlist, history, watchedRecords) {
-        (watchlist + history.map { it.item } + watchedRecords.map { it.item })
-            .any { it.kind == MediaKind.SERIES }
+        // Short-circuiting any{} scans: the old version materialized three
+        // concatenated/mapped lists just to test for one series row.
+        watchlist.any { it.kind == MediaKind.SERIES } ||
+            history.any { it.item.kind == MediaKind.SERIES } ||
+            watchedRecords.any { it.item.kind == MediaKind.SERIES }
+    }
+    val tabLabels = remember(
+        watchlist.size, ongoingRecords.size, completedRecords.size,
+        history.size, downloads.size, hasDebridCloud, debridCloudFiles.size,
+    ) {
+        buildList {
+            add("Watchlist (${watchlist.size})")
+            add("Ongoing (${ongoingRecords.size})")
+            add("Watched (${completedRecords.size})")
+            add("History (${history.size})")
+            add("Downloads (${downloads.size})")
+            add("Calendar")
+            if (hasDebridCloud) add("Debrid Cloud (${debridCloudFiles.size})")
+        }
     }
 
     LaunchedEffect(requestedTab) {
@@ -245,15 +262,6 @@ fun LibraryScreen(
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val tabLabels = buildList {
-                add("Watchlist (${watchlist.size})")
-                add("Ongoing (${ongoingRecords.size})")
-                add("Watched (${completedRecords.size})")
-                add("History (${history.size})")
-                add("Downloads (${downloads.size})")
-                add("Calendar")
-                if (hasDebridCloud) add("Debrid Cloud (${debridCloudFiles.size})")
-            }
             tabLabels.forEachIndexed { idx, label ->
                 LiquidGlassChip(
                     label = label,
@@ -271,25 +279,45 @@ fun LibraryScreen(
                 // Options-sheet sorting/filtering over the watchlist. Watched
                 // comes from watchedIds; in-progress from resumable history rows.
                 val visibleWatchlist = remember(watchlist, watchlistOptions, watchedIds, history) {
+                    // Decorate-sort at the call site: ListOptionsLogic's comparator
+                    // re-runs its selectors per comparison, so year/rating regex
+                    // parses and title lowercase are precomputed once per item (O(n))
+                    // into lookup maps. The watchedState selector previously also ran
+                    // a history.any{} scan per item (O(n*h)); in-progress history ids
+                    // (item id + imdbId, matching the old cross-id conditions) are now
+                    // one set built once, and the selector is O(1) set/map reads.
+                    val inProgressIds = HashSet<String>()
+                    history.forEach { h ->
+                        if (!h.isNextUp && h.progress > 0.02f && h.progress < 0.88f) {
+                            inProgressIds.add(h.item.id)
+                            h.item.imdbId?.let { inProgressIds.add(it) }
+                        }
+                    }
+                    val titles = HashMap<MediaItem, String>(watchlist.size)
+                    val years = HashMap<MediaItem, Int?>(watchlist.size)
+                    val ratings = HashMap<MediaItem, Float?>(watchlist.size)
+                    val watchedStates = HashMap<MediaItem, ListWatchedState>(watchlist.size)
+                    watchlist.forEach { item ->
+                        titles[item] = item.title.lowercase(Locale.ROOT)
+                        years[item] = parseMediaYear(item.year)
+                        ratings[item] = parseMediaRating(item.rating)
+                        val inWatched = watchedIds.contains(item.id) ||
+                            (item.imdbId != null && watchedIds.contains(item.imdbId))
+                        val inProgress = !inWatched &&
+                            (item.id in inProgressIds || (item.imdbId != null && item.imdbId in inProgressIds))
+                        watchedStates[item] = when {
+                            inWatched -> ListWatchedState.WATCHED
+                            inProgress -> ListWatchedState.IN_PROGRESS
+                            else -> ListWatchedState.UNWATCHED
+                        }
+                    }
                     ListOptionsLogic.apply(
                         items = watchlist,
                         options = watchlistOptions,
-                        title = { it.title },
-                        year = { parseMediaYear(it.year) },
-                        rating = { parseMediaRating(it.rating) },
-                        watchedState = { item ->
-                            val inWatched = watchedIds.contains(item.id) ||
-                                (item.imdbId != null && watchedIds.contains(item.imdbId))
-                            val inProgress = !inWatched && history.any { h ->
-                                !h.isNextUp && h.progress > 0.02f && h.progress < 0.88f &&
-                                    (h.item.id == item.id || (item.imdbId != null && (h.item.imdbId == item.imdbId || h.item.id == item.imdbId)))
-                            }
-                            when {
-                                inWatched -> ListWatchedState.WATCHED
-                                inProgress -> ListWatchedState.IN_PROGRESS
-                                else -> ListWatchedState.UNWATCHED
-                            }
-                        },
+                        title = { titles[it].orEmpty() },
+                        year = { years[it] },
+                        rating = { ratings[it] },
+                        watchedState = { watchedStates[it] ?: ListWatchedState.UNWATCHED },
                     )
                 }
                 if (watchlist.isEmpty()) {
@@ -302,7 +330,7 @@ fun LibraryScreen(
                     }
                 } else {
                     val keyedWatchlist = remember(visibleWatchlist) {
-                        visibleWatchlist.mapIndexed { index, item -> "${item.id}_$index" to item }
+                        occurrenceKeyed(visibleWatchlist) { it.id }
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
@@ -335,7 +363,7 @@ fun LibraryScreen(
                     }
                 } else {
                     val keyedOngoing = remember(ongoingRecords) {
-                        ongoingRecords.mapIndexed { index, rec -> "${rec.item.imdbId ?: rec.item.id}_$index" to rec }
+                        occurrenceKeyed(ongoingRecords) { it.item.imdbId ?: it.item.id }
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
@@ -381,7 +409,7 @@ fun LibraryScreen(
                     }
                 } else {
                     val keyedCompleted = remember(completedRecords) {
-                        completedRecords.mapIndexed { index, rec -> "${rec.item.imdbId ?: rec.item.id}_$index" to rec }
+                        occurrenceKeyed(completedRecords) { it.item.imdbId ?: it.item.id }
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
@@ -427,8 +455,8 @@ fun LibraryScreen(
                     }
                 } else {
                     val keyedHistory = remember(history) {
-                        history.mapIndexed { index, entry ->
-                            "${entry.item.id}_${entry.season ?: 0}_${entry.episode ?: 0}_$index" to entry
+                        occurrenceKeyed(history) {
+                            "${it.item.id}_${it.season ?: 0}_${it.episode ?: 0}"
                         }
                     }
                     LazyColumn(
@@ -441,7 +469,15 @@ fun LibraryScreen(
                             // MoreVert LiquidGlassOrb button, so the orb is the row's button.
                             // Long-press mirrors the orb: both open the action dialog.
                             val thumbUrl = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster
-                            val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
+                            val thumbModel = remember(context, thumbUrl) { thumbRequest(context, thumbUrl) }
+                            // Placeholder painter + progress brush + time label are
+                            // stable per entry; allocating them per recomposition made
+                            // every parent-driven row recompose pay painter/brush/string churn.
+                            val thumbPlaceholder = remember(palette.surfaceCard) { ColorPainter(palette.surfaceCard) }
+                            val progressBrush = remember(palette.accentGradient) { Brush.horizontalGradient(palette.accentGradient) }
+                            val timeText = remember(entry.positionMs, entry.durationMs) {
+                                "${formatMs(entry.positionMs)} / ${formatMs(entry.durationMs)}"
+                            }
                             val rowInteraction = remember { MutableInteractionSource() }
                             LiquidGlassCard(
                                 backdrop = backdrop,
@@ -472,7 +508,7 @@ fun LibraryScreen(
                                         model = thumbModel,
                                         contentDescription = entry.item.title,
                                         contentScale = ContentScale.Crop,
-                                        placeholder = ColorPainter(palette.surfaceCard),
+                                        placeholder = thumbPlaceholder,
                                         modifier = Modifier
                                             .width(114.dp)
                                             .height(66.dp)
@@ -511,12 +547,12 @@ fun LibraryScreen(
                                                         .fillMaxWidth(entry.progress.coerceAtLeast(0.05f))
                                                         .height(4.dp)
                                                         .clip(CircleShape)
-                                                        .background(Brush.horizontalGradient(palette.accentGradient)),
+                                                        .background(progressBrush),
                                                 )
                                             }
                                             Spacer(modifier = Modifier.height(4.dp))
                                             Text(
-                                                text = "${formatMs(entry.positionMs)} / ${formatMs(entry.durationMs)}",
+                                                text = timeText,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = palette.textMuted,
                                             )
@@ -547,10 +583,13 @@ fun LibraryScreen(
                 // Downloads tab: local-torrent section on top, then downloads.
                 // (Own tab would shift the conditional Debrid Cloud index 5.)
                 val keyedLocalTorrents = remember(localTorrents) {
-                    localTorrents.mapIndexed { index, entry -> "${entry.infoHash}_$index" to entry }
+                    occurrenceKeyed(localTorrents) { it.infoHash }
                 }
+                // Stable identity keys (no index suffix): index keys churned
+                // on every insert/reorder/sort, disposing and recomposing
+                // every shifted row (and replaying its animateItem fade).
                 val keyedDownloads = remember(downloads) {
-                    downloads.mapIndexed { index, dl -> "${dl.id}_$index" to dl }
+                    occurrenceKeyed(downloads) { it.id }
                 }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -575,6 +614,20 @@ fun LibraryScreen(
                         }
                     } else {
                         items(keyedLocalTorrents, key = { it.first }, contentType = { "local_torrent_row" }) { (_, entry) ->
+                            // Date formatting (DateTimeFormatter.format) + list join ran
+                            // unremembered on every row recomposition for stable fields.
+                            val torrentTitle = remember(entry.displayName, entry.infoHash, entry.magnetUri) {
+                                entry.displayName?.takeIf { it.isNotBlank() }
+                                    ?: entry.infoHash.takeIf { it.isNotBlank() }
+                                    ?: entry.magnetUri
+                            }
+                            val torrentSubtitle = remember(entry.sizeBytes, entry.infoHash, entry.addedAtMs) {
+                                listOfNotNull(
+                                    Util.formatBytes(entry.sizeBytes ?: 0L),
+                                    entry.infoHash.take(12).takeIf { it.isNotBlank() },
+                                    formatLocalTorrentDate(entry.addedAtMs).takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -606,9 +659,7 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text(
-                                            text = entry.displayName?.takeIf { it.isNotBlank() }
-                                                ?: entry.infoHash.takeIf { it.isNotBlank() }
-                                                ?: entry.magnetUri,
+                                            text = torrentTitle,
                                             style = MaterialTheme.typography.titleMedium,
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
@@ -616,11 +667,7 @@ fun LibraryScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = listOfNotNull(
-                                                Util.formatBytes(entry.sizeBytes ?: 0L),
-                                                entry.infoHash.take(12).takeIf { it.isNotBlank() },
-                                                formatLocalTorrentDate(entry.addedAtMs).takeIf { it.isNotBlank() },
-                                            ).joinToString(" · "),
+                                            text = torrentSubtitle,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.textMuted,
                                             maxLines = 1,
@@ -678,7 +725,14 @@ fun LibraryScreen(
                             // No Role.Button on the container: every row contains
                             // play/pause/resume + delete LiquidGlassOrb buttons.
                             val thumbUrl = dl.item.backdrop ?: dl.item.poster
-                            val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
+                            val thumbModel = remember(context, thumbUrl) { thumbRequest(context, thumbUrl) }
+                            // Stable per-row painter/brush: download rows recompose on
+                            // every progress tick, and these allocated per recomposition.
+                            val thumbPlaceholder = remember(palette.surfaceCard) { ColorPainter(palette.surfaceCard) }
+                            val progressBrush = remember(palette.accentGradient) { Brush.horizontalGradient(palette.accentGradient) }
+                            val downloadMeta = remember(dl.quality, dl.sourceLabel) {
+                                listOfNotNull(dl.quality, dl.sourceLabel.takeIf { it.isNotBlank() }).joinToString(" · ")
+                            }
                             val rowInteraction = remember { MutableInteractionSource() }
                             LiquidGlassCard(
                                 backdrop = backdrop,
@@ -710,7 +764,7 @@ fun LibraryScreen(
                                         model = thumbModel,
                                         contentDescription = dl.item.title,
                                         contentScale = ContentScale.Crop,
-                                        placeholder = ColorPainter(palette.surfaceCard),
+                                        placeholder = thumbPlaceholder,
                                         modifier = Modifier
                                             .width(104.dp)
                                             .height(64.dp)
@@ -728,7 +782,7 @@ fun LibraryScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = listOfNotNull(dl.quality, dl.sourceLabel.takeIf { it.isNotBlank() }).joinToString(" · "),
+                                            text = downloadMeta,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.textMuted,
                                             maxLines = 1,
@@ -747,7 +801,7 @@ fun LibraryScreen(
                                                         .fillMaxWidth(dl.progress.coerceAtLeast(0.04f))
                                                         .height(4.dp)
                                                         .clip(CircleShape)
-                                                        .background(Brush.horizontalGradient(palette.accentGradient)),
+                                                        .background(progressBrush),
                                                 )
                                             }
                                         }
@@ -867,8 +921,8 @@ fun LibraryScreen(
                     }
                     else -> {
                         val keyedDebridCloud = remember(debridCloudFiles) {
-                            debridCloudFiles.mapIndexed { index, cf ->
-                                "${cf.provider.key}_${cf.kind.name}_${cf.id}_$index" to cf
+                            occurrenceKeyed(debridCloudFiles) {
+                                "${it.provider.key}_${it.kind.name}_${it.id}"
                             }
                         }
                         LazyColumn(
@@ -1062,6 +1116,34 @@ private fun CalendarAgendaTab(
             zone,
         )
     }
+    // Occurrence-keyed calendar rows: raw "${key}_${airEpochMs}" keys crash the
+    // LazyColumn if the same episode ref appears twice in one day (duplicate
+    // addon airings), and the recent list's entries.reversed() plus per-row
+    // substringBefore item resolution re-ran on every DSL composition.
+    val upcomingKeyed = remember(upcomingByDay) {
+        upcomingByDay.mapValues { (_, dayRefs) ->
+            occurrenceKeyed(dayRefs) { "${it.key}_${it.airEpochMs}" }
+        }
+    }
+    val recentKeyedReversed = remember(recentByDay) {
+        recentByDay.entries.reversed().map { (day, dayRefs) ->
+            day to occurrenceKeyed(dayRefs) { "${it.key}_${it.airEpochMs}" }
+        }
+    }
+    val resolvedItems = remember(upcomingByDay, recentByDay, itemsByKey) {
+        val resolved = HashMap<AiringRef, MediaItem?>()
+        upcomingByDay.values.forEach { refs ->
+            refs.forEach { ref ->
+                resolved[ref] = itemsByKey[ref.key] ?: itemsByKey[ref.key.substringBefore(":S")]
+            }
+        }
+        recentByDay.values.forEach { refs ->
+            refs.forEach { ref ->
+                resolved[ref] = itemsByKey[ref.key] ?: itemsByKey[ref.key.substringBefore(":S")]
+            }
+        }
+        resolved
+    }
     val dayFormatter = remember { DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US) }
 
     if (upcomingByDay.isEmpty() && recentByDay.isEmpty()) {
@@ -1111,9 +1193,6 @@ private fun CalendarAgendaTab(
         return
     }
 
-    fun itemFor(ref: AiringRef): MediaItem? =
-        itemsByKey[ref.key] ?: itemsByKey[ref.key.substringBefore(":S")]
-
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 116.dp),
@@ -1128,7 +1207,7 @@ private fun CalendarAgendaTab(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            upcomingByDay.forEach { (day, dayRefs) ->
+            upcomingKeyed.forEach { (day, dayRefs) ->
                 item(key = "cal_day_$day") {
                     Text(
                         text = calendarDayLabel(day, nowMs, zone, dayFormatter),
@@ -1137,10 +1216,10 @@ private fun CalendarAgendaTab(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                items(dayRefs, key = { "${it.key}_${it.airEpochMs}" }) { ref ->
+                items(dayRefs, key = { it.first }) { (_, ref) ->
                     CalendarAiringRow(
                         ref = ref,
-                        item = itemFor(ref),
+                        item = resolvedItems[ref],
                         nowMs = nowMs,
                         zone = zone,
                         backdrop = backdrop,
@@ -1158,7 +1237,7 @@ private fun CalendarAgendaTab(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            recentByDay.entries.reversed().forEach { (day, dayRefs) ->
+            recentKeyedReversed.forEach { (day, dayRefs) ->
                 item(key = "cal_recent_day_$day") {
                     Text(
                         text = calendarDayLabel(day, nowMs, zone, dayFormatter),
@@ -1167,10 +1246,10 @@ private fun CalendarAgendaTab(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                items(dayRefs, key = { "${it.key}_${it.airEpochMs}" }) { ref ->
+                items(dayRefs, key = { it.first }) { (_, ref) ->
                     CalendarAiringRow(
                         ref = ref,
-                        item = itemFor(ref),
+                        item = resolvedItems[ref],
                         nowMs = nowMs,
                         zone = zone,
                         backdrop = backdrop,
@@ -1194,23 +1273,31 @@ private fun CalendarAiringRow(
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
     val thumbUrl = item?.backdrop ?: item?.poster
-    val thumbModel = remember(context, thumbUrl) { posterRequest(context, thumbUrl) }
-    val days = ReleaseCalendar.daysUntil(ref.airEpochMs, nowMs, zone)
-    val countdown = when {
-        days == 0L -> "Today"
-        days == 1L -> "Tomorrow"
-        days > 1L -> "in ${days}d"
-        days == -1L -> "Yesterday"
-        else -> "${-days}d ago"
+    val thumbModel = remember(context, thumbUrl) { thumbRequest(context, thumbUrl) }
+    val thumbPlaceholder = remember(palette.surfaceCard) { ColorPainter(palette.surfaceCard) }
+    // Date math + label building ran on every row recomposition for stable refs.
+    val days = remember(ref.airEpochMs, nowMs, zone) {
+        ReleaseCalendar.daysUntil(ref.airEpochMs, nowMs, zone)
     }
-    val episodeLabel = listOfNotNull(
-        if (ref.season != null && ref.episode != null) {
-            "S${ref.season.toString().padStart(2, '0')}E${ref.episode.toString().padStart(2, '0')}"
-        } else {
-            null
-        },
-        ref.episodeTitle?.takeIf { it.isNotBlank() },
-    ).joinToString(" · ").ifBlank { "New episode" }
+    val countdown = remember(days) {
+        when {
+            days == 0L -> "Today"
+            days == 1L -> "Tomorrow"
+            days > 1L -> "in ${days}d"
+            days == -1L -> "Yesterday"
+            else -> "${-days}d ago"
+        }
+    }
+    val episodeLabel = remember(ref.season, ref.episode, ref.episodeTitle) {
+        listOfNotNull(
+            if (ref.season != null && ref.episode != null) {
+                "S${ref.season.toString().padStart(2, '0')}E${ref.episode.toString().padStart(2, '0')}"
+            } else {
+                null
+            },
+            ref.episodeTitle?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").ifBlank { "New episode" }
+    }
 
     LiquidGlassCard(
         backdrop = backdrop,
@@ -1229,7 +1316,7 @@ private fun CalendarAiringRow(
                 model = thumbModel,
                 contentDescription = ref.title,
                 contentScale = ContentScale.Crop,
-                placeholder = ColorPainter(palette.surfaceCard),
+                placeholder = thumbPlaceholder,
                 modifier = Modifier
                     .width(56.dp)
                     .height(72.dp)
@@ -1288,10 +1375,13 @@ private fun calendarDayLabel(
     }
 }
 
+private val LOCAL_TORRENT_DATE_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+
 private fun formatLocalTorrentDate(ms: Long): String {
     if (ms <= 0L) return ""
     return runCatching {
-        java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.US).format(java.util.Date(ms))
+        Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(LOCAL_TORRENT_DATE_FORMATTER)
     }.getOrDefault("")
 }
 

@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import okio.Buffer
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -20,22 +21,193 @@ object Http {
 
     // Bound for text bodies read into memory (get/request String returns).
     private const val MAX_TEXT_BODY_BYTES: Long = 8L * 1024 * 1024
+    private const val MAX_COOKIES_PER_DOMAIN = 100
+    private const val MAX_REQUEST_REDIRECTS = 10
+    private const val REQUEST_TOTAL_TIMEOUT_MS = 120_000L
+    private const val SCRAPE_TOTAL_TIMEOUT_MS = 120_000L
+    private const val SCRAPE_HOP_TIMEOUT_MS = 60_000L
+    private val REQUEST_REDIRECT_CODES = intArrayOf(301, 302, 303, 307, 308)
+    private val DROPPED_REQUEST_HEADERS = setOf(
+        "host", "content-length", "connection", "transfer-encoding", "keep-alive",
+        "proxy-connection", "te", "trailer", "upgrade",
+    )
+
+    private fun Char.isTokenChar(): Boolean {
+        val c = code
+        return c in 0x30..0x39 || c in 0x41..0x5A || c in 0x61..0x7A ||
+            this in "!#$%&'*+-.^_`|~"
+    }
+
+    internal fun isValidHeaderName(name: String): Boolean =
+        name.isNotEmpty() && name.all { it.isTokenChar() }
+
+    internal fun isValidHeaderValue(value: String): Boolean =
+        value.all { it.code == 0x09 || it.code in 0x20..0x7E }
+
+    internal fun isValidHeader(name: String, value: String): Boolean =
+        isValidHeaderName(name) && isValidHeaderValue(value)
+
+    internal fun isValidMethod(method: String): Boolean =
+        method.isNotEmpty() && method.all { it.isTokenChar() }
+
+    internal fun isSensitiveHeader(name: String): Boolean {
+        val n = name.lowercase()
+        return n == "cookie" || n == "cookie2" || n.contains("authorization") ||
+            n.contains("token") || n.contains("secret") || n.contains("password") ||
+            n.contains("api-key") || n.contains("apikey")
+    }
+
+    // Caller headers OkHttp would otherwise throw on (CRLF/control chars) or
+    // that must never be caller-controlled on the wire (Host, Content-Length,
+    // hop-by-hop). Invalid entries are dropped instead of crashing the call.
+    internal fun cleanRequestHeaders(headers: Map<String, String>): Map<String, String> =
+        headers.entries
+            .filter { (k, v) -> isValidHeader(k, v) && k.lowercase() !in DROPPED_REQUEST_HEADERS }
+            .associate { it.key to it.value }
+
+    internal fun isIpLiteral(host: String): Boolean {
+        val h = host.lowercase().removeSuffix(".")
+        if (h.contains(':')) return true
+        return parseIpv4Literal(h) != null
+    }
+
+    private fun parseIpv4Literal(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in parts.indices) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+            out[i] = p.toIntOrNull() ?: return null
+            if (out[i] > 255) return null
+        }
+        return out
+    }
+
+    private fun isNonPublicIpv4(b: IntArray): Boolean {
+        val a = b[0]
+        val second = b[1]
+        val third = b[2]
+        return a == 0 || a == 10 || a == 127 ||
+            (a == 100 && second in 64..127) ||
+            (a == 169 && second == 254) ||
+            (a == 172 && second in 16..31) ||
+            (a == 192 && second == 168) ||
+            (a == 192 && second == 0 && (third == 0 || third == 2)) ||
+            (a == 198 && second in 18..19) ||
+            (a == 198 && second == 51 && third == 100) ||
+            (a == 203 && second == 0 && third == 113) ||
+            a >= 224
+    }
+
+    private fun isNonPublicIpv6(host: String): Boolean {
+        val bytes = try {
+            InetAddress.getByName(host).address
+        } catch (_: Exception) {
+            return false
+        }
+        if (bytes.size == 4) {
+            return isNonPublicIpv4(IntArray(4) { bytes[it].toInt() and 0xFF })
+        }
+        if (bytes.size != 16) return false
+        fun u(i: Int) = bytes[i].toInt() and 0xFF
+        if ((0 until 10).all { u(it) == 0 } && u(10) == 0xFF && u(11) == 0xFF) {
+            return isNonPublicIpv4(intArrayOf(u(12), u(13), u(14), u(15)))
+        }
+        if ((0 until 16).all { u(it) == 0 }) return true
+        if ((0 until 15).all { u(it) == 0 } && u(15) == 1) return true
+        return u(0) == 0xFF ||
+            (u(0) and 0xFE) == 0xFC ||
+            (u(0) == 0xFE && (u(1) and 0xC0) == 0x80) ||
+            (u(0) == 0x20 && u(1) == 0x01 && u(2) == 0x0D && u(3) == 0xB8)
+    }
+
+    // Literal-host check only (no DNS): a public URL redirecting to a LAN /
+    // loopback / link-local literal is the redirect-SSRF shape. Initial URLs
+    // are not blocked here: user-configured LAN servers (TorrServe, Plex) are
+    // a deliberate feature reachable through these paths.
+    internal fun isNonPublicHost(host: String): Boolean {
+        val h = host.lowercase().removeSuffix(".")
+        if (h.isEmpty()) return true
+        if (h == "localhost" || h.endsWith(".localhost")) return true
+        if (h == "metadata.google.internal" || h == "metadata.google.com" ||
+            h == "instance-data"
+        ) {
+            return true
+        }
+        if (h.contains(':')) return isNonPublicIpv6(h)
+        val v4 = parseIpv4Literal(h) ?: return false
+        return isNonPublicIpv4(v4)
+    }
+
+    internal fun isPublicSuffixDomain(domain: String): Boolean {
+        val url = "http://$domain".toHttpUrlOrNull() ?: return false
+        return try {
+            url.topPrivateDomain() == null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun originOf(url: HttpUrl): String =
+        url.newBuilder().username("").password("").encodedPath("/")
+            .query(null).fragment(null).build().toString()
+
+    internal fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+        a.scheme == b.scheme && a.host == b.host && a.port == b.port
+
+    internal fun mayForwardCredentials(from: HttpUrl, to: HttpUrl): Boolean =
+        from.host == to.host && from.port == to.port &&
+            !(from.scheme == "https" && to.scheme == "http")
+
+    internal fun refererForNextHop(previous: HttpUrl, next: HttpUrl): String =
+        if (sameOrigin(previous, next)) previous.toString() else originOf(previous)
+
+    internal fun isPublicToNonPublicRedirect(from: HttpUrl, to: HttpUrl): Boolean =
+        !isNonPublicHost(from.host) && isNonPublicHost(to.host)
+
+    // Raw backslash / control chars are where OkHttp's WHATWG parsing and
+    // Android Uri.parse in callers can disagree on the host; reject them at
+    // the Http boundary instead of fetching a differently-parsed URL.
+    internal fun isAcceptableUrlInput(url: String): Boolean =
+        !url.contains('\\') && url.none { (it.code < 0x20 && it.code != 0x09) || it.code == 0x7F }
+
+    private fun parseUrlInput(raw: String): HttpUrl? {
+        val trimmed = raw.trim()
+        if (!isAcceptableUrlInput(trimmed)) return null
+        return trimmed.replace(" ", "%20").toHttpUrlOrNull()
+    }
 
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
 
     val cookieJar: CookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
+            val now = System.currentTimeMillis()
+            val host = url.host.lowercase()
             for (cookie in cookies) {
                 // Key by the cookie's own domain (Domain attribute, or host for
                 // host-only cookies), not the request host, so a Domain cookie
                 // set from a subdomain is also sent to sibling subdomains.
                 val domain = cookie.domain.lowercase().removePrefix(".")
                 if (domain.isBlank()) continue
-                val list = cookieStore.getOrPut(domain) { mutableListOf() }
+                // Defense in depth (Cookie.parse already ensures this on the
+                // network path): a cookie must not be stored for a domain the
+                // setting host does not domain-match, and a Domain cookie for
+                // a public suffix (e.g. Domain=com) must never be stored — it
+                // would otherwise be sent to every host under that suffix.
+                if (host != domain && !host.endsWith(".$domain")) continue
+                if (!cookie.hostOnly && !isIpLiteral(domain) && isPublicSuffixDomain(domain)) continue
+                val list = cookieStore.computeIfAbsent(domain) { mutableListOf<Cookie>() }
                 synchronized(list) {
                     list.removeAll { it.name == cookie.name && it.path == cookie.path }
-                    list.add(cookie)
+                    if (cookie.expiresAt > now) {
+                        list.add(cookie)
+                        // Bound the singleton store: drop oldest beyond the cap.
+                        while (list.size > MAX_COOKIES_PER_DOMAIN) list.removeAt(0)
+                    }
+                    // Expired cookie: deletion — existing entry removed above,
+                    // nothing stored.
                 }
             }
         }
@@ -57,7 +229,7 @@ object Http {
     }
 
     fun setCookie(url: String, rawCookie: String) {
-        val parsed = url.toHttpUrlOrNull() ?: return
+        val parsed = parseUrlInput(url) ?: return
         val cookie = Cookie.parse(parsed, rawCookie) ?: return
         cookieJar.saveFromResponse(parsed, listOf(cookie))
     }
@@ -72,6 +244,11 @@ object Http {
         .retryOnConnectionFailure(true)
         .build()
 
+    // Media path (ExoPlayer/downloads/updater): auto-follow incl. https->http
+    // is deliberate for CDN compatibility. OkHttp strips Authorization on
+    // cross-connection redirects and jar cookies stay domain-scoped (Secure
+    // cookies withheld on http); other caller headers are forwarded across
+    // redirects as browsers/media players do. No call timeout: streaming.
     val playerClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .followRedirects(true)
@@ -146,12 +323,18 @@ object Http {
         acceptJson: Boolean = false,
     ): Page = withContext(Dispatchers.IO) {
         var current = url.trim().replace(" ", "%20")
-        var ref = referer
+        var ref = referer?.takeIf { isValidHeaderValue(it) }
         var lastCode = 0
         var lastType: String? = null
+        var initial: HttpUrl? = null
+        val deadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(SCRAPE_TOTAL_TIMEOUT_MS)
 
         for (attempt in 0 until 8) {
+            if (!isAcceptableUrlInput(current)) return@withContext Page(current, "", 0)
             val parsed = current.toHttpUrlOrNull() ?: return@withContext Page(current, "", 0)
+            val originUrl = initial ?: parsed.also { initial = it }
+            val forwardCreds = mayForwardCredentials(originUrl, parsed)
             val request = Request.Builder()
                 .url(parsed)
                 .header("User-Agent", UA)
@@ -169,13 +352,23 @@ object Http {
                 .header("Upgrade-Insecure-Requests", "1")
                 .apply {
                     ref?.let { header("Referer", it) }
-                    origin?.let { header("Origin", it) }
-                    cookie?.let { header("Cookie", it) }
+                    // Explicit Cookie/Origin are credentials for the initial
+                    // host only: never re-send them on cross-host hops or an
+                    // https->http downgrade (jar cookies stay domain-scoped).
+                    if (forwardCreds) {
+                        origin?.takeIf { isValidHeaderValue(it) }?.let { header("Origin", it) }
+                        cookie?.takeIf { isValidHeaderValue(it) }?.let { header("Cookie", it) }
+                    }
                 }
                 .get()
                 .build()
 
-            val raw = client.newCall(request).execute().use { response ->
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0) return@withContext Page(current, "", lastCode, lastType)
+            val hopClient = client.newBuilder()
+                .callTimeout(minOf(SCRAPE_HOP_TIMEOUT_MS, remainingMs), TimeUnit.MILLISECONDS)
+                .build()
+            val raw = hopClient.newCall(request).execute().use { response ->
                 lastCode = response.code
                 lastType = response.header("Content-Type")
                 val disposition = response.header("Content-Disposition")
@@ -211,13 +404,17 @@ object Http {
             }
 
             if (raw.location != null) {
-                val next = parsed.resolve(raw.location)?.toString()
+                val nextUrl = parsed.resolve(raw.location)
                     ?: return@withContext Page(current, "", raw.code, lastType)
+                if (isPublicToNonPublicRedirect(parsed, nextUrl)) {
+                    return@withContext Page(current, "", raw.code, lastType)
+                }
+                val next = nextUrl.toString()
                 if (Util.isDirectMedia(next)) {
                     return@withContext Page(next, "", raw.code, lastType, directUrl = next)
                 }
                 current = next
-                ref = parsed.toString()
+                ref = refererForNextHop(parsed, nextUrl)
                 continue
             }
 
@@ -241,12 +438,15 @@ object Http {
         referer: String? = null,
     ): HeadInfo = withContext(Dispatchers.IO) {
         var current = url.trim().replace(" ", "%20")
-        var ref = referer
+        var ref = referer?.takeIf { isValidHeaderValue(it) }
         var lastCode = 0
         var lastType: String? = null
         var lastLength: Long? = null
+        val deadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(SCRAPE_TOTAL_TIMEOUT_MS)
 
         for (attempt in 0 until 6) {
+            if (!isAcceptableUrlInput(current)) return@withContext HeadInfo(0, current)
             val parsed = current.toHttpUrlOrNull() ?: return@withContext HeadInfo(0, current)
             val request = Request.Builder()
                 .url(parsed)
@@ -256,8 +456,13 @@ object Http {
                 .head()
                 .build()
 
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0) break
+            val hopClient = client.newBuilder()
+                .callTimeout(minOf(SCRAPE_HOP_TIMEOUT_MS, remainingMs), TimeUnit.MILLISECONDS)
+                .build()
             var location: String? = null
-            client.newCall(request).execute().use { response ->
+            hopClient.newCall(request).execute().use { response ->
                 lastCode = response.code
                 lastType = response.header("Content-Type")
                 lastLength = response.header("Content-Length")?.toLongOrNull()
@@ -267,9 +472,10 @@ object Http {
             }
 
             if (!location.isNullOrBlank()) {
-                val next = parsed.resolve(location)?.toString() ?: break
-                current = next
-                ref = parsed.toString()
+                val nextUrl = parsed.resolve(location) ?: break
+                if (isPublicToNonPublicRedirect(parsed, nextUrl)) break
+                current = nextUrl.toString()
+                ref = refererForNextHop(parsed, nextUrl)
                 continue
             }
 
@@ -291,6 +497,12 @@ object Http {
      * used by Debrid APIs and Nuvio JS plugin fetch(). Runs on the bounded
      * [requestClient] (120s total call timeout, body capped at 8MB): short
      * text API calls only — media/downloads go through [playerClient].
+     * Redirects are followed manually (bounded, same 120s total deadline):
+     * OkHttp's auto-follow strips Authorization cross-host but forwards other
+     * credential headers (X-Plex-Token, Cookie, ...), so sensitive headers are
+     * dropped permanently on the first cross-origin hop, Referer is reduced
+     * to its origin cross-origin, and a public URL never redirects to a
+     * non-public literal host (LAN/loopback SSRF via redirect).
      */
     suspend fun request(
         url: String,
@@ -299,29 +511,93 @@ object Http {
         body: String? = null,
         contentType: String = "application/x-www-form-urlencoded",
     ): ApiResponse = withContext(Dispatchers.IO) {
-        val parsed = url.trim().toHttpUrlOrNull() ?: return@withContext ApiResponse(0, url, "")
-        val reqMethod = method.trim().uppercase().ifBlank { "GET" }
-        val reqBody = when {
-            reqMethod == "GET" || reqMethod == "HEAD" -> null
-            body != null -> body.toRequestBody(contentType.toMediaTypeOrNull())
-            else -> "".toRequestBody(null)
-        }
-        val reqBuilder = Request.Builder()
-            .url(parsed)
-            .header("User-Agent", UA)
-            .header("Accept", "*/*")
-        for ((k, v) in headers) {
-            if (k.isNotBlank()) reqBuilder.header(k, v)
-        }
-        reqBuilder.method(reqMethod, reqBody)
+        val parsed = parseUrlInput(url) ?: return@withContext ApiResponse(0, url, "")
+        var currentMethod = method.trim().uppercase().ifBlank { "GET" }
+        if (!isValidMethod(currentMethod)) return@withContext ApiResponse(0, url, "")
+        var currentBody: String? =
+            if (currentMethod == "GET" || currentMethod == "HEAD") null else body
+        var carried: Map<String, String> = cleanRequestHeaders(headers)
+        var currentUrl = parsed
+        var lastCode = 0
+        var lastHeaders: Map<String, String> = emptyMap()
+        val deadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(REQUEST_TOTAL_TIMEOUT_MS)
 
-        requestClient.newCall(reqBuilder.build()).execute().use { res ->
-            val hMap = mutableMapOf<String, String>()
-            for (name in res.headers.names()) {
-                hMap[name.lowercase()] = res.headers[name].orEmpty()
+        for (attempt in 0..MAX_REQUEST_REDIRECTS) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0) return@withContext ApiResponse(0, currentUrl.toString(), "")
+            val reqBody = when {
+                currentMethod == "GET" || currentMethod == "HEAD" -> null
+                currentBody != null ->
+                    currentBody!!.toRequestBody(contentType.toMediaTypeOrNull())
+                else -> "".toRequestBody(null)
             }
-            val (text, _) = runCatching { res.body.readCappedText() }.getOrDefault("" to false)
-            ApiResponse(res.code, res.request.url.toString(), text, hMap)
+            val reqBuilder = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", UA)
+                .header("Accept", "*/*")
+            for ((k, v) in carried) {
+                reqBuilder.header(k, v)
+            }
+            reqBuilder.method(currentMethod, reqBody)
+            val hopClient = requestClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                .build()
+
+            var redirectCode = 0
+            var location: String? = null
+            var finalResponse: ApiResponse? = null
+            hopClient.newCall(reqBuilder.build()).execute().use { res ->
+                lastCode = res.code
+                val hMap = mutableMapOf<String, String>()
+                for (name in res.headers.names()) {
+                    hMap[name.lowercase()] = res.headers[name].orEmpty()
+                }
+                lastHeaders = hMap
+                val loc = res.header("Location")
+                if (res.code in REQUEST_REDIRECT_CODES && !loc.isNullOrBlank() &&
+                    attempt < MAX_REQUEST_REDIRECTS
+                ) {
+                    redirectCode = res.code
+                    location = loc
+                } else {
+                    val (text, _) = runCatching { res.body.readCappedText() }
+                        .getOrDefault("" to false)
+                    finalResponse = ApiResponse(
+                        res.code, res.request.url.toString(), text, hMap,
+                    )
+                }
+            }
+            finalResponse?.let { return@withContext it }
+
+            val loc = location
+                ?: return@withContext ApiResponse(lastCode, currentUrl.toString(), "", lastHeaders)
+            val nextUrl = currentUrl.resolve(loc)
+                ?: return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
+            if (isPublicToNonPublicRedirect(currentUrl, nextUrl)) {
+                return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
+            }
+            if (!sameOrigin(currentUrl, nextUrl)) {
+                carried = carried.filterKeys { !isSensitiveHeader(it) }
+                val refKey = carried.keys.firstOrNull { it.equals("Referer", ignoreCase = true) }
+                if (refKey != null) {
+                    val rewritten = carried.toMutableMap()
+                    rewritten[refKey] = originOf(currentUrl)
+                    carried = rewritten
+                }
+            }
+            if ((redirectCode == 301 || redirectCode == 302 || redirectCode == 303) &&
+                currentMethod != "GET" && currentMethod != "HEAD"
+            ) {
+                currentMethod = "GET"
+                currentBody = null
+                carried = carried.filterKeys { !it.equals("Content-Type", ignoreCase = true) }
+            }
+            currentUrl = nextUrl
         }
+
+        ApiResponse(lastCode, currentUrl.toString(), "", lastHeaders)
     }
 }

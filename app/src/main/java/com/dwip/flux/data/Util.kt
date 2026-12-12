@@ -46,7 +46,19 @@ object Util {
     }
     private val qualityRegex = Regex("(?i)(?<![a-z0-9])((?:2160|1080|720|480|360)p|4k)(?:\\d{2,3}(?:fps?)?)?(?![a-z0-9])")
     private val yearRegex = Regex("(?<![0-9])((?:19|20)\\d{2})(?![0-9])")
-    private val sizeRegex = Regex("(?i)(\\d+(?:\\.\\d+)?\\s?[GM]B)")
+    // Negative lookahead: a bitrate like "8.1 Mbps" (or "8.1 Mb/s") must not be
+    // read as an "8.1 MB" file size — the B is followed by another letter (or '/').
+    // Thousands separators ("1,234 MB" must not degrade to "234 MB"), T/K units
+    // and GiB/MiB spellings are accepted alongside the plain GB/MB forms.
+    private val sizeRegex = Regex("(?i)((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?\\s*[tgkm]i?b)(?![A-Za-z/])")
+    // Standalone HLS format token ("1080p • HLS • H.264", "Movie.1080p.HLS.x264"):
+    // bounded by non-alphanumerics on both sides so "HLS" buried inside another
+    // word does not fire. The second pattern covers squashed Pengu-style
+    // filenames ("1080pHLSH.2648.1Mbps..."), where the format tag is glued
+    // between the quality and the codec; the MKV equivalent ("1080pMKVH.264...")
+    // never matches either pattern.
+    private val hlsTokenRegex = Regex("(?i)(?<![A-Za-z0-9])HLS(?![A-Za-z0-9])")
+    private val hlsGluedToQualityRegex = Regex("(?i)(?:2160p|1080p|720p|480p|360p)HLS(?:H\\.?26[45]|HEVC|X26[45])")
     private val seriesRegex = Regex("(?i)(season\\s*\\d+|\\bs\\d{1,2}\\b|all episodes|complete series|web series|full series)")
     // Word-bounded: bare "dv" matched "Adventure"/"DVDRip", and bare hevc/x265 is not necessarily 10-bit.
     private val hevc10BitRegex = Regex("(?i)(\\b10-?bit\\b|\\bdv\\b|dolby[-\\s]*vision|hdr10\\+?|dovi)")
@@ -402,15 +414,32 @@ object Util {
 
     fun yearOf(text: String): String? = yearRegex.find(text)?.groupValues?.get(1)
 
-    fun sizeOf(text: String): String? = sizeRegex.find(text)?.groupValues?.get(1)?.replace(whitespaceRegex, " ")
+    fun sizeOf(text: String): String? = sizeRegex.find(text)?.groupValues?.get(1)
+        ?.replace(",", "")?.replace(whitespaceRegex, " ")
 
-    private val sizeBytesRegex = Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*([tgmk])b")
+    /**
+     * True when [text] carries HLS as a standalone format token (delimited by
+     * non-alphanumerics), or in the squashed quality+format+codec form used by
+     * some addon filenames ("1080pHLSH.264..."). A bare substring search would
+     * also fire on unrelated words containing "HLS"; the bounded patterns do not.
+     */
+    fun hasStandaloneHlsToken(text: String): Boolean =
+        hlsTokenRegex.containsMatchIn(text) || hlsGluedToQualityRegex.containsMatchIn(text)
+
+    // Same bitrate guard as sizeRegex: "8.1 Mbps" is throughput, not a file size.
+    private val sizeBytesRegex = Regex("(?i)(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*([tgmk])i?b(?![A-Za-z/])")
 
     /** Parses a display size ("12 GB", "850 MB", "1.4 TB") to bytes for numeric comparison. */
     fun sizeToBytes(size: String?): Long? {
         if (size.isNullOrBlank()) return null
-        val m = sizeBytesRegex.find(size) ?: return null
-        val value = m.groupValues[1].toDoubleOrNull() ?: return null
+        val trimmed = size.trim()
+        val m = sizeBytesRegex.find(trimmed)
+        if (m == null) {
+            // Bare byte counts ("2147483648") from sloppy addons carry no unit;
+            // treat a pure number as bytes rather than no size at all.
+            return trimmed.replace(",", "").toDoubleOrNull()?.toLong()
+        }
+        val value = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
         val multiplier = when (m.groupValues[2].uppercase()) {
             "T" -> 1024.0 * 1024 * 1024 * 1024
             "G" -> 1024.0 * 1024 * 1024

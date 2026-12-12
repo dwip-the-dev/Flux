@@ -143,7 +143,9 @@ import com.kashif_e.backdrop.Backdrop
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class SettingsDestination {
     HUB,
@@ -744,6 +746,7 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
     var statusIsError by remember { mutableStateOf(false) }
     var confirmRestore by remember { mutableStateOf(false) }
     var pendingRestore by remember { mutableStateOf<BackupRestore.BackupData?>(null) }
+    val backupScope = rememberCoroutineScope()
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -752,23 +755,34 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
             // A new export pick supersedes any armed restore confirmation.
             confirmRestore = false
             pendingRestore = null
-            runCatching {
-                val entries = Prefs(context).exportAllEntries()
-                val json = BackupRestore.buildBackupJson(entries, System.currentTimeMillis())
-                val stream = context.contentResolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("Could not open the selected file for writing")
-                stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                entries.size
-            }.fold(
-                onSuccess = { count ->
-                    statusText = "Backup saved ($count entries)"
-                    statusIsError = false
-                },
-                onFailure = { e ->
-                    statusText = "Backup failed: ${e.message ?: "unknown error"}"
-                    statusIsError = true
-                },
-            )
+            backupScope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val entries = Prefs(context).exportAllEntries()
+                        val stream = context.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Could not open the selected file for writing")
+                        stream.use { out ->
+                            val written = BackupRestore.writeBackupJsonTo(
+                                entries,
+                                out.bufferedWriter(Charsets.UTF_8),
+                                System.currentTimeMillis(),
+                            )
+                            if (written < 0) throw IllegalStateException("Could not write backup file")
+                            written
+                        }
+                    }
+                }
+                result.fold(
+                    onSuccess = { count ->
+                        statusText = "Backup saved ($count entries)"
+                        statusIsError = false
+                    },
+                    onFailure = { e ->
+                        statusText = "Backup failed: ${e.message ?: "unknown error"}"
+                        statusIsError = true
+                    },
+                )
+            }
         }
     }
 
@@ -779,12 +793,26 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
             statusText = null
             statusIsError = false
         } else {
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader(Charsets.UTF_8)
-                    ?.use { it.readText() }
-            }.getOrNull()
-            val data = BackupRestore.parseBackupJson(text)
+            backupScope.launch {
+                val data = withContext(Dispatchers.IO) {
+                    val text = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { ins ->
+                            val cap = BackupRestore.MAX_BACKUP_JSON_CHARS + 1
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (total < cap) {
+                                val n = ins.read(buf, 0, minOf(buf.size, cap - total))
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                total += n
+                            }
+                            if (total > BackupRestore.MAX_BACKUP_JSON_CHARS) null
+                            else out.toByteArray().decodeToString(Charsets.UTF_8)
+                        }
+                    }.getOrNull()
+                    BackupRestore.parseBackupJson(text)
+                }
             if (data == null) {
                 confirmRestore = false
                 pendingRestore = null
@@ -797,6 +825,7 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
                 statusText = "Tap Restore again to overwrite ALL current settings " +
                     "(${BackupRestore.entryCount(data)} entries, ${BackupRestore.sensitiveKeys(data).size} sensitive keys). " +
                     "This cannot be undone."
+                }
             }
         }
     }
@@ -832,7 +861,11 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
                 onClick = {
                     val pending = pendingRestore
                     if (confirmRestore && pending != null) {
-                        runCatching { Prefs(context).importAllEntries(pending.entries) }.fold(
+                        backupScope.launch {
+                        val importResult = runCatching {
+                            withContext(Dispatchers.IO) { Prefs(context).importAllEntries(pending.entries) }
+                        }
+                        importResult.fold(
                             onSuccess = {
                                 confirmRestore = false
                                 pendingRestore = null
@@ -859,6 +892,7 @@ private fun BackupRestoreSection(backdrop: Backdrop) {
                                 statusText = "Restore failed: ${e.message ?: "unknown error"}"
                             },
                         )
+                        }
                     } else {
                         confirmRestore = false
                         pendingRestore = null
@@ -2121,7 +2155,7 @@ private fun SourcesSection(
     var includeText by remember(streamIncludeText) { mutableStateOf(streamIncludeText) }
     var excludeText by remember(streamExcludeText) { mutableStateOf(streamExcludeText) }
     val preferredSourceOptions = remember(enabledAddonNames) {
-        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben") + enabledAddonNames)
+        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben", "Streambert", "Cinextma", "CinePro") + enabledAddonNames)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
@@ -2196,6 +2230,51 @@ private fun SourcesSection(
                 LiquidGlassToggle(
                     checked = sourceToggles["knaben"] ?: false,
                     onCheckedChange = { onToggleSource("knaben", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Streambert", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Embed providers via TMDB/IMDb ids, with static HLS extraction where exposed (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["streambert"] ?: false,
+                    onCheckedChange = { onToggleSource("streambert", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Cinextma", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("16 embed providers keyed by TMDB id (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["cinextma"] ?: false,
+                    onCheckedChange = { onToggleSource("cinextma", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("CinePro", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("VidSrc/VidRock direct streams keyed by TMDB id (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["cinepro"] ?: false,
+                    onCheckedChange = { onToggleSource("cinepro", it) },
                     backdrop = backdrop,
                 )
             }

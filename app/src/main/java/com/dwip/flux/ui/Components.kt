@@ -105,6 +105,13 @@ private const val POSTER_REQUEST_HEIGHT = 768
 private const val BACKDROP_REQUEST_WIDTH = 1080
 private const val BACKDROP_REQUEST_HEIGHT = 1620
 
+// Small landscape-row thumbnails (episode stills, history/download rows,
+// calendar thumbs) display at <=126dp wide (~504px at 4x). Decoding those
+// through the 1080-wide backdrop bucket wasted ~4x the pixels per bitmap
+// (and carried the heroes-only crossfade into every scrolling row); a
+// 512x512 FIT bucket covers 4x density for those sizes at ~1/4 the memory.
+private const val THUMB_REQUEST_SIZE = 512
+
 /** Poster-bucket request for [url] (no crossfade; rows must not animate on fling). */
 fun posterRequest(context: Context, url: String?): ImageRequest =
     ImageRequest.Builder(context)
@@ -126,6 +133,14 @@ fun backdropRequest(context: Context, url: String?): ImageRequest =
         .crossfade(160)
         .build()
 
+/** Thumb-bucket request for [url] (no crossfade; rows must not animate on fling). */
+fun thumbRequest(context: Context, url: String?): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(url)
+        .size(THUMB_REQUEST_SIZE, THUMB_REQUEST_SIZE)
+        .memoryCacheKey(url?.let { "thumb:$it" })
+        .build()
+
 /**
  * Lightweight pure OLED obsidian canvas with ultra-soft artwork tint (zero full-screen blur pass -> 60fps).
  */
@@ -136,6 +151,16 @@ fun AmbientAuroraWallpaper(
     ambientTint: ArtworkTintRoles? = null,
 ) {
     val context = LocalContext.current
+    val wallpaperBrush = remember {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to Color.Black.copy(alpha = 0.42f),
+                0.45f to Color.Black.copy(alpha = 0.68f),
+                0.80f to Color.Black.copy(alpha = 0.88f),
+                1.0f to Color.Black.copy(alpha = 0.94f),
+            ),
+        )
+    }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -173,16 +198,7 @@ fun AmbientAuroraWallpaper(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Black.copy(alpha = 0.42f),
-                            0.45f to Color.Black.copy(alpha = 0.68f),
-                            0.80f to Color.Black.copy(alpha = 0.88f),
-                            1.0f to Color.Black.copy(alpha = 0.94f),
-                        ),
-                    ),
-                ),
+                .background(wallpaperBrush),
         )
     }
 }
@@ -226,14 +242,14 @@ fun HeroTintGlow(
         animationSpec = tween(durationMillis = 600),
         label = "heroTintGlow",
     )
+    // Remembered by colour: at rest the glow colour is constant, so hero
+    // recompositions reuse one brush instead of allocating a gradient each time.
+    // (During the 600ms tint animation the colour changes per frame either way.)
+    val glowBrush = remember(glow) {
+        Brush.radialGradient(colors = listOf(glow, glow.copy(alpha = 0f)))
+    }
     if (roles != null) {
-        Box(
-            modifier = modifier.background(
-                Brush.radialGradient(
-                    colors = listOf(glow, glow.copy(alpha = 0f)),
-                ),
-            ),
-        )
+        Box(modifier = modifier.background(glowBrush))
     }
 }
 
@@ -280,24 +296,22 @@ fun VerticalEdgeFades(
 ) {
     val palette = LocalFluxPalette.current
     val fade = fadeColor ?: palette.background
+    val topBrush = remember(fade) { Brush.verticalGradient(listOf(fade, Color.Transparent)) }
+    val bottomBrush = remember(fade) { Brush.verticalGradient(listOf(Color.Transparent, fade)) }
     Box(modifier = modifier) {
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .height(topFade)
-                .background(
-                    Brush.verticalGradient(listOf(fade, Color.Transparent)),
-                ),
+                .background(topBrush),
         )
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .height(bottomFade)
-                .background(
-                    Brush.verticalGradient(listOf(Color.Transparent, fade)),
-                ),
+                .background(bottomBrush),
         )
     }
 }
@@ -335,13 +349,12 @@ fun RightEdgeFade(
 ) {
     val palette = LocalFluxPalette.current
     val fade = fadeColor ?: palette.background
+    val fadeBrush = remember(fade) { Brush.horizontalGradient(listOf(Color.Transparent, fade)) }
     Box(
         modifier = modifier
             .width(width)
             .fillMaxHeight()
-            .background(
-                Brush.horizontalGradient(listOf(Color.Transparent, fade)),
-            ),
+            .background(fadeBrush),
     )
 }
 
@@ -399,7 +412,29 @@ fun NuvioPosterCard(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val posterModel = remember(context, item.poster) { posterRequest(context, item.poster) }
-    var posterFailed by remember(item.poster) { mutableStateOf(item.poster.isNullOrBlank()) }
+    val posterFailedState = remember(item.poster) { mutableStateOf(item.poster.isNullOrBlank()) }
+    var posterFailed by posterFailedState
+    // Stable Coil callbacks: Coil 2.x keys its painter (and reload) on the
+    // onSuccess/onError instances, so fresh lambdas per recomposition (e.g.
+    // every frame of the press-scale animation) restarted the load and
+    // thrashed posterFailed. Remembered lambdas over the state holder keep
+    // the painter's keys constant for a given poster URL.
+    val onPosterError = remember(item.poster) { { posterFailedState.value = true } }
+    val onPosterSuccess = remember(item.poster) { { posterFailedState.value = false } }
+    val borderBrush = remember {
+        Brush.verticalGradient(
+            listOf(
+                Color.White.copy(alpha = 0.26f),
+                Color.White.copy(alpha = 0.05f),
+            ),
+        )
+    }
+    val sub = remember(item.year, item.addonName) {
+        listOfNotNull(item.year, item.addonName?.takeIf { item.year == null }).joinToString(" · ")
+    }
+    // One remembered placeholder painter for both slots: a fresh ColorPainter per
+    // recomposition (press animations recompose cards) churned Coil's painter key.
+    val posterPlaceholder = remember(palette.surfaceElevated) { ColorPainter(palette.surfaceElevated) }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -438,12 +473,7 @@ fun NuvioPosterCard(
                 .background(palette.surfaceCard)
                 .border(
                     width = 0.8.dp,
-                    brush = Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.26f),
-                            Color.White.copy(alpha = 0.05f),
-                        ),
-                    ),
+                    brush = borderBrush,
                     shape = shape,
                 ),
         ) {
@@ -452,10 +482,10 @@ fun NuvioPosterCard(
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                placeholder = ColorPainter(palette.surfaceElevated),
-                error = ColorPainter(palette.surfaceElevated),
-                onError = { posterFailed = true },
-                onSuccess = { posterFailed = false },
+                placeholder = posterPlaceholder,
+                error = posterPlaceholder,
+                onError = onPosterError,
+                onSuccess = onPosterSuccess,
             )
             if (posterFailed) {
                 Box(
@@ -548,7 +578,6 @@ fun NuvioPosterCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val sub = listOfNotNull(item.year, item.addonName?.takeIf { item.year == null }).joinToString(" · ")
         if (sub.isNotBlank()) {
             Text(
                 text = sub,
@@ -599,7 +628,7 @@ fun SectionHeader(
  * StreamsBrowserOverlay pattern): stable across reorders/insertions, unlike
  * index-suffixed keys, without risking duplicate-key crashes.
  */
-private fun <T> occurrenceKeyed(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
+internal fun <T> occurrenceKeyed(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
     val counts = mutableMapOf<String, Int>()
     return items.map { item ->
         val base = baseKey(item)
@@ -709,6 +738,20 @@ private fun ContinueCard(
     val haptics = LocalHapticFeedback.current
     val thumbUrl = entry.episodeThumb ?: entry.item.backdrop ?: entry.item.poster
     val thumbModel = remember(context, thumbUrl) { backdropRequest(context, thumbUrl) }
+    // Static brushes: ContinueCards recompose on press-scale and row insertions;
+    // both gradients are pure constants and were rebuilt per composition.
+    val cardBorderBrush = remember {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.06f)))
+    }
+    val cardScrimBrush = remember {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to Color.Transparent,
+                0.42f to Color.Black.copy(alpha = 0.22f),
+                1.0f to Color.Black.copy(alpha = 0.88f),
+            ),
+        )
+    }
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
@@ -719,7 +762,7 @@ private fun ContinueCard(
             .background(palette.surfaceCard)
             .border(
                 width = 0.8.dp,
-                brush = Brush.verticalGradient(listOf(Color.White.copy(0.28f), Color.White.copy(0.06f))),
+                brush = cardBorderBrush,
                 shape = RoundedCornerShape(16.dp),
             )
             .combinedClickable(
@@ -744,15 +787,7 @@ private fun ContinueCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.42f to Color.Black.copy(alpha = 0.22f),
-                            1.0f to Color.Black.copy(alpha = 0.88f),
-                        ),
-                    ),
-                ),
+                .background(cardScrimBrush),
         )
 
         if (entry.isNextUp) {
@@ -1005,7 +1040,9 @@ fun MediaFlagsStrip(
     existingBadgeText: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    val badges = flags.badgesExcluding(existingBadgeText)
+    // badgesExcluding re-parses existingBadgeText (~20 regexes); without
+    // this it re-ran on every recomposition of every visible stream card.
+    val badges = remember(flags, existingBadgeText) { flags.badgesExcluding(existingBadgeText) }
     if (badges.isEmpty()) return
     FlowRow(
         modifier = modifier.fillMaxWidth(),

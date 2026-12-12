@@ -30,6 +30,18 @@ data class PlayerChapter(
 object ChapterList {
 
     /**
+     * Upper bound on chapters read from an engine property count. A
+     * malformed container can claim an absurd count; reading that many
+     * per-index properties on the MPV event thread would hang FILE_LOADED
+     * handling (and every later property event) for minutes. Real chapter
+     * lists are far below this.
+     */
+    const val MAX_CHAPTERS = 512
+
+    /** Clamps a raw engine chapter count into `0..MAX_CHAPTERS`. */
+    fun clampedChapterCount(rawCount: Int): Int = rawCount.coerceIn(0, MAX_CHAPTERS)
+
+    /**
      * Drops chapters with `startMs < 0`, sorts by start, dedupes identical
      * starts (preferring the first non-blank title; if every duplicate title
      * is blank the survivor gets the "Chapter N" fallback), trims titles, and
@@ -236,6 +248,120 @@ object PlaybackIntentPolicy {
      * Continue must not toggle back to paused.
      */
     fun shouldResumeAfterStillWatching(intendedPlaying: Boolean): Boolean = !intendedPlaying
+
+    /**
+     * How long a stale engine report may disagree with a just-recorded
+     * intent before the intent adopts the report. Engine polls lag the
+     * optimistic intent by up to ~500ms per hop (plus MPV's serial command
+     * queue), so a disagreement inside this window is the in-flight report
+     * of the *old* state and must not revert the intent; a disagreement
+     * that persists past the window is an engine-initiated change (EOF,
+     * audio-focus/noisy pause, …) and is adopted so the intent self-heals.
+     */
+    const val INTENT_CONFIRM_WINDOW_MS: Long = 2_000L
+
+    /**
+     * Reconciles the optimistic [intendedPlaying] with an engine-reported
+     * [reportedPlaying] at [nowMs] (both elapsed-realtime based).
+     * [intentChangedAtMs] is when the intent last changed. Agreement keeps
+     * the intent; disagreement inside the confirm window keeps the intent
+     * (stale poll); disagreement past it adopts the report. A backwards
+     * clock or a non-positive window adopts the report immediately.
+     */
+    fun reconciledIntent(
+        intendedPlaying: Boolean,
+        reportedPlaying: Boolean,
+        intentChangedAtMs: Long,
+        nowMs: Long,
+        confirmWindowMs: Long = INTENT_CONFIRM_WINDOW_MS,
+    ): Boolean {
+        if (reportedPlaying == intendedPlaying) return intendedPlaying
+        if (confirmWindowMs <= 0L) return reportedPlaying
+        val elapsedMs = nowMs - intentChangedAtMs
+        return if (elapsedMs in 0L..confirmWindowMs) intendedPlaying else reportedPlaying
+    }
+}
+
+/**
+ * Position-progress detection for the stall watchdog.
+ *
+ * Progress is a change between consecutive *reported* positions, never a
+ * comparison against the displayed position: while a resume target is being
+ * sought the display intentionally holds the resume position while the
+ * engine reports 0, so `reported != displayed` is permanently true there
+ * and would refresh the stall clock on every poll, disabling the watchdog
+ * for exactly the stuck-at-load case it exists for. A repeated report of
+ * the same position (0 or anything else) is not progress.
+ */
+object StallProgressPolicy {
+
+    /** True when [reportedMs] is a real report that moved from [previousReportedMs]. */
+    fun isProgress(previousReportedMs: Long?, reportedMs: Long): Boolean {
+        if (reportedMs < 0L) return false
+        val previous = previousReportedMs ?: return true
+        return reportedMs != previous
+    }
+}
+
+/**
+ * Throttles progress persistence: engine polls (and MPV property events)
+ * arrive several times a second, far faster than a resume point needs to
+ * be written. A save is due only while playing, past the 5s intro guard
+ * (unchanged from the previous unconditional `pos > 5_000` check), and at
+ * least [MIN_SAVE_INTERVAL_MS] from the last saved position. The exit path
+ * saves unconditionally, so at most one interval is ever lost.
+ */
+object ProgressSavePolicy {
+
+    const val MIN_SAVE_INTERVAL_MS: Long = 5_000L
+
+    fun shouldSave(
+        previousSavedPosMs: Long?,
+        posMs: Long,
+        playing: Boolean,
+        minIntervalMs: Long = MIN_SAVE_INTERVAL_MS,
+    ): Boolean {
+        if (!playing || posMs <= 5_000L) return false
+        val previous = previousSavedPosMs
+        if (previous == null || previous < 0L) return true
+        if (minIntervalMs <= 0L) return true
+        // Positions are engine clocks (>= 0); saturate instead of overflowing.
+        val delta = when {
+            posMs >= previous -> posMs - previous
+            else -> previous - posMs
+        }
+        return delta >= minIntervalMs
+    }
+}
+
+/**
+ * Debounces automatic failover so a flapping engine (repeated fatal-error
+ * events, or an error listener firing during release) cannot storm the
+ * source switcher several times a second. The same failure signature
+ * (url + 2s position bucket + message) is allowed once per
+ * [WINDOW_MS]; a different signature, a manual retry (which clears the
+ * remembered failure), or the stall watchdog's much slower re-arm are
+ * never blocked. A backwards clock allows the attempt.
+ */
+object FailoverDebouncePolicy {
+
+    const val WINDOW_MS: Long = 5_000L
+
+    fun failureKey(url: String, posMs: Long, error: String?): String =
+        "$url|${posMs.coerceAtLeast(0L) / 2_000L}|${error.orEmpty()}"
+
+    fun shouldAllow(
+        previousKey: String?,
+        previousAtMs: Long,
+        nowMs: Long,
+        key: String,
+        windowMs: Long = WINDOW_MS,
+    ): Boolean {
+        if (previousKey == null || previousKey != key) return true
+        if (windowMs <= 0L) return true
+        val elapsedMs = nowMs - previousAtMs
+        return elapsedMs < 0L || elapsedMs >= windowMs
+    }
 }
 
 /**
@@ -392,6 +518,14 @@ object SeekbarTimePolicy {
     /** Non-finite/non-positive speeds are treated as 1x (engines ignore them too). */
     fun effectiveSpeed(speed: Float): Float =
         if (speed.isFinite() && speed > 0f) speed else 1f
+
+    /**
+     * True when a scrub gesture can map a fraction onto a known duration.
+     * With an unknown duration a scrub can never seek, so the seekbar must
+     * not enter its scrubbing state (which freezes the displayed position)
+     * for a gesture that is guaranteed to be discarded on release.
+     */
+    fun canScrub(durationMs: Long): Boolean = durationMs > 0L
 
     /** Remaining media time clamped to 0; 0 when the duration is unknown. */
     fun remainingMs(positionMs: Long, durationMs: Long): Long {
@@ -637,14 +771,34 @@ object EscalatingSkipPolicy {
     ): Long {
         val dir = normalizedDirection(direction)
         if (dir == 0 || previousTapMs == null) return BASE_STEP_MS
+        // Check the backwards clock before subtracting: for extreme
+        // timestamps the subtraction itself can overflow into the window.
+        if (nowMs < previousTapMs) return BASE_STEP_MS
         val deltaMs = nowMs - previousTapMs
-        if (deltaMs < 0L || deltaMs > WINDOW_MS) return BASE_STEP_MS
+        if (deltaMs > WINDOW_MS) return BASE_STEP_MS
         if (normalizedDirection(previousDirection) != dir) return BASE_STEP_MS
         return nextStepMs(previousStepMs)
     }
 
     fun signedStepMs(stepMs: Long, direction: Int): Long =
         normalizedDirection(direction) * stepMs.coerceAtLeast(0L)
+
+    /**
+     * Seek target for [positionMs] + [signedStepMs], clamped to
+     * `0..durationMs` (or just `>= 0` when the duration is unknown).
+     * The addition saturates instead of overflowing: a position reported
+     * near [Long.MAX_VALUE] by a misbehaving engine must clamp to the
+     * end (or the start), never wrap around to the opposite end.
+     */
+    fun clampedSeekTarget(positionMs: Long, signedStepMs: Long, durationMs: Long): Long {
+        val saturated = try {
+            Math.addExact(positionMs, signedStepMs)
+        } catch (overflow: ArithmeticException) {
+            if (signedStepMs > 0L) Long.MAX_VALUE else Long.MIN_VALUE
+        }
+        val upper = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+        return saturated.coerceIn(0L, upper)
+    }
 
     /** Seek-pulse label showing the actual step used, e.g. `"-10s"`, `"+180s"`. */
     fun formatLabel(signedStepMs: Long): String {

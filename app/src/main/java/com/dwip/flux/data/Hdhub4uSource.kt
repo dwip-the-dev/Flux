@@ -42,6 +42,18 @@ object Hdhub4uSource : Source {
 
     private const val FAILURE_RETRY_MS = 10 * 60 * 1000L
 
+    // Hoisted: these were recompiled per call, per file, or per anchor.
+    private val UTM_REGEX = Regex("[?&]utm=[^&]*")
+    private val NON_ALNUM_REGEX = Regex("[^A-Za-z0-9\\s]")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val SEASON_WORD_REGEX = Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])")
+    private val STANDALONE_S_REGEX = Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])")
+    private val SEASON_EPISODE_REGEX = Regex("(?i)\\bs(\\d{1,2})e(\\d{1,3})(?![0-9])")
+    private val HEADING_EPISODE_REGEX = Regex("(?i)(ep|episode|season|e\\d{1,2})")
+    private val TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
+    private const val MAX_SEARCH_HITS = 1000
+    private const val MAX_CARDS_SCANNED = 2000
+
     fun setOverrideBase(url: String) {
         overrideBase = url.trim().trimEnd('/')
         cachedBase = null
@@ -112,9 +124,11 @@ object Hdhub4uSource : Source {
 
         return runCatching {
             val encoded = JSONObject(page.body).optString("c").trimEnd('/')
-            if (encoded.isBlank()) return@runCatching null
+            // A CDN base URL is short; refusing a huge "c" value bounds
+            // the base64 decode + regex replace below to a few KB.
+            if (encoded.isBlank() || encoded.length > 4096) return@runCatching null
             val decoded = encoded.decodeBase64()?.utf8()?.trim() ?: return@runCatching null
-            decoded.replace(Regex("[?&]utm=[^&]*"), "").trimEnd('/')
+            decoded.replace(UTM_REGEX, "").trimEnd('/')
                 .takeIf {
                     it.startsWith("https://", ignoreCase = true) &&
                         Util.hostOf(it).contains("hdhub4u", ignoreCase = true)
@@ -149,11 +163,21 @@ object Hdhub4uSource : Source {
         val htmlPage = runCatching {
             Http.get("$base/?s=$q", referer = "$base/")
         }.getOrNull()
+        // The home listing was fetched twice on this path (once for the
+        // redirect check, once for the title filter) — each fetch is a
+        // full page load behind the mirror probe cache. Fetch once and
+        // reuse; the cached Result preserves the original throw-on-
+        // failure behavior of the final filter call.
+        var homeResult: Result<List<MediaItem>>? = null
+        suspend fun homeOnce(): List<MediaItem> {
+            val r = homeResult ?: runCatching { home() }.also { homeResult = it }
+            return r.getOrThrow()
+        }
         if (htmlPage != null && htmlPage.code in 200..299 && !isCloudflareChallenge(htmlPage.body)) {
             val doc = Jsoup.parse(htmlPage.body, htmlPage.url)
             val parsed = parseCards(doc, base)
             if (parsed.isNotEmpty()) {
-                val homeIds = runCatching { home().map { it.id }.toSet() }.getOrDefault(emptySet())
+                val homeIds = runCatching { homeOnce().map { it.id }.toSet() }.getOrDefault(emptySet())
                 if (!isHomeRedirect(parsed, homeIds, query)) {
                     return parsed
                 }
@@ -162,7 +186,7 @@ object Hdhub4uSource : Source {
 
         val needle = query.trim().lowercase()
         if (needle.length < 2) return emptyList()
-        return home().filter { it.title.lowercase().contains(needle) }
+        return homeOnce().filter { it.title.lowercase().contains(needle) }
     }
 
     suspend fun findForMeta(
@@ -178,7 +202,7 @@ object Hdhub4uSource : Source {
             candidates += byImdb
         }
         if (candidates.isEmpty()) {
-            val cleanQuery = title.replace(Regex("[^A-Za-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+            val cleanQuery = title.replace(NON_ALNUM_REGEX, " ").replace(WHITESPACE_REGEX, " ").trim()
             val byTitle = runCatching { search(cleanQuery) }.getOrDefault(emptyList())
             candidates += byTitle.filter { item ->
                 val matchTitle = titleMatchesQuery(item.title, title, cleanQuery)
@@ -221,10 +245,10 @@ object Hdhub4uSource : Source {
             return itemTitle.contains(title, ignoreCase = true) ||
                 longWords.all { w -> itemTitle.contains(w, ignoreCase = true) }
         }
-        val phrase = title.trim()
+        val phrase = title.trim().take(512)
         if (phrase.isEmpty()) return false
         return Regex("(?i)(?<![A-Za-z0-9])${Pattern.quote(phrase)}(?![A-Za-z0-9])")
-            .containsMatchIn(itemTitle)
+            .containsMatchIn(itemTitle.take(8192))
     }
 
     /**
@@ -235,25 +259,29 @@ object Hdhub4uSource : Source {
      * alone decides, and a label with no episode marker never matches.
      */
     internal fun episodeFileMatches(label: String, season: Int?, episode: Int): Boolean {
-        val seasonEpisodeRegex = Regex("(?i)\\bs(\\d{1,2})e(\\d{1,3})(?![0-9])")
-        val se = seasonEpisodeRegex.find(label)
+        val scan = label.take(8192)
+        val se = SEASON_EPISODE_REGEX.find(scan)
         if (se != null) {
             val fileSeason = se.groupValues[1].toIntOrNull()
             val fileEpisode = se.groupValues[2].toIntOrNull()
             return fileEpisode == episode && (season == null || fileSeason == season)
         }
-        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
-        if (!epRegex.containsMatchIn(label)) return false
+        // Single-class separator run: the old `\s*-?\s*` pair backtracks
+        // quadratically on a long whitespace run with no episode digit
+        // after it (measured ~7s for 20k spaces). `[\s-]*` is linear.
+        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        if (!epRegex.containsMatchIn(scan)) return false
         if (season == null) return true
-        val explicitSeason = explicitSeasonOf(label) ?: return true
+        val explicitSeason = explicitSeasonOf(scan) ?: return true
         return explicitSeason == season
     }
 
     /** Season number spelled out in [label] ("Season 2", standalone "S02"), or null when unmarked. */
     internal fun explicitSeasonOf(label: String): Int? {
-        Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])").find(label)
+        val scan = label.take(8192)
+        SEASON_WORD_REGEX.find(scan)
             ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        return Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])").find(label)
+        return STANDALONE_S_REGEX.find(scan)
             ?.groupValues?.get(1)?.toIntOrNull()
     }
 
@@ -278,7 +306,7 @@ object Hdhub4uSource : Source {
         if (results.isEmpty()) return true
         val overlap = results.count { it.id in homeIds }
         if (overlap < maxOf(2, results.size / 2)) return false
-        val tokens = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length > 2 }
+        val tokens = query.lowercase().split(TOKEN_SPLIT_REGEX).filter { it.length > 2 }
         if (tokens.isEmpty()) return true
         val everyTitleMatchesQuery = results.all { item ->
             val title = item.title.lowercase()
@@ -323,7 +351,7 @@ object Hdhub4uSource : Source {
         val items = mutableListOf<MediaItem>()
         runCatching {
             val hits = JSONObject(rawJson).optJSONArray("hits") ?: return@runCatching
-            for (i in 0 until hits.length()) {
+            for (i in 0 until minOf(hits.length(), MAX_SEARCH_HITS)) {
                 // optJSONObject, not getJSONObject: one non-object hit must skip
                 // itself, not abort the whole loop (the surrounding runCatching
                 // would silently truncate every later result).
@@ -389,7 +417,7 @@ object Hdhub4uSource : Source {
         val seen = HashSet<String>()
         val items = mutableListOf<MediaItem>()
 
-        doc.select("figure a[href], article a[href]").forEach { anchor ->
+        doc.select("figure a[href], article a[href]").take(MAX_CARDS_SCANNED).forEach { anchor ->
             val img = anchor.selectFirst("img.nx-poster")
                 ?: anchor.selectFirst("img")
                 ?: return@forEach
@@ -458,7 +486,7 @@ object Hdhub4uSource : Source {
 
         for (element in doc.getAllElements()) {
             when (element.tagName()) {
-                "h2", "h3", "h4", "h5" -> heading = Util.cleanLabel(element.text()).take(90)
+                "h2", "h3", "h4", "h5" -> heading = Util.cleanLabel(element.text().take(1000)).take(90)
             }
             if (element.tagName() != "a") continue
 
@@ -469,8 +497,8 @@ object Hdhub4uSource : Source {
             if (!Util.isFileHost(href)) continue
 
             val quality = Util.qualityOf(label) ?: Util.qualityOf(heading)
-            val size = Util.sizeOf(label) ?: Util.sizeOf(heading)
-            val episodePrefix = if (heading.contains(Regex("(?i)(ep|episode|season|e\\d{1,2})"))) "$heading · " else ""
+            val size = (Util.sizeOf(label) ?: Util.sizeOf(heading))?.take(32)
+            val episodePrefix = if (HEADING_EPISODE_REGEX.containsMatchIn(heading)) "$heading · " else ""
             val cleanText = label.ifBlank { quality ?: "Stream" }
             val fullLabel = "$episodePrefix$cleanText"
             // Label/heading only: the movie title ("Adventure…") and a bare 4K tag are not 10-bit signals.
@@ -488,7 +516,7 @@ object Hdhub4uSource : Source {
             )
         }
 
-        val sorted = files.sortedWith(Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10))
+        val sorted = Util.sortStreams(files, DeviceCapabilities.current.decodes4kHevcMain10)
 
         return MediaDetail(
             item = item.copy(
@@ -505,9 +533,10 @@ object Hdhub4uSource : Source {
     }
 
     private fun isCloudflareChallenge(html: String): Boolean {
-        val lower = html.lowercase()
-        return lower.contains("attention required! | cloudflare") ||
-            lower.contains("just a moment...") ||
-            lower.contains("cf-turnstile")
+        // Case-insensitive contains: no lowercase copy of an 8MB body
+        // per mirror probe.
+        return html.contains("attention required! | cloudflare", ignoreCase = true) ||
+            html.contains("just a moment...", ignoreCase = true) ||
+            html.contains("cf-turnstile", ignoreCase = true)
     }
 }

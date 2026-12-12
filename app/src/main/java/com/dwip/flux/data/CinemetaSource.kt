@@ -3,10 +3,19 @@ package com.dwip.flux.data
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Locale
 
 object CinemetaSource {
     private const val CATALOG_BASE = "https://cinemeta-catalogs.strem.io"
     private const val META_BASE = "https://v3-cinemeta.strem.io"
+
+    // Hoisted: compiling this per catalog entry dominated parse time on
+    // large catalogs. The length guard keeps a megabyte-long id string
+    // out of the matcher entirely (real tt-ids are far shorter).
+    private val TT_ID_REGEX = Regex("^tt\\d+$")
+    private const val MAX_CATALOG_ITEMS = 1000
+    private const val MAX_LIST_ITEMS = 1000
+    private const val MAX_EPISODES = 10_000
 
     suspend fun trendingMovies(): List<MediaItem> =
         fetchCatalog("$CATALOG_BASE/top/catalog/movie/top.json", MediaKind.MOVIE)
@@ -33,30 +42,61 @@ object CinemetaSource {
             fetchCatalog("$META_BASE/catalog/series/top/search=$q.json", MediaKind.SERIES)
         }.getOrDefault(emptyList())
         return interleave(movies, series)
+            .distinctBy { "${it.id}|${it.kind.name}|${it.title}" }
+    }
+
+    /** Meta endpoint type: kind wins, then a series-ish rawType (persisted
+     *  items may carry kind=UNKNOWN with rawType="series"/"tv"/"anime"). */
+    internal fun metaTypeFor(item: MediaItem): String {
+        val raw = item.rawType?.trim()?.lowercase(Locale.US)
+        return if (item.kind == MediaKind.SERIES || raw == "series" || raw == "tv" || raw == "anime") {
+            "series"
+        } else {
+            "movie"
+        }
     }
 
     suspend fun detail(item: MediaItem): MediaDetail {
-        val imdbId = item.imdbId ?: item.id
-        val type = if (item.kind == MediaKind.SERIES) "series" else "movie"
+        val imdbId = item.imdbId?.takeIf { it.isNotBlank() } ?: item.id
+        val type = metaTypeFor(item)
         val encodedId = URLEncoder.encode(imdbId, "UTF-8").replace("+", "%20")
-        val page = Http.get("$META_BASE/meta/$type/$encodedId.json", acceptJson = true)
-        if (page.code !in 200..299 || page.body.isBlank()) {
+        // Transport failures fall back like non-2xx/blank bodies do, instead
+        // of throwing out of a metadata lookup callers expect to degrade.
+        val page = runCatching { Http.get("$META_BASE/meta/$type/$encodedId.json", acceptJson = true) }.getOrNull()
+        if (page == null || page.code !in 200..299 || page.body.isBlank()) {
             return MediaDetail(item = item, synopsis = item.overview, backdrop = item.backdrop ?: item.poster, files = emptyList())
         }
         return parseMetaJson(page.body, item)
     }
 
     private suspend fun fetchCatalog(url: String, defaultKind: MediaKind): List<MediaItem> {
-        val page = Http.get(url, acceptJson = true)
+        val page = runCatching { Http.get(url, acceptJson = true) }.getOrNull() ?: return emptyList()
         if (page.code !in 200..299 || page.body.isBlank()) return emptyList()
         return parseCatalogJson(page.body, defaultKind)
     }
 
+    /** Absolute http(s) URL only; "httpfoo.jpg" is not one. */
+    private fun httpUrlOrNull(raw: String?): String? =
+        raw?.trim()?.takeIf {
+            (it.startsWith("https://") || it.startsWith("http://")) &&
+                it.none { c -> c.isWhitespace() || c.isISOControl() }
+        }
+
+    private fun catalogYear(releaseInfo: String?): String? {
+        val clean = releaseInfo?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val year = Util.yearOf(clean)
+            ?: clean.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+        return year?.takeIf { it.toIntOrNull()?.let { value -> value in 1888..2100 } == true }
+    }
+
     internal fun parseCatalogJson(rawJson: String, defaultKind: MediaKind): List<MediaItem> {
         val out = mutableListOf<MediaItem>()
+        // Exact-row dedupe (id+kind+name): repeated pages/rows collapse,
+        // while distinct entries sharing an id are preserved.
+        val seen = HashSet<String>()
         runCatching {
             val metas = JSONObject(rawJson).optJSONArray("metas") ?: return@runCatching
-            for (i in 0 until metas.length()) {
+            for (i in 0 until minOf(metas.length(), MAX_CATALOG_ITEMS)) {
                 val m = metas.optJSONObject(i) ?: continue
                 val imdb = m.optString("imdb_id").takeIf { it.isNotBlank() && it != "null" }
                     ?: m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
@@ -67,15 +107,15 @@ object CinemetaSource {
                     typeStr.equals("movie", true) -> MediaKind.MOVIE
                     else -> defaultKind
                 }
+                if (!seen.add("$imdb|${kind.name}|$name")) continue
                 val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
-                val year = Util.yearOf(releaseInfo.orEmpty())
-                    ?: releaseInfo?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
-                val isTtId = Regex("^tt\\d+$").matches(imdb)
-                val poster = m.optString("poster").takeIf { it.startsWith("http") }
+                val year = catalogYear(releaseInfo)
+                val isTtId = imdb.length <= 12 && TT_ID_REGEX.matches(imdb)
+                val poster = httpUrlOrNull(m.optString("poster"))
                     ?: if (isTtId) "https://images.metahub.space/poster/medium/$imdb/img" else null
-                val backdrop = m.optString("background").takeIf { it.startsWith("http") }
+                val backdrop = httpUrlOrNull(m.optString("background"))
                     ?: if (isTtId) "https://images.metahub.space/background/medium/$imdb/img" else null
-                val logo = m.optString("logo").takeIf { it.startsWith("http") }
+                val logo = httpUrlOrNull(m.optString("logo"))
                     ?: if (isTtId) "https://images.metahub.space/logo/medium/$imdb/img" else null
                 val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" }
                 val genres = m.optJSONArray("genres")?.toStringList()
@@ -124,14 +164,18 @@ object CinemetaSource {
             ?: fallback.imdbId
         val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: fallback.title
         val rawType = m.optString("type").takeIf { it.isNotBlank() && it != "null" } ?: fallback.rawType ?: "movie"
-        val kind = if (rawType.equals("series", true) || rawType.equals("anime", true)) MediaKind.SERIES else MediaKind.MOVIE
+        val kind = if (rawType.equals("series", true) || rawType.equals("anime", true) || rawType.equals("tv", true)) {
+            MediaKind.SERIES
+        } else {
+            MediaKind.MOVIE
+        }
         val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
         val year = Util.yearOf(releaseInfo.orEmpty()) ?: fallback.year
-        val poster = m.optString("poster").takeIf { it.startsWith("http") } ?: fallback.poster
-        val backdrop = m.optString("background").takeIf { it.startsWith("http") }
+        val poster = httpUrlOrNull(m.optString("poster")) ?: fallback.poster
+        val backdrop = httpUrlOrNull(m.optString("background"))
             ?: imdb?.let { "https://images.metahub.space/background/medium/$it/img" }
             ?: fallback.backdrop
-        val logo = m.optString("logo").takeIf { it.startsWith("http") }
+        val logo = httpUrlOrNull(m.optString("logo"))
             ?: imdb?.let { "https://images.metahub.space/logo/medium/$it/img" }
             ?: fallback.logo
         val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" } ?: fallback.rating
@@ -141,11 +185,11 @@ object CinemetaSource {
             ?: fallback.genres
         val cast = m.optJSONArray("cast")?.toStringList() ?: emptyList()
         val extraCast = m.optJSONObject("app_extras")?.optJSONArray("cast")?.let { arr ->
-            (0 until arr.length()).mapNotNull { idx ->
+            (0 until minOf(arr.length(), MAX_LIST_ITEMS)).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
                 val cName = obj.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: return@mapNotNull null
                 val role = obj.optString("character").takeIf { it.isNotBlank() && it != "null" }
-                val photo = obj.optString("photo").takeIf { it.startsWith("http") }
+                val photo = httpUrlOrNull(obj.optString("photo"))
                 CastMember(name = cName, role = role, photo = photo)
             }
         } ?: cast.map { CastMember(name = it) }
@@ -161,21 +205,25 @@ object CinemetaSource {
         val synopsis = m.optString("description").takeIf { it.isNotBlank() && it != "null" } ?: fallback.overview
 
         val trailerList = buildList {
+            // HashSet dedupe: `none {}` inside the loop made this O(n^2)
+            // on a meta payload carrying a huge trailers array.
+            val seenYtIds = HashSet<String>()
             val tStreams = m.optJSONArray("trailerStreams")
             if (tStreams != null) {
-                for (i in 0 until tStreams.length()) {
+                for (i in 0 until minOf(tStreams.length(), MAX_LIST_ITEMS)) {
                     val obj = tStreams.optJSONObject(i) ?: continue
                     val yt = obj.optString("ytId").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                    if (!seenYtIds.add(yt)) continue
                     val tTitle = obj.optString("title").takeIf { it.isNotBlank() && it != "null" } ?: "Trailer"
                     add(TrailerItem(ytId = yt, title = tTitle))
                 }
             }
             val rawTrailers = m.optJSONArray("trailers")
             if (rawTrailers != null) {
-                for (i in 0 until rawTrailers.length()) {
+                for (i in 0 until minOf(rawTrailers.length(), MAX_LIST_ITEMS)) {
                     val obj = rawTrailers.optJSONObject(i) ?: continue
                     val yt = obj.optString("source").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                    if (none { it.ytId == yt }) {
+                    if (seenYtIds.add(yt)) {
                         val tTitle = obj.optString("type").takeIf { it.isNotBlank() && it != "null" } ?: "Official Trailer"
                         add(TrailerItem(ytId = yt, title = tTitle))
                     }
@@ -185,21 +233,32 @@ object CinemetaSource {
         val trailer = trailerList.firstOrNull()?.ytId ?: fallback.trailerYtId
 
         val episodes = mutableListOf<EpisodeItem>()
+        val seenEpisodes = HashSet<Pair<Int, Int>>()
         val videos = m.optJSONArray("videos")
         if (videos != null) {
-            for (i in 0 until videos.length()) {
+            for (i in 0 until minOf(videos.length(), MAX_EPISODES)) {
                 val v = videos.optJSONObject(i) ?: continue
                 val season = v.optTolerantInt("season", 1)
-                val episode = v.optTolerantInt("episode", v.optTolerantInt("number", -1))
-                if (season < 0 || episode <= 0) continue
+                // `episode` missing/zero falls back to `number` (live
+                // Cinemeta carries both; addons often carry only one).
+                val episodePrimary = v.optTolerantInt("episode", -1)
+                val episode = if (episodePrimary > 0) episodePrimary else v.optTolerantInt("number", -1)
+                // Season 0 specials are kept; implausible numbering drops.
+                if (season !in 0..999 || episode !in 1..100_000) continue
+                if (!seenEpisodes.add(season to episode)) continue
                 val epId = v.optString("id").takeIf { it.isNotBlank() && it != "null" }
                     ?: "${imdb ?: rawId}:$season:$episode"
                 val epTitle = v.optString("title").takeIf { it.isNotBlank() && it != "null" }
                     ?: v.optString("name").takeIf { it.isNotBlank() && it != "null" }
                     ?: "Episode $episode"
                 val epOverview = v.optString("overview").takeIf { it.isNotBlank() && it != "null" }
-                val epThumb = v.optString("thumbnail").takeIf { it.startsWith("http") }
-                val released = v.optString("released").takeIf { it.isNotBlank() && it != "null" }?.take(10)
+                    ?: v.optString("description").takeIf { it.isNotBlank() && it != "null" }
+                val epThumb = httpUrlOrNull(v.optString("thumbnail"))
+                // Valid calendar dates only; take(10) alone emitted garbage
+                // like "2010-13-45" / bare years into the episode subline.
+                val released = TmdbSource.validIsoDateOrNull(
+                    v.optString("released").takeIf { it.isNotBlank() && it != "null" },
+                )
                 episodes += EpisodeItem(
                     id = epId,
                     season = season,
@@ -234,7 +293,8 @@ object CinemetaSource {
             backdrop = backdrop,
             files = emptyList(),
             runtime = runtime,
-            cast = (if (cast.isNotEmpty()) cast else extraCast.map { it.name }).distinct(),
+            cast = (if (cast.isNotEmpty()) cast else extraCast.map { it.name })
+                .distinctBy { it.lowercase(Locale.US) },
             castMembers = extraCast,
             directors = directors,
             writers = writers,
@@ -254,9 +314,9 @@ object CinemetaSource {
     // JSON text, which used to surface as garbage genre/cast/director names
     // ("{\"name\":\"Action\"}") from addons that object-encode these lists.
     private fun JSONArray.toStringList(): List<String> =
-        (0 until length()).mapNotNull { i ->
+        (0 until minOf(length(), MAX_LIST_ITEMS)).mapNotNull { i ->
             (opt(i) as? String)?.takeIf { s -> s.isNotBlank() && s != "null" }
-        }
+        }.distinctBy { it.lowercase(Locale.US) }
 
     /**
      * Tolerant numeric read (Android org.json optInt does not coerce numeric
@@ -267,7 +327,17 @@ object CinemetaSource {
         val raw = opt(key) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
         val text = raw.toString().trim()
-        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+        text.toIntOrNull()?.let { return it }
+        // Integral doubles coerce ("2.0"); fractions must not truncate to a
+        // wrong season/episode and huge values must not saturate to MAX.
+        val value = text.toDoubleOrNull() ?: return defaultValue
+        return if (value.isFinite() && value % 1.0 == 0.0 &&
+            value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()
+        ) {
+            value.toInt()
+        } else {
+            defaultValue
+        }
     }
 
     private fun interleave(a: List<MediaItem>, b: List<MediaItem>): List<MediaItem> {

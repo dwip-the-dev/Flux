@@ -21,6 +21,8 @@ data class AppRelease(
     val isPrerelease: Boolean,
     val apkUrl: String?,
     val apkName: String?,
+    /** Lower-case hex SHA-256 of the APK asset when the API provides one, else null. */
+    val apkSha256: String? = null,
 )
 
 /**
@@ -60,11 +62,16 @@ object AppUpdater {
             versionName = versionName,
             name = scalarField(obj, "name")?.trim()?.takeIf { it.isNotBlank() } ?: tagName,
             body = scalarField(obj, "body") ?: "",
-            htmlUrl = scalarField(obj, "html_url")?.trim() ?: "",
+            // The release page is opened as an ACTION_VIEW intent by callers:
+            // keep only https URLs so a spoofed API payload can never hand it a
+            // javascript:/intent:/cleartext target.
+            htmlUrl = scalarField(obj, "html_url")?.trim()
+                ?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: "",
             publishedAt = scalarField(obj, "published_at")?.trim() ?: "",
             isPrerelease = obj.optBoolean("prerelease", false),
             apkUrl = apk?.first,
             apkName = apk?.second,
+            apkSha256 = apk?.third,
         )
     }.getOrNull()
 
@@ -219,7 +226,11 @@ object AppUpdater {
         target: java.io.File,
         onProgress: (Float) -> Unit,
         shouldAbort: () -> Boolean = { false },
+        expectedSha256: String? = null,
     ): Boolean {
+        // Defense in depth on top of parse-time gating: never fetch an APK
+        // over cleartext (or a non-http(s) scheme OkHttp would reject anyway).
+        if (!apkUrl.trim().startsWith("https://", ignoreCase = true)) return false
         val request = okhttp3.Request.Builder()
             .url(apkUrl)
             .header("User-Agent", Http.UA)
@@ -229,8 +240,10 @@ object AppUpdater {
                 if (!resp.isSuccessful) return false
                 val body = resp.body ?: return false
                 val total = body.contentLength()
+                if (total > MAX_APK_DOWNLOAD_BYTES) return false
                 target.parentFile?.mkdirs()
                 var downloaded = 0L
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
                 body.byteStream().use { input ->
                     target.outputStream().use { out ->
                         val buf = ByteArray(64 * 1024)
@@ -241,11 +254,12 @@ object AppUpdater {
                             // cancellation; poll the caller between chunks so
                             // a dismissed download stops instead of running
                             // to completion in the background.
-                            if (shouldAbort()) {
+                            if (shouldAbort() || downloaded + read > MAX_APK_DOWNLOAD_BYTES) {
                                 runCatching { target.delete() }
                                 return false
                             }
                             out.write(buf, 0, read)
+                            digest.update(buf, 0, read)
                             downloaded += read
                             if (total > 0L) {
                                 onProgress(
@@ -257,7 +271,17 @@ object AppUpdater {
                 }
                 val ok = total <= 0L || downloaded == total
                 if (!ok) target.delete()
-                ok
+                if (!ok) return false
+                // When the release API pinned a digest, a mismatch means the
+                // bytes that arrived are not the bytes that were released
+                // (CDN/MITM swap): delete and report failure instead of
+                // handing them to the installer.
+                val expected = expectedSha256?.trim()?.lowercase()
+                if (!expected.isNullOrEmpty() && !sha256HexMatches(digest.digest(), expected)) {
+                    target.delete()
+                    return false
+                }
+                true
             }
         } catch (e: CancellationException) {
             throw e
@@ -267,6 +291,15 @@ object AppUpdater {
         }
     }
 
+    internal fun sha256HexMatches(digestBytes: ByteArray, expectedHex: String): Boolean {
+        val hex = StringBuilder(digestBytes.size * 2)
+        for (b in digestBytes) {
+            val v = b.toInt() and 0xFF
+            hex.append("0123456789abcdef"[v ushr 4]).append("0123456789abcdef"[v and 0x0F])
+        }
+        return hex.toString().equals(expectedHex.trim().lowercase(), ignoreCase = true)
+    }
+
     internal fun fetchUrl(channel: String): String =
         if (channel.trim().equals("beta", ignoreCase = true)) {
             "$API_BASE/$REPO/releases?per_page=10"
@@ -274,10 +307,14 @@ object AppUpdater {
             "$API_BASE/$REPO/releases/latest"
         }
 
-    // First `.apk` asset preferring an "arm64" name; (url, name) or null.
-    private fun selectApk(assets: JSONArray?): Pair<String, String>? {
+    // First `.apk` asset preferring an "arm64" name; (url, name, sha256) or
+    // null. Only https download URLs are usable: an APK fetched over cleartext
+    // is one network attacker away from being swapped (the platform installer
+    // still requires our signing key, but there is no reason to accept the
+    // downgrade — GitHub asset URLs are always https).
+    private fun selectApk(assets: JSONArray?): Triple<String, String, String?>? {
         if (assets == null) return null
-        var firstApk: Pair<String, String>? = null
+        var firstApk: Triple<String, String, String?>? = null
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
             val name = scalarField(asset, "name")?.trim()?.takeIf { it.isNotBlank() }
@@ -285,11 +322,39 @@ object AppUpdater {
             if (!name.lowercase().endsWith(".apk")) continue
             val url = scalarField(asset, "browser_download_url")?.trim()
                 ?.takeIf { it.isNotBlank() } ?: continue
-            val candidate = url to name
+            if (!url.startsWith("https://", ignoreCase = true)) continue
+            val candidate = Triple(url, name, parseAssetDigest(asset))
             if (firstApk == null) firstApk = candidate
             if (name.contains("arm64", ignoreCase = true)) return candidate
         }
         return firstApk
+    }
+
+    // GitHub reports asset digests as "sha256:<hex>"; accept a bare 64-hex
+    // value too. Anything else yields null (no pin) rather than a pin that
+    // can never match.
+    private fun parseAssetDigest(asset: JSONObject): String? {
+        val raw = scalarField(asset, "digest")?.trim()?.removePrefix("sha256:")
+            ?.lowercase() ?: return null
+        return raw.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+    }
+
+    /** Upper bound on an updater download; a real Flux APK is far below this. */
+    const val MAX_APK_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+
+    /**
+     * Canonical on-disk name for a downloaded update APK. [versionName] comes
+     * from the release `tag_name`, i.e. data a (compromised or spoofed)
+     * release payload controls: every character outside [A-Za-z0-9._-] is
+     * replaced (so no '/' or '\\' separator can survive), runs of dots are
+     * collapsed (so ".." never appears), and the result is length-capped.
+     * Pure and total: blank/hostile input still yields a safe name.
+     */
+    fun updateApkFileName(versionName: String): String {
+        var clean = versionName.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+        while (".." in clean) clean = clean.replace("..", "_")
+        clean = clean.trim('.', '-', '_').take(100).trim('.', '-', '_')
+        return if (clean.isBlank()) "flux-update.apk" else "flux-$clean.apk"
     }
 
     private fun stripLeadingV(tag: String): String {

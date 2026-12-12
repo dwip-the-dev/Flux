@@ -81,6 +81,14 @@ fun PersonDetailScreen(
     val displayName = person?.name ?: state.queryName
     val displayPhoto = person?.photo ?: state.fallbackPhoto
     var bioExpanded by remember(displayName) { mutableStateOf(false) }
+    val initials = remember(displayName) {
+        displayName.split(" ").filter { it.isNotBlank() }.take(2).joinToString("") { it.first().uppercase() }
+    }
+    val topBarBrush = remember {
+        Brush.verticalGradient(
+            listOf(Color(0xFF0B0B0D).copy(alpha = 0.92f), Color.Transparent),
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -127,7 +135,7 @@ fun PersonDetailScreen(
                                 )
                             } else {
                                 Text(
-                                    text = displayName.split(" ").filter { it.isNotBlank() }.take(2).joinToString("") { it.first().uppercase() },
+                                    text = initials,
                                     style = MaterialTheme.typography.headlineLarge,
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
@@ -227,11 +235,7 @@ fun PersonDetailScreen(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .height(88.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0xFF0B0B0D).copy(alpha = 0.92f), Color.Transparent),
-                    ),
-                ),
+                .background(topBarBrush),
         )
         Box(
             modifier = Modifier
@@ -263,15 +267,20 @@ private fun PersonCreditCarousel(
             modifier = Modifier.padding(horizontal = 16.dp),
         )
         Spacer(modifier = Modifier.height(12.dp))
+        // Occurrence-suffixed keys: the same title can arrive twice when
+        // addons/TMDB both credit it, and a duplicate LazyRow key throws.
+        val keyedCredits = remember(credits) {
+            occurrenceKeyed(credits) { "${it.mediaItem.id}_${it.characterOrJob.orEmpty()}" }
+        }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(
-                credits,
-                key = { "${title}_${it.mediaItem.id}_${it.characterOrJob.orEmpty()}" },
+                keyedCredits,
+                key = { it.first },
                 contentType = { "person_credit" },
-            ) { credit ->
+            ) { (_, credit) ->
                 val mi = credit.mediaItem
                 val key = mi.imdbId ?: mi.id
                 val isWatched = mi.id in watchedIds || key in watchedIds
@@ -290,7 +299,9 @@ private fun PersonCreditCarousel(
                         isWatched = isWatched,
                         modifier = Modifier.width(122.dp),
                     )
-                    val subLine = listOfNotNull(mi.year, credit.characterOrJob).joinToString(" · ")
+                    val subLine = remember(mi.year, credit.characterOrJob) {
+                        listOfNotNull(mi.year, credit.characterOrJob).joinToString(" · ")
+                    }
                     if (subLine.isNotBlank()) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(

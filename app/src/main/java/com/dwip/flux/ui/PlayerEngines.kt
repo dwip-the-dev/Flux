@@ -190,6 +190,71 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/**
+ * Engine-boundary numeric policy shared by the Exo/MPV/VLC views.
+ *
+ * Engine clocks are untrusted input here: a crafted container (torrent
+ * files are untrusted) can advertise a duration of hours-to-effectively-
+ * forever, and Double seconds * 1000 saturates to [Long.MAX_VALUE] in
+ * Kotlin. Left unclamped, that value flows into the seekbar (fraction *
+ * MAX), skip targets, persisted progress, and finally engine seek calls
+ * (libVLC converts ms to microsecond ticks, which wraps; libmpv seeks
+ * past EOF on the local torrent server and errors). Every position,
+ * duration, buffered, resume, seek, and speed value crossing an engine
+ * boundary in these files goes through here so corrupt clocks degrade
+ * to a large-but-sane value instead of wrapping or persisting.
+ */
+object EnginePlaybackPolicy {
+
+    /** 10 years in ms: above any plausible media duration, below every engine's tick-overflow threshold. */
+    const val MAX_POSITION_MS: Long = 315_576_000_000L
+
+    /** Above any UI speed (button max 2x, press-and-hold 2x); stops absurd rates reaching audio resamplers. */
+    const val MAX_SPEED: Float = 32f
+
+    /** Clamps a reported engine clock (TIME_UNSET/sentinel negatives and MAX saturation) into range. */
+    fun clampReportedMs(valueMs: Long): Long = valueMs.coerceIn(0L, MAX_POSITION_MS)
+
+    /**
+     * Clamps a seek/resume target. Negative targets go to 0 (preserving
+     * the engines' previous coerce-at-least-0 behavior); a known
+     * positive duration caps the target at the end; an unknown
+     * duration (0 or a negative sentinel such as TIME_UNSET) caps at
+     * [MAX_POSITION_MS] so Long.MAX can never wrap a seek.
+     */
+    fun clampSeekMs(requestedMs: Long, durationMs: Long): Long {
+        val upper = if (durationMs > 0L) minOf(durationMs, MAX_POSITION_MS) else MAX_POSITION_MS
+        return requestedMs.coerceIn(0L, upper)
+    }
+
+    /** Returns null for NaN/infinite/non-positive speeds (ignored by callers), else the capped rate. */
+    fun sanitizeSpeed(speed: Float): Float? =
+        if (speed.isFinite() && speed > 0f) speed.coerceAtMost(MAX_SPEED) else null
+
+    fun sanitizeSpeed(speed: Double): Double? =
+        if (speed.isFinite() && speed > 0.0) speed.coerceAtMost(MAX_SPEED.toDouble()) else null
+
+    /**
+     * Classifies an MPV_EVENT_END_FILE payload. libmpv's mpv_event_to_node
+     * encodes END_FILE as a map with reason as a *string*
+     * ("eof"/"stop"/"quit"/"error"/"redirect") plus a "file_error" string
+     * that is present only on error; the numeric reason enum
+     * (ERROR = 4) and a negative "error" code are accepted too so the
+     * classification stays correct under either encoding instead of
+     * depending on dead branches.
+     */
+    fun mpvEndFileIsError(
+        reasonText: String?,
+        reasonCode: Int?,
+        errorCode: Int?,
+        fileError: String?,
+    ): Boolean =
+        !fileError.isNullOrBlank() ||
+            (errorCode != null && errorCode < 0) ||
+            reasonCode == 4 ||
+            reasonText.equals("error", ignoreCase = true)
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 internal fun ExoEngineView(
@@ -244,6 +309,11 @@ internal fun ExoEngineView(
     }
     var latestTracks by remember { mutableStateOf<Tracks>(Tracks.EMPTY) }
     var lastRequestedAudioHint by remember { mutableStateOf<String?>(null) }
+    // Set before removeListener/release on dispose. Parent-held control
+    // bindings and already-queued listener events can still fire after
+    // release; every entry point below checks this first so a released
+    // player is never touched (Media3 throws IllegalStateException).
+    var playerReleased by remember { mutableStateOf(false) }
 
     // Updated-state delegates so long-lived player listeners/closures never capture stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
@@ -266,42 +336,49 @@ internal fun ExoEngineView(
                 }
             },
             { pos ->
-                runCatching { player.seekTo(pos.coerceAtLeast(0L)) }
+                if (!playerReleased) runCatching {
+                    player.seekTo(EnginePlaybackPolicy.clampSeekMs(pos, player.duration))
+                }
             },
             { spd ->
-                if (spd.isFinite() && spd > 0f) {
-                    runCatching { player.setPlaybackSpeed(spd) }
+                EnginePlaybackPolicy.sanitizeSpeed(spd)?.let { safe ->
+                    runCatching { player.setPlaybackSpeed(safe) }
                 }
             },
             { track, isAudio ->
-                val trackType = if (isAudio) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
-                if (isAudio && track != null && !track.supported) {
-                    // Unsupported audio codec (e.g. AC3/EAC3/DTS) -> hand off seamlessly to libmpv at current timestamp
-                    lastRequestedAudioHint = track.langHint ?: track.label
-                    latestOnDecoderUnsupported(lastRequestedAudioHint)
-                } else if (track == null) {
-                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(trackType, true)
-                        .build()
-                } else {
-                    val grp = latestTracks.groups.getOrNull(track.exoGroupIndex)
-                    if (grp != null && track.exoTrackIndex in 0 until grp.length) {
-                        if (isAudio) lastRequestedAudioHint = track.langHint ?: track.label
+                if (!playerReleased) runCatching {
+                    val trackType = if (isAudio) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
+                    if (isAudio && track != null && !track.supported) {
+                        // Unsupported audio codec (e.g. AC3/EAC3/DTS) -> hand off seamlessly to libmpv at current timestamp
+                        lastRequestedAudioHint = track.langHint ?: track.label
+                        latestOnDecoderUnsupported(lastRequestedAudioHint)
+                    } else if (track == null) {
                         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                            .setTrackTypeDisabled(trackType, false)
-                            .clearOverridesOfType(trackType)
-                            .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(track.exoTrackIndex)))
+                            .setTrackTypeDisabled(trackType, true)
                             .build()
-                        if (isAudio) {
-                            // Nudge seek slightly so demuxer reloads audio sample queue cleanly for the new track
-                            val cur = player.currentPosition.coerceAtLeast(0L)
-                            if (cur > 0L) player.seekTo(cur)
+                    } else {
+                        val grp = latestTracks.groups.getOrNull(track.exoGroupIndex)
+                        if (grp != null && track.exoTrackIndex in 0 until grp.length) {
+                            if (isAudio) lastRequestedAudioHint = track.langHint ?: track.label
+                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                .setTrackTypeDisabled(trackType, false)
+                                .clearOverridesOfType(trackType)
+                                .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(track.exoTrackIndex)))
+                                .build()
+                            if (isAudio) {
+                                // Nudge seek slightly so demuxer reloads audio sample queue cleanly for the new track
+                                val cur = EnginePlaybackPolicy.clampReportedMs(player.currentPosition)
+                                if (cur > 0L) player.seekTo(cur)
+                            }
                         }
                     }
                 }
             },
             { extSub ->
-                val resumeAt = player.currentPosition.coerceAtLeast(0L)
+                if (playerReleased) {
+                    // Released player: parent-held binding fired late; no-op.
+                } else {
+                val resumeAt = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
                 val mime = when {
                     extSub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
                     extSub.url.contains(".ass", true) || extSub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
@@ -319,12 +396,15 @@ internal fun ExoEngineView(
                             .build(),
                     ),
                 )
-                player.setMediaItem(itemBuilder.build(), resumeAt)
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .setPreferredTextLanguage(extSub.lang)
-                    .build()
-                player.prepare()
+                runCatching {
+                    player.setMediaItem(itemBuilder.build(), resumeAt)
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setPreferredTextLanguage(extSub.lang)
+                        .build()
+                    player.prepare()
+                }
+                }
             },
             { paused ->
                 // Idempotent intent setter (playWhenReady), unlike toggle:
@@ -339,10 +419,17 @@ internal fun ExoEngineView(
     // the same value the speed button already set is idempotent. This does
     // not fight press-and-hold 2x, which never changes the speed state.
     LaunchedEffect(player, speed) {
-        runCatching { player.setPlaybackSpeed(latestSpeed) }
+        if (playerReleased) return@LaunchedEffect
+        // Same finite/positive gate as the direct setSpeed binding above:
+        // setPlaybackSpeed(NaN) throws in Media3 and Inf passes its
+        // speed > 0 check, so the effect must sanitize on its own.
+        EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safe ->
+            runCatching { player.setPlaybackSpeed(safe) }
+        }
     }
 
     LaunchedEffect(url) {
+        if (playerReleased) return@LaunchedEffect
         val reqHeaders = buildMap {
             put("User-Agent", Http.UA)
             putAll(headers)
@@ -365,39 +452,46 @@ internal fun ExoEngineView(
             }
             builder.setSubtitleConfigurations(subConfigs)
         }
-        player.setMediaItem(builder.build())
-        if (resumePositionMs > 5_000L) player.seekTo(resumePositionMs)
-        player.prepare()
-        player.playWhenReady = !latestStartPaused
+        runCatching {
+            player.setMediaItem(builder.build())
+            if (resumePositionMs > 5_000L) {
+                player.seekTo(EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L))
+            }
+            player.prepare()
+            player.playWhenReady = !latestStartPaused
+        }
     }
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playerReleased) return
                 val intendedPlaying = player.isPlaying ||
                     (player.playWhenReady && playbackState == Player.STATE_BUFFERING)
                 latestOnStateUpdate(
                     intendedPlaying,
                     playbackState == Player.STATE_BUFFERING,
-                    player.currentPosition.coerceAtLeast(0L),
-                    player.bufferedPosition.coerceAtLeast(0L),
-                    player.duration.coerceAtLeast(0L),
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
                 )
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (playerReleased) return
                 val intendedPlaying = player.isPlaying ||
                     (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
                 latestOnStateUpdate(
                     intendedPlaying,
                     player.playbackState == Player.STATE_BUFFERING,
-                    player.currentPosition.coerceAtLeast(0L),
-                    player.bufferedPosition.coerceAtLeast(0L),
-                    player.duration.coerceAtLeast(0L),
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
                 )
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                if (playerReleased) return
                 latestTracks = tracks
                 val list = mutableListOf<PlayerTrackInfo>()
                 tracks.groups.forEachIndexed { gIdx, grp ->
@@ -446,6 +540,7 @@ internal fun ExoEngineView(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (playerReleased) return
                 val cause = error.cause
                 val msg = error.message.orEmpty()
                 val isCodecCapError = cause is MediaCodecRenderer.DecoderInitializationException ||
@@ -467,6 +562,7 @@ internal fun ExoEngineView(
         }
         player.addListener(listener)
         onDispose {
+            playerReleased = true
             player.removeListener(listener)
             player.release()
         }
@@ -475,15 +571,19 @@ internal fun ExoEngineView(
     LaunchedEffect(player) {
         while (true) {
             // Player may be released concurrently on dispose; a poll tick must never crash.
+            if (playerReleased) {
+                delay(500L)
+                continue
+            }
             runCatching {
                 val intendedPlaying = player.isPlaying ||
                     (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
                 latestOnStateUpdate(
                     intendedPlaying,
                     player.playbackState == Player.STATE_BUFFERING,
-                    player.currentPosition.coerceAtLeast(0L),
-                    player.bufferedPosition.coerceAtLeast(0L),
-                    player.duration.coerceAtLeast(0L),
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
                 )
             }
             delay(500L)
@@ -567,7 +667,10 @@ internal fun MpvEngineView(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hostView = remember { FluxMpvHostView(context) }
-    val pendingResumeSec = remember(url) { if (resumePositionMs > 5_000L) resumePositionMs / 1000.0 else 0.0 }
+    val pendingResumeSec = remember(url) {
+        val clampedResumeMs = EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L)
+        if (clampedResumeMs > 5_000L) clampedResumeMs / 1000.0 else 0.0
+    }
 
     // Updated-state delegates so the long-lived MPV observer never captures stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
@@ -636,6 +739,7 @@ internal fun MpvEngineView(
             override fun eventProperty(property: String, value: MPVNode) {}
 
             override fun eventProperty(property: String, value: Boolean) {
+                if (hostView.isReleased()) return
                 when (property) {
                     "pause" -> paused = value
                     "paused-for-cache" -> buffering = value
@@ -646,9 +750,10 @@ internal fun MpvEngineView(
             }
 
             override fun eventProperty(property: String, value: Double) {
+                if (hostView.isReleased()) return
                 when (property) {
-                    "time-pos" -> posMs = if (value.isFinite()) (value * 1000.0).toLong().coerceAtLeast(0L) else posMs
-                    "duration" -> durMs = if (value.isFinite()) (value * 1000.0).toLong().coerceAtLeast(0L) else durMs
+                    "time-pos" -> posMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else posMs
+                    "duration" -> durMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else durMs
                 }
                 scope.launch(Dispatchers.Main) {
                     latestOnStateUpdate(!paused, buffering, posMs, durMs)
@@ -656,6 +761,7 @@ internal fun MpvEngineView(
             }
 
             override fun event(eventId: Int, data: MPVNode) {
+                if (hostView.isReleased()) return
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         buffering = false
@@ -699,7 +805,7 @@ internal fun MpvEngineView(
                         val loadedDurMs = runCatching { hostView.mpv.getPropertyDouble("duration") ?: 0.0 }
                             .getOrDefault(0.0)
                             .let { if (it.isFinite()) it * 1000.0 else 0.0 }
-                            .toLong().coerceAtLeast(0L)
+                            .let { EnginePlaybackPolicy.clampReportedMs(it.toLong()) }
                         if (loadedDurMs > 0L) durMs = loadedDurMs
                         val extracted = hostView.readTracks()
                         val loadedChapters = hostView.readChapters(durMs)
@@ -710,12 +816,25 @@ internal fun MpvEngineView(
                         }
                     }
                     MPV.mpvEvent.MPV_EVENT_END_FILE -> {
-                        val reasonInt = runCatching { data.get("reason")?.asInt()?.toInt() }.getOrNull()
-                        val reasonStr = runCatching { data.get("reason")?.asString() ?: data.toString() }.getOrDefault("")
+                        // This load attempt is over: a pre-load scrub flag
+                        // must not leak into the next file's resume seek
+                        // on failover (FILE_LOADED is the only other
+                        // consumer, and a failed load never reaches it).
+                        userSeekedBeforeLoad = false
+                        // libmpv's event node carries reason as a string
+                        // plus "file_error" (error string, only present on
+                        // error) — there is no numeric "error" key, so the
+                        // old errCode lookup was always null and the
+                        // generic message always won. Accept the numeric
+                        // encodings too via the shared policy.
+                        val reasonText = runCatching { data.get("reason")?.asString() }.getOrNull()
+                        val reasonCode = runCatching { data.get("reason")?.asInt()?.toInt() }.getOrNull()
                         val errCode = runCatching { data.get("error")?.asInt()?.toInt() }.getOrNull()
-                        val isError = reasonInt == 4 || (errCode != null && errCode < 0) || reasonStr.contains("error", ignoreCase = true)
+                        val fileError = runCatching { data.get("file_error")?.asString() }.getOrNull()
+                        val isError = EnginePlaybackPolicy.mpvEndFileIsError(reasonText, reasonCode, errCode, fileError)
                         if (isError) {
-                            val detail = errCode?.let { runCatching { hostView.mpv.errorString(it) }.getOrNull() }
+                            val detail = fileError?.takeIf { it.isNotBlank() }
+                                ?: errCode?.let { runCatching { hostView.mpv.errorString(it) }.getOrNull() }
                             val msg = if (!detail.isNullOrBlank()) "libmpv: $detail" else "libmpv could not play this stream"
                             scope.launch(Dispatchers.Main) {
                                 latestOnError(msg)
@@ -731,7 +850,7 @@ internal fun MpvEngineView(
             { hostView.togglePause() },
             { targetMs ->
                 if (!seekedInitial) userSeekedBeforeLoad = true
-                hostView.seekSec(targetMs / 1000.0)
+                hostView.seekSec(EnginePlaybackPolicy.clampSeekMs(targetMs, 0L) / 1000.0)
             },
             { spd -> hostView.setSpeed(spd.toDouble()) },
             { track, isAudio ->
@@ -767,7 +886,7 @@ internal fun MpvEngineView(
         // Fallback poll so durationMs & positionMs stay populated on streams where initial property events race setup
         while (true) {
             delay(500L)
-            val snap = hostView.readTimingSnapshot()
+            val snap = hostView.readTimingSnapshotSerialized()
             if (snap != null) {
                 latestOnStateUpdate(!snap.paused, snap.buffering, snap.posMs, snap.durMs)
             }
@@ -873,19 +992,35 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     val surf = attachedSurface
                     attachedSurface = null
-                    exec {
-                        runCatching {
-                            mpv.setPropertyString("vo", "null")
-                            mpv.setPropertyString("force-window", "no")
-                            mpv.detachSurface()
-                        }
-                    }
                     // Returning false transfers SurfaceTexture ownership to us: release it
                     // (and the wrapping Surface) only after the queued detach has run.
-                    Handler(Looper.getMainLooper()).postDelayed({
+                    // The detach+release must be ordered by the dispatcher queue itself,
+                    // not by a timed delay: with the old postDelayed(150ms) the Surface
+                    // could be released while a busy queue (loadfile/readTracks) still
+                    // had mpv attached to it. Bypass the released gate via a direct
+                    // scope launch so the detach still precedes the release (and the
+                    // close() enqueued by releaseMpv); only if the dispatcher is already
+                    // closed (close has run and detached) fall back to the timed release.
+                    val releaseTextures: () -> Unit = {
                         runCatching { surf?.release() }
                         runCatching { st.release() }
-                    }, 150L)
+                        Unit
+                    }
+                    try {
+                        scope.launch {
+                            try {
+                                runCatching {
+                                    mpv.setPropertyString("vo", "null")
+                                    mpv.setPropertyString("force-window", "no")
+                                    mpv.detachSurface()
+                                }
+                            } finally {
+                                Handler(Looper.getMainLooper()).post { releaseTextures() }
+                            }
+                        }
+                    } catch (dispatchFailure: Exception) {
+                        Handler(Looper.getMainLooper()).postDelayed({ releaseTextures() }, 150L)
+                    }
                     return false
                 }
 
@@ -909,13 +1044,30 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         return runCatching {
             val posSec = mpv.getPropertyDouble("time-pos") ?: return null
             val durSec = mpv.getPropertyDouble("duration") ?: 0.0
-            val pos = (if (posSec.isFinite()) posSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
-            val dur = (if (durSec.isFinite()) durSec * 1000.0 else 0.0).toLong().coerceAtLeast(0L)
+            val pos = EnginePlaybackPolicy.clampReportedMs((if (posSec.isFinite()) posSec * 1000.0 else 0.0).toLong())
+            val dur = EnginePlaybackPolicy.clampReportedMs((if (durSec.isFinite()) durSec * 1000.0 else 0.0).toLong())
             val paused = mpv.getPropertyBoolean("pause") == true
             val cache = mpv.getPropertyBoolean("paused-for-cache") == true
             MpvTimingSnapshot(paused = paused, buffering = cache, posMs = pos, durMs = dur)
         }.getOrNull()
     }
+
+    /**
+     * Snapshot read serialized on the MPV dispatcher thread, so it can
+     * never run concurrently with an exec{} command or with the
+     * detach/close sequence enqueued by releaseMpv(). Reading properties
+     * straight from the polling (main) coroutine raced close() on the
+     * dispatcher thread. A closed dispatcher (post-release) yields null.
+     */
+    suspend fun readTimingSnapshotSerialized(): MpvTimingSnapshot? = try {
+        withContext(dispatcher) { readTimingSnapshot() }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        null
+    }
+
+    fun isReleased(): Boolean = released.get()
 
     suspend fun loadUrl(
         url: String,
@@ -1005,12 +1157,13 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         onUpdated(readTracks())
     }
 
-    fun setSubtitleDelay(delaySec: Double) = exec {
-        mpv.setPropertyDouble("sub-delay", delaySec)
+    fun setSubtitleDelay(delaySec: Double) {
+        if (!delaySec.isFinite()) return
+        exec { mpv.setPropertyDouble("sub-delay", delaySec) }
     }
 
     fun applyAudioConfig(config: PlayerAudioConfig) = exec {
-        mpv.setPropertyDouble("audio-delay", config.delaySec)
+        mpv.setPropertyDouble("audio-delay", if (config.delaySec.isFinite()) config.delaySec else 0.0)
         mpv.setPropertyString(
             "af",
             if (config.nightMode) "dynaudnorm=f=250:g=15:p=0.95:m=30:s=1" else ""
@@ -1021,16 +1174,21 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         if (released.get()) return emptyList()
         val raw = mutableListOf<PlayerChapter>()
         runCatching {
-            val count = (mpv.getPropertyInt("chapter-list/count") ?: 0)
+            // Cap the claimed count: a malformed container advertising a
+            // huge chapter count would otherwise spin this loop (on the
+            // FILE_LOADED event thread) calling a property per phantom
+            // chapter and hang all later MPV events.
+            val claimedCount = (mpv.getPropertyInt("chapter-list/count") ?: 0)
                 .takeIf { it > 0 }
                 ?: (mpv.getPropertyInt("chapters") ?: 0)
+            val count = ChapterList.clampedChapterCount(claimedCount)
             for (i in 0 until count) {
                 val startSec = mpv.getPropertyDouble("chapter-list/$i/time") ?: continue
                 if (!startSec.isFinite()) continue
                 val title = mpv.getPropertyString("chapter-list/$i/title").orEmpty()
                 raw += PlayerChapter(
                     title = title,
-                    startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L),
+                    startMs = EnginePlaybackPolicy.clampReportedMs((startSec * 1000.0).toLong()),
                     endMs = 0L,
                 )
             }
@@ -1046,8 +1204,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         } else {
             runCatching { (mpv.getPropertyDouble("duration") ?: 0.0) * 1000.0 }
                 .getOrDefault(0.0)
-                .toLong()
-                .coerceAtLeast(0L)
+                .let { EnginePlaybackPolicy.clampReportedMs(it.toLong()) }
         }
         return ChapterList.normalize(raw, effectiveDurationMs)
     }
@@ -1087,12 +1244,13 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     fun seekSec(sec: Double) {
         if (!sec.isFinite()) return
-        exec { mpv.command("seek", sec.coerceAtLeast(0.0).toString(), "absolute") }
+        val clampedSec = sec.coerceIn(0.0, EnginePlaybackPolicy.MAX_POSITION_MS / 1000.0)
+        exec { mpv.command("seek", clampedSec.toString(), "absolute") }
     }
 
     fun setSpeed(speed: Double) {
-        if (!speed.isFinite() || speed <= 0.0) return
-        exec { mpv.setPropertyDouble("speed", speed) }
+        val safeSpeed = EnginePlaybackPolicy.sanitizeSpeed(speed) ?: return
+        exec { mpv.setPropertyDouble("speed", safeSpeed) }
     }
 
     fun applyResizeMode(mode: Int) {

@@ -45,6 +45,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.dwip.flux.data.TraktClient
 import com.dwip.flux.data.TraktTokenPoll
 import kotlinx.coroutines.launch
+import java.net.URLEncoder
 
 /**
  * 1-Tap Trakt Sign-In Sheet: lets normal users log into `app.trakt.tv` cleanly without manually
@@ -77,6 +78,24 @@ private fun traktHttpsHost(url: String?): String? {
     return hostPort.substringBefore(':').trim().lowercase().takeIf { it.isNotBlank() }
 }
 
+/**
+ * Sanity bound for values arriving over the JS bridge (`FluxTraktBridge`).
+ * Any script running in any frame of a Trakt page can call the bridge (the
+ * interface carries no frame-origin information), and malformed calls pass
+ * null for missing/non-string arguments — Kotlin's non-null parameters would
+ * throw inside the bridge invocation. Tokens/client IDs/codes here are short
+ * opaque strings, so anything blank, oversized, or containing whitespace or
+ * control characters is rejected before it can reach a state write, a token
+ * exchange, or a `loadUrl` (huge values also risk binder transaction limits
+ * on the WebView IPC path). Returns the trimmed value or null.
+ */
+internal fun sanitizeBridgeToken(raw: String?, maxLength: Int = 512): String? {
+    val value = raw?.trim() ?: return null
+    if (value.isBlank() || value.length > maxLength) return null
+    if (value.any { it.isWhitespace() || it.isISOControl() }) return null
+    return value
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TraktWebAuthDialog(
@@ -89,13 +108,18 @@ fun TraktWebAuthDialog(
     var capturedDone by remember { mutableStateOf(false) }
     var authCaptureStarted by remember { mutableStateOf(false) }
     var provisioningAttempted by remember { mutableStateOf(false) }
+    // Set in DisposableEffect before teardown: bridge calls, evaluateJavascript
+    // callbacks and the postDelayed provisioning watchdog must all go quiet
+    // once the WebView is being destroyed instead of touching it (or writing
+    // snapshot state of a disposed composition) afterwards.
+    var webViewDisposed by remember { mutableStateOf(false) }
 
     var savedAppClientId by remember { mutableStateOf("") }
     var savedAppSecret by remember { mutableStateOf("") }
     var traktWebView by remember { mutableStateOf<WebView?>(null) }
 
     fun finishWithToken(cid: String, secret: String, access: String, refresh: String, user: String?) {
-        if (capturedDone) return
+        if (capturedDone || webViewDisposed) return
         capturedDone = true
         onSuccess(cid, secret, access, refresh, user)
     }
@@ -152,6 +176,16 @@ fun TraktWebAuthDialog(
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        // This WebView only ever loads https Trakt pages that
+                        // must never reach device files/content providers or
+                        // spawn windows: pin those defaults off explicitly.
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.allowFileAccessFromFileURLs = false
+                        settings.allowUniversalAccessFromFileURLs = false
+                        settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.setSupportMultipleWindows(false)
+                        settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
                         val bridge = object {
@@ -166,8 +200,9 @@ fun TraktWebAuthDialog(
                             // the VM as-is; it cannot signal "clear any previously
                             // stored refresh token" (FluxViewModel keeps the old one).
                             private fun captureSession(apiKey: String, bearer: String, refreshToken: String) {
-                                if (apiKey.isBlank() || bearer.isBlank() || capturedDone) return
+                                if (apiKey.isBlank() || bearer.isBlank() || capturedDone || webViewDisposed) return
                                 post {
+                                    if (webViewDisposed) return@post
                                     // The XHR/fetch hooks and request interception fire
                                     // onAuthHeaders for every SPA API call; claim the
                                     // capture once so we don't fan out duplicate
@@ -185,43 +220,53 @@ fun TraktWebAuthDialog(
                                 }
                             }
 
+                            // Parameters are nullable: JS can pass null/missing
+                            // arguments, which must not throw inside the bridge.
                             @JavascriptInterface
-                            fun onAuthHeaders(apiKey: String, bearer: String) {
+                            fun onAuthHeaders(apiKey: String?, bearer: String?) {
                                 // Bridge is callable by JS in any frame: only trust Trakt pages.
-                                if (!isTraktHost(traktWebView?.url)) return
-                                captureSession(apiKey, bearer, "")
+                                if (webViewDisposed || !isTraktHost(traktWebView?.url)) return
+                                val cleanKey = sanitizeBridgeToken(apiKey) ?: return
+                                val cleanBearer = sanitizeBridgeToken(bearer) ?: return
+                                captureSession(cleanKey, cleanBearer, "")
                             }
 
                             @JavascriptInterface
-                            fun onAuthHeadersWithRefresh(apiKey: String, bearer: String, refreshToken: String) {
-                                if (!isTraktHost(traktWebView?.url)) return
-                                captureSession(apiKey, bearer, refreshToken)
+                            fun onAuthHeadersWithRefresh(apiKey: String?, bearer: String?, refreshToken: String?) {
+                                if (webViewDisposed || !isTraktHost(traktWebView?.url)) return
+                                val cleanKey = sanitizeBridgeToken(apiKey) ?: return
+                                val cleanBearer = sanitizeBridgeToken(bearer) ?: return
+                                captureSession(cleanKey, cleanBearer, sanitizeBridgeToken(refreshToken) ?: "")
                             }
 
                             @JavascriptInterface
-                            fun onAppCredsFound(cid: String, secret: String) {
-                                if (!isTraktHost(traktWebView?.url)) return
-                                if (cid.isNotBlank() && secret.isNotBlank() && !capturedDone) {
-                                    savedAppClientId = cid
-                                    savedAppSecret = secret
+                            fun onAppCredsFound(cid: String?, secret: String?) {
+                                if (webViewDisposed || !isTraktHost(traktWebView?.url)) return
+                                val cleanCid = sanitizeBridgeToken(cid, 256) ?: return
+                                val cleanSecret = sanitizeBridgeToken(secret, 256) ?: return
+                                if (!capturedDone) {
+                                    savedAppClientId = cleanCid
+                                    savedAppSecret = cleanSecret
                                     post {
+                                        if (webViewDisposed) return@post
                                         busyProvisioning = true
                                         statusLabel = "Tap Authorize on Trakt to finish…"
                                         loadUrl(
-                                            "https://trakt.tv/oauth/authorize?response_type=code&client_id=$cid&redirect_uri=urn:ietf:wg:oauth:2.0:oob",
+                                            "https://trakt.tv/oauth/authorize?response_type=code&client_id=${URLEncoder.encode(cleanCid, "UTF-8")}&redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob",
                                         )
                                     }
                                 }
                             }
 
                             @JavascriptInterface
-                            fun onOobCode(code: String) {
-                                if (!isTraktHost(traktWebView?.url)) return
-                                val cleanCode = code.trim()
+                            fun onOobCode(code: String?) {
+                                if (webViewDisposed || !isTraktHost(traktWebView?.url)) return
+                                val cleanCode = sanitizeBridgeToken(code, 256) ?: return
                                 val cid = savedAppClientId
                                 val sec = savedAppSecret
                                 if (cleanCode.length >= 6 && cid.isNotBlank() && !capturedDone) {
                                     post {
+                                        if (webViewDisposed) return@post
                                         busyProvisioning = true
                                         statusLabel = "Completing sign-in…"
                                         scope.launch {
@@ -243,9 +288,9 @@ fun TraktWebAuthDialog(
                             }
                             @JavascriptInterface
                             fun onProvisioningFailed() {
-                                if (!isTraktHost(traktWebView?.url)) return
+                                if (webViewDisposed || !isTraktHost(traktWebView?.url)) return
                                 post {
-                                    if (!capturedDone) {
+                                    if (!capturedDone && !webViewDisposed) {
                                         busyProvisioning = false
                                         statusLabel = "Couldn't auto-configure Trakt. Close this and use Advanced (manual) device pairing in Settings."
                                     }
@@ -281,6 +326,7 @@ fun TraktWebAuthDialog(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                if (webViewDisposed) return
                                 val cur = url.orEmpty()
                                 if (!isTraktHost(cur)) {
                                     view?.removeJavascriptInterface("FluxTraktBridge")
@@ -372,6 +418,7 @@ fun TraktWebAuthDialog(
                                         })();
                                         """.trimIndent(),
                                     ) { result ->
+                                        if (webViewDisposed) return@evaluateJavascript
                                         val loggedIn = result?.trim()?.trim('"') == "in"
                                         if (loggedIn && !capturedDone && !provisioningAttempted) {
                                             provisioningAttempted = true
@@ -382,7 +429,10 @@ fun TraktWebAuthDialog(
                                                 // Only fail if still stuck on the applications
                                                 // pages; a successful jump to the authorize
                                                 // page must not be overwritten 20s later.
-                                                if (!capturedDone && traktWebView?.url?.contains("/oauth/applications") == true) {
+                                                // (Purged on dispose via
+                                                // removeCallbacksAndMessages; the disposed
+                                                // check covers any already-running pass.)
+                                                if (!webViewDisposed && !capturedDone && traktWebView?.url?.contains("/oauth/applications") == true) {
                                                     busyProvisioning = false
                                                     statusLabel = "Couldn't auto-configure Trakt. Close this and use Advanced (manual) device pairing in Settings."
                                                 }
@@ -448,16 +498,27 @@ fun TraktWebAuthDialog(
         }
 
         // Actually destroy the WebView on dispose (previously leaked per open).
+        // Each step is isolated so one failure cannot skip destroy(), the view
+        // is detached from its parent before destroy() (required teardown),
+        // and pending view callbacks (evaluateJavascript results are dropped
+        // with the bridge/client, postDelayed watchdog) are purged first.
         DisposableEffect(Unit) {
             onDispose {
+                webViewDisposed = true
                 traktWebView?.let { wv ->
-                    runCatching {
-                        wv.stopLoading()
-                        wv.removeJavascriptInterface("FluxTraktBridge")
-                        wv.loadUrl("about:blank")
-                        wv.destroy()
+                    try {
+                        runCatching { wv.stopLoading() }
+                        runCatching { wv.removeCallbacksAndMessages(null) }
+                        runCatching { wv.removeJavascriptInterface("FluxTraktBridge") }
+                        runCatching { wv.webViewClient = WebViewClient() }
+                        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                        runCatching { wv.clearHistory() }
+                        runCatching { wv.loadUrl("about:blank") }
+                    } finally {
+                        runCatching { wv.destroy() }
                     }
                 }
+                traktWebView = null
             }
         }
     }

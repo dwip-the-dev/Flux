@@ -46,7 +46,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="*" android:pathPattern=".*manifest\\.json" />
-                <data android:scheme="http" android:host="*" android:pathPattern=".*manifest\\.json" />
             </intent-filter>
         </activity>
 

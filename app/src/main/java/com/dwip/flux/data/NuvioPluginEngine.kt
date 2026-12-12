@@ -3,16 +3,25 @@ package com.dwip.flux.data
 import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.function
 import com.dokar.quickjs.quickJs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Sandboxed QuickJS runtime for Nuvio local JavaScript provider scrapers (`getStreams(tmdbId, type, s, e)`).
@@ -20,23 +29,81 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object NuvioPluginEngine {
 
+    private const val MAX_SCRIPT_CHARS = 4_000_000
+    private const val MAX_RESULT_CHARS = 4_000_000
+    private const val MAX_HTML_CHARS = 2_000_000
+    private const val MAX_ELEMENTS = 8_192
+    private const val MAX_FETCHES_PER_EXECUTION = 24
+    private const val MAX_CONCURRENT_FETCHES = 16
+    private const val MAX_CONCURRENT_EXECUTIONS = 4
+    private const val FETCH_TIMEOUT_MS = 8_000L
+    private const val EVAL_TIMEOUT_MS = 12_000L
+    private const val TOTAL_TIMEOUT_MS = 14_000L
+    private const val MAX_JS_MEMORY_BYTES = 64L * 1024 * 1024
+
+    // quickjs-kt's evaluationTimeoutMillis only counts time spent executing
+    // JavaScript, not time awaiting async bindings (verified in the v1.0.15
+    // KDoc/source). Fetches therefore run on this detached scope and are
+    // awaited with an explicit budget, so a trickling/absent server cannot
+    // pin a JS evaluation past the total timeout. The global fetch semaphore
+    // also bounds the OkHttp threads left blocked when a fetch is abandoned
+    // (cancellation cannot interrupt a blocking execute(); its slot frees
+    // only when the call eventually returns, capped by OkHttp's timeout).
+    private val fetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val fetchSemaphore = Semaphore(MAX_CONCURRENT_FETCHES)
+    private val executionSemaphore = Semaphore(MAX_CONCURRENT_EXECUTIONS)
+
     suspend fun executeGetStreams(
         script: String,
         tmdbId: String,
         mediaType: String,
         season: Int?,
         episode: Int?,
-    ): String = withContext(Dispatchers.IO) {
-        withTimeout(14_000L) {
-            quickJs(Dispatchers.IO) {
-                evaluationTimeoutMillis = 12_000L
+    ): String {
+        if (script.length > MAX_SCRIPT_CHARS) return "[]"
+        return try {
+            withTimeout(TOTAL_TIMEOUT_MS) {
+                executionSemaphore.withPermit {
+                    runQuickJs(script, tmdbId, mediaType, season, episode)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Script syntax/runtime errors and QuickJsInterruptedException
+            // (evaluation timeout) degrade to "no streams" for this plugin
+            // instead of escaping to (and potentially crashing) callers.
+            "[]"
+        }
+    }
+
+    private suspend fun runQuickJs(
+        script: String,
+        tmdbId: String,
+        mediaType: String,
+        season: Int?,
+        episode: Int?,
+    ): String {
+        val startedNanos = System.nanoTime()
+        val fetchCount = AtomicInteger(0)
+        return quickJs(Dispatchers.IO) {
+                evaluationTimeoutMillis = EVAL_TIMEOUT_MS
+                memoryLimit = MAX_JS_MEMORY_BYTES
 
                 val nextId = AtomicInteger(1)
-                val elements = HashMap<Int, Element>()
-                var capturedResult = "[]"
+                val elements = ConcurrentHashMap<Int, Element>()
+                val capturedResult = AtomicReference("[]")
+
+                fun registerElement(el: Element): Int {
+                    if (elements.size >= MAX_ELEMENTS) return -1
+                    val id = nextId.getAndIncrement()
+                    elements[id] = el
+                    return id
+                }
 
                 function("__fluxDeliver") { args ->
-                    capturedResult = args.firstOrNull()?.toString() ?: "[]"
+                    val delivered = args.firstOrNull()?.toString() ?: "[]"
+                    capturedResult.set(if (delivered.length <= MAX_RESULT_CHARS) delivered else "[]")
                 }
 
                 function("__fluxLog") { args ->
@@ -57,11 +124,10 @@ object NuvioPluginEngine {
                 }
 
                 function("__fluxHtmlParse") { args ->
+                    if (elements.size >= MAX_ELEMENTS) return@function -1
                     val html = args.firstOrNull()?.toString().orEmpty()
-                    val doc = Jsoup.parse(html)
-                    val id = nextId.getAndIncrement()
-                    elements[id] = doc
-                    id
+                    val doc = Jsoup.parse(html.take(MAX_HTML_CHARS))
+                    registerElement(doc)
                 }
 
                 function("__fluxHtmlSelect") { args ->
@@ -76,8 +142,8 @@ object NuvioPluginEngine {
                     }
                     val arr = JSONArray()
                     for (el in list) {
-                        val id = nextId.getAndIncrement()
-                        elements[id] = el
+                        val id = registerElement(el)
+                        if (id < 0) break
                         arr.put(id)
                     }
                     arr.toString()
@@ -90,8 +156,8 @@ object NuvioPluginEngine {
                     val kids = if (filterSel.isBlank()) el.children() else el.children().select(filterSel)
                     val arr = JSONArray()
                     for (k in kids) {
-                        val id = nextId.getAndIncrement()
-                        elements[id] = k
+                        val id = registerElement(k)
+                        if (id < 0) break
                         arr.put(id)
                     }
                     arr.toString()
@@ -100,36 +166,26 @@ object NuvioPluginEngine {
                 function("__fluxHtmlParent") { args ->
                     val ctxId = (args.getOrNull(0) as? Number)?.toInt() ?: return@function -1
                     val parent = elements[ctxId]?.parent() ?: return@function -1
-                    val id = nextId.getAndIncrement()
-                    elements[id] = parent
-                    id
+                    registerElement(parent)
                 }
 
                 function("__fluxHtmlClosest") { args ->
                     val ctxId = (args.getOrNull(0) as? Number)?.toInt() ?: return@function -1
                     val sel = args.getOrNull(1)?.toString()?.trim().orEmpty()
                     val hit = if (sel.isNotBlank()) runCatching { elements[ctxId]?.closest(sel) }.getOrNull() else null
-                    if (hit == null) -1 else {
-                        val id = nextId.getAndIncrement()
-                        elements[id] = hit
-                        id
-                    }
+                    if (hit == null) -1 else registerElement(hit)
                 }
 
                 function("__fluxHtmlNext") { args ->
                     val ctxId = (args.getOrNull(0) as? Number)?.toInt() ?: return@function -1
                     val sib = elements[ctxId]?.nextElementSibling() ?: return@function -1
-                    val id = nextId.getAndIncrement()
-                    elements[id] = sib
-                    id
+                    registerElement(sib)
                 }
 
                 function("__fluxHtmlPrev") { args ->
                     val ctxId = (args.getOrNull(0) as? Number)?.toInt() ?: return@function -1
                     val sib = elements[ctxId]?.previousElementSibling() ?: return@function -1
-                    val id = nextId.getAndIncrement()
-                    elements[id] = sib
-                    id
+                    registerElement(sib)
                 }
 
                 function("__fluxHtmlText") { args ->
@@ -180,11 +236,7 @@ object NuvioPluginEngine {
                             }
                         }
                     }
-                    val res = runCatching {
-                        Http.request(url, method, headers, body, contentType)
-                    }.getOrElse { err ->
-                        Http.ApiResponse(0, url, err.message.orEmpty())
-                    }
+                    val res = runBoundedFetch(url, method, headers, body, contentType, startedNanos, fetchCount)
                     JSONObject().apply {
                         put("ok", res.code in 200..299)
                         put("status", res.code)
@@ -234,9 +286,39 @@ object NuvioPluginEngine {
                 }
 
                 evaluate<Any?>(wrapped)
-                capturedResult
+                capturedResult.get()
+            }
+    }
+
+    private suspend fun runBoundedFetch(
+        url: String,
+        method: String,
+        headers: Map<String, String>,
+        body: String?,
+        contentType: String,
+        startedNanos: Long,
+        fetchCount: AtomicInteger,
+    ): Http.ApiResponse {
+        val fetchNo = fetchCount.incrementAndGet()
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)
+        val remainingMs = EVAL_TIMEOUT_MS - elapsedMs
+        if (fetchNo > MAX_FETCHES_PER_EXECUTION || remainingMs <= 0L) {
+            return Http.ApiResponse(0, url, "")
+        }
+        if (!fetchSemaphore.tryAcquire()) {
+            return Http.ApiResponse(0, url, "")
+        }
+        val deferred = fetchScope.async {
+            try {
+                Http.request(url, method, headers, body, contentType)
+            } catch (e: Exception) {
+                Http.ApiResponse(0, url, e.message.orEmpty())
+            } finally {
+                fetchSemaphore.release()
             }
         }
+        return withTimeoutOrNull(minOf(FETCH_TIMEOUT_MS, remainingMs)) { deferred.await() }
+            ?: Http.ApiResponse(0, url, "fetch timeout")
     }
 
     private val BOOTSTRAP_JS = """

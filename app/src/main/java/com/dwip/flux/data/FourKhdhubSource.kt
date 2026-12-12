@@ -34,6 +34,15 @@ object FourKhdhubSource : Source {
 
     private const val FAILURE_RETRY_MS = 10 * 60 * 1000L
 
+    // Hoisted: recompiling these per call/element dominated parse time.
+    private val NON_ALNUM_REGEX = Regex("[^A-Za-z0-9\\s]")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val SEASON_WORD_REGEX = Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])")
+    private val STANDALONE_S_REGEX = Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])")
+    private const val MAX_CARDS_SCANNED = 2000
+    private const val MAX_DETAIL_CONTAINERS = 1000
+    private const val MAX_SCAN_CHARS = 4096
+
     fun setOverrideBase(url: String) {
         overrideBase = url.trim().trimEnd('/')
         cachedBase = null
@@ -102,7 +111,7 @@ object FourKhdhubSource : Source {
         season: Int? = null,
         episode: Int? = null,
     ): List<FileLink> {
-        val cleanQuery = title.replace(Regex("[^A-Za-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        val cleanQuery = title.replace(NON_ALNUM_REGEX, " ").replace(WHITESPACE_REGEX, " ").trim()
         val results = runCatching { search(cleanQuery) }.getOrDefault(emptyList())
         if (results.isEmpty()) return emptyList()
 
@@ -135,10 +144,10 @@ object FourKhdhubSource : Source {
             return itemTitle.contains(title, ignoreCase = true) ||
                 longWords.all { w -> itemTitle.contains(w, ignoreCase = true) }
         }
-        val phrase = title.trim()
+        val phrase = title.trim().take(512)
         if (phrase.isEmpty()) return false
         return Regex("(?i)(?<![A-Za-z0-9])${Pattern.quote(phrase)}(?![A-Za-z0-9])")
-            .containsMatchIn(itemTitle)
+            .containsMatchIn(itemTitle.take(8192))
     }
 
     /**
@@ -149,8 +158,12 @@ object FourKhdhubSource : Source {
      * season marker keeps the episode-only rule. Fail closed on no marker.
      */
     internal fun episodeFileMatches(label: String, season: Int?, episode: Int): Boolean {
-        val epRegex = Regex("(?i)(?:ep(?:isode)?\\s*-?\\s*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
-        if (!epRegex.containsMatchIn(label)) return false
+        // Single-class separator run: the old `\s*-?\s*` pair backtracks
+        // quadratically on a long whitespace run with no episode digit
+        // after it (measured ~7s for 20k spaces). `[\s-]*` is linear and
+        // accepts the same "EP 05" / "ep-5" / "ep - 5" shapes.
+        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        if (!epRegex.containsMatchIn(label.take(8192))) return false
         if (season == null) return true
         val explicitSeason = explicitSeasonOf(label) ?: return true
         return explicitSeason == season
@@ -158,17 +171,19 @@ object FourKhdhubSource : Source {
 
     /** Season number spelled out in [label] ("Season 2", "S02E05", standalone "S02"), or null when unmarked. */
     internal fun explicitSeasonOf(label: String): Int? {
-        Regex("(?i)season\\s*0*(\\d{1,2})(?![0-9])").find(label)
+        val scan = label.take(8192)
+        SEASON_WORD_REGEX.find(scan)
             ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        return Regex("(?i)(?<![A-Za-z0-9])s0*(\\d{1,2})(?![0-9])").find(label)
+        return STANDALONE_S_REGEX.find(scan)
             ?.groupValues?.get(1)?.toIntOrNull()
     }
 
     internal fun isCloudflareChallenge(html: String): Boolean {
-        val lower = html.lowercase()
-        return lower.contains("attention required! | cloudflare") ||
-            lower.contains("just a moment...") ||
-            lower.contains("cf-turnstile")
+        // Case-insensitive contains avoids lowercasing (copying) an
+        // up-to-8MB probe body per mirror candidate.
+        return html.contains("attention required! | cloudflare", ignoreCase = true) ||
+            html.contains("just a moment...", ignoreCase = true) ||
+            html.contains("cf-turnstile", ignoreCase = true)
     }
 
     override suspend fun detail(item: MediaItem): MediaDetail {
@@ -202,22 +217,46 @@ object FourKhdhubSource : Source {
         val files = mutableListOf<FileLink>()
         val seen = HashSet<String>()
 
-        for (container in doc.select(".download-item, .episode-download-item")) {
+        for (container in doc.select(".download-item, .episode-download-item").take(MAX_DETAIL_CONTAINERS)) {
             val containerText = container.text()
             val fileTitle = container.selectFirst(".file-title, .episode-file-title")
                 ?.text()
                 ?.let { Util.cleanLabel(it) }
                 .orEmpty()
 
-            val episode = container.selectFirst(".badge-psa")?.text()?.trim()
-                ?: container.parents().firstOrNull { it.hasClass("episode-item") }
-                    ?.selectFirst(".episode-number, .episode-title")?.text()?.trim()
+            val parentEpisodeItem = container.parents().firstOrNull { it.hasClass("episode-item") }
+            val episodeBadge = container.selectFirst(".badge-psa")?.text()?.trim()
+            val parentFallback = parentEpisodeItem
+                ?.selectFirst(".episode-title")?.text()?.trim()
+            val episode = episodeBadge ?: parentFallback
+            // Season context: individual-episode badges ("Episode-01") carry no
+            // season, so prefix the ancestor season item's "S05" label —
+            // without it findForMeta's episode-only fallback accepts the same
+            // episode number from every season (S01E01 for an S05E01 request).
+            val parentSeason = parentEpisodeItem
+                ?.selectFirst(".episode-number")?.text()?.trim()
+                ?.let { explicitSeasonOf(it) }
+            val prefix = buildString {
+                if (parentSeason != null && (episode.isNullOrBlank() || explicitSeasonOf(episode) == null)) {
+                    append("S%02d".format(parentSeason))
+                    if (!episode.isNullOrBlank()) append(" · ")
+                }
+                if (!episode.isNullOrBlank()) append(episode)
+            }.takeIf { it.isNotBlank() }
 
+            // Container-level signals computed once per container (was
+            // re-derived, incl. three regex scans of the full container
+            // text, for every anchor in the container). Scans are capped:
+            // quality/size/10-bit tokens live in the first chunk of any
+            // real download block.
+            val scanText = containerText.take(MAX_SCAN_CHARS)
             val quality = Util.qualityOf(fileTitle)
-                ?: Util.qualityOf(containerText)
+                ?: Util.qualityOf(scanText)
                 ?: "File"
-            val size = container.selectFirst(".badge-size")?.text()?.trim()
-                ?: Util.sizeOf(containerText)
+            val size = container.selectFirst(".badge-size")?.text()?.trim()?.take(32)
+                ?: Util.sizeOf(scanText)?.take(32)
+            // A bare 4K tag is not a 10-bit signal.
+            val hevc10 = Util.isLikelyHevc10Bit("$fileTitle $scanText")
 
             val anchors = container.select("a[href]")
                 .mapNotNull { anchor ->
@@ -238,17 +277,14 @@ object FourKhdhubSource : Source {
             for ((href, anchorText) in anchors) {
                 if (!seen.add(href)) continue
 
-                val prefix = if (!episode.isNullOrBlank()) "$episode · " else ""
+                val prefixStr = if (!prefix.isNullOrBlank()) "$prefix · " else ""
                 val hostLabel = anchorText.replace("Download", "", ignoreCase = true).trim()
                 val label = buildString {
-                    append(prefix)
+                    append(prefixStr)
                     append(quality)
                     if (!size.isNullOrBlank()) append(" · ").append(size)
                     if (hostLabel.isNotBlank()) append(" · ").append(hostLabel)
                 }
-                // A bare 4K tag is not a 10-bit signal.
-                val hevc10 = Util.isLikelyHevc10Bit("$fileTitle $containerText")
-
                 files += FileLink(
                     label = label,
                     url = href,
@@ -261,7 +297,9 @@ object FourKhdhubSource : Source {
             }
         }
 
-        val sorted = files.sortedWith(Util.fileComparator(DeviceCapabilities.current.decodes4kHevcMain10))
+        // Precomputed sort keys (once per link) instead of a comparator
+        // that re-runs compatibility/size regexes on every comparison.
+        val sorted = Util.sortStreams(files, DeviceCapabilities.current.decodes4kHevcMain10)
 
         return MediaDetail(
             item = item.copy(
@@ -305,7 +343,7 @@ object FourKhdhubSource : Source {
         val seen = HashSet<String>()
         val items = mutableListOf<MediaItem>()
 
-        doc.select("a.movie-card").forEach { card ->
+        doc.select("a.movie-card").take(MAX_CARDS_SCANNED).forEach { card ->
             val href = card.absUrl("href").ifBlank { card.attr("href") }
             if (href.isBlank() || !href.startsWith("http")) return@forEach
 

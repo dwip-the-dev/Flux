@@ -18,6 +18,14 @@ object ArchiveOrgSource : Source {
     private const val HOME_ROWS = 20
     private const val SEARCH_ROWS = 40
 
+    // Bounds against a compromised/proxied endpoint ignoring `rows=` and
+    // returning a huge catalog in one (8MB-capped) body: legit responses
+    // hold at most 100 rows (see buildSearchUrl) by construction.
+    private const val MAX_SEARCH_DOCS = 1000
+    private const val MAX_FILES = 1000
+    private const val MAX_JOINED_ELEMENTS = 100
+    private const val MAX_JOINED_CHARS = 8192
+
     private val VIDEO_EXTENSIONS = listOf(".mp4", ".mkv", ".webm", ".ogv", ".avi", ".mov", ".mpg", ".m4v")
     private val SEARCH_FIELDS = listOf("identifier", "title", "mediatype", "year", "creator", "description")
 
@@ -85,7 +93,7 @@ object ArchiveOrgSource : Source {
         runCatching {
             val docs = JSONObject(json).optJSONObject("response")?.optJSONArray("docs")
                 ?: return@runCatching
-            for (i in 0 until docs.length()) {
+            for (i in 0 until minOf(docs.length(), MAX_SEARCH_DOCS)) {
                 val doc = docs.optJSONObject(i) ?: continue
                 val identifier = scalarField(doc, "identifier") ?: continue
                 val mediatype = scalarField(doc, "mediatype")
@@ -144,16 +152,24 @@ object ArchiveOrgSource : Source {
         if (identifier.isBlank()) return emptyList()
         val files = root.optJSONArray("files") ?: return emptyList()
         return buildList {
-            for (i in 0 until files.length()) {
+            for (i in 0 until minOf(files.length(), MAX_FILES)) {
                 val file = files.optJSONObject(i) ?: continue
                 val name = scalarField(file, "name") ?: continue
                 val lower = name.lowercase()
                 if (lower.contains("__thumb")) continue
                 if (VIDEO_EXTENSIONS.none { lower.endsWith(it) }) continue
+                // Tolerate comma/underscore separators, but never hand an
+                // unbounded digit run to parseDouble (a megabyte of digits
+                // makes it crawl long after toLongOrNull has overflowed).
                 val sizeText = scalarField(file, "size")
-                val sizeLong = sizeText?.toLongOrNull()
-                    ?: sizeText?.toDoubleOrNull()?.toLong()
-                    ?: 0L
+                    ?.replace(",", "")?.replace("_", "")?.trim()
+                val sizeLong = if (sizeText.isNullOrEmpty() || sizeText.length > 19) {
+                    0L
+                } else {
+                    sizeText.toLongOrNull()
+                        ?: sizeText.toDoubleOrNull()?.toLong()
+                        ?: 0L
+                }
                 val url = downloadUrl(identifier, name)
                 add(
                     FileLink(
@@ -203,10 +219,18 @@ object ArchiveOrgSource : Source {
     private fun joinedField(obj: JSONObject, key: String): String? {
         val arr = obj.optJSONArray(key)
         if (arr != null) {
-            return (0 until arr.length())
-                .mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }
-                .joinToString(" ")
-                .takeIf { it.isNotBlank() }
+            // Cap elements and total chars: joining an unbounded array
+            // materializes one huge overview string per item.
+            val out = StringBuilder()
+            for (i in 0 until minOf(arr.length(), MAX_JOINED_ELEMENTS)) {
+                if (out.length >= MAX_JOINED_CHARS) break
+                val v = arr.optString(i)
+                    .takeIf { s -> s.isNotBlank() && s != "null" } ?: continue
+                if (out.isNotEmpty()) out.append(' ')
+                val remaining = MAX_JOINED_CHARS - out.length
+                out.append(if (v.length <= remaining) v else v.take(remaining))
+            }
+            return out.toString().trim().takeIf { it.isNotBlank() }
         }
         return scalarField(obj, key)
     }

@@ -1,6 +1,7 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.DebridResolver
+import com.dwip.flux.data.DownloadService
 import com.dwip.flux.data.FileLink
 import com.dwip.flux.data.TorrentHttpRange
 import com.dwip.flux.data.TorrentSessionTuning
@@ -11,6 +12,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.io.BufferedReader
+import java.io.StringReader
 import org.junit.Test
 
 class TorrentStabilityTest {
@@ -302,5 +305,168 @@ class TorrentStabilityTest {
                 lastProgressChangeMs = waitStart + 180_001L,
             )
         )
+    }
+
+    @Test
+    fun `normalizeTorrentHash accepts hex and base32 and rejects garbage`() {
+        val hex = "0123456789abcdef0123456789abcdef01234567"
+        assertEquals(hex, DebridResolver.normalizeTorrentHash(hex.uppercase(), null))
+        assertEquals(hex, DebridResolver.normalizeTorrentHash("  $hex  ", null))
+        val base32 = "abcdefghijklmnopqrstuvwxyz234567"
+        assertEquals(base32, DebridResolver.normalizeTorrentHash(base32.uppercase(), null))
+        // Blank/garbage/short hashes must fail fast instead of becoming a magnet
+        // with an invalid btih that burns every resolver + the P2P timeout ladder.
+        assertNull(DebridResolver.normalizeTorrentHash("", null))
+        assertNull(DebridResolver.normalizeTorrentHash("   ", null))
+        assertNull(DebridResolver.normalizeTorrentHash(null, null))
+        assertNull(DebridResolver.normalizeTorrentHash("abc123", null))
+        assertNull(DebridResolver.normalizeTorrentHash("g123456789abcdef0123456789abcdef01234567", null))
+        assertNull(DebridResolver.normalizeTorrentHash("not a hash at all!!!", "https://example.com/movie.mkv"))
+    }
+
+    @Test
+    fun `normalizeTorrentHash falls back to the hash embedded in the URL`() {
+        val hex = "0123456789abcdef0123456789abcdef01234567"
+        val magnet = "magnet:?xt=urn:btih:$hex&dn=Movie"
+        assertEquals(hex, DebridResolver.normalizeTorrentHash(null, magnet))
+        // An invalid field does not shadow a valid embedded hash.
+        assertEquals(hex, DebridResolver.normalizeTorrentHash("garbage", magnet))
+        // A valid field wins over a different embedded hash.
+        val other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assertEquals(other, DebridResolver.normalizeTorrentHash(other, magnet))
+    }
+
+    @Test
+    fun `parseContentRangeStart tolerates unit case and spacing`() {
+        assertEquals(500L, DownloadService.parseContentRangeStart("bytes 500-999/2000"))
+        assertEquals(500L, DownloadService.parseContentRangeStart("Bytes=500-999/2000"))
+        assertEquals(0L, DownloadService.parseContentRangeStart("bytes 0-999/2000"))
+        assertNull(DownloadService.parseContentRangeStart("bytes */2000"))
+        assertNull(DownloadService.parseContentRangeStart(null))
+        assertNull(DownloadService.parseContentRangeStart(""))
+        assertNull(DownloadService.parseContentRangeStart("garbage"))
+    }
+
+    @Test
+    fun `parseContentRangeTotal reads star and ranged totals`() {
+        assertEquals(2000L, DownloadService.parseContentRangeTotal("bytes */2000"))
+        assertEquals(2000L, DownloadService.parseContentRangeTotal("bytes 500-999/2000"))
+        assertNull(DownloadService.parseContentRangeTotal("bytes 500-999/*"))
+        assertNull(DownloadService.parseContentRangeTotal(null))
+        assertNull(DownloadService.parseContentRangeTotal("bytes 500-999"))
+    }
+
+    @Test
+    fun `totalForDownload accounts for resume offset and sliced responses`() {
+        // Normal resume: 500 bytes on disk + 1500 remaining.
+        assertEquals(2000L, DownloadService.totalForDownload(true, 500L, 1500L, 2000L))
+        assertEquals(2000L, DownloadService.totalForDownload(true, 500L, 1500L, null))
+        // Sliced 206 (only bytes 500-999 of 2000): total stays 2000 so slice
+        // EOF is treated as truncated, not COMPLETED.
+        assertEquals(2000L, DownloadService.totalForDownload(true, 500L, 500L, 2000L))
+        assertEquals(2000L, DownloadService.totalForDownload(false, 0L, 500L, 2000L))
+        // Fresh download / unknown length.
+        assertEquals(1500L, DownloadService.totalForDownload(false, 0L, 1500L, null))
+        assertEquals(0L, DownloadService.totalForDownload(true, 500L, -1L, null))
+        assertEquals(2000L, DownloadService.totalForDownload(true, 500L, -1L, 2000L))
+    }
+
+    @Test
+    fun `pickBestVideoFile never selects a zero-byte file when a playable one exists`() {
+        // A zero-byte "video" would publish a stream the HTTP layer can only
+        // 404 (fileSize 0): the requested index must fall through to the
+        // largest positive video file, not the requested zero-byte one and
+        // not a non-video file.
+        val files = listOf("movie.mkv" to 0L, "real.mkv" to 100L, "notes.txt" to 9999L)
+        assertEquals(1, TorrentHttpRange.pickBestVideoFile(files, 0))
+        // With no positive video at all, fall back to the largest positive file.
+        val noVideo = listOf("movie.mkv" to 0L, "notes.txt" to 50L)
+        assertEquals(1, TorrentHttpRange.pickBestVideoFile(noVideo, 0))
+        // A positive requested video still wins over a larger one.
+        assertEquals(0, TorrentHttpRange.pickBestVideoFile(listOf("a.mkv" to 10L, "b.mkv" to 9999L), 0))
+    }
+
+    @Test
+    fun `staleWindowPieces returns only the previous window pieces outside the new window`() {
+        // No previous window yet.
+        assertEquals(emptyList<Int>(), TorrentStallPolicy.staleWindowPieces(-1, -1, 10, 25))
+        // Normal playback slide by one piece: only the oldest piece leaves.
+        assertEquals(listOf(10), TorrentStallPolicy.staleWindowPieces(10, 25, 11, 26))
+        // Forward seek past the whole window: everything is stale.
+        assertEquals((10..25).toList(), TorrentStallPolicy.staleWindowPieces(10, 25, 40, 55))
+        // Backward seek: the old (ahead) window is stale.
+        assertEquals((40..55).toList(), TorrentStallPolicy.staleWindowPieces(40, 55, 10, 25))
+        // Partial overlap keeps the shared pieces.
+        assertEquals((10..19).toList(), TorrentStallPolicy.staleWindowPieces(10, 25, 20, 35))
+        // Identical window (refresh path): nothing stale.
+        assertEquals(emptyList<Int>(), TorrentStallPolicy.staleWindowPieces(10, 25, 10, 25))
+    }
+
+    @Test
+    fun `writeStallShouldClose fires only for a stale write phase`() {
+        val now = 1_000_000L
+        // Writing phase, no progress well past the threshold: close.
+        assertTrue(TorrentStallPolicy.writeStallShouldClose(true, now, now - 120_001L))
+        // Exactly at the threshold: still waiting.
+        assertFalse(TorrentStallPolicy.writeStallShouldClose(true, now, now - 120_000L))
+        assertFalse(TorrentStallPolicy.writeStallShouldClose(true, now, now - 5_000L))
+        // Piece-wait phase never closes, however long the wait.
+        assertFalse(TorrentStallPolicy.writeStallShouldClose(false, now, now - 999_999L))
+        // Custom threshold honoured.
+        assertTrue(TorrentStallPolicy.writeStallShouldClose(true, now, now - 31_000L, 30_000L))
+    }
+
+    @Test
+    fun `readBoundedLine parses CRLF and LF terminated lines`() {
+        val far = System.currentTimeMillis() + 60_000L
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Line("GET /stream/x.mkv HTTP/1.1"),
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("GET /stream/x.mkv HTTP/1.1\r\n")), far),
+        )
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Line("Range: bytes=0-"),
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("Range: bytes=0-\n")), far),
+        )
+    }
+
+    @Test
+    fun `readBoundedLine distinguishes EOF, partial EOF and abort`() {
+        val far = System.currentTimeMillis() + 60_000L
+        // Clean EOF with nothing read.
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Eof,
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("")), far),
+        )
+        // EOF after accumulated chars returns them (readLine parity).
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Line("partial"),
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("partial")), far),
+        )
+        // Deadline already past aborts even mid-line.
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Aborted,
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("abcdef\n")), deadlineMs = 0L),
+        )
+        // Length cap aborts (a trickled never-terminating line cannot pin a thread).
+        assertEquals(
+            TorrentHttpRange.BoundedLine.Aborted,
+            TorrentHttpRange.readBoundedLine(BufferedReader(StringReader("abcdefghij\n")), far, maxChars = 4),
+        )
+    }
+
+    @Test
+    fun `parseRangeHeader serves the suffix and open-ended probes real players send`() {
+        // VLC/MPV suffix probe for tail data; MPV/Exo open-ended streaming.
+        val suffix1 = TorrentHttpRange.parseRangeHeader("bytes=-1", 1000L)
+        assertEquals(999L, suffix1?.start)
+        assertEquals(999L, suffix1?.end)
+        assertTrue(suffix1!!.partial)
+        val openFrom0 = TorrentHttpRange.parseRangeHeader("bytes=0-", 1000L)
+        assertEquals(0L, openFrom0?.start)
+        assertEquals(999L, openFrom0?.end)
+        assertTrue(openFrom0!!.partial)
+        val openMid = TorrentHttpRange.parseRangeHeader("bytes=500-", 1000L)
+        assertEquals(500L, openMid?.start)
+        assertEquals(999L, openMid?.end)
     }
 }

@@ -12,16 +12,22 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import dalvik.system.DexClassLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
@@ -29,8 +35,28 @@ import java.util.zip.ZipInputStream
  * CloudStream 3 repository / plugins.json / .cs3 archive manager and sandboxed DEX executor.
  */
 object CloudStreamClient {
+    private const val MAX_MANIFEST_PLUGINS = 1_000
+    private const val MAX_PLUGIN_LISTS = 20
+    private const val MAX_LOADED_PLUGINS = 32
+    private const val MAX_CS3_BYTES = 64L * 1024 * 1024
+    private const val MAX_DEX_BYTES = 64L * 1024 * 1024
+    private const val MAX_MANIFEST_JSON_BYTES = 1L * 1024 * 1024
+    private const val MAX_ZIP_ENTRIES = 100
+    private const val MAX_SEARCH_RESULTS = 100
+    private const val MAX_LINKS_PER_PLUGIN = 500
+    private const val MAX_SUBTITLES_PER_PLUGIN = 100
+    private const val MAX_CONCURRENT_PLUGINS = 4
+
     var cacheDir: File? = null
     private val loadedApis = ConcurrentHashMap<String, List<MainAPI>>()
+
+    // Serializes DexClassLoader creation + PluginManager registration.
+    // Without it, concurrent fetches for the same plugin each miss the cache,
+    // download/extract the same files concurrently (truncating each other's
+    // reads), and double-register APIs; the before/after slice of the global
+    // registeredApis list also races and can steal another plugin's APIs.
+    private val loadLock = Any()
+    private val pluginSemaphore = Semaphore(MAX_CONCURRENT_PLUGINS)
 
     fun looksLikeCloudStreamRepo(rawJson: String, url: String): Boolean {
         val trimmed = rawJson.trim()
@@ -52,7 +78,8 @@ object CloudStreamClient {
         val arr = runCatching { JSONArray(rawJson.trim()) }.getOrNull() ?: return emptyList()
         val baseHttp = repoUrl.toHttpUrlOrNull()
         val list = mutableListOf<CloudStreamPluginConfig>()
-        for (i in 0 until arr.length()) {
+        var enabledCount = 0
+        for (i in 0 until minOf(arr.length(), MAX_MANIFEST_PLUGINS)) {
             val o = arr.optJSONObject(i) ?: continue
             val name = o.optString("name").ifBlank { o.optString("internalName") }.takeIf { it.isNotBlank() } ?: continue
             val rawPluginUrl = o.optString("url").takeIf { it.isNotBlank() } ?: continue
@@ -69,6 +96,8 @@ object CloudStreamClient {
                 (0 until tvArr.length()).mapNotNull { tvArr.optString(it).takeIf { s -> s.isNotBlank() } }
             } else listOf("Movie", "TvSeries")
 
+            val enabled = enabledCount < 6
+            if (enabled) enabledCount++
             list += CloudStreamPluginConfig(
                 id = "${baseHttp?.host.orEmpty()}:${o.optString("internalName").ifBlank { name }}",
                 name = name,
@@ -80,7 +109,7 @@ object CloudStreamClient {
                 tvTypes = tvTypes,
                 iconUrl = o.optString("iconUrl").takeIf { it.startsWith("http") },
                 version = o.optInt("version", 1),
-                enabled = list.count { it.enabled } < 6,
+                enabled = enabled,
             )
         }
         return list
@@ -121,7 +150,7 @@ object CloudStreamClient {
         val listsArr = repoObj.optJSONArray("pluginLists") ?: JSONArray()
         val baseHttp = cleanUrl.toHttpUrlOrNull()
         val allPlugins = mutableListOf<CloudStreamPluginConfig>()
-        for (i in 0 until listsArr.length()) {
+        for (i in 0 until minOf(listsArr.length(), MAX_PLUGIN_LISTS)) {
             val rawListUrl = listsArr.optString(i).takeIf { it.isNotBlank() } ?: continue
             val listUrl = if (rawListUrl.startsWith("http", true)) rawListUrl else baseHttp?.resolve(rawListUrl)?.toString() ?: continue
             val listRes = runCatching { Http.get(listUrl, acceptJson = true) }.getOrNull() ?: continue
@@ -148,8 +177,15 @@ object CloudStreamClient {
                 // Plugin search/load/link extraction runs blocking JS and
                 // network calls; on the caller's (Main) dispatcher that
                 // froze the stream-selection sheet for seconds at a time.
+                // The semaphore (acquired inside the timeout, so queueing
+                // counts against the budget) bounds concurrent plugin
+                // executions: plugin code such as the shim's runBlocking
+                // requests can otherwise pin multiple IO threads each and
+                // starve the shared IO pool.
                 val links = withTimeoutOrNull(14_000L) {
-                    withContext(Dispatchers.IO) { executePlugin(plugin, item, season, episode) }
+                    pluginSemaphore.withPermit {
+                        withContext(Dispatchers.IO) { executePlugin(plugin, item, season, episode) }
+                    }
                 }.orEmpty()
                 if (links.isNotEmpty()) onBatch(links)
             }
@@ -167,8 +203,8 @@ object CloudStreamClient {
         val out = mutableListOf<FileLink>()
 
         for (api in apis) {
-            runCatching {
-                val results = api.search(item.title).orEmpty()
+            try {
+                val results = api.search(item.title).orEmpty().take(MAX_SEARCH_RESULTS)
                 val bestMatch = results.firstOrNull {
                     it.name.equals(item.title, ignoreCase = true)
                 } ?: results.firstOrNull() ?: continue
@@ -191,12 +227,12 @@ object CloudStreamClient {
                     data = dataUrl,
                     isCasting = false,
                     subtitleCallback = { s: SubtitleFile ->
-                        if (s.url.startsWith("http")) {
+                        if (s.url.startsWith("http") && collectedSubs.size < MAX_SUBTITLES_PER_PLUGIN) {
                             collectedSubs += SubtitleTrack(url = s.url, lang = s.lang, source = plugin.name)
                         }
                     },
                     callback = { link: ExtractorLink ->
-                        if (link.url.startsWith("http")) {
+                        if (link.url.startsWith("http") && collectedLinks.size < MAX_LINKS_PER_PLUGIN) {
                             collectedLinks += link
                         }
                     },
@@ -219,63 +255,164 @@ object CloudStreamClient {
                         subtitles = collectedSubs,
                     )
                 }
+            } catch (e: CancellationException) {
+                // Timeout/cancellation must abort the whole plugin run, not be
+                // swallowed per-API (runCatching did) while later APIs keep
+                // executing blocking plugin code past the deadline.
+                throw e
+            } catch (_: Throwable) {
+                // Any plugin failure (including LinkageError from DEX APIs
+                // that do not match the shim) skips only this API.
             }
         }
         return out
     }
 
-    private suspend fun ensureLoadedApis(plugin: CloudStreamPluginConfig): List<MainAPI> {
+    /**
+     * Drops a plugin's loaded APIs (and its cached .cs3/.dex files) so its
+     * DexClassLoader and classes can be GC'd. Plugins currently executing
+     * keep working through their local references. Callers removing plugins
+     * should invoke this; previously nothing ever unregistered an API.
+     */
+    fun clearLoadedApisFor(plugins: List<CloudStreamPluginConfig>) {
+        synchronized(loadLock) {
+            for (plugin in plugins) {
+                val apis = loadedApis.remove(plugin.id)
+                if (!apis.isNullOrEmpty()) {
+                    synchronized(PluginManager.registeredApis) {
+                        PluginManager.registeredApis.removeAll(apis.toSet())
+                    }
+                }
+                runCatching {
+                    val root = cacheDir ?: FluxApp.instance.cacheDir
+                    val csDir = File(root, "cloudstream")
+                    File(csDir, "${plugin.pluginUrl.hashCode()}.cs3").delete()
+                    File(csDir, "${plugin.pluginUrl.hashCode()}.dex").delete()
+                    File(csDir, "oat_${plugin.pluginUrl.hashCode()}").deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun evictLoadedApisLocked(exceptId: String) {
+        while (loadedApis.size > MAX_LOADED_PLUGINS) {
+            val victimId = loadedApis.keys.firstOrNull { it != exceptId } ?: break
+            val victimApis = loadedApis.remove(victimId).orEmpty()
+            if (victimApis.isNotEmpty()) {
+                synchronized(PluginManager.registeredApis) {
+                    PluginManager.registeredApis.removeAll(victimApis.toSet())
+                }
+            }
+        }
+    }
+
+    private fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long): Boolean {
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return false
+            output.write(buffer, 0, read)
+        }
+        return true
+    }
+
+    private fun readBounded(input: InputStream, maxBytes: Long): ByteArray? {
+        val out = ByteArrayOutputStream()
+        if (!copyBounded(input, out, maxBytes)) return null
+        return out.toByteArray()
+    }
+
+    // Blocking (download/extract/load) and therefore always called under
+    // loadLock; callers are already on Dispatchers.IO.
+    private fun ensureLoadedApis(plugin: CloudStreamPluginConfig): List<MainAPI> {
         loadedApis[plugin.id]?.let { return it }
-        return runCatching {
-            val root = cacheDir ?: FluxApp.instance.cacheDir
-            val csDir = File(root, "cloudstream").apply { mkdirs() }
-            val csFile = File(csDir, "${plugin.pluginUrl.hashCode()}.cs3")
-            if (!csFile.exists() || csFile.length() < 128L) {
-                val req = okhttp3.Request.Builder().url(plugin.pluginUrl).header("User-Agent", Http.UA).build()
-                Http.playerClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return emptyList()
-                    resp.body?.byteStream()?.use { input ->
-                        csFile.outputStream().use { output -> input.copyTo(output) }
-                    }
-                }
-            }
-
-            var pluginClassName: String? = null
-            val dexOut = File(csDir, "${plugin.pluginUrl.hashCode()}.dex")
-            ZipInputStream(csFile.inputStream().buffered()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    when (entry.name) {
-                        "manifest.json" -> {
-                            val txt = zis.readBytes().toString(Charsets.UTF_8)
-                            pluginClassName = JSONObject(txt).optString("pluginClassName").takeIf { it.isNotBlank() }
-                        }
-                        "classes.dex" -> {
-                            dexOut.outputStream().use { out -> zis.copyTo(out) }
+        synchronized(loadLock) {
+            loadedApis[plugin.id]?.let { return it }
+            val after = runCatching {
+                val root = cacheDir ?: FluxApp.instance.cacheDir
+                val csDir = File(root, "cloudstream").apply { mkdirs() }
+                val csFile = File(csDir, "${plugin.pluginUrl.hashCode()}.cs3")
+                if (!csFile.exists() || csFile.length() < 128L) {
+                    val req = okhttp3.Request.Builder().url(plugin.pluginUrl).header("User-Agent", Http.UA).build()
+                    Http.playerClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return emptyList()
+                        resp.body?.byteStream()?.use { input ->
+                            csFile.outputStream().use { output ->
+                                if (!copyBounded(input, output, MAX_CS3_BYTES)) {
+                                    runCatching { csFile.delete() }
+                                    return emptyList()
+                                }
+                            }
                         }
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
-            }
-            val className = pluginClassName ?: return emptyList()
-            if (!dexOut.exists() || dexOut.length() == 0L) return emptyList()
+                if (csFile.length() > MAX_CS3_BYTES) return emptyList()
 
-            val optDir = File(csDir, "oat_${plugin.pluginUrl.hashCode()}").apply { mkdirs() }
-            val loader = DexClassLoader(dexOut.absolutePath, optDir.absolutePath, null, FluxApp.instance.classLoader)
-            val cls = loader.loadClass(className)
-            val beforeCount = PluginManager.registeredApis.size
-            val inst = cls.getDeclaredConstructor().newInstance()
-            when (inst) {
-                is Plugin -> inst.load(FluxApp.instance.applicationContext)
-                is MainAPI -> PluginManager.registeredApis.add(inst)
+                var pluginClassName: String? = null
+                val dexOut = File(csDir, "${plugin.pluginUrl.hashCode()}.dex")
+                ZipInputStream(csFile.inputStream().buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    var entryCount = 0
+                    while (entry != null) {
+                        if (++entryCount > MAX_ZIP_ENTRIES) break
+                        when (entry.name) {
+                            "manifest.json" -> {
+                                val bytes = readBounded(zis, MAX_MANIFEST_JSON_BYTES)
+                                if (bytes != null) {
+                                    val txt = bytes.toString(Charsets.UTF_8)
+                                    pluginClassName = JSONObject(txt).optString("pluginClassName").takeIf { it.isNotBlank() }
+                                }
+                            }
+                            "classes.dex" -> {
+                                dexOut.outputStream().use { out ->
+                                    if (!copyBounded(zis, out, MAX_DEX_BYTES)) {
+                                        runCatching { dexOut.delete() }
+                                        return emptyList()
+                                    }
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                val className = pluginClassName ?: return emptyList()
+                if (!dexOut.exists() || dexOut.length() == 0L) return emptyList()
+
+                val optDir = File(csDir, "oat_${plugin.pluginUrl.hashCode()}").apply { mkdirs() }
+                val loader = DexClassLoader(dexOut.absolutePath, optDir.absolutePath, null, FluxApp.instance.classLoader)
+                val cls = loader.loadClass(className)
+                val beforeCount = synchronized(PluginManager.registeredApis) {
+                    PluginManager.registeredApis.size
+                }
+                val inst = cls.getDeclaredConstructor().newInstance()
+                when (inst) {
+                    is Plugin -> inst.load(FluxApp.instance.applicationContext)
+                    is MainAPI -> synchronized(PluginManager.registeredApis) {
+                        if (!PluginManager.registeredApis.contains(inst)) {
+                            PluginManager.registeredApis.add(inst)
+                        }
+                    }
+                }
+                val slice = synchronized(PluginManager.registeredApis) {
+                    PluginManager.registeredApis.drop(beforeCount).toList()
+                }
+                // Same instance registered twice by one load() must not be
+                // returned twice (and executed twice) for this plugin.
+                val seenInstances = java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap<MainAPI, Boolean>(),
+                )
+                slice.filter { seenInstances.add(it) }
+            }.getOrDefault(emptyList())
+            if (after.isNotEmpty()) {
+                loadedApis[plugin.id] = after
+                evictLoadedApisLocked(exceptId = plugin.id)
             }
-            val after = synchronized(PluginManager.registeredApis) {
-                PluginManager.registeredApis.drop(beforeCount).toList()
-            }
-            loadedApis[plugin.id] = after
-            after
-        }.getOrDefault(emptyList())
+            return after
+        }
     }
 }
 

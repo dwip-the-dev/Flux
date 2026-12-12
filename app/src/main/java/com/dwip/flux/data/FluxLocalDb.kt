@@ -4,7 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Pure-JVM policy for [FluxLocalDb]: key hashing, TTL/expiry arithmetic and
@@ -85,6 +87,27 @@ object FluxDbPolicy {
         if (ttlMs <= 0L) return 0L
         return if (nowMs > Long.MAX_VALUE - ttlMs) Long.MAX_VALUE else nowMs + ttlMs
     }
+
+    /**
+     * Whether an error from opening/querying the database looks like a
+     * corrupt/unreadable database file (bad header, malformed disk image,
+     * truncated write) rather than a transient failure. Only corruption
+     * justifies deleting the file and recreating it: a locked database
+     * (`database is locked`), a full disk, or a plain SQL error must NOT
+     * trigger deletion. Matched on the exception class name and message
+     * so this policy stays pure JVM (no android.database stubs in tests).
+     */
+    fun isCorruptionError(errorClassName: String?, message: String?): Boolean {
+        if (errorClassName.orEmpty().endsWith("SQLiteDatabaseCorruptException")) return true
+        val msg = message?.lowercase(Locale.ROOT).orEmpty()
+        if (msg.isEmpty()) return false
+        return msg.contains("corrupt") ||
+            msg.contains("malformed") ||
+            msg.contains("not a database") ||
+            msg.contains("invalid header") ||
+            msg.contains("file is encrypted") ||
+            msg.contains("disk image")
+    }
 }
 
 /** One cached episode-guide row: season/episode numbers plus optional metadata. */
@@ -124,7 +147,14 @@ data class EpisodeGuideRow(
  * "database closed"/locked errors and lost cache reads/writes) -- so
  * callers that create short-lived helpers should `close()` the helper
  * when done with it. The long-lived `StreamResolver` instance keeps its
- * connection open for the process lifetime, which is intended.
+ * connection open for the process lifetime, which is intended. In
+ * production there is exactly one helper (the `StreamResolver` lazy in
+ * the `FluxApp.resolver` singleton), so the per-instance `@Synchronized`
+ * methods fully serialize access; WAL + a busy timeout (see `init` /
+ * `onConfigure`) additionally keep a hypothetical second helper or a
+ * second process from failing reads with `database is locked` — such a
+ * failure is only ever swallowed as a neutral cache miss, never as
+ * corruption, so it can never trigger the delete-and-recreate path.
  *
  * [onUpgrade] drops and recreates all tables. That is acceptable at v1
  * because every table here is a reconstructable cache; a future version
@@ -213,30 +243,98 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         onCreate(db)
     }
 
+    init {
+        // WAL before the first open: readers no longer block the single
+        // writer (and vice versa) under the default rollback journal. The
+        // corruption-recovery path already deletes -wal/-shm sidecars.
+        runCatching { setWriteAheadLoggingEnabled(true) }
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        // Wait briefly for a contended writer instead of failing instantly
+        // with SQLITE_BUSY (which every caller swallows as a cache miss).
+        runCatching { db.execSQL("PRAGMA busy_timeout = 5000") }
+    }
+
+    private val appContext: Context = context.applicationContext
+
+    /**
+     * Set when a corruption delete+retry also failed; stops every later
+     * call from re-attempting the delete (which would churn disk on each
+     * cache access). Reset by a successful recovery retry, so a later,
+     * separate corruption in the same process can still recover.
+     * Guarded by the `@Synchronized` public methods.
+     */
+    private var corruptionRecoveryFailed = false
+
+    /**
+     * Runs [block] against the readable/writable database, returning null
+     * on any failure (preserving the historical swallow-and-default
+     * contract of every public method). If the failure looks like a
+     * corrupt database file (see [FluxDbPolicy.isCorruptionError]) the
+     * file is deleted and [block] is retried exactly once against a
+     * freshly created database: previously a corrupt `flux.db` made
+     * every call fail forever (swallowed), silently disabling the cache
+     * until app data was cleared. All tables here are reconstructable
+     * caches, so delete-and-recreate loses nothing durable. [block] must
+     * be idempotent for the retry (all call sites are: upserts/replaces
+     * and reads, and a failed [putEpisodes] transaction is rolled back by
+     * its `finally` before the retry).
+     */
+    private inline fun <T> withDatabase(writable: Boolean, block: (SQLiteDatabase) -> T): T? {
+        try {
+            return block(if (writable) writableDatabase else readableDatabase)
+        } catch (e: Exception) {
+            if (corruptionRecoveryFailed ||
+                !FluxDbPolicy.isCorruptionError(e.javaClass.name, e.message)
+            ) {
+                return null
+            }
+        }
+        // Corruption recovery: close the poisoned handle, delete the file
+        // (plus WAL/journal sidecars deleteDatabase may leave behind),
+        // then retry once; the helper recreates the schema via onCreate.
+        runCatching { close() }
+        runCatching {
+            appContext.deleteDatabase(FluxDbPolicy.DB_NAME)
+            val dbPath = appContext.getDatabasePath(FluxDbPolicy.DB_NAME).path
+            for (suffix in listOf("-journal", "-wal", "-shm")) {
+                runCatching { File(dbPath + suffix).delete() }
+            }
+        }
+        return try {
+            val result = block(if (writable) writableDatabase else readableDatabase)
+            corruptionRecoveryFailed = false
+            result
+        } catch (e: Exception) {
+            corruptionRecoveryFailed = true
+            null
+        }
+    }
+
     /** Inserts or replaces the cached row for [item] (`CONFLICT_REPLACE`). */
     @Synchronized
     fun upsertMedia(item: MediaItem, nowMs: Long = System.currentTimeMillis()) {
         if (item.id.isBlank()) return
-        runCatching {
-            writableDatabase.let { db ->
-                val values = ContentValues().apply {
-                    put(FluxDbPolicy.COL_MEDIA_ID, item.id)
-                    put(FluxDbPolicy.COL_MEDIA_SOURCE_KEY, item.source.key)
-                    put(FluxDbPolicy.COL_MEDIA_TITLE, item.title)
-                    put(FluxDbPolicy.COL_MEDIA_POSTER, item.poster)
-                    put(FluxDbPolicy.COL_MEDIA_BACKDROP, item.backdrop)
-                    put(FluxDbPolicy.COL_MEDIA_OVERVIEW, item.overview)
-                    put(FluxDbPolicy.COL_MEDIA_YEAR, item.year)
-                    put(FluxDbPolicy.COL_MEDIA_KIND, item.kind.name)
-                    put(FluxDbPolicy.COL_MEDIA_UPDATED_AT, nowMs)
-                }
-                db.insertWithOnConflict(
-                    FluxDbPolicy.TABLE_MEDIA_CACHE,
-                    null,
-                    values,
-                    SQLiteDatabase.CONFLICT_REPLACE,
-                )
+        withDatabase(writable = true) { db ->
+            val values = ContentValues().apply {
+                put(FluxDbPolicy.COL_MEDIA_ID, item.id)
+                put(FluxDbPolicy.COL_MEDIA_SOURCE_KEY, item.source.key)
+                put(FluxDbPolicy.COL_MEDIA_TITLE, item.title)
+                put(FluxDbPolicy.COL_MEDIA_POSTER, item.poster)
+                put(FluxDbPolicy.COL_MEDIA_BACKDROP, item.backdrop)
+                put(FluxDbPolicy.COL_MEDIA_OVERVIEW, item.overview)
+                put(FluxDbPolicy.COL_MEDIA_YEAR, item.year)
+                put(FluxDbPolicy.COL_MEDIA_KIND, item.kind.name)
+                put(FluxDbPolicy.COL_MEDIA_UPDATED_AT, nowMs)
             }
+            db.insertWithOnConflict(
+                FluxDbPolicy.TABLE_MEDIA_CACHE,
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
         }
     }
 
@@ -244,57 +342,55 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun getMedia(id: String, sourceKey: String): MediaItem? {
         if (id.isBlank() || sourceKey.isBlank()) return null
-        return runCatching {
-            readableDatabase.let { db ->
-                val columns = arrayOf(
-                    FluxDbPolicy.COL_MEDIA_ID,
-                    FluxDbPolicy.COL_MEDIA_SOURCE_KEY,
-                    FluxDbPolicy.COL_MEDIA_TITLE,
-                    FluxDbPolicy.COL_MEDIA_POSTER,
-                    FluxDbPolicy.COL_MEDIA_BACKDROP,
-                    FluxDbPolicy.COL_MEDIA_OVERVIEW,
-                    FluxDbPolicy.COL_MEDIA_YEAR,
-                    FluxDbPolicy.COL_MEDIA_KIND,
-                )
-                db.query(
-                    FluxDbPolicy.TABLE_MEDIA_CACHE,
-                    columns,
-                    "${FluxDbPolicy.COL_MEDIA_ID} = ? AND ${FluxDbPolicy.COL_MEDIA_SOURCE_KEY} = ?",
-                    arrayOf(id, sourceKey),
-                    null,
-                    null,
-                    null,
-                    "1",
-                ).use { cursor ->
-                    if (!cursor.moveToFirst()) {
-                        null
-                    } else {
-                        fun text(column: String): String? =
-                            cursor.getString(cursor.getColumnIndex(column))
+        return withDatabase(writable = false) { db ->
+            val columns = arrayOf(
+                FluxDbPolicy.COL_MEDIA_ID,
+                FluxDbPolicy.COL_MEDIA_SOURCE_KEY,
+                FluxDbPolicy.COL_MEDIA_TITLE,
+                FluxDbPolicy.COL_MEDIA_POSTER,
+                FluxDbPolicy.COL_MEDIA_BACKDROP,
+                FluxDbPolicy.COL_MEDIA_OVERVIEW,
+                FluxDbPolicy.COL_MEDIA_YEAR,
+                FluxDbPolicy.COL_MEDIA_KIND,
+            )
+            db.query(
+                FluxDbPolicy.TABLE_MEDIA_CACHE,
+                columns,
+                "${FluxDbPolicy.COL_MEDIA_ID} = ? AND ${FluxDbPolicy.COL_MEDIA_SOURCE_KEY} = ?",
+                arrayOf(id, sourceKey),
+                null,
+                null,
+                null,
+                "1",
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    null
+                } else {
+                    fun text(column: String): String? =
+                        cursor.getString(cursor.getColumnIndex(column))
 
-                        MediaItem(
-                            id = text(FluxDbPolicy.COL_MEDIA_ID)?.takeIf { it.isNotBlank() } ?: id,
-                            title = text(FluxDbPolicy.COL_MEDIA_TITLE)
-                                ?.takeIf { it.isNotBlank() } ?: "Untitled",
-                            poster = text(FluxDbPolicy.COL_MEDIA_POSTER)
-                                ?.takeIf { it.isNotBlank() },
-                            source = SourceId.from(text(FluxDbPolicy.COL_MEDIA_SOURCE_KEY)),
-                            year = text(FluxDbPolicy.COL_MEDIA_YEAR)
-                                ?.takeIf { it.isNotBlank() },
-                            kind = runCatching {
-                                MediaKind.valueOf(
-                                    text(FluxDbPolicy.COL_MEDIA_KIND) ?: MediaKind.UNKNOWN.name,
-                                )
-                            }.getOrDefault(MediaKind.UNKNOWN),
-                            backdrop = text(FluxDbPolicy.COL_MEDIA_BACKDROP)
-                                ?.takeIf { it.isNotBlank() },
-                            overview = text(FluxDbPolicy.COL_MEDIA_OVERVIEW)
-                                ?.takeIf { it.isNotBlank() },
-                        )
-                    }
+                    MediaItem(
+                        id = text(FluxDbPolicy.COL_MEDIA_ID)?.takeIf { it.isNotBlank() } ?: id,
+                        title = text(FluxDbPolicy.COL_MEDIA_TITLE)
+                            ?.takeIf { it.isNotBlank() } ?: "Untitled",
+                        poster = text(FluxDbPolicy.COL_MEDIA_POSTER)
+                            ?.takeIf { it.isNotBlank() },
+                        source = SourceId.from(text(FluxDbPolicy.COL_MEDIA_SOURCE_KEY)),
+                        year = text(FluxDbPolicy.COL_MEDIA_YEAR)
+                            ?.takeIf { it.isNotBlank() },
+                        kind = runCatching {
+                            MediaKind.valueOf(
+                                text(FluxDbPolicy.COL_MEDIA_KIND) ?: MediaKind.UNKNOWN.name,
+                            )
+                        }.getOrDefault(MediaKind.UNKNOWN),
+                        backdrop = text(FluxDbPolicy.COL_MEDIA_BACKDROP)
+                            ?.takeIf { it.isNotBlank() },
+                        overview = text(FluxDbPolicy.COL_MEDIA_OVERVIEW)
+                            ?.takeIf { it.isNotBlank() },
+                    )
                 }
             }
-        }.getOrNull()
+        }
     }
 
     /** Inserts or replaces a resolved-stream payload for [url] with a TTL. */
@@ -306,22 +402,20 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (url.isBlank()) return
-        runCatching {
-            val trimmedUrl = url.trim()
-            val values = ContentValues().apply {
-                put(FluxDbPolicy.COL_STREAM_URL_HASH, FluxDbPolicy.streamCacheKey(trimmedUrl))
-                put(FluxDbPolicy.COL_STREAM_URL, trimmedUrl)
-                put(FluxDbPolicy.COL_STREAM_RESOLVED_JSON, resolvedJson)
-                put(FluxDbPolicy.COL_STREAM_EXPIRES_AT, FluxDbPolicy.cacheExpiryMs(nowMs, ttlMs))
-            }
-            writableDatabase.let { db ->
-                db.insertWithOnConflict(
-                    FluxDbPolicy.TABLE_STREAM_CACHE,
-                    null,
-                    values,
-                    SQLiteDatabase.CONFLICT_REPLACE,
-                )
-            }
+        val trimmedUrl = url.trim()
+        val values = ContentValues().apply {
+            put(FluxDbPolicy.COL_STREAM_URL_HASH, FluxDbPolicy.streamCacheKey(trimmedUrl))
+            put(FluxDbPolicy.COL_STREAM_URL, trimmedUrl)
+            put(FluxDbPolicy.COL_STREAM_RESOLVED_JSON, resolvedJson)
+            put(FluxDbPolicy.COL_STREAM_EXPIRES_AT, FluxDbPolicy.cacheExpiryMs(nowMs, ttlMs))
+        }
+        withDatabase(writable = true) { db ->
+            db.insertWithOnConflict(
+                FluxDbPolicy.TABLE_STREAM_CACHE,
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
         }
     }
 
@@ -333,51 +427,49 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun getStreamCache(url: String, nowMs: Long = System.currentTimeMillis()): String? {
         if (url.isBlank()) return null
-        return runCatching {
-            val hash = FluxDbPolicy.streamCacheKey(url)
-            // Writable handle: an expired hit must be deletable in the same pass.
-            writableDatabase.let { db ->
-                var resolvedJson: String? = null
-                var expiresAt = 0L
-                var found = false
-                db.query(
-                    FluxDbPolicy.TABLE_STREAM_CACHE,
-                    arrayOf(
-                        FluxDbPolicy.COL_STREAM_RESOLVED_JSON,
-                        FluxDbPolicy.COL_STREAM_EXPIRES_AT,
-                    ),
-                    "${FluxDbPolicy.COL_STREAM_URL_HASH} = ?",
-                    arrayOf(hash),
-                    null,
-                    null,
-                    null,
-                    "1",
-                ).use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        found = true
-                        expiresAt = cursor.getLong(
-                            cursor.getColumnIndex(FluxDbPolicy.COL_STREAM_EXPIRES_AT),
-                        )
-                        resolvedJson = cursor.getString(
-                            cursor.getColumnIndex(FluxDbPolicy.COL_STREAM_RESOLVED_JSON),
-                        )
-                    }
-                }
-                when {
-                    !found -> null
-                    FluxDbPolicy.isExpired(expiresAt, nowMs) -> {
-                        // Lazily delete the expired row (cursor already closed).
-                        db.delete(
-                            FluxDbPolicy.TABLE_STREAM_CACHE,
-                            "${FluxDbPolicy.COL_STREAM_URL_HASH} = ?",
-                            arrayOf(hash),
-                        )
-                        null
-                    }
-                    else -> resolvedJson
+        val hash = FluxDbPolicy.streamCacheKey(url)
+        // Writable handle: an expired hit must be deletable in the same pass.
+        return withDatabase(writable = true) { db ->
+            var resolvedJson: String? = null
+            var expiresAt = 0L
+            var found = false
+            db.query(
+                FluxDbPolicy.TABLE_STREAM_CACHE,
+                arrayOf(
+                    FluxDbPolicy.COL_STREAM_RESOLVED_JSON,
+                    FluxDbPolicy.COL_STREAM_EXPIRES_AT,
+                ),
+                "${FluxDbPolicy.COL_STREAM_URL_HASH} = ?",
+                arrayOf(hash),
+                null,
+                null,
+                null,
+                "1",
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    found = true
+                    expiresAt = cursor.getLong(
+                        cursor.getColumnIndex(FluxDbPolicy.COL_STREAM_EXPIRES_AT),
+                    )
+                    resolvedJson = cursor.getString(
+                        cursor.getColumnIndex(FluxDbPolicy.COL_STREAM_RESOLVED_JSON),
+                    )
                 }
             }
-        }.getOrNull()
+            when {
+                !found -> null
+                FluxDbPolicy.isExpired(expiresAt, nowMs) -> {
+                    // Lazily delete the expired row (cursor already closed).
+                    db.delete(
+                        FluxDbPolicy.TABLE_STREAM_CACHE,
+                        "${FluxDbPolicy.COL_STREAM_URL_HASH} = ?",
+                        arrayOf(hash),
+                    )
+                    null
+                }
+                else -> resolvedJson
+            }
+        }
     }
 
     /**
@@ -386,15 +478,13 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
      * number of rows deleted.
      */
     @Synchronized
-    fun clearExpiredStreamCache(nowMs: Long): Int = runCatching {
-        writableDatabase.let { db ->
-            db.delete(
-                FluxDbPolicy.TABLE_STREAM_CACHE,
-                "${FluxDbPolicy.COL_STREAM_EXPIRES_AT} > 0 AND ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} <= ?",
-                arrayOf(nowMs.toString()),
-            )
-        }
-    }.getOrDefault(0)
+    fun clearExpiredStreamCache(nowMs: Long): Int = withDatabase(writable = true) { db ->
+        db.delete(
+            FluxDbPolicy.TABLE_STREAM_CACHE,
+            "${FluxDbPolicy.COL_STREAM_EXPIRES_AT} > 0 AND ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} <= ?",
+            arrayOf(nowMs.toString()),
+        )
+    } ?: 0
 
     /**
      * Replaces the cached guide for [seriesKey] with [episodes] in one
@@ -408,34 +498,32 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun putEpisodes(seriesKey: String, episodes: List<EpisodeGuideRow>) {
         if (seriesKey.isBlank() || episodes.isEmpty()) return
-        runCatching {
-            writableDatabase.let { db ->
-                db.beginTransaction()
-                try {
-                    db.delete(
-                        FluxDbPolicy.TABLE_EPISODE_GUIDE,
-                        "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
-                        arrayOf(seriesKey),
-                    )
-                    episodes.forEach { episode ->
-                        val values = ContentValues().apply {
-                            put(FluxDbPolicy.COL_EPISODE_SERIES_KEY, seriesKey)
-                            put(FluxDbPolicy.COL_EPISODE_SEASON, episode.season)
-                            put(FluxDbPolicy.COL_EPISODE_EPISODE, episode.episode)
-                            put(FluxDbPolicy.COL_EPISODE_TITLE, episode.title)
-                            put(FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS, episode.airEpochMs)
-                        }
-                        db.insertWithOnConflict(
-                            FluxDbPolicy.TABLE_EPISODE_GUIDE,
-                            null,
-                            values,
-                            SQLiteDatabase.CONFLICT_REPLACE,
-                        )
+        withDatabase(writable = true) { db ->
+            db.beginTransaction()
+            try {
+                db.delete(
+                    FluxDbPolicy.TABLE_EPISODE_GUIDE,
+                    "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
+                    arrayOf(seriesKey),
+                )
+                episodes.forEach { episode ->
+                    val values = ContentValues().apply {
+                        put(FluxDbPolicy.COL_EPISODE_SERIES_KEY, seriesKey)
+                        put(FluxDbPolicy.COL_EPISODE_SEASON, episode.season)
+                        put(FluxDbPolicy.COL_EPISODE_EPISODE, episode.episode)
+                        put(FluxDbPolicy.COL_EPISODE_TITLE, episode.title)
+                        put(FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS, episode.airEpochMs)
                     }
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
+                    db.insertWithOnConflict(
+                        FluxDbPolicy.TABLE_EPISODE_GUIDE,
+                        null,
+                        values,
+                        SQLiteDatabase.CONFLICT_REPLACE,
+                    )
                 }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         }
     }
@@ -444,59 +532,55 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun getEpisodes(seriesKey: String): List<EpisodeGuideRow> {
         if (seriesKey.isBlank()) return emptyList()
-        return runCatching {
-            readableDatabase.let { db ->
-                val rows = mutableListOf<EpisodeGuideRow>()
-                db.query(
-                    FluxDbPolicy.TABLE_EPISODE_GUIDE,
-                    arrayOf(
-                        FluxDbPolicy.COL_EPISODE_SEASON,
-                        FluxDbPolicy.COL_EPISODE_EPISODE,
-                        FluxDbPolicy.COL_EPISODE_TITLE,
-                        FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS,
-                    ),
-                    "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
-                    arrayOf(seriesKey),
-                    null,
-                    null,
-                    "${FluxDbPolicy.COL_EPISODE_SEASON} ASC, ${FluxDbPolicy.COL_EPISODE_EPISODE} ASC",
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        rows += EpisodeGuideRow(
-                            season = cursor.getInt(
-                                cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_SEASON),
-                            ),
-                            episode = cursor.getInt(
-                                cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_EPISODE),
-                            ),
-                            title = cursor.getString(
-                                cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_TITLE),
-                            ),
-                            airEpochMs = cursor.getLong(
-                                cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS),
-                            ),
-                        )
-                    }
+        return withDatabase(writable = false) { db ->
+            val rows = mutableListOf<EpisodeGuideRow>()
+            db.query(
+                FluxDbPolicy.TABLE_EPISODE_GUIDE,
+                arrayOf(
+                    FluxDbPolicy.COL_EPISODE_SEASON,
+                    FluxDbPolicy.COL_EPISODE_EPISODE,
+                    FluxDbPolicy.COL_EPISODE_TITLE,
+                    FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS,
+                ),
+                "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
+                arrayOf(seriesKey),
+                null,
+                null,
+                "${FluxDbPolicy.COL_EPISODE_SEASON} ASC, ${FluxDbPolicy.COL_EPISODE_EPISODE} ASC",
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    rows += EpisodeGuideRow(
+                        season = cursor.getInt(
+                            cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_SEASON),
+                        ),
+                        episode = cursor.getInt(
+                            cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_EPISODE),
+                        ),
+                        title = cursor.getString(
+                            cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_TITLE),
+                        ),
+                        airEpochMs = cursor.getLong(
+                            cursor.getColumnIndex(FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS),
+                        ),
+                    )
                 }
-                rows.toList()
             }
-        }.getOrDefault(emptyList())
+            rows.toList()
+        } ?: emptyList()
     }
 
     /** Deletes every row from all three cache tables. */
     @Synchronized
     fun clearAllCaches() {
-        runCatching {
-            writableDatabase.let { db ->
-                db.beginTransaction()
-                try {
-                    db.delete(FluxDbPolicy.TABLE_MEDIA_CACHE, null, null)
-                    db.delete(FluxDbPolicy.TABLE_STREAM_CACHE, null, null)
-                    db.delete(FluxDbPolicy.TABLE_EPISODE_GUIDE, null, null)
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
-                }
+        withDatabase(writable = true) { db ->
+            db.beginTransaction()
+            try {
+                db.delete(FluxDbPolicy.TABLE_MEDIA_CACHE, null, null)
+                db.delete(FluxDbPolicy.TABLE_STREAM_CACHE, null, null)
+                db.delete(FluxDbPolicy.TABLE_EPISODE_GUIDE, null, null)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         }
     }

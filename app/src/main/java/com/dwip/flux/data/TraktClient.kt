@@ -14,6 +14,8 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 
 data class TraktSyncSnapshot(
     val username: String?,
@@ -131,13 +133,25 @@ object TraktClient {
     // Single-flight result cache: concurrent 401 handlers all present the SAME old
     // refresh token; only the first may actually refresh (Trakt rotates refresh tokens,
     // so reusing the old one afterwards can fail/revoke the token family).
+    // The cache is time-boxed: successes are reused only for a short window (long
+    // enough to coalesce the parallel 401 handlers of one sync, short enough that a
+    // caller still holding a long-rotated token eventually attempts a real refresh
+    // instead of being handed the same stale access token forever), and failures
+    // suppress immediate re-attempts with the same token so a burst of parallel
+    // 401s cannot stampede the token endpoint when the first refresh fails.
     private var lastRefreshAttemptToken: String? = null
     private var lastRefreshedTokens: TraktRefreshedTokens? = null
+    private var lastRefreshAttemptAtMs = 0L
+    private var lastRefreshFailedToken: String? = null
+    private var lastRefreshFailedAtMs = 0L
+    private const val REFRESH_SUCCESS_CACHE_MS = 30 * 60_000L
+    private const val REFRESH_FAILURE_COOLDOWN_MS = 10_000L
     private val scrobbleMutex = Mutex()
     @Volatile private var lastWriteRequestAtMs = 0L
     private const val MIN_WRITE_INTERVAL_MS = 1_000L
 
     @Volatile private var circuitOpenUntilMs = 0L
+    private val circuitLock = Any()
     private val circuitFailures = AtomicInteger(0)
     private const val CIRCUIT_BASE_COOLDOWN_MS = 2 * 60_000L
     private const val CIRCUIT_MAX_COOLDOWN_MS = 30 * 60_000L
@@ -165,9 +179,73 @@ object TraktClient {
     }
 
     private fun tripCircuit() {
-        val failures = circuitFailures.incrementAndGet()
-        val cooldown = (CIRCUIT_BASE_COOLDOWN_MS shl (failures - 1).coerceAtMost(4)).coerceAtMost(CIRCUIT_MAX_COOLDOWN_MS)
-        circuitOpenUntilMs = System.currentTimeMillis() + cooldown
+        synchronized(circuitLock) {
+            val now = System.currentTimeMillis()
+            // Already open: parallel failures from one sync (fetchFullSync fans
+            // out ~7 calls) must not each multiply the cooldown to the 30-minute
+            // cap. Only the trip that actually opens the circuit counts.
+            if (now < circuitOpenUntilMs) return
+            val failures = circuitFailures.incrementAndGet()
+            val cooldown = (CIRCUIT_BASE_COOLDOWN_MS shl (failures - 1).coerceAtMost(4)).coerceAtMost(CIRCUIT_MAX_COOLDOWN_MS)
+            circuitOpenUntilMs = now + cooldown
+        }
+    }
+
+    /**
+     * Bounds a server-supplied device-code lifetime. The VM derives its poll
+     * deadline directly from `expires_in`, so junk values must not produce an
+     * instant deadline (<=0) or an effectively unbounded poll (Int.MAX_VALUE
+     * seconds * 1000 ms in VM arithmetic). Trakt issues ~600s codes.
+     */
+    internal fun clampDeviceExpiresInSec(raw: Int): Int = raw.coerceIn(30, 3_600)
+
+    /** Bounds a server-supplied poll interval (huge values would hang the poll between attempts). */
+    internal fun clampPollIntervalSec(raw: Int): Int = raw.coerceIn(3, 60)
+
+    /**
+     * True when a Trakt/Simkl sync auxiliary response must fail the whole
+     * snapshot instead of being parsed as "empty": 401 / 429 / 5xx / synthetic
+     * transport failures (0 / 599, circuit-open 503), and 2xx with a blank body
+     * (Http returns "" for over-cap bodies — indistinguishable from a legit
+     * `[]` unless blank is treated as failure). Letting these through would
+     * make the caller replace the saved watchlist/ratings/history with empty.
+     */
+    internal fun isSyncAuxFailure(code: Int, bodyBlank: Boolean = false): Boolean =
+        code == 0 || code == 401 || code == 429 || code == 599 || code >= 500 ||
+            // Blank-body failure only for 200 (Http over-cap preserves the
+            // real code): a legit 204 No Content must not fail the sync.
+            (code == 200 && bodyBlank)
+
+    /**
+     * True when [body] is byte-identical to the previous fetched page. A server
+     * that ignores `page=` returns the same page repeatedly; merging it would
+     * duplicate every watched record downstream. Length + hashCode is enough
+     * here (a collision only truncates further pagination of one sync).
+     */
+    internal fun isRepeatedPage(body: String, prevLength: Int, prevHash: Int): Boolean =
+        prevLength >= 0 && body.length == prevLength && body.hashCode() == prevHash
+
+    /** `Retry-After` header (delta-seconds form) in ms, capped; null when absent/garbage. */
+    internal fun parseRetryAfterMs(headers: Map<String, String>): Long? {
+        val raw = headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value
+            ?.trim() ?: return null
+        val seconds = raw.toLongOrNull() ?: return null
+        if (seconds < 0L) return null
+        return (seconds * 1_000L).coerceAtMost(30_000L)
+    }
+
+    /**
+     * Backoff before retrying a transient response: `Retry-After` wins for 429,
+     * otherwise exponential-ish base, plus up to 500ms jitter so parallel sync
+     * calls that were rate-limited together do not retry in lockstep.
+     */
+    internal fun retryBackoffMs(code: Int, attempt: Int, retryAfterMs: Long? = null): Long {
+        val base = when {
+            code == 429 && retryAfterMs != null -> retryAfterMs
+            code == 429 -> 4_000L
+            else -> 1_800L * (attempt + 1)
+        }
+        return base + Random.nextLong(0L, 501L)
     }
 
     private fun resetCircuit() {
@@ -199,14 +277,32 @@ object TraktClient {
     ): TraktRefreshedTokens? {
         if (clientId.isBlank() || refreshToken.isBlank()) return null
         return tokenRefreshMutex.withLock {
-            // Another caller already refreshed with this exact token: reuse its result.
-            if (refreshToken.trim() == lastRefreshAttemptToken) {
+            val trimmedRefresh = refreshToken.trim()
+            val now = System.currentTimeMillis()
+            // Another caller already refreshed with this exact token: reuse its
+            // result while the cache is fresh (see REFRESH_SUCCESS_CACHE_MS).
+            if (trimmedRefresh == lastRefreshAttemptToken &&
+                now - lastRefreshAttemptAtMs < REFRESH_SUCCESS_CACHE_MS
+            ) {
                 lastRefreshedTokens?.let { return@withLock it }
+            }
+            // A refresh attempt with this exact token just failed: fail fast
+            // instead of letting every parallel 401 handler stampede the token
+            // endpoint with its own attempt.
+            if (trimmedRefresh == lastRefreshFailedToken &&
+                now - lastRefreshFailedAtMs < REFRESH_FAILURE_COOLDOWN_MS
+            ) {
+                return@withLock null
             }
             // Tokens minted before the browser OAuth flow were authorized
             // against the oob / trakt.tv redirect URIs; the token endpoint
             // can expect the same redirect_uri back on refresh, so fall
-            // through the candidates until one succeeds.
+            // through the candidates until one succeeds — but only past
+            // definitive rejections (400/401/403 do not rotate the token).
+            // A transient failure (network error, 429, 5xx, garbled 200) stops
+            // the fall-through: the request may already have rotated the
+            // refresh token server-side, and re-presenting the old token under
+            // another redirect_uri risks Trakt revoking the token family.
             val candidates = listOf(
                 redirectUri,
                 REDIRECT_URI,
@@ -214,15 +310,30 @@ object TraktClient {
                 LEGACY_WEB_REDIRECT_URI,
             ).distinct()
             for (candidate in candidates) {
-                val refreshed = refreshWithRedirect(clientId, clientSecret, refreshToken, candidate)
-                if (refreshed != null) {
-                    lastRefreshAttemptToken = refreshToken.trim()
-                    lastRefreshedTokens = refreshed
-                    return@withLock refreshed
+                when (val outcome = refreshWithRedirect(clientId, clientSecret, refreshToken, candidate)) {
+                    is RefreshOutcome.Success -> {
+                        lastRefreshAttemptToken = trimmedRefresh
+                        lastRefreshedTokens = outcome.tokens
+                        lastRefreshAttemptAtMs = System.currentTimeMillis()
+                        lastRefreshFailedToken = null
+                        return@withLock outcome.tokens
+                    }
+                    RefreshOutcome.Transient -> break
+                    RefreshOutcome.Rejected -> Unit
                 }
             }
+            lastRefreshFailedToken = trimmedRefresh
+            lastRefreshFailedAtMs = System.currentTimeMillis()
             null
         }
+    }
+
+    private sealed interface RefreshOutcome {
+        data class Success(val tokens: TraktRefreshedTokens) : RefreshOutcome
+        /** Definitive rejection (wrong redirect_uri/client): safe to try the next candidate. */
+        data object Rejected : RefreshOutcome
+        /** Network/5xx/garbled: the token may have rotated server-side; do not re-present it. */
+        data object Transient : RefreshOutcome
     }
 
     private suspend fun refreshWithRedirect(
@@ -230,7 +341,7 @@ object TraktClient {
         clientSecret: String,
         refreshToken: String,
         redirectUri: String,
-    ): TraktRefreshedTokens? {
+    ): RefreshOutcome {
         val payload = JSONObject().apply {
             put("refresh_token", refreshToken.trim())
             put("client_id", clientId.trim())
@@ -249,14 +360,22 @@ object TraktClient {
         } catch (err: CancellationException) {
             throw err
         } catch (_: Exception) {
-            return null
+            // The POST may have reached the server (and rotated the token)
+            // before the failure: never re-present the old refresh token.
+            return RefreshOutcome.Transient
         }
-        if (res.code !in 200..299) return null
-        val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return null
-        val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return null
+        if (res.code !in 200..299) {
+            return if (res.code == 400 || res.code == 401 || res.code == 403) {
+                RefreshOutcome.Rejected
+            } else {
+                RefreshOutcome.Transient
+            }
+        }
+        val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: return RefreshOutcome.Transient
+        val newAccess = obj.optString("access_token").takeIf { it.isNotBlank() } ?: return RefreshOutcome.Transient
         val newRefresh = obj.optString("refresh_token").ifBlank { refreshToken.trim() }
         resetCircuit()
-        return TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh)
+        return RefreshOutcome.Success(TraktRefreshedTokens(accessToken = newAccess, refreshToken = newRefresh))
     }
 
     private suspend fun executeAuthorized(
@@ -321,8 +440,7 @@ object TraktClient {
             }
 
             if (res.code in transientRetryCodes && attempt < maxRetries) {
-                val backoffMs = if (res.code == 429) 4_000L else 1_800L * (attempt + 1)
-                delay(backoffMs)
+                delay(retryBackoffMs(res.code, attempt, parseRetryAfterMs(res.headers)))
                 continue
             }
 
@@ -352,8 +470,8 @@ object TraktClient {
             deviceCode = obj.getString("device_code"),
             userCode = obj.getString("user_code"),
             verificationUrl = obj.optString("verification_url", "https://trakt.tv/activate"),
-            expiresInSec = obj.optTolerantInt("expires_in", 600),
-            intervalSec = obj.optTolerantInt("interval", 5).coerceAtLeast(3),
+            expiresInSec = clampDeviceExpiresInSec(obj.optTolerantInt("expires_in", 600)),
+            intervalSec = clampPollIntervalSec(obj.optTolerantInt("interval", 5)),
         )
     }
 
@@ -614,17 +732,30 @@ object TraktClient {
         ).filter { it.isNotBlank() && it != "null" }.joinToString("|")
     }
 
-    private suspend fun fetchPagedJsonArray(
+    /**
+     * Fetches up to [MAX_WATCHED_PAGES] pages, handing each page body to
+     * [onPageBody] as it arrives instead of merging every page into one giant
+     * JSONArray/String (the full library then lived in RAM several times over:
+     * network body, merged array, merged string, then three more parses).
+     * Returns the HTTP code; a malformed/blank page body (including Http's ""
+     * for over-cap bodies) and any non-2xx page fail the fetch with that code
+     * (599 for a garbled page) instead of silently truncating the library to
+     * a "successful" partial snapshot. A page identical to its predecessor
+     * (server ignoring `page=`) stops pagination without being delivered.
+     */
+    private suspend fun fetchPagedPages(
         clientId: String,
         accessToken: String,
         clientSecret: String,
         refreshToken: String,
         onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)?,
         pathWithQuery: String,
-    ): Pair<Int, String> {
+        onPageBody: (String) -> Unit,
+    ): Int {
         val sep = if ('?' in pathWithQuery) "&" else "?"
-        val merged = JSONArray()
         var lastCode = 200
+        var prevLength = -1
+        var prevHash = 0
         for (page in 1..MAX_WATCHED_PAGES) {
             val res = executeAuthorized(
                 clientId = clientId,
@@ -635,15 +766,17 @@ object TraktClient {
                 url = "$API$pathWithQuery${sep}page=$page&limit=$PAGE_LIMIT",
             )
             lastCode = res.code
-            if (res.code == 401) return 401 to res.body
-            if (res.code !in 200..299) break
-            val arr = runCatching { JSONArray(res.body) }.getOrNull() ?: break
-            for (i in 0 until arr.length()) {
-                merged.put(arr.get(i))
-            }
+            if (res.code == 401) return 401
+            if (res.code !in 200..299) return res.code
+            val arr = runCatching { JSONArray(res.body) }.getOrNull() ?: return 599
+            if (arr.length() == 0) break
+            if (isRepeatedPage(res.body, prevLength, prevHash)) break
+            prevLength = res.body.length
+            prevHash = res.body.hashCode()
+            onPageBody(res.body)
             if (arr.length() < PAGE_LIMIT) break
         }
-        return lastCode to merged.toString()
+        return lastCode
     }
 
     suspend fun fetchFullSync(
@@ -654,34 +787,56 @@ object TraktClient {
         onTokenRefreshed: ((TraktRefreshedTokens) -> Unit)? = null,
     ): Result<TraktSyncSnapshot> = runCatching {
         coroutineScope {
-            var currentToken = accessToken
+            // Written from whichever parallel call refreshed first; read for the
+            // username retry below. Atomic because the async children resume on
+            // the caller's dispatcher after IO suspension points.
+            val currentToken = AtomicReference(accessToken)
             val tokenBridge: (TraktRefreshedTokens) -> Unit = { tok ->
-                currentToken = tok.accessToken
+                currentToken.set(tok.accessToken)
                 onTokenRefreshed?.invoke(tok)
             }
-            val actDef = async { fetchLastActivitiesSignature(clientId, currentToken, clientSecret, refreshToken, tokenBridge).orEmpty() }
-            val userDef = async { fetchUsername(clientId, currentToken) }
+            // Per-page accumulators: each page body is parsed (and then freed)
+            // inside its paging coroutine instead of after one merged string.
+            val watchedMoviesAcc = mutableSetOf<String>()
+            val watchedMovieRecordsAcc = mutableListOf<WatchedMediaRecord>()
+            val watchedShowsAcc = mutableMapOf<String, MutableSet<String>>()
+            val watchedShowRecordsAcc = mutableListOf<WatchedMediaRecord>()
+            val ongoingSeedsAcc = mutableListOf<HistoryEntry>()
+
+            val actDef = async { fetchLastActivitiesSignature(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge).orEmpty() }
+            val userDef = async { fetchUsername(clientId, currentToken.get()) }
             val moviesDef = async {
-                fetchPagedJsonArray(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "/sync/watched/movies?extended=full")
+                fetchPagedPages(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "/sync/watched/movies?extended=full") { body ->
+                    watchedMoviesAcc += parseWatchedMoviesJson(body)
+                    watchedMovieRecordsAcc += parseWatchedMovieRecords(body)
+                }
             }
             val showsDef = async {
-                fetchPagedJsonArray(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "/sync/watched/shows?extended=full,progress")
+                fetchPagedPages(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "/sync/watched/shows?extended=full,progress") { body ->
+                    parseWatchedShowsJson(body).forEach { (showId, eps) ->
+                        watchedShowsAcc.getOrPut(showId) { mutableSetOf() } += eps
+                    }
+                    watchedShowRecordsAcc += parseWatchedShowRecords(body)
+                    // Hidden filtering needs hiddenIds, not yet fetched: filter
+                    // the accumulated seeds after hiddenDef lands (below).
+                    ongoingSeedsAcc += parseOngoingShowSeeds(body, emptySet())
+                }
             }
             val hiddenDef = async {
-                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/users/hidden/progress_watched?type=show&limit=100")
+                executeAuthorized(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "$API/users/hidden/progress_watched?type=show&limit=100")
             }
             val watchlistDef = async {
-                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/watchlist?extended=full")
+                executeAuthorized(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "$API/sync/watchlist?extended=full")
             }
             val ratingsDef = async {
-                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/ratings")
+                executeAuthorized(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "$API/sync/ratings")
             }
             val playbackDef = async {
-                executeAuthorized(clientId, currentToken, clientSecret, refreshToken, tokenBridge, "$API/sync/playback?extended=full")
+                executeAuthorized(clientId, currentToken.get(), clientSecret, refreshToken, tokenBridge, "$API/sync/playback?extended=full")
             }
 
-            val (mCode, mBody) = moviesDef.await()
-            val (sCode, sBody) = showsDef.await()
+            val mCode = moviesDef.await()
+            val sCode = showsDef.await()
             // A failed watched sync must fail the whole snapshot: returning
             // empty sets here would make the caller replace its saved watched
             // library with nothing (e.g. on a transient HTTP 503).
@@ -695,41 +850,64 @@ object TraktClient {
                 error("Trakt watched shows sync failed (HTTP $sCode). Please try again.")
             }
 
-            val hiddenIds = hiddenDef.await().let { res ->
-                if (res.code in 200..299) parseHiddenShowsJson(res.body) else emptySet()
+            val hiddenRes = hiddenDef.await()
+            val watchlistRes = watchlistDef.await()
+            val ratingsRes = ratingsDef.await()
+            val playbackRes = playbackDef.await()
+            // Same wipe hazard for the auxiliary slices: a transient aux failure
+            // (401/429/5xx/transport, or a blank 2xx body) must fail the sync
+            // rather than snapshot empty watchlist/ratings/history over the
+            // caller's saved copies. Non-failure codes (2xx, 404, other 4xx)
+            // keep the previous empty-on-failure behavior.
+            val auxFailure = listOf(hiddenRes, watchlistRes, ratingsRes, playbackRes)
+                .firstOrNull { isSyncAuxFailure(it.code, it.body.isBlank()) }
+            if (auxFailure != null) {
+                error("Trakt sync failed (HTTP ${auxFailure.code}). Please try again.")
             }
-            val watchedMovies = if (mCode in 200..299) parseWatchedMoviesJson(mBody) else emptySet()
-            val watchedShowsMap = if (sCode in 200..299) parseWatchedShowsJson(sBody) else emptyMap()
-            val watchedMovieRecords = if (mCode in 200..299) parseWatchedMovieRecords(mBody) else emptyList()
-            val watchedShowRecords = if (sCode in 200..299) parseWatchedShowRecords(sBody) else emptyList()
-            val watchlist = watchlistDef.await().let { res ->
-                if (res.code in 200..299) parseWatchlistJson(res.body) else emptyList()
+
+            val hiddenIds = if (hiddenRes.code in 200..299) parseHiddenShowsJson(hiddenRes.body) else emptySet()
+            val watchedShowsMap: Map<String, Set<String>> = watchedShowsAcc.mapValues { it.value.toSet() }
+            val watchlist = if (watchlistRes.code in 200..299) parseWatchlistJson(watchlistRes.body) else emptyList()
+            val ratings = if (ratingsRes.code in 200..299) parseRatingsJson(ratingsRes.body) else emptyMap()
+            val playbackHistory = if (playbackRes.code in 200..299) {
+                parsePlaybackJson(playbackRes.body).filterNot { it.item.id in hiddenIds || it.item.imdbId in hiddenIds }
+            } else {
+                emptyList()
             }
-            val ratings = ratingsDef.await().let { res ->
-                if (res.code in 200..299) parseRatingsJson(res.body) else emptyMap()
-            }
-            val playbackHistory = playbackDef.await().let { res ->
-                if (res.code in 200..299) parsePlaybackJson(res.body).filterNot { it.item.id in hiddenIds || it.item.imdbId in hiddenIds } else emptyList()
-            }
-            val ongoingSeeds = if (sCode in 200..299) parseOngoingShowSeeds(sBody, hiddenIds) else emptyList()
+            val ongoingSeeds = ongoingSeedsAcc.filterNot { it.item.id in hiddenIds || it.item.imdbId in hiddenIds }
             val mergedHistory = mergePlaybackAndOngoingSeeds(playbackHistory, ongoingSeeds)
 
             TraktSyncSnapshot(
                 // userDef raced the sync calls with the pre-refresh token; if it
                 // came back empty, retry once with whatever token is current now
                 // so an expired-at-launch token does not wipe the saved username.
-                username = userDef.await() ?: fetchUsername(clientId, currentToken),
-                watchedIds = watchedMovies,
+                username = userDef.await() ?: fetchUsername(clientId, currentToken.get()),
+                watchedIds = watchedMoviesAcc,
                 watchedEpisodes = watchedShowsMap,
                 ratings = ratings,
                 watchlist = watchlist,
                 history = mergedHistory,
-                watchedRecords = (watchedMovieRecords + watchedShowRecords).sortedByDescending { it.lastWatchedAtMs },
+                // distinctBy guards duplicate records if the server repeats a
+                // show/movie across pages in a non-identical shape.
+                watchedRecords = (watchedMovieRecordsAcc + watchedShowRecordsAcc)
+                    .distinctBy { it.item.imdbId ?: it.item.id }
+                    .sortedByDescending { it.lastWatchedAtMs },
                 hiddenShowIds = hiddenIds,
                 activitiesSig = actDef.await(),
             )
         }
     }
+
+    /**
+     * Runs a sync write, swallowing failures into null EXCEPT cancellation:
+     * runCatching alone would mask a cancelled coroutine as a completed write
+     * and let the caller continue past its cancellation point.
+     */
+    private suspend fun runSyncWrite(block: suspend () -> Http.ApiResponse): Http.ApiResponse? =
+        runCatching { block() }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            null
+        }
 
     suspend fun syncWatched(
         clientId: String,
@@ -745,7 +923,7 @@ object TraktClient {
         val idsObj = buildTraktIdsObject(item) ?: return
         val endpoint = if (watched) "/sync/history" else "/sync/history/remove"
         val body = buildMediaPayload(item.kind, idsObj, season, episode).toString()
-        runCatching {
+        runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
                 accessToken = accessToken,
@@ -771,7 +949,7 @@ object TraktClient {
         val idsObj = buildTraktIdsObject(item) ?: return
         val endpoint = if (add) "/sync/watchlist" else "/sync/watchlist/remove"
         val body = buildMediaPayload(item.kind, idsObj, null, null).toString()
-        runCatching {
+        runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
                 accessToken = accessToken,
@@ -800,7 +978,7 @@ object TraktClient {
         if (rating10 > 0) entry.put("rating", rating10.coerceIn(1, 10))
         val key = if (item.kind == MediaKind.SERIES) "shows" else "movies"
         val body = JSONObject().put(key, JSONArray().put(entry)).toString()
-        runCatching {
+        runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
                 accessToken = accessToken,
@@ -854,7 +1032,7 @@ object TraktClient {
         } else {
             root.put("movie", JSONObject().put("ids", idsObj))
         }
-        val res = runCatching {
+        val res = runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
                 accessToken = accessToken,
@@ -866,7 +1044,7 @@ object TraktClient {
                 body = root.toString(),
                 maxRetries = if (effectiveAction == "stop") 2 else 0,
             )
-        }.getOrNull() ?: return false
+        } ?: return false
         val ok = res.code in 200..299 || res.code == 409
         if (ok) {
             scrobbleMutex.withLock {

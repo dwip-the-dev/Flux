@@ -15,9 +15,11 @@ object Sources {
         KnabenSource,
         ArchiveOrgSource,
         TmdbSource,
+        CinextmaSource,
         PeerTubeSource,
         WikimediaCommonsSource,
         PublicDomainReviewSource,
+        StreambertSource,
     )
 
     fun by(id: SourceId): Source = all.firstOrNull { it.id == id } ?: Hdhub4uSource

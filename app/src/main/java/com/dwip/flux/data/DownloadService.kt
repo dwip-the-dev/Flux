@@ -85,31 +85,49 @@ class DownloadService : Service() {
         stopSelf(startId)
     }
 
-    private fun processQueue() {
-        val current = _downloadsFlow.value
-        val next = current.firstOrNull { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
-        if (next == null) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-        if (activeJobs.containsKey(next.id)) return
+    private val queueLock = Any()
 
-        // LAZY + manual start: registering the job before it can run closes the race
-        // where a fast-returning download removed itself (and advanced the queue)
-        // before `activeJobs[next.id] = job` overwrote that with a stale entry.
-        // try/finally: a cancelled job (pause) must still advance the queue, which
-        // the old post-runDownload continuation skipped once CE propagated.
-        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                runDownload(next)
-            } finally {
-                activeJobs.remove(next.id)
-                processQueue()
+    private fun processQueue() {
+        // Serial queue, claimed atomically under queueLock: picking the first
+        // QUEUED task while another job was DOWNLOADING launched downloads in
+        // parallel (new tasks were prepended ahead of the active one), so
+        // siblings clobbered the shared notification and an finishing P2P
+        // job's engine-stop killed its still-running sibling. The active
+        // job's finally re-invokes processQueue to advance the queue.
+        synchronized(queueLock) {
+            if (activeJobs.isNotEmpty()) return
+            val current = _downloadsFlow.value
+            val next = current.firstOrNull { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
+            if (next == null) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
             }
+
+            // LAZY + manual start: registering the job before it can run closes the race
+            // where a fast-returning download removed itself (and advanced the queue)
+            // before `activeJobs[next.id] = job` overwrote that with a stale entry.
+            // try/finally: a cancelled job (pause) must still advance the queue, which
+            // the old post-runDownload continuation skipped once CE propagated.
+            // remove conditionally (remove(k,v)) so a finishing job cannot evict a
+            // successor job registered under the same id after a quick resume.
+            val jobRef = java.util.concurrent.atomic.AtomicReference<Job?>()
+            val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    runDownload(next)
+                } finally {
+                    val self = jobRef.get()
+                    if (self != null) activeJobs.remove(next.id, self)
+                    processQueue()
+                }
+            }
+            jobRef.set(job)
+            if (activeJobs.putIfAbsent(next.id, job) != null) {
+                job.cancel()
+                return
+            }
+            job.start()
         }
-        activeJobs[next.id] = job
-        job.start()
     }
 
     private fun pauseTask(id: String) {
@@ -128,7 +146,11 @@ class DownloadService : Service() {
             removed = list.firstOrNull { it.id == id }
             list.filterNot { it.id == id }
         }
-        removed?.localUri?.let { deleteLocalOutput(this, it) }
+        // DocumentsContract.deleteDocument is a blocking Binder call to the
+        // SAF provider: off the main thread (this runs from onStartCommand).
+        // Uses the companion deleteScope, not serviceScope: onDestroy cancels
+        // serviceScope and could drop the delete before it ever ran.
+        removed?.localUri?.let { uri -> deleteScope.launch { deleteLocalOutput(this@DownloadService, uri) } }
         if (_downloadsFlow.value.none { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -147,14 +169,27 @@ class DownloadService : Service() {
             return
         }
 
-        updateTask(initial.id) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
+        // Preserve a PAUSED written by a pause racing this (re)launch: an
+        // unconditional DOWNLOADING here defeated pause, and the job-finally
+        // processQueue then relaunched the task as a fresh, uncancelled job.
+        updateTask(initial.id) {
+            if (it.status == DownloadStatus.PAUSED) it
+            else it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
+        }
+        currentCoroutineContext().ensureActive()
         val notifMgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        var cancelCallOnCompletion: DisposableHandle? = null
         var downloadUrl = initial.url
         // Only stop the shared P2P engine in `finally` when this task actually
         // resolved through it; stopping it for a debrid/CDN download would kill an
         // unrelated torrent stream the user may be playing in the UI.
         var usedLocalP2P = initial.url.startsWith("http://127.0.0.1:")
+        // The resolve phase is inside the try: an escaping throw here used to
+        // bypass the FAILED handler entirely, leaving the task DOWNLOADING in
+        // the flow forever — and job-finally processQueue relaunched it in a
+        // hot loop (same throw, repeat), hammering the resolvers.
+        try {
         if (initial.isTorrent && !downloadUrl.startsWith("http")) {
             val link = FileLink(
                 label = initial.fileLabel,
@@ -174,14 +209,15 @@ class DownloadService : Service() {
                     usedLocalP2P = downloadUrl.startsWith("http://127.0.0.1:")
                 }
                 is ResolveResult.Failure -> {
-                    updateTask(initial.id) { it.copy(status = DownloadStatus.FAILED, errorMessage = res.message, speedBps = 0L) }
+                    updateTask(initial.id) {
+                        if (it.status == DownloadStatus.PAUSED) it
+                        else it.copy(status = DownloadStatus.FAILED, errorMessage = res.message, speedBps = 0L)
+                    }
                     return
                 }
             }
         }
 
-        var cancelCallOnCompletion: DisposableHandle? = null
-        try {
             val existingBytes = existingSizeBytes(this, initial.localUri)
             val safeName = buildSafeFilename(initial.item.title, initial.quality, downloadUrl)
 
@@ -199,14 +235,47 @@ class DownloadService : Service() {
                 ?.invokeOnCompletion { runCatching { httpCall.cancel() } }
             httpCall.execute().use { resp ->
                 currentCoroutineContext().ensureActive()
+                // Resume of an already-complete file: Range start == file size
+                // is unsatisfiable, so the server answers 416 with
+                // "Content-Range: bytes */total". That used to fail every retry
+                // forever; recognize it and complete from the bytes on disk.
+                if (resp.code == 416 && existingBytes > 0L) {
+                    val total416 = parseContentRangeTotal(resp.header("Content-Range"))
+                    // Exact equality: an over-long local file (server file changed
+                    // to a shorter one, earlier corrupt append) must not be
+                    // declared COMPLETED with trailing garbage. PAUSED preserved
+                    // like the EOF completion path below.
+                    if (total416 != null && existingBytes == total416) {
+                        updateTask(initial.id) {
+                            if (it.status == DownloadStatus.PAUSED) {
+                                it.copy(
+                                    bytesDownloaded = existingBytes,
+                                    totalBytes = total416,
+                                    speedBps = 0L,
+                                )
+                            } else {
+                                it.copy(
+                                    bytesDownloaded = existingBytes,
+                                    totalBytes = total416,
+                                    speedBps = 0L,
+                                    status = DownloadStatus.COMPLETED,
+                                    errorMessage = null,
+                                )
+                            }
+                        }
+                        if (_downloadsFlow.value.firstOrNull { it.id == initial.id }?.status == DownloadStatus.COMPLETED) {
+                            notifyDownloadComplete(initial.id, initial.item.title)
+                        }
+                        return@use
+                    }
+                }
                 if (!resp.isSuccessful && resp.code != 206) {
                     throw IllegalStateException("HTTP ${resp.code}")
                 }
                 val body = resp.body ?: throw IllegalStateException("Empty stream body")
                 // A 206 whose Content-Range starts neither at 0 nor at our resume offset
                 // is a slice we can neither append nor treat as the whole file.
-                val rangeStart = resp.header("Content-Range")
-                    ?.substringAfter("bytes ", "")?.substringBefore('-')?.trim()?.toLongOrNull()
+                val rangeStart = parseContentRangeStart(resp.header("Content-Range"))
                 if (rangeStart != null && rangeStart != 0L && rangeStart != existingBytes) {
                     throw IllegalStateException(
                         "Server returned unexpected range start $rangeStart (wanted $existingBytes)"
@@ -221,11 +290,25 @@ class DownloadService : Service() {
                 updateTask(initial.id) { it.copy(localUri = targetUri, bytesDownloaded = effectiveExisting) }
 
                 val bodyLen = body.contentLength()
-                val total = if (resumeAccepted && bodyLen > 0) existingBytes + bodyLen else bodyLen.coerceAtLeast(0L)
+                // A 206 may be only a slice of the file (Content-Range total
+                // larger than this body): the old body-length math then
+                // declared a partial file COMPLETED at slice EOF.
+                val contentRangeTotal = if (resp.code == 206) {
+                    parseContentRangeTotal(resp.header("Content-Range"))
+                } else {
+                    null
+                }
+                val total = totalForDownload(resumeAccepted, existingBytes, bodyLen, contentRangeTotal)
 
                 var written = effectiveExisting
                 var lastTickMs = System.currentTimeMillis()
                 var bytesSinceTick = 0L
+                // Tick-path cost trims: persisting the whole task list (JSON)
+                // on every 700ms tick, and re-posting an identical-percent
+                // notification, is waste the file size itself makes unnecessary
+                // (resume recomputes the offset from disk, not from prefs).
+                var lastPersistMs = lastTickMs
+                var lastNotifiedPct = -1
 
                 outputStream.use { out ->
                     body.byteStream().use { input ->
@@ -245,13 +328,27 @@ class DownloadService : Service() {
                                 lastTickMs = now
                                 bytesSinceTick = 0L
                                 val pct = if (total > 0) ((written * 100) / total).toInt().coerceIn(0, 100) else 0
-                                updateTask(initial.id) {
-                                    it.copy(bytesDownloaded = written, totalBytes = total, speedBps = spd, status = DownloadStatus.DOWNLOADING)
+                                // Preserve PAUSED if pause landed between the
+                                // last read and this tick: overwriting it with
+                                // DOWNLOADING made job-finally processQueue
+                                // relaunch the just-paused task immediately.
+                                val persistTick = now - lastPersistMs >= 5_000L
+                                if (persistTick) lastPersistMs = now
+                                updateTask(initial.id, persist = persistTick) {
+                                    it.copy(
+                                        bytesDownloaded = written,
+                                        totalBytes = total,
+                                        speedBps = spd,
+                                        status = if (it.status == DownloadStatus.PAUSED) DownloadStatus.PAUSED else DownloadStatus.DOWNLOADING,
+                                    )
                                 }
-                                notifMgr.notify(
-                                    NOTIF_ID,
-                                    buildNotification("${initial.item.title} · $pct%", pct, 100, total <= 0L),
-                                )
+                                if (pct != lastNotifiedPct || total <= 0L) {
+                                    lastNotifiedPct = pct
+                                    notifMgr.notify(
+                                        NOTIF_ID,
+                                        buildNotification("${initial.item.title} · $pct%", pct, 100, total <= 0L),
+                                    )
+                                }
                             }
                         }
                         out.flush()
@@ -262,40 +359,44 @@ class DownloadService : Service() {
                 // the local P2P server giving up on a stalled piece) is a truncated
                 // file, not a completion: fail it so resume can Range-retry the rest
                 // instead of marking a playable-looking partial file COMPLETED.
-                if (total > 0L && written < total) {
-                    throw IllegalStateException("Download truncated ($written/$total bytes). Resume to continue.")
+                // Overshoot (lying Content-Length/Content-Range total) likewise:
+                // extra trailing bytes mean the file is not the advertised object.
+                if (isDownloadIncomplete(written, total)) {
+                    throw IllegalStateException("Download incomplete ($written/$total bytes). Resume to continue.")
                 }
 
+                // No suspension point existed between the read loop and this
+                // COMPLETED write: a pause/cancel landing after EOF was
+                // silently overwritten with COMPLETED. Check, and never
+                // overwrite a PAUSED set by a racing pauseTask (the file is
+                // complete on disk; resume's 416 path above completes it).
+                currentCoroutineContext().ensureActive()
                 updateTask(initial.id) {
-                    it.copy(
-                        localUri = targetUri,
-                        bytesDownloaded = written,
-                        totalBytes = total.coerceAtLeast(written),
-                        speedBps = 0L,
-                        status = DownloadStatus.COMPLETED,
-                    )
+                    if (it.status == DownloadStatus.PAUSED) {
+                        it.copy(localUri = targetUri, bytesDownloaded = written, totalBytes = total.coerceAtLeast(written), speedBps = 0L)
+                    } else {
+                        it.copy(
+                            localUri = targetUri,
+                            bytesDownloaded = written,
+                            totalBytes = total.coerceAtLeast(written),
+                            speedBps = 0L,
+                            status = DownloadStatus.COMPLETED,
+                        )
+                    }
                 }
-                // Per-task id so back-to-back completions stack instead of the
-                // second silently replacing the first one's notification.
-                notifMgr.notify(
-                    NOTIF_ID + 1 + (initial.id.hashCode() and 0xFF),
-                    NotificationCompat.Builder(this@DownloadService, CHANNEL_ID)
-                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                        .setContentTitle("Downloaded ${initial.item.title}")
-                        .setContentText("Ready to watch offline in Library → Downloads")
-                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                        .setAutoCancel(true)
-                        .build(),
-                )
+                if (_downloadsFlow.value.firstOrNull { it.id == initial.id }?.status == DownloadStatus.COMPLETED) {
+                    notifyDownloadComplete(initial.id, initial.item.title)
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            val curStatus = _downloadsFlow.value.firstOrNull { it.id == initial.id }?.status
-            if (curStatus != DownloadStatus.PAUSED) {
-                updateTask(initial.id) {
-                    it.copy(status = DownloadStatus.FAILED, errorMessage = t.message ?: "Download failed", speedBps = 0L)
-                }
+            // Decide inside the CAS transform, not by pre-reading the flow: a
+            // pause landing between the old pre-read and this write was
+            // overwritten with FAILED, losing the user's PAUSED state.
+            updateTask(initial.id) {
+                if (it.status == DownloadStatus.PAUSED) it
+                else it.copy(status = DownloadStatus.FAILED, errorMessage = t.message ?: "Download failed", speedBps = 0L)
             }
         } finally {
             cancelCallOnCompletion?.dispose()
@@ -303,6 +404,17 @@ class DownloadService : Service() {
                 runCatching { TorrentStreamEngine.stop() }
             }
         }
+    }
+
+    // Built once: buildNotification runs on the 700ms progress tick, and the
+    // public (lock-screen) version is byte-identical every time, so rebuilding
+    // a second NotificationCompat.Builder per tick was pure allocation churn.
+    private val publicVersionNotification: Notification by lazy {
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Flux Downloads")
+            .setContentText("Downloading…")
+            .build()
     }
 
     private fun buildNotification(title: String, progress: Int, max: Int, indeterminate: Boolean): Notification =
@@ -314,15 +426,25 @@ class DownloadService : Service() {
             .setOnlyAlertOnce(true)
             // Don't leak media titles on the lock screen.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPublicVersion(
-                NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle("Flux Downloads")
-                    .setContentText("Downloading…")
-                    .build(),
-            )
+            .setPublicVersion(publicVersionNotification)
             .setProgress(max, progress, indeterminate)
             .build()
+
+    private fun notifyDownloadComplete(taskId: String, title: String) {
+        val notifMgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // Per-task id so back-to-back completions stack instead of the second
+        // silently replacing the first one's notification.
+        notifMgr.notify(
+            NOTIF_ID + 1 + (taskId.hashCode() and 0xFF),
+            NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Downloaded $title")
+                .setContentText("Ready to watch offline in Library → Downloads")
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
 
     companion object {
         private const val CHANNEL_ID = "flux_downloads"
@@ -343,8 +465,11 @@ class DownloadService : Service() {
         }
 
         fun enqueue(context: Context, task: DownloadTask) {
+            // Append (FIFO): list order is execution order, so prepending let
+            // each new task jump ahead of older queued ones (starvation under
+            // sustained enqueues).
             mutateDownloads { list ->
-                listOf(task.copy(status = DownloadStatus.QUEUED)) + list.filterNot { it.id == task.id }
+                list.filterNot { it.id == task.id } + task.copy(status = DownloadStatus.QUEUED)
             }
             val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -378,7 +503,10 @@ class DownloadService : Service() {
                     removed = list.firstOrNull { it.id == id }
                     list.filterNot { it.id == id }
                 }
-                removed?.localUri?.let { deleteLocalOutput(context, it) }
+                // Blocking SAF delete must not run on the caller's (UI) thread.
+                removed?.localUri?.let { uri ->
+                    deleteScope.launch { deleteLocalOutput(context, uri) }
+                }
             }
         }
 
@@ -391,11 +519,19 @@ class DownloadService : Service() {
          * the lambda may run more than once under contention, so transforms must
          * stay pure (side-effect captures like `removed` just re-derive).
          */
-        private fun mutateDownloads(transform: (List<DownloadTask>) -> List<DownloadTask>) {
+        // Fire-and-forget IO scope for blocking SAF deletes off the UI thread.
+        private val deleteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private fun mutateDownloads(transform: (List<DownloadTask>) -> List<DownloadTask>, persist: Boolean = true) {
             _downloadsFlow.update { current -> transform(current).toList() }
             // Persist after the CAS commits (not inside the lambda, which may run
-            // for a losing attempt): save the value that actually won.
-            FluxApp.instance.prefs.saveDownloads(_downloadsFlow.value)
+            // for a losing attempt): save the value that actually won. Skipped
+            // only by the throttled 700ms progress ticks (see runDownload):
+            // resume recomputes its offset from the file on disk, so a prefs
+            // snapshot a few seconds stale loses nothing.
+            if (persist) {
+                FluxApp.instance.prefs.saveDownloads(_downloadsFlow.value)
+            }
         }
 
         /** Reorders the live queue (unknown ids ignored, unlisted tasks keep their relative order at the end). */
@@ -408,11 +544,11 @@ class DownloadService : Service() {
             }
         }
 
-        private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {
-            mutateDownloads { list -> list.map { if (it.id == id) transform(it) else it } }
+        private fun updateTask(id: String, persist: Boolean = true, transform: (DownloadTask) -> DownloadTask) {
+            mutateDownloads(persist = persist) { list -> list.map { if (it.id == id) transform(it) else it } }
         }
 
-        private fun extractMagnetTrackers(magnet: String): List<String> =
+        internal fun extractMagnetTrackers(magnet: String): List<String> =
             magnet.split('&').mapNotNull { part ->
                 if (!part.startsWith("tr=")) return@mapNotNull null
                 runCatching { URLDecoder.decode(part.substring(3), "UTF-8") }.getOrNull()
@@ -437,6 +573,44 @@ class DownloadService : Service() {
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         }
 
+        /**
+         * Tolerant Content-Range start parse: the unit is case-insensitive and
+         * spacing varies ("Bytes=500-...", "bytes 500-..."), where the old
+         * `substringAfter("bytes ")` returned "" -> null and let a 206 slice
+         * starting at 0 be appended onto a partial file (corruption).
+         * "bytes */total" (416) yields null, as does any malformed header.
+         */
+        internal fun parseContentRangeStart(header: String?): Long? {
+            val range = header?.trim()?.lowercase()?.substringBefore('/')?.trim() ?: return null
+            return range.removePrefix("bytes").trim().trimStart('=').trim()
+                .substringBefore('-').trim().toLongOrNull()
+        }
+
+        /** Total file size from "bytes 500-999/2000" (or "bytes */2000"); null if absent/malformed. */
+        internal fun parseContentRangeTotal(header: String?): Long? {
+            val total = header?.substringAfter('/', "")?.trim() ?: return null
+            return total.toLongOrNull()?.takeIf { it > 0L }
+        }
+
+        /**
+         * Download total from the body length, raised to the Content-Range
+         * total when the server sent only a slice of the file. Without this,
+         * a sliced 206 declared the partial file COMPLETED at slice EOF.
+         */
+        internal fun totalForDownload(
+            resumeAccepted: Boolean,
+            existingBytes: Long,
+            bodyLen: Long,
+            contentRangeTotal: Long?,
+        ): Long {
+            val fromBody = if (resumeAccepted && bodyLen > 0L) existingBytes + bodyLen else bodyLen.coerceAtLeast(0L)
+            return if (contentRangeTotal != null && contentRangeTotal > fromBody) contentRangeTotal else fromBody
+        }
+
+        /** True when a known total was not met exactly at EOF (short or over-long). */
+        internal fun isDownloadIncomplete(written: Long, total: Long): Boolean =
+            total > 0L && written != total
+
         internal fun buildSafeFilename(title: String, quality: String?, url: String): String {
             // Extension from the URL PATH only: CDN query tokens/fragments often
             // contain ".mp4"-like substrings and used to mislabel .mkv payloads.
@@ -451,8 +625,60 @@ class DownloadService : Service() {
             // "could not open folder" error.
             val cleanTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim()
                 .replace(" ", "_").take(100).ifBlank { "FluxVideo" }
-            val q = quality?.replace(Regex("[^A-Za-z0-9]"), "")?.takeIf { it.isNotBlank() }
+            val q = quality?.replace(Regex("[^A-Za-z0-9]"), "")?.take(16)?.takeIf { it.isNotBlank() }
             return listOfNotNull(cleanTitle, q).joinToString("_") + ".$ext"
+        }
+
+        /**
+         * First free (or empty) candidate for [fileName] in [dir]. Two tasks for
+         * the same title+quality (different releases) build the same safe name;
+         * the app-external branch must not truncate the earlier task's file.
+         */
+        internal fun resolveNonClobberingFile(dir: File, fileName: String): File {
+            val candidate = File(dir, fileName)
+            if (!candidate.exists() || candidate.length() == 0L) return candidate
+            val dot = fileName.lastIndexOf('.')
+            val base = if (dot > 0) fileName.substring(0, dot) else fileName
+            val ext = if (dot > 0) fileName.substring(dot) else ""
+            var n = 1
+            while (true) {
+                val next = File(dir, "$base ($n)$ext")
+                if (!next.exists() || next.length() == 0L) return next
+                n++
+            }
+        }
+
+        /**
+         * Canonical-path confinement for file:// download targets: returns
+         * the canonical file only when it is one of [roots] or beneath
+         * one. Canonicalization collapses `..` and resolves symlinks, so
+         * traversal and sibling-prefix tricks cannot escape.
+         */
+        internal fun confinedFileUnderRoots(path: String, roots: List<File>): File? {
+            if (path.isBlank()) return null
+            val candidate = runCatching { File(path).canonicalFile }.getOrNull() ?: return null
+            val allowed = roots.any { root ->
+                val r = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+                candidate == r ||
+                    candidate.path.startsWith(if (r.path.endsWith(File.separator)) r.path else r.path + File.separator)
+            }
+            return if (allowed) candidate else null
+        }
+
+        private fun downloadRoots(context: Context): List<File> = listOfNotNull(
+            runCatching { context.getExternalFilesDir(null) }.getOrNull(),
+            runCatching { context.filesDir }.getOrNull(),
+            runCatching { context.cacheDir }.getOrNull(),
+        )
+
+        /** The confined file for a stored file:// (or bare-path) localUri, or null when untrusted. */
+        private fun confinedLocalFile(context: Context, localUri: String): File? {
+            if (localUri.isBlank()) return null
+            val uri = runCatching { Uri.parse(localUri) }.getOrNull() ?: return null
+            val scheme = uri.scheme
+            if (!scheme.isNullOrBlank() && !scheme.equals("file", ignoreCase = true)) return null
+            val path = uri.path ?: localUri
+            return confinedFileUnderRoots(path, downloadRoots(context))
         }
 
         private fun openTargetOutput(
@@ -475,9 +701,17 @@ class DownloadService : Service() {
                         context.contentResolver.openOutputStream(u, if (append) "wa" else "w")
                             ?.let { os -> existingLocalUri to os }
                     } else {
-                        val f = File(Uri.parse(existingLocalUri).path ?: existingLocalUri)
-                        f.parentFile?.mkdirs()
-                        Uri.fromFile(f).toString() to FileOutputStream(f, append)
+                        // Sink-side confinement: a stored localUri outside
+                        // the app's own download roots (planted via a
+                        // restored backup or corrupted prefs) must never
+                        // be truncated/written. Null here makes the call
+                        // fall through to a fresh confined file (or fail
+                        // when appending, per the contract below).
+                        val f = confinedLocalFile(context, existingLocalUri)
+                        if (f == null) null else {
+                            f.parentFile?.mkdirs()
+                            Uri.fromFile(f).toString() to FileOutputStream(f, append)
+                        }
                     }
                 }.getOrNull()
                 if (existing != null) return existing
@@ -485,18 +719,29 @@ class DownloadService : Service() {
             }
 
             if (treeUriStr.startsWith("content://")) {
-                val treeUri = Uri.parse(treeUriStr)
-                val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-                val created = DocumentsContract.createDocument(context.contentResolver, parentUri, "video/*", fileName)
-                    ?: return null
-                val os = context.contentResolver.openOutputStream(created, "w") ?: return null
+                // A revoked/malformed tree URI throws here (SecurityException /
+                // IllegalArgumentException) rather than returning null: map to
+                // the same null contract so the caller reports the folder error.
+                val resolver = context.contentResolver
+                val created = runCatching {
+                    val treeUri = Uri.parse(treeUriStr)
+                    val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                    DocumentsContract.createDocument(resolver, parentUri, "video/*", fileName)
+                }.getOrNull() ?: return null
+                val os = runCatching { resolver.openOutputStream(created, "w") }.getOrNull()
+                if (os == null) {
+                    // Permission lost between create and open: remove the orphan
+                    // empty document instead of leaving one behind per retry.
+                    runCatching { DocumentsContract.deleteDocument(resolver, created) }
+                    return null
+                }
                 return created.toString() to os
             }
 
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Flux")
             dir.mkdirs()
-            val outFile = File(dir, fileName)
+            val outFile = resolveNonClobberingFile(dir, fileName)
             return Uri.fromFile(outFile).toString() to FileOutputStream(outFile, false)
         }
 
@@ -506,8 +751,8 @@ class DownloadService : Service() {
                 if (localUri.startsWith("content://")) {
                     context.contentResolver.openAssetFileDescriptor(Uri.parse(localUri), "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
                 } else {
-                    val f = File(Uri.parse(localUri).path ?: localUri)
-                    if (f.exists()) f.length() else 0L
+                    val f = confinedLocalFile(context, localUri)
+                    if (f != null && f.exists()) f.length() else 0L
                 }
             }.getOrDefault(0L)
         }
@@ -517,7 +762,10 @@ class DownloadService : Service() {
                 if (localUri.startsWith("content://")) {
                     DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(localUri))
                 } else {
-                    File(Uri.parse(localUri).path ?: localUri).delete()
+                    // Unconfined file targets are a no-op: deleting a
+                    // planted path (e.g. shared_prefs XML) must never be
+                    // reachable from a stored download task.
+                    confinedLocalFile(context, localUri)?.delete()
                 }
             }
         }

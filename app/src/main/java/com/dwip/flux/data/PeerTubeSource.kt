@@ -26,6 +26,9 @@ object PeerTubeSource : Source {
 
     const val DEFAULT_INSTANCE = "https://peertube.tv"
 
+    private val DIGITS_REGEX = Regex("""\d+""")
+    private const val MAX_LIST_ITEMS = 1000
+
     @Volatile
     var instanceBaseUrl: String = DEFAULT_INSTANCE
         set(value) {
@@ -91,7 +94,7 @@ object PeerTubeSource : Source {
             val arr = runCatching { JSONObject(json).optJSONArray("data") }.getOrNull()
                 ?: runCatching { JSONArray(json) }.getOrNull()
                 ?: return@runCatching
-            for (i in 0 until arr.length()) {
+            for (i in 0 until minOf(arr.length(), MAX_LIST_ITEMS)) {
                 val v = arr.optJSONObject(i) ?: continue
                 val id = optTrimmed(v, "uuid")
                     ?: optTrimmed(v, "id")?.takeIf { it != "0" }
@@ -162,7 +165,9 @@ object PeerTubeSource : Source {
         // Prefix, not equality: a frame-rate suffix ("4K60") would otherwise
         // fall through to the digit scan below and misread as "4p".
         if (raw.startsWith("4k")) return "2160p"
-        val digits = Regex("""\d+""").find(raw)?.value ?: return null
+        // Scan a bounded prefix: an unbounded digit run would be copied
+        // out of the matcher whole before failing to parse as an Int.
+        val digits = DIGITS_REGEX.find(raw.take(64))?.value ?: return null
         val n = digits.toIntOrNull() ?: return null
         return if (n > 0) "${n}p" else null
     }
@@ -177,7 +182,7 @@ object PeerTubeSource : Source {
         // HLS playlists first: each playlistUrl is an adaptive master playlist.
         val playlists = root.optJSONArray("streamingPlaylists")
         if (playlists != null) {
-            for (i in 0 until playlists.length()) {
+            for (i in 0 until minOf(playlists.length(), MAX_LIST_ITEMS)) {
                 val playlist = playlists.optJSONObject(i) ?: continue
                 val url = absolutize(optTrimmed(playlist, "playlistUrl"), base) ?: continue
                 if (!seen.add(url)) continue
@@ -185,12 +190,16 @@ object PeerTubeSource : Source {
                 var totalSize = 0L
                 val pFiles = playlist.optJSONArray("files")
                 if (pFiles != null) {
-                    for (j in 0 until pFiles.length()) {
+                    for (j in 0 until minOf(pFiles.length(), MAX_LIST_ITEMS)) {
                         val pf = pFiles.optJSONObject(j) ?: continue
                         val h = resolutionHeightOf(pf)
                         if (h != null && (maxHeight == null || h > maxHeight)) maxHeight = h
                         val s = pf.optLong("size", 0L)
-                        if (s > 0) totalSize += s
+                        // Saturating add: wrapped-negative totals would
+                        // otherwise format as an unknown size anyway.
+                        if (s > 0) {
+                            totalSize = if (totalSize > Long.MAX_VALUE - s) Long.MAX_VALUE else totalSize + s
+                        }
                     }
                 }
                 val quality = maxHeight?.let { resolutionLabelToQuality(it) }
@@ -211,7 +220,7 @@ object PeerTubeSource : Source {
         val direct = mutableListOf<Pair<Int, FileLink>>()
         val files = root.optJSONArray("files")
         if (files != null) {
-            for (i in 0 until files.length()) {
+            for (i in 0 until minOf(files.length(), MAX_LIST_ITEMS)) {
                 val file = files.optJSONObject(i) ?: continue
                 val url = absolutize(optTrimmed(file, "fileUrl"), base) ?: continue
                 if (!seen.add(url)) continue
@@ -300,7 +309,7 @@ object PeerTubeSource : Source {
     }
 
     private fun digitsOf(s: String?): Int? =
-        Regex("""\d+""").find(s.orEmpty())?.value?.toIntOrNull()?.takeIf { it > 0 }
+        DIGITS_REGEX.find(s.orEmpty().take(64))?.value?.toIntOrNull()?.takeIf { it > 0 }
 
     private fun optTrimmed(obj: JSONObject, key: String): String? =
         obj.optString(key).trim().takeIf { it.isNotBlank() && it != "null" }

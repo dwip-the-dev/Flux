@@ -31,6 +31,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -102,6 +103,26 @@ class InteractiveHighlight(
 
     // The single in-flight drag-position snap (coalesced; see gestureModifier).
     private var dragPositionJob: Job? = null
+    // Tracked press/position animations: each new phase cancels the previous
+    // job instead of launching an untracked nested launch that races it on
+    // the same Animatable (rapid press/release/re-press could otherwise leave
+    // a stale animateTo writing after the newer one started).
+    private var pressProgressJob: Job? = null
+    private var positionJob: Job? = null
+
+    private fun animatePressProgressTo(target: Float) {
+        pressProgressJob?.cancel()
+        pressProgressJob = animationScope.launch { pressProgressAnimation.animateTo(target, pressProgressSpec) }
+    }
+
+    private fun animatePositionToStart() {
+        // A still-queued drag snap must not run after this and cancel the
+        // spring back, which would freeze the highlight offset at the final
+        // drag position (translation is read regardless of press progress).
+        dragPositionJob?.cancel()
+        positionJob?.cancel()
+        positionJob = animationScope.launch { positionAnimation.animateTo(startPosition, positionSpec) }
+    }
 
     val pressProgress: Float get() = pressProgressAnimation.value
     val offset: Offset get() = positionAnimation.value - startPosition
@@ -114,26 +135,27 @@ class InteractiveHighlight(
         drawContent()
     }
 
-    val gestureModifier: Modifier = Modifier.pointerInput(animationScope) {
+    // Keyed on this instance, not the scope: if a caller recreates the
+    // highlight while the composition scope survives, pointerInput restarts
+    // and stops capturing the stale instance (whose jobs would launch into
+    // the old scope and could leave pressProgress frozen above zero).
+    val gestureModifier: Modifier = Modifier.pointerInput(this@InteractiveHighlight) {
         inspectDragGestures(
             onDragStart = { down ->
-                startPosition = down.position
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(1f, pressProgressSpec) }
-                    launch { positionAnimation.snapTo(startPosition) }
-                }
+                val start = down.position
+                startPosition = start
+                animatePressProgressTo(1f)
+                positionJob?.cancel()
+                dragPositionJob?.cancel()
+                dragPositionJob = animationScope.launch { positionAnimation.snapTo(start) }
             },
             onDragEnd = {
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(0f, pressProgressSpec) }
-                    launch { positionAnimation.animateTo(startPosition, positionSpec) }
-                }
+                animatePressProgressTo(0f)
+                animatePositionToStart()
             },
             onDragCancel = {
-                animationScope.launch {
-                    launch { pressProgressAnimation.animateTo(0f, pressProgressSpec) }
-                    launch { positionAnimation.animateTo(startPosition, positionSpec) }
-                }
+                animatePressProgressTo(0f)
+                animatePositionToStart()
             },
         ) { change, _ ->
             // Coalesced snap: cancel any not-yet-run snap so a main-thread
@@ -173,7 +195,10 @@ class DampedDragAnimation(
     private val scaleYSpec = spring<Float>(0.7f, 250f, 0.001f)
 
     private val valueAnimation = Animatable(initialValue, visibilityThreshold)
-    private val velocityAnimation = Animatable(0f, 5f)
+    // Threshold aligned with velocitySpec (visibilityThreshold * 10): with the
+    // old hard-coded 5f the velocity spring snapped to zero as soon as the
+    // squish velocity fell under 5 units/s, truncating the scale tail.
+    private val velocityAnimation = Animatable(0f, visibilityThreshold * 10f)
     private val pressProgressAnimation = Animatable(0f, 0.001f)
     private val scaleXAnimation = Animatable(initialScale, 0.001f)
     private val scaleYAnimation = Animatable(initialScale, 0.001f)
@@ -186,6 +211,14 @@ class DampedDragAnimation(
     // than queueing one animateTo coroutine per pointer event.
     private var valueJob: Job? = null
     private var velocityJob: Job? = null
+    // Tracked press/release/programmatic-animate jobs. Previously these were
+    // anonymous launches: a release() suspended in its settle wait (below)
+    // could only be discarded by the generation check *after* the wait
+    // returned, and rapid animateToValue calls left orphan springs racing
+    // each other on the same Animatables.
+    private var pressJob: Job? = null
+    private var releaseJob: Job? = null
+    private var animateJob: Job? = null
 
     val value: Float get() = valueAnimation.value
     val progress: Float
@@ -197,7 +230,13 @@ class DampedDragAnimation(
     val scaleY: Float get() = scaleYAnimation.value
     val velocity: Float get() = velocityAnimation.value
 
-    val modifier: Modifier = Modifier.pointerInput(Unit) {
+    // Keyed on this instance: pointerInput only restarts when its keys
+    // change, so the old Unit key kept the gesture coroutine capturing the
+    // FIRST DampedDragAnimation forever. Callers that rebuild the drag
+    // (LiquidBottomTabs remembers it per tabsCount) then dragged an orphan
+    // instance — the visible droplet never followed the finger and the
+    // stale instance reported indices against its captured old range.
+    val modifier: Modifier = Modifier.pointerInput(this@DampedDragAnimation) {
         inspectDragGestures(
             onDragStart = { down -> onDragStarted(down.position); press() },
             onDragEnd = { onDragStopped(); release() },
@@ -216,8 +255,15 @@ class DampedDragAnimation(
 
     fun press() {
         pressGeneration.incrementAndGet()
+        // Kill any release still waiting out its settle delay (and its
+        // not-yet-launched scale-down children) so it cannot un-press this
+        // newer interaction; the generation check in release() remains as a
+        // second guard for the interval before cancellation lands.
+        releaseJob?.cancel()
+        releaseJob = null
         velocityTracker.resetTracking()
-        animationScope.launch {
+        pressJob?.cancel()
+        pressJob = animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressSpec) }
             launch { scaleXAnimation.animateTo(pressedScale, scaleXSpec) }
             launch { scaleYAnimation.animateTo(pressedScale, scaleYSpec) }
@@ -226,7 +272,8 @@ class DampedDragAnimation(
 
     fun release() {
         val generation = pressGeneration.get()
-        animationScope.launch {
+        releaseJob?.cancel()
+        releaseJob = animationScope.launch {
             // One frame-clock tick instead of a hardcoded 16ms: ~16.7ms on a
             // 60Hz panel (unchanged feel), ~8.3ms on 120Hz. animationScope
             // already drives Animatable springs via the same frame clock, so
@@ -235,11 +282,20 @@ class DampedDragAnimation(
             if (generation != pressGeneration.get()) return@launch
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
-                snapshotFlow { valueAnimation.value }
-                    .filter { abs(it - valueAnimation.targetValue) < threshold }
-                    .first()
+                // Bounded wait: if the value spring was cancelled mid-flight
+                // (rapid re-targeting) and never emits again, an unbounded
+                // first() would strand this coroutine — and the pressed
+                // scale — forever. Normal settles arrive in ~300ms, well
+                // inside the timeout, so the feel is unchanged; a later
+                // press() also cancels this job immediately.
+                withTimeoutOrNull(1_000L) {
+                    snapshotFlow { valueAnimation.value }
+                        .filter { abs(it - valueAnimation.targetValue) < threshold }
+                        .first()
+                }
             }
             if (generation != pressGeneration.get()) return@launch
+            pressJob?.cancel()
             launch { pressProgressAnimation.animateTo(0f, pressProgressSpec) }
             launch { scaleXAnimation.animateTo(initialScale, scaleXSpec) }
             launch { scaleYAnimation.animateTo(initialScale, scaleYSpec) }
@@ -261,7 +317,11 @@ class DampedDragAnimation(
     }
 
     fun animateToValue(value: Float) {
-        animationScope.launch {
+        // Cancel-and-replace: rapid programmatic re-targets (tab sync +
+        // drag-stop both calling this) previously stacked anonymous mutate
+        // coroutines whose spring children raced on the same Animatables.
+        animateJob?.cancel()
+        animateJob = animationScope.launch {
             mutatorMutex.mutate {
                 press()
                 val target = value.coerceIn(valueRange)

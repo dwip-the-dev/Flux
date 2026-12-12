@@ -1,7 +1,9 @@
 package com.dwip.flux.data
 
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.time.LocalDate
 import java.util.Locale
 
 /**
@@ -42,6 +44,16 @@ object TmdbSource : Source {
     private const val API_BASE = "https://api.themoviedb.org/3"
     private const val IMG_BASE = "https://image.tmdb.org/t/p"
 
+    private const val MAX_RESULTS = 1000
+    private const val MAX_LIST_ITEMS = 1000
+
+    // Plausible release-year window: rejects "0000"/"9999" garbage years that
+    // a take(4)-digits fallback used to surface verbatim.
+    private const val MIN_YEAR = 1888
+    private const val MAX_YEAR = 2100
+    private const val MAX_RETRY_AFTER_SECONDS = 10
+    private val ISO_DATE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})$""")
+
     @Volatile
     var apiKeyProvider: () -> String = { "" }
 
@@ -81,6 +93,39 @@ object TmdbSource : Source {
     private fun withAuth(url: String, key: String): String {
         val query = authQuery(key)
         return if (query.isBlank()) url else "$url&$query"
+    }
+
+    /**
+     * Seconds from a `Retry-After` header (integer-seconds form only), or
+     * null when absent/malformed/too far out to honour inline. Callers
+     * degrade to empty on null instead of hammering a rate-limited API.
+     * Shared with TmdbPersonClient (same transport shape).
+     */
+    internal fun parseRetryAfterSeconds(headers: Map<String, String>): Int? {
+        val raw = headers.entries
+            .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.trim() ?: return null
+        return raw.toIntOrNull()?.takeIf { it in 0..MAX_RETRY_AFTER_SECONDS }
+    }
+
+    /**
+     * The `yyyy-MM-dd` prefix of [raw] when it is a real calendar date in a
+     * plausible release-year window, else null. TMDB dates are date-only,
+     * but tolerate a trailing time part (`T...` / space + time) by checking
+     * the first 10 chars. Invalid month/day ("2010-02-30") and out-of-window
+     * years ("0000-01-01") are rejected so parsers never emit a garbage
+     * date string that downstream formatters must choke on.
+     */
+    internal fun validIsoDateOrNull(raw: String?): String? {
+        val clean = raw?.trim()?.take(10) ?: return null
+        val match = ISO_DATE_REGEX.matchEntire(clean) ?: return null
+        val year = match.groupValues[1].toIntOrNull()?.takeIf { it in MIN_YEAR..MAX_YEAR } ?: return null
+        val month = match.groupValues[2].toIntOrNull() ?: return null
+        val day = match.groupValues[3].toIntOrNull() ?: return null
+        return runCatching {
+            LocalDate.of(year, month, day)
+            clean
+        }.getOrNull()
     }
 
     // ------------------------------------------------------------ URL builders
@@ -192,9 +237,24 @@ object TmdbSource : Source {
             return page.body
         }
         val headers = authHeaders(key) + mapOf("Accept" to "application/json")
-        val res = runCatching { Http.request(url, headers = headers) }.getOrNull() ?: return null
-        if (res.code !in 200..299 || res.body.isBlank()) return null
-        return res.body
+        // 429: honour a sane Retry-After with exactly one retry. Http.get
+        // (the v3 path above) exposes no response headers, so there a 429
+        // simply degrades to empty/null — no blind retry storm.
+        var retried = false
+        while (true) {
+            val res = runCatching { Http.request(url, headers = headers) }.getOrNull() ?: return null
+            if (res.code == 429) {
+                val waitSeconds = parseRetryAfterSeconds(res.headers)
+                if (waitSeconds != null && !retried) {
+                    retried = true
+                    if (waitSeconds > 0) delay(waitSeconds * 1000L)
+                    continue
+                }
+                return null
+            }
+            if (res.code !in 200..299 || res.body.isBlank()) return null
+            return res.body
+        }
     }
 
     private fun fallbackDetail(item: MediaItem): MediaDetail = MediaDetail(
@@ -236,11 +296,16 @@ object TmdbSource : Source {
      */
     internal fun parseDiscoverJson(rawJson: String, defaultKind: MediaKind): List<MediaItem> {
         val out = mutableListOf<MediaItem>()
+        // A proxy/server that ignores `page` repeats the same rows; dedupe
+        // by (kind,id) so a repeated page never surfaces duplicate cards
+        // (same numeric id in the other kind's namespace is legitimate).
+        val seen = HashSet<String>()
         runCatching {
             val results = JSONObject(rawJson).optJSONArray("results") ?: return@runCatching
-            for (i in 0 until results.length()) {
+            for (i in 0 until minOf(results.length(), MAX_RESULTS)) {
                 val obj = results.optJSONObject(i) ?: continue
-                parseResultObject(obj, defaultKind)?.let { out += it }
+                val item = parseResultObject(obj, defaultKind) ?: continue
+                if (seen.add("${item.kind.name}:${item.id}")) out += item
             }
         }
         return out
@@ -253,19 +318,32 @@ object TmdbSource : Source {
      */
     internal fun parseSearchJson(rawJson: String): List<MediaItem> {
         val out = mutableListOf<MediaItem>()
+        val seen = HashSet<String>()
         runCatching {
             val results = JSONObject(rawJson).optJSONArray("results") ?: return@runCatching
-            for (i in 0 until results.length()) {
+            for (i in 0 until minOf(results.length(), MAX_RESULTS)) {
                 val obj = results.optJSONObject(i) ?: continue
                 val kind = when (obj.optCleanString("media_type")?.lowercase(Locale.US)) {
                     "movie" -> MediaKind.MOVIE
                     "tv" -> MediaKind.SERIES
+                    // media_type absent (proxy/older payloads): infer from the
+                    // kind-specific fields instead of dropping playable hits.
+                    // Name-only dateless rows (person/collection shapes) stay
+                    // skipped — they would surface as unplayable content.
+                    null -> inferSearchKind(obj) ?: continue
                     else -> continue
                 }
-                parseResultObject(obj, kind)?.let { out += it }
+                val item = parseResultObject(obj, kind) ?: continue
+                if (seen.add("${item.kind.name}:${item.id}")) out += item
             }
         }
         return out
+    }
+
+    private fun inferSearchKind(obj: JSONObject): MediaKind? = when {
+        obj.optCleanString("first_air_date") != null -> MediaKind.SERIES
+        obj.optCleanString("title") != null || obj.optCleanString("release_date") != null -> MediaKind.MOVIE
+        else -> null
     }
 
     /**
@@ -361,12 +439,15 @@ object TmdbSource : Source {
     }
 
     private fun detailsDate(obj: JSONObject): String? {
-        obj.optCleanString("release_date")?.let { return it }
-        obj.optCleanString("first_air_date")?.let { return it }
+        // Only real calendar dates reach MediaDetail.releaseInfo; an invalid
+        // release_date falls through to the next candidate instead of
+        // emitting a garbage string for the UI formatter.
+        validIsoDateOrNull(obj.optCleanString("release_date"))?.let { return it }
+        validIsoDateOrNull(obj.optCleanString("first_air_date"))?.let { return it }
         // Defensive only: release_dates is not requested via append_to_response.
         val dates = obj.optJSONObject("release_dates")?.optJSONArray("dates") ?: return null
-        for (i in 0 until dates.length()) {
-            dates.optJSONObject(i)?.optCleanString("release_date")?.let { return it }
+        for (i in 0 until minOf(dates.length(), MAX_LIST_ITEMS)) {
+            validIsoDateOrNull(dates.optJSONObject(i)?.optCleanString("release_date"))?.let { return it }
         }
         return null
     }
@@ -374,7 +455,7 @@ object TmdbSource : Source {
     private fun genreNames(obj: JSONObject): List<String> {
         val arr = obj.optJSONArray("genres") ?: return emptyList()
         val out = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
+        for (i in 0 until minOf(arr.length(), MAX_LIST_ITEMS)) {
             val name = arr.optJSONObject(i)?.optCleanString("name") ?: continue
             out += name
         }
@@ -415,12 +496,15 @@ object TmdbSource : Source {
     private fun trailerItems(obj: JSONObject): List<TrailerItem> {
         val results = obj.optJSONObject("videos")?.optJSONArray("results") ?: return emptyList()
         val out = mutableListOf<TrailerItem>()
-        for (i in 0 until results.length()) {
+        // HashSet dedupe: `any {}` inside the loop made this O(n^2) on a
+        // details payload carrying a huge videos array.
+        val seenYtIds = HashSet<String>()
+        for (i in 0 until minOf(results.length(), MAX_LIST_ITEMS)) {
             val video = results.optJSONObject(i) ?: continue
             if (!video.optString("type").equals("Trailer", ignoreCase = true)) continue
             if (!video.optString("site").equals("YouTube", ignoreCase = true)) continue
             val ytId = video.optCleanString("key") ?: continue
-            if (out.any { it.ytId == ytId }) continue
+            if (!seenYtIds.add(ytId)) continue
             out += TrailerItem(ytId = ytId, title = video.optCleanString("name") ?: "Trailer")
         }
         return out
@@ -436,8 +520,18 @@ object TmdbSource : Source {
 
     private fun imageUrl(path: String?, size: String): String? {
         val clean = path?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        // A path is short by construction; refusing a huge one avoids
+        // retaining/copying a megabyte-long poster URL per item.
+        if (clean.length > 8192) return null
+        if (clean.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return null
         return when {
-            clean.startsWith("http") -> clean
+            // Proper absolute URLs only: bare "http..." tokens (a file named
+            // "httposter.jpg" used to pass through as the poster) must not.
+            clean.startsWith("https://") || clean.startsWith("http://") -> clean
+            clean.startsWith("//") -> null // protocol-relative: not a TMDB path
+            clean.contains(':') -> null // scheme-like relative value (javascript:/data:)
+            clean.contains('?') || clean.contains('#') -> null
+            clean.contains("/../") || clean.endsWith("/..") -> null
             clean.startsWith("/") -> "$IMG_BASE/$size$clean"
             else -> "$IMG_BASE/$size/$clean"
         }
@@ -446,12 +540,24 @@ object TmdbSource : Source {
     private fun ratingString(obj: JSONObject): String? {
         if (!obj.has("vote_average") || obj.isNull("vote_average")) return null
         val vote = obj.optTolerantDouble("vote_average", 0.0)
-        return if (vote > 0.0) String.format(Locale.US, "%.1f", vote) else null
+        // TMDB votes live on a 0..10 scale; out-of-range/NaN values from a
+        // proxy (e.g. a 0..100 percentage) must not render as "85.0".
+        return if (vote.isFinite() && vote > 0.0 && vote <= 10.0) {
+            String.format(Locale.US, "%.1f", vote)
+        } else {
+            null
+        }
     }
 
     private fun yearFrom(date: String?): String? {
         val clean = date?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
-        return Util.yearOf(clean) ?: clean.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+        validIsoDateOrNull(clean)?.let { return it.take(4) }
+        // Date-shaped but not a real/in-window date ("2010-02-30", "0000-..")
+        // yields no year rather than a plausible-looking wrong one.
+        if (ISO_DATE_REGEX.matchEntire(clean.take(10)) != null) return null
+        val year = Util.yearOf(clean)
+            ?: clean.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+        return year?.takeIf { it.toIntOrNull()?.let { value -> value in MIN_YEAR..MAX_YEAR } == true }
     }
 
     private fun JSONObject.optCleanString(name: String): String? =
@@ -464,23 +570,38 @@ object TmdbSource : Source {
      * rating lost) on-device while desktop tests passed. Read via `opt()` ->
      * `toString()` -> parse; junk degrades to the default.
      */
+    /**
+     * Integral values only: "148" and 148.0 coerce, but 148.9 must not
+     * silently truncate to 148 and huge values must not saturate to
+     * Int.MAX_VALUE via Double.toInt() (both used to happen).
+     */
+    private fun tolerantIntFrom(text: String, defaultValue: Int): Int {
+        text.toIntOrNull()?.let { return it }
+        val value = text.toDoubleOrNull() ?: return defaultValue
+        return if (value.isFinite() && value % 1.0 == 0.0 &&
+            value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()
+        ) {
+            value.toInt()
+        } else {
+            defaultValue
+        }
+    }
+
     private fun JSONObject.optTolerantInt(key: String, defaultValue: Int = 0): Int {
         val raw = opt(key) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
-        val text = raw.toString().trim()
-        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+        return tolerantIntFrom(raw.toString().trim(), defaultValue)
     }
 
     private fun JSONObject.optTolerantDouble(key: String, defaultValue: Double = 0.0): Double {
         val raw = opt(key) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
-        return raw.toString().trim().toDoubleOrNull() ?: defaultValue
+        return raw.toString().trim().toDoubleOrNull()?.takeIf { it.isFinite() } ?: defaultValue
     }
 
     private fun org.json.JSONArray.optTolerantInt(index: Int, defaultValue: Int = 0): Int {
         val raw = opt(index) ?: return defaultValue
         if (raw === JSONObject.NULL) return defaultValue
-        val text = raw.toString().trim()
-        return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: defaultValue
+        return tolerantIntFrom(raw.toString().trim(), defaultValue)
     }
 }
