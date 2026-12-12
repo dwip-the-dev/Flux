@@ -90,6 +90,7 @@ import com.dwip.flux.ui.glass.LiquidBottomTabs
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.kashif_e.backdrop.Backdrop
 import java.util.Locale
 
@@ -1093,17 +1094,29 @@ fun ErrorStateBox(
         }
     }
 }
-
 /**
- * Netflix-style cinematic opening sequence for FLUX:
- * spectral crimson ribbons + "FLUX" reveal -> "LUX" dissolves as "F" centers ->
- * giant "F" zooms to fill the whole screen and fades straight into the app.
+ * Netflix-style "F" zoom home animation:
+ * "FLUX" wordmark staggers in with spectral ribbons, "LUX" dissolves as the
+ * "F" centers, then two layered F glyphs separate in depth (dark back layer
+ * lagging the bright front layer — the Netflix-N fold trick) while the
+ * camera pushes in, until the F fills the screen and fades into Home.
+ * Tap anywhere skips. Reduced-motion (animator duration scale 0) degrades
+ * to a short fade. Total ~1.9s.
  */
 @Composable
 fun NetflixFluxIntroOverlay(
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val reducedMotion = remember(context) {
+        runCatching {
+            android.provider.Settings.Global.getFloat(
+                context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            ) == 0f
+        }.getOrDefault(false)
+    }
     val revealAlpha = remember { Animatable(0f) }
     val letterSpacing = remember { Animatable(18f) }
     val ribbonHeight = remember { Animatable(0f) }
@@ -1111,28 +1124,57 @@ fun NetflixFluxIntroOverlay(
     val tailOffset = remember { Animatable(0f) }
     val fCenterShift = remember { Animatable(-46f) }
     val fScale = remember { Animatable(0.84f) }
+    val fScaleBack = remember { Animatable(0.84f) }
+    val fSpread = remember { Animatable(0f) }
     val glowAlpha = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
+    var finished by remember { mutableStateOf(false) }
     val latestOnFinished by rememberUpdatedState(onFinished)
+    val finish: () -> Unit = {
+        if (!finished) {
+            finished = true
+            latestOnFinished()
+        }
+    }
 
     LaunchedEffect(Unit) {
-        // Crisp ~0.9s Netflix-style intro: FLUX reveal -> LUX fades -> F zooms to fill screen -> fades out
-        revealAlpha.animateTo(1f, tween(90, easing = FastOutSlowInEasing))
-        ribbonHeight.animateTo(1f, tween(100, easing = FastOutSlowInEasing))
-        letterSpacing.animateTo(3.5f, tween(110, easing = FastOutSlowInEasing))
-        fScale.animateTo(1.03f, tween(80, easing = FastOutSlowInEasing))
-        delay(40L)
+        if (reducedMotion) {
+            overlayAlpha.animateTo(0f, tween(150))
+            finish()
+            return@LaunchedEffect
+        }
+        // Phase 1: wordmark stagger-in (~430ms).
+        revealAlpha.animateTo(1f, tween(180, easing = FastOutSlowInEasing))
+        ribbonHeight.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+        letterSpacing.animateTo(3.5f, tween(300, easing = FastOutSlowInEasing))
+        fScale.animateTo(1.03f, tween(160, easing = FastOutSlowInEasing))
+        fScaleBack.animateTo(1.03f, tween(160, easing = FastOutSlowInEasing))
+        delay(120L)
 
-        // Slide "F" to exact screen center while "LUX" dissolves
-        tailOffset.animateTo(24f, tween(70, easing = FastOutSlowInEasing))
-        tailAlpha.animateTo(0f, tween(60, easing = FastOutSlowInEasing))
-        fCenterShift.animateTo(0f, tween(80, easing = FastOutSlowInEasing))
-        glowAlpha.animateTo(0.85f, tween(50))
+        // Phase 2: F centers while "LUX" dissolves (~300ms).
+        tailOffset.animateTo(24f, tween(220, easing = FastOutSlowInEasing))
+        tailAlpha.animateTo(0f, tween(240, easing = FastOutSlowInEasing))
+        fCenterShift.animateTo(0f, tween(280, easing = FastOutSlowInEasing))
+        glowAlpha.animateTo(0.85f, tween(200))
+        delay(60L)
 
-        // Enlarge "F" dramatically to fill the entire viewport, then fade into Flux
-        fScale.animateTo(34f, tween(160, easing = androidx.compose.animation.core.EaseInExpo))
-        overlayAlpha.animateTo(0f, tween(90, easing = FastOutSlowInEasing))
-        latestOnFinished()
+        // Phase 3: Netflix-N depth zoom (~620ms) — front F surges ahead,
+        // the dark back layer lags behind and separates sideways.
+        val backZoom = launch {
+            fScaleBack.animateTo(2.55f, tween(620, easing = EaseInExpo))
+        }
+        fScale.animateTo(3.1f, tween(500, easing = EaseInExpo))
+        fSpread.animateTo(16f, tween(560, easing = FastOutSlowInEasing))
+        backZoom.join()
+
+        // Phase 4: F fills the screen and fades straight into Home (~500ms).
+        val backFill = launch {
+            fScaleBack.animateTo(26f, tween(320, easing = EaseInExpo))
+        }
+        fScale.animateTo(34f, tween(320, easing = EaseInExpo))
+        overlayAlpha.animateTo(0f, tween(260, easing = FastOutSlowInEasing))
+        backFill.join()
+        finish()
     }
 
     Box(
@@ -1140,10 +1182,11 @@ fun NetflixFluxIntroOverlay(
             .fillMaxSize()
             .graphicsLayer { this.alpha = overlayAlpha.value }
             .background(Color.Black)
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { finish() },
         contentAlignment = Alignment.Center,
     ) {
-        // Cinema spectral vertical ribbons behind FLUX reveal
+        // Cinema spectral vertical ribbons behind the F (Netflix-N fold):
+        // they spread apart as the layers separate during the zoom.
         Row(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1154,21 +1197,40 @@ fun NetflixFluxIntroOverlay(
                     this.alpha = 0.30f * tailAlpha.value
                 },
         ) {
-            listOf(Color(0xFFE50914), Color(0xFFFF4F6D), Color(0xFF4CC9FF), Color(0xFFE50914)).forEach { col ->
-                Box(
-                    modifier = Modifier
-                        .width(14.dp)
-                        .height(160.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, col, Color.Transparent),
+            listOf(Color(0xFFE50914), Color(0xFFFF4F6D), Color(0xFF4CC9FF), Color(0xFFE50914))
+                .forEachIndexed { idx, col ->
+                    Box(
+                        modifier = Modifier
+                            .width(14.dp)
+                            .height(160.dp)
+                            .graphicsLayer {
+                                translationX = (idx - 1.5f) * fSpread.value.dp.toPx() * 0.6f
+                            }
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, col, Color.Transparent),
+                                ),
                             ),
-                        ),
-                )
-            }
+                    )
+                }
         }
 
-        // Crimson zoom glow during giant F expansion
+        // Dark back "F" layer: lags the zoom and separates left.
+        Text(
+            text = "F",
+            color = Color(0xFF7A0A12),
+            fontSize = 60.sp,
+            fontWeight = FontWeight.Black,
+            modifier = Modifier.graphicsLayer {
+                translationX = fCenterShift.value.dp.toPx() * (1f - ((fScaleBack.value - 1f) / 3f).coerceIn(0f, 1f)) -
+                    fSpread.value.dp.toPx()
+                scaleX = fScaleBack.value
+                scaleY = fScaleBack.value
+                this.alpha = revealAlpha.value
+            },
+        )
+
+        // Crimson zoom glow during giant F expansion.
         Box(
             modifier = Modifier
                 .size(220.dp)
@@ -1184,27 +1246,22 @@ fun NetflixFluxIntroOverlay(
                 ),
         )
 
-        // Wordmark phase ("F" + "LUX") where "F" centers and zooms to fill the screen
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.graphicsLayer { this.alpha = revealAlpha.value },
-        ) {
-            // Standalone hero "F" that centers and scales past screen edges
-            Text(
-                text = "F",
-                color = Color(0xFFE50914),
-                fontSize = 60.sp,
-                fontWeight = FontWeight.Black,
-                modifier = Modifier.graphicsLayer {
-                    translationX = fCenterShift.value.dp.toPx() * (1f - ((fScale.value - 1f) / 3f).coerceIn(0f, 1f))
-                    scaleX = fScale.value
-                    scaleY = fScale.value
-                },
-            )
-        }
+        // Front hero "F": centers, separates right, zooms past the screen edges.
+        Text(
+            text = "F",
+            color = Color(0xFFE50914),
+            fontSize = 60.sp,
+            fontWeight = FontWeight.Black,
+            modifier = Modifier.graphicsLayer {
+                translationX = fCenterShift.value.dp.toPx() * (1f - ((fScale.value - 1f) / 3f).coerceIn(0f, 1f)) +
+                    fSpread.value.dp.toPx()
+                scaleX = fScale.value
+                scaleY = fScale.value
+                this.alpha = revealAlpha.value
+            },
+        )
 
-        // Dissolving "LUX" tail positioned just to the right of F during the wordmark hold
+        // Dissolving "LUX" tail positioned just to the right of F during the hold.
         Text(
             text = "LUX",
             color = Color(0xFFE50914),

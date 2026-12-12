@@ -283,7 +283,9 @@ private fun FluxRoot(
 
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
-        var showIntro by rememberSaveable { mutableStateOf(!vm.introAlreadySeen) }
+        // Netflix-style "F" zoom plays on every cold start into Home
+        // (rememberSaveable survives rotation; process death replays it).
+        var showIntro by rememberSaveable { mutableStateOf(true) }
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
         // PIN gate — the intro block sits after the PIN gate in this Box,

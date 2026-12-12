@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -39,11 +40,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -54,6 +57,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
@@ -656,11 +660,9 @@ fun LiquidGlassSearchField(
     }
 }
 
-// Scale hook read by LiquidBottomTab. Nothing provides a non-1f value any
-// more: the only provider wrapped the dock's former invisible duplicate tab
-// row (removed in the iteration-5 dedupe below), whose press-scale existed
-// solely to magnify icons inside the droplet's refraction. The visible row
-// always composed at this 1f default, so visible tab scale is unchanged.
+// Scale hook read by LiquidBottomTab: the dock's invisible sample row (Layer 2
+// below) provides a press-driven scale so icons magnify inside the droplet's
+// refraction; the visible row always composes at this 1f default.
 internal val LocalLiquidBottomTabScale = staticCompositionLocalOf { { 1f } }
 
 /**
@@ -676,6 +678,8 @@ fun LiquidBottomTabs(
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
+    val tabsBackdrop = rememberLayerBackdrop()
+
     BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
         val density = LocalDensity.current
         val tabWidth = with(density) {
@@ -810,20 +814,30 @@ fun LiquidBottomTabs(
             content = content,
         )
 
-        // Layer 2: pure bending optical droplet spotlight over active tab.
-        // Iteration-5 dedupe: this previously sampled
-        // rememberCombinedBackdrop(backdrop, tabsBackdrop), where tabsBackdrop
-        // was fed by a second, invisible (alpha-0, white-tinted) composition
-        // of the same tab row — every tab composed and laid out twice and the
-        // dock paid for two backdrop layers. The droplet now samples only the
-        // passed-in dock `backdrop`, exactly like the dock capsule in layer 1.
-        // Visual delta (accepted): the droplet lens no longer refracts/magnifies
-        // the active icon's white-tinted copy; it refracts the dock backdrop
-        // behind it, and the active icon reads through the droplet's existing
-        // white surface alpha (onDrawSurface below) + highlight. Droplet
-        // position, press/drag physics, dock glass, and tab semantics (now a
-        // single composition instead of a visible + semantics-cleared copy)
-        // are unchanged.
+        // Layer 2: invisible crisp white tab row sampled into tabsBackdrop.
+        // Restored (user preference over the iteration-5 dedupe): the droplet's
+        // magnification of the active icon is the dock's signature feel, worth
+        // the double composition cost at this fixed 4-tab size.
+        CompositionLocalProvider(
+            LocalLiquidBottomTabScale provides { lerp(1f, 1.18f, drag.pressProgress) },
+        ) {
+            Row(
+                Modifier
+                    .clearAndSetSemantics {}
+                    .alpha(0f)
+                    .layerBackdrop(tabsBackdrop)
+                    .graphicsLayer { translationX = panelOffset }
+                    .then(interactiveHighlight.modifier)
+                    .height(56.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .graphicsLayer(colorFilter = ColorFilter.tint(Color.White)),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content,
+            )
+        }
+
+        // Layer 3: pure bending optical droplet spotlight over active tab.
         Box(
             Modifier
                 .padding(horizontal = 4.dp)
@@ -834,7 +848,7 @@ fun LiquidBottomTabs(
                 .then(interactiveHighlight.gestureModifier)
                 .then(drag.modifier)
                 .drawBackdrop(
-                    backdrop = backdrop,
+                    backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress
