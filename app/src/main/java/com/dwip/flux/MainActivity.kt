@@ -91,7 +91,6 @@ import com.dwip.flux.ui.ProfileScreen
 import com.dwip.flux.ui.SearchScreen
 import com.dwip.flux.ui.SettingsDestination
 import com.dwip.flux.ui.SettingsScreen
-import com.dwip.flux.ui.StremioWebLoginDialog
 import com.dwip.flux.ui.UpdatePopupDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
 import com.dwip.flux.ui.WhosWatchingFullScreen
@@ -747,9 +746,10 @@ private fun FluxRoot(
                                             onUpdateProfile = vm::updateProfile,
                                             onDeleteProfile = vm::deleteProfile,
                                             onSaveTmdbAndAuddKeys = vm::saveTmdbAndAuddKeys,
-                                            onLoginStremioCore = vm::loginStremioCore,
-                                            onLoginStremioWeb = vm::openStremioWebLogin,
-                                            onConnectStremioAuthKey = vm::connectStremioWithPastedAuthKey,
+                                            onStartStremioLinkLogin = vm::startStremioLinkLogin,
+                                            onCancelStremioLinkLogin = vm::cancelStremioLinkLogin,
+                                            stremioLinkBusy = vm.stremioLinkBusy,
+                                            stremioLinkCode = vm.stremioLinkCode,
                                             stremioCoreConnected = vm.stremioCoreConnected,
                                             stremioCoreEmail = vm.stremioCoreEmail,
                                             onDisconnectStremioCore = vm::disconnectStremioCore,
@@ -974,13 +974,6 @@ private fun FluxRoot(
                 TraktWebAuthDialog(
                     onSuccess = vm::connectTraktFromWeb,
                     onDismiss = vm::closeTraktWebAuth,
-                )
-            }
-            if (vm.stremioWebLoginOpen) {
-                BackHandler { vm.closeStremioWebLogin() }
-                StremioWebLoginDialog(
-                    onSuccess = vm::connectStremioFromWeb,
-                    onDismiss = vm::closeStremioWebLogin,
                 )
             }
             if (showIntro && !startupPinHold) {

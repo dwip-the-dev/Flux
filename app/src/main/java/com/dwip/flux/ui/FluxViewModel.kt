@@ -638,7 +638,8 @@ class FluxViewModel : ViewModel() {
     private var playerSourceJob: Job? = null
     private var traktPollJob: Job? = null
     private var simklPollJob: Job? = null
-    private var stremioLoginJob: Job? = null
+    private var stremioLinkJob: Job? = null
+    private var stremioLinkSeq = 0
     private var debridVerifyJob: Job? = null
     private var previewJob: Job? = null
     // Sequence tokens for untracked preview/debrid-cloud fetches: a cancelled
@@ -776,7 +777,10 @@ class FluxViewModel : ViewModel() {
 
     var stremioCoreMessage by mutableStateOf<String?>(null)
 
-    var stremioWebLoginOpen by mutableStateOf(false)
+    var stremioLinkBusy by mutableStateOf(false)
+        private set
+
+    var stremioLinkCode by mutableStateOf<String?>(null)
         private set
 
     var debridVerifyBusy by mutableStateOf(false)
@@ -5613,66 +5617,102 @@ class FluxViewModel : ViewModel() {
     // Fast login: Stremio Core (email/password), debrid key verify, AniList token
     // -------------------------------------------------------------------------
 
-    fun loginStremioCore(email: String, password: String) {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isBlank() || password.isEmpty()) {
-            stremioCoreMessage = "Enter your Stremio email and password."
-            return
-        }
-        stremioLoginJob?.cancel()
+    /**
+     * Device-link Stremio sign-in (the TV-style flow): creates a short-lived
+     * link code, opens https://link.stremio.com/<code> in the system browser
+     * (which redirects to stremio.com/login), then polls readLink until the
+     * user finishes logging in there and the authKey arrives. No password
+     * ever touches the app.
+     */
+    fun startStremioLinkLogin() {
+        stremioLinkJob?.cancel()
+        val mySeq = ++stremioLinkSeq
+        stremioLinkBusy = true
+        stremioLinkCode = null
         stremioCoreBusy = true
-        stremioCoreMessage = "Signing in to Stremio…"
-        stremioLoginJob = viewModelScope.launch {
+        stremioCoreMessage = "Opening Stremio in your browser…"
+        stremioLinkJob = viewModelScope.launch {
             try {
-                // The password is only sent in this request body; it is never
-                // stored in prefs/state and never included in messages/logs.
-                val result = runCatching {
-                    Http.request(
-                        url = "${StremioCoreSync.AUTH_BASE}/login",
-                        method = "POST",
-                        headers = mapOf(
-                            "Origin" to "https://app.strem.io",
-                            "Referer" to "https://app.strem.io/",
-                        ),
-                        body = StremioCoreSync.loginPayload(cleanEmail, password),
-                        contentType = "application/json",
+                val page = Http.get(StremioCoreSync.createLinkUrl(), acceptJson = true)
+                if (mySeq != stremioLinkSeq) return@launch
+                val link = if (page.code in 200..299) {
+                    StremioCoreSync.parseLinkCodeResponse(page.body)
+                } else {
+                    null
+                }
+                if (link == null) {
+                    stremioLinkBusy = false
+                    stremioCoreBusy = false
+                    stremioCoreMessage = "Couldn't start Stremio sign-in. Check your connection and try again."
+                    return@launch
+                }
+                stremioLinkCode = link.code
+                stremioCoreMessage = "Complete Stremio sign-in in your browser, then return here (code ${link.code})…"
+                runCatching {
+                    FluxApp.instance.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(link.link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                     )
                 }
-                result
-                    .onSuccess { resp ->
-                        val session = if (resp.code in 200..299) {
-                            StremioCoreSync.parseAuthResponse(resp.body)
-                        } else {
-                            null
+                val deadline = System.currentTimeMillis() + 5L * 60L * 1000L
+                while (System.currentTimeMillis() < deadline) {
+                    if (mySeq != stremioLinkSeq) return@launch
+                    delay(3_000L)
+                    val readPage = runCatching {
+                        Http.get(StremioCoreSync.readLinkUrl(link.code), acceptJson = true)
+                    }.getOrNull()
+                    if (mySeq != stremioLinkSeq) return@launch
+                    when (val res = StremioCoreSync.parseLinkReadResponse(readPage?.body)) {
+                        is StremioCoreSync.LinkReadResult.Success -> {
+                            stremioLinkBusy = false
+                            stremioLinkCode = null
+                            connectStremioFromWeb(res.authKey, null)
+                            return@launch
                         }
-                        if (session != null) {
-                            connectStremioFromWeb(session.authKey, session.email ?: cleanEmail)
-                        } else {
-                            val serverMessage = StremioCoreSync.parseAuthError(resp.body)
-                            stremioCoreMessage = if (!serverMessage.isNullOrBlank()) {
-                                "Stremio sign-in failed: $serverMessage"
-                            } else if (resp.code == 403) {
-                                "Stremio sign-in failed: blocked by bot protection (HTTP 403). Use 'Sign in via browser window' below or try another network."
-                            } else if (resp.code in 200..299) {
-                                "Stremio sign-in failed: no session returned."
-                            } else {
-                                "Stremio sign-in failed (HTTP ${resp.code})."
-                            }
+                        StremioCoreSync.LinkReadResult.Pending -> Unit
+                        is StremioCoreSync.LinkReadResult.Failed -> {
+                            stremioLinkBusy = false
+                            stremioLinkCode = null
+                            stremioCoreBusy = false
+                            stremioCoreMessage = "Stremio sign-in failed: ${res.message}"
+                            return@launch
                         }
                     }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        stremioCoreMessage =
-                            "Stremio sign-in failed: ${err.message ?: "network error"}"
-                    }
-            } finally {
-                stremioCoreBusy = false
+                }
+                if (mySeq == stremioLinkSeq) {
+                    stremioLinkBusy = false
+                    stremioLinkCode = null
+                    stremioCoreBusy = false
+                    stremioCoreMessage = "Stremio sign-in timed out. Tap Sign in to try again."
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (mySeq == stremioLinkSeq) {
+                    stremioLinkBusy = false
+                    stremioLinkCode = null
+                    stremioCoreBusy = false
+                    stremioCoreMessage = "Couldn't start Stremio sign-in. Check your connection and try again."
+                }
             }
         }
     }
 
+    fun cancelStremioLinkLogin() {
+        stremioLinkSeq++
+        stremioLinkJob?.cancel()
+        stremioLinkBusy = false
+        stremioLinkCode = null
+        stremioCoreBusy = false
+        if (!stremioCoreConnected) {
+            stremioCoreMessage = "Stremio sign-in cancelled."
+        }
+    }
+
     fun disconnectStremioCore() {
-        stremioLoginJob?.cancel()
+        stremioLinkSeq++
+        stremioLinkJob?.cancel()
+        stremioLinkBusy = false
+        stremioLinkCode = null
         prefs.stremioCoreAuthKey = ""
         prefs.stremioCoreEmail = ""
         stremioCoreConnected = false
@@ -5680,15 +5720,7 @@ class FluxViewModel : ViewModel() {
         stremioCoreMessage = "Disconnected from Stremio"
     }
 
-    fun openStremioWebLogin() {
-        stremioWebLoginOpen = true
-    }
-
-    fun closeStremioWebLogin() {
-        stremioWebLoginOpen = false
-    }
-
-    /** Applies a Stremio session from either the API login or the WebView fallback. */
+    /** Applies a Stremio session from the device-link login. */
     fun connectStremioFromWeb(authKey: String, email: String?) {
         val cleanKey = authKey.trim()
         if (cleanKey.isBlank()) return
@@ -5696,7 +5728,6 @@ class FluxViewModel : ViewModel() {
         prefs.stremioCoreAuthKey = cleanKey
         if (cleanEmail.isNotBlank()) prefs.stremioCoreEmail = cleanEmail
         stremioCoreConnected = true
-        stremioWebLoginOpen = false
         stremioCoreBusy = false
         stremioCoreMessage = if (cleanEmail.isNotBlank()) {
             "Signed in to Stremio as $cleanEmail"
@@ -5704,17 +5735,6 @@ class FluxViewModel : ViewModel() {
             "Signed in to Stremio"
         }
         syncStremioAddonsFromAccount(cleanKey)
-    }
-
-    /** Connects with an AuthKey pasted from Stremio Web DevTools (profile.auth.key). */
-    fun connectStremioWithPastedAuthKey(rawKey: String) {
-        val cleanKey = StremioCoreSync.parseStoredAuthKeyRaw(rawKey) ?: rawKey.trim()
-        if (cleanKey.isBlank()) {
-            stremioCoreMessage =
-                "Paste your Stremio AuthKey first (Stremio Web DevTools: JSON.parse(localStorage.getItem(\"profile\")).auth.key)."
-            return
-        }
-        connectStremioFromWeb(cleanKey, null)
     }
 
     /**

@@ -271,9 +271,10 @@ fun SettingsScreen(
     onUpdateProfile: (HouseholdProfile) -> Unit = {},
     onDeleteProfile: (String) -> Unit = {},
     onSaveTmdbAndAuddKeys: (String, String) -> Unit = { _, _ -> },
-    onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
-    onLoginStremioWeb: () -> Unit = {},
-    onConnectStremioAuthKey: (String) -> Unit = {},
+    onStartStremioLinkLogin: () -> Unit = {},
+    onCancelStremioLinkLogin: () -> Unit = {},
+    stremioLinkBusy: Boolean = false,
+    stremioLinkCode: String? = null,
     stremioCoreConnected: Boolean = false,
     stremioCoreEmail: String = "",
     onDisconnectStremioCore: () -> Unit = {},
@@ -478,9 +479,10 @@ fun SettingsScreen(
                 onRemoveCustomList = onRemoveCustomList,
                 onRefreshCustomLists = onRefreshCustomLists,
                 onSaveTmdbAndAuddKeys = onSaveTmdbAndAuddKeys,
-                onLoginStremioCore = onLoginStremioCore,
-                onLoginStremioWeb = onLoginStremioWeb,
-                onConnectStremioAuthKey = onConnectStremioAuthKey,
+                onStartStremioLinkLogin = onStartStremioLinkLogin,
+                onCancelStremioLinkLogin = onCancelStremioLinkLogin,
+                stremioLinkBusy = stremioLinkBusy,
+                stremioLinkCode = stremioLinkCode,
                 stremioCoreConnected = stremioCoreConnected,
                 stremioCoreEmail = stremioCoreEmail,
                 onDisconnectStremioCore = onDisconnectStremioCore,
@@ -1558,9 +1560,10 @@ private fun TraktPanel(
     onRemoveCustomList: (String) -> Unit,
     onRefreshCustomLists: () -> Unit,
     onSaveTmdbAndAuddKeys: (String, String) -> Unit,
-    onLoginStremioCore: (String, String) -> Unit = { _, _ -> },
-    onLoginStremioWeb: () -> Unit = {},
-    onConnectStremioAuthKey: (String) -> Unit = {},
+    onStartStremioLinkLogin: () -> Unit = {},
+    onCancelStremioLinkLogin: () -> Unit = {},
+    stremioLinkBusy: Boolean = false,
+    stremioLinkCode: String? = null,
     stremioCoreConnected: Boolean = false,
     stremioCoreEmail: String = "",
     onDisconnectStremioCore: () -> Unit = {},
@@ -1607,10 +1610,6 @@ private fun TraktPanel(
     var simklWebAuthOpen by remember { mutableStateOf(false) }
     var simklWebAuthError by remember(activeProfileId) { mutableStateOf<String?>(null) }
     var traktBrowserError by remember(activeProfileId) { mutableStateOf<String?>(null) }
-    var stremioEmailText by remember(activeProfileId) { mutableStateOf("") }
-    var stremioPasswordText by remember(activeProfileId) { mutableStateOf("") }
-    var stremioAuthKeyText by remember(activeProfileId) { mutableStateOf("") }
-    var stremioPasswordVisible by remember(activeProfileId) { mutableStateOf(false) }
     var anilistTokenText by remember(activeProfileId) { mutableStateOf("") }
     var listsCardOpen by remember { mutableStateOf(false) }
     var keysCardOpen by remember { mutableStateOf(false) }
@@ -1824,107 +1823,40 @@ private fun TraktPanel(
                                     Text("Disconnect Simkl", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
                                 }
                             } else {
-                                val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                                OutlinedTextField(value = simklIdText, onValueChange = { simklIdText = it }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = {
-                                    if (simklIdText.isNotBlank()) {
-                                        simklWebAuthError = null
-                                        simklWebAuthOpen = true
-                                    } else {
-                                        simklWebAuthError = "Enter your Simkl Client ID first."
-                                    }
-                                }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                                    if (simklBusy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                    Text("Sign in with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
-                                }
-                                simklWebAuthError?.let { err ->
-                                    Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
-                                }
-                                TextButton(onClick = { simklManualOpen = !simklManualOpen }) {
-                                    Text(if (simklManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
-                                }
-                                AnimatedVisibility(visible = simklManualOpen) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedTextField(value = simklSecretText, onValueChange = { simklSecretText = it }, label = { Text("Simkl Client Secret (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                        OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
+                    if (!stremioCoreConnected) {
+                        if (stremioLinkBusy) {
+                            LiquidGlassButton(onClick = {}, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Waiting for Stremio sign-in…",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                )
                             }
-                            simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = authStatusColor(it)) }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Card 2b: Stremio Account (optional core sync)
-        item {
-            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text("Stremio Account", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
-                    Text("Syncs watchlist/progress (optional)", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
-                    if (stremioCoreConnected) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
                             Text(
-                                text = if (stremioCoreEmail.isNotBlank()) "Connected as ${stremioCoreEmail}" else "Connected to Stremio",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color(0xFF6EE7B7),
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
+                                text = "Finish logging in at stremio.com in your browser" +
+                                    (stremioLinkCode?.let { " (code $it)" } ?: "") +
+                                    ", then return here — this screen updates automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                            TextButton(onClick = onDisconnectStremioCore) {
-                                Text("Disconnect", color = Color(0xFFFF8FA3))
+                            TextButton(onClick = onCancelStremioLinkLogin, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                                Text("Cancel sign-in", color = Color(0xFFFF8FA3))
                             }
+                        } else {
+                            LiquidGlassButton(onClick = onStartStremioLinkLogin, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                                Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            }
+                            Text(
+                                "Opens stremio.com in your browser — no password needed in Flux.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
-                    }
-                    val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                    OutlinedTextField(value = stremioEmailText, onValueChange = { stremioEmailText = it }, label = { Text("Stremio Email") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(
-                        value = stremioPasswordText,
-                        onValueChange = { stremioPasswordText = it },
-                        label = { Text("Stremio Password") },
-                        singleLine = true,
-                        visualTransformation = if (stremioPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        trailingIcon = {
-                            TextButton(onClick = { stremioPasswordVisible = !stremioPasswordVisible }) {
-                                Text(if (stremioPasswordVisible) "Hide" else "Show", color = Color.White)
-                            }
-                        },
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    LiquidGlassButton(onClick = { onLoginStremioCore(stremioEmailText, stremioPasswordText) }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                        Text("Sign in with Stremio", color = Color.Black, fontWeight = FontWeight.Bold)
-                    }
-                    LiquidGlassButton(onClick = onLoginStremioWeb, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
-                        Text("Sign in via browser window", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedTextField(
-                        value = stremioAuthKeyText,
-                        onValueChange = { stremioAuthKeyText = it },
-                        label = { Text("Or paste your AuthKey") },
-                        placeholder = { Text("From Stremio Web: JSON.parse(localStorage.getItem(\"profile\")).auth.key") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    LiquidGlassButton(onClick = { onConnectStremioAuthKey(stremioAuthKeyText) }, backdrop = backdrop, primaryWhite = false, modifier = Modifier.fillMaxWidth()) {
-                        Text("Connect with pasted AuthKey", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                     stremioCoreMessage?.let { msg ->
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))

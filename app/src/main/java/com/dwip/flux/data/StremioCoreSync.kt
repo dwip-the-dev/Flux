@@ -327,6 +327,69 @@ object StremioCoreSync {
     }
 
     // ------------------------------------------------------------------
+    // Device-link login (link.stremio.com, stremio-core Link model)
+    // ------------------------------------------------------------------
+    // Verified live against the official flow: GET /api/v2/create?type=Create
+    // returns {result:{code,link,qrcode}}; the user logs in at `link`
+    // (redirects to stremio.com/login?code=...); GET /api/v2/read?type=Read&code=...
+    // returns error code 101 while pending, then {result:{authKey, success:true}}.
+
+    const val LINK_API_BASE = "https://link.stremio.com"
+
+    fun createLinkUrl(): String = "$LINK_API_BASE/api/v2/create?type=Create"
+
+    fun readLinkUrl(code: String): String =
+        "$LINK_API_BASE/api/v2/read?type=Read&code=${java.net.URLEncoder.encode(code, "UTF-8")}"
+
+    data class LinkCode(val code: String, val link: String, val qrcode: String? = null)
+
+    sealed interface LinkReadResult {
+        data class Success(val authKey: String) : LinkReadResult
+        data object Pending : LinkReadResult
+        data class Failed(val message: String) : LinkReadResult
+    }
+
+    fun parseLinkCodeResponse(json: String?): LinkCode? = try {
+        if (json.isNullOrBlank()) {
+            null
+        } else {
+            val root = JSONObject(json)
+            val holder = root.optJSONObject("result") ?: root
+            val code = flexibleString(holder, "code") ?: return null
+            val link = flexibleString(holder, "link") ?: return null
+            LinkCode(code = code, link = link, qrcode = flexibleString(holder, "qrcode"))
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun parseLinkReadResponse(json: String?): LinkReadResult {
+        if (json.isNullOrBlank()) return LinkReadResult.Pending
+        return try {
+            val root = JSONObject(json)
+            val result = root.optJSONObject("result")
+            val authKey = result?.let { flexibleString(it, "authKey") ?: flexibleString(it, "auth_key") }
+            if (!authKey.isNullOrBlank()) {
+                LinkReadResult.Success(authKey)
+            } else {
+                val error = root.optJSONObject("error")
+                val code = error?.optInt("code", -1) ?: -1
+                if (code == 101) {
+                    LinkReadResult.Pending
+                } else {
+                    LinkReadResult.Failed(
+                        error?.let { flexibleString(it, "message") }
+                            ?: parseAuthError(json)
+                            ?: "Unexpected response from Stremio link service"
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            LinkReadResult.Pending
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Account addon collection (addonCollectionGet)
     // ------------------------------------------------------------------
 
