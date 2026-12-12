@@ -39,7 +39,9 @@ object KnabenSource : Source {
     // `([0-9][0-9,]*)\s*seeds` is quadratic on a long digit/comma run
     // with no "seeds" after it (measured >8s at 20k digits).
     private val seedsCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*seeds")
-    private val leechesCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*leeches")
+    // "leeches" and "leechers" both occur (our own overview writer emits
+    // "leechers"); matching only one silently dropped the other form.
+    private val leechesCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*leech(?:er)?s")
     private const val MAX_HITS = 1000
     private const val MAX_OVERVIEW_SCAN_CHARS = 4096
 

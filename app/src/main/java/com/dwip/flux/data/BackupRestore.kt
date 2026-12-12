@@ -334,6 +334,8 @@ object BackupRestore {
         is Long -> raw.toInt().takeIf { it.toLong() == raw }
         is Float -> if (raw.isFinite()) doubleToInt(raw.toDouble()) else null
         is Double -> doubleToInt(raw)
+        // Desktop org.json may surface exponent numbers as BigDecimal.
+        is Number -> doubleToInt(raw.toDouble())
         is String -> raw.trim().toIntOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToInt(it) }
         else -> null
     }
@@ -344,6 +346,9 @@ object BackupRestore {
         is Int -> raw.toLong()
         is Float -> if (raw.isFinite()) doubleToLong(raw.toDouble()) else null
         is Double -> doubleToLong(raw)
+        // Desktop org.json may surface exponent numbers as BigDecimal
+        // (e.g. 9e18), which the specific branches above would skip.
+        is Number -> doubleToLong(raw.toDouble())
         is String -> raw.trim().toLongOrNull() ?: raw.trim().toDoubleOrNull()?.let { doubleToLong(it) }
         else -> null
     }

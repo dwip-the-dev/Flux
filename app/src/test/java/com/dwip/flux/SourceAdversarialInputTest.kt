@@ -145,7 +145,10 @@ class SourceAdversarialInputTest {
 
     @Test
     fun `torrent size parsing survives a huge digit run`() {
-        assertNotNull(TorrentSiteParser.parseSizeBytes("9".repeat(100_000) + " GB"))
+        // Overlong digit runs are rejected as "unknown size" (null), never
+        // truncated into a plausible-looking count or saturated to
+        // Long.MAX_VALUE; the scan cap also bounds the work.
+        assertNull(TorrentSiteParser.parseSizeBytes("9".repeat(100_000) + " GB"))
         assertEquals(1_503_238_553L, TorrentSiteParser.parseSizeBytes("1.4 GB"))
     }
 

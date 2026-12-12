@@ -167,9 +167,10 @@ object WpSiteParser {
                 ?: item.title,
         ).take(MAX_TITLE_CHARS).ifBlank { item.title.take(MAX_TITLE_CHARS) }
 
+        val baseHost = baseUrl.trim().toHttpUrlOrNull()?.host.orEmpty()
         val ogImage = doc.selectFirst("meta[property=og:image]")?.let { meta ->
             resolveUrl(meta, "content", baseUrl)
-                .takeIf { isStrictHttpUrl(it) && isUsablePoster(it) }
+                .takeIf { isStrictHttpUrl(it) && isUsablePoster(it) && !isBlockedNonPublicHost(it, baseHost) }
         }
         val poster = ogImage ?: item.poster
 
@@ -202,6 +203,11 @@ object WpSiteParser {
                 if (rawHref.isBlank() || !isUsablePageHref(rawHref)) continue
                 val href = resolveUrl(anchor, "href", baseUrl)
                 if (href.isBlank() || !isStrictHttpUrl(href)) continue
+                // Public cross-host file hosts are fine, but a scraped
+                // detail page must not hand the player/downloader a
+                // loopback/LAN literal (SSRF-to-router class) unless that
+                // host IS the configured site itself.
+                if (isBlockedNonPublicHost(href, baseHost)) continue
 
                 val anchorText = Util.cleanLabel(anchor.text().take(MAX_SCAN_CHARS))
                 if (isSocialAnchor(href, anchorText)) continue
@@ -534,6 +540,13 @@ object WpSiteParser {
      * variants of the base host accepted). A blank base host allows any
      * public host (literal non-public hosts still rejected).
      */
+    /** True when [url]'s OkHttp-canonical host is a non-public literal that is not the configured site's own host. */
+    private fun isBlockedNonPublicHost(url: String, baseHost: String): Boolean {
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        if (host.isBlank() || !isNonPublicHost(host)) return false
+        return !(baseHost.isNotBlank() && sameSiteHosts(host, baseHost))
+    }
+
     internal fun isSafeDetailUrl(url: String, baseUrl: String): Boolean {
         val value = url.trim()
         if (value.isBlank() || value.length > MAX_URL_CHARS) return false

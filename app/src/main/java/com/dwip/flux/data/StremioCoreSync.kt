@@ -233,7 +233,10 @@ object StremioCoreSync {
         }
     }
 
-    private val authKeyInTextRegex = Regex("\"auth_?key\"\\s*:\\s*\"([^\"]+)\"")
+    // Case-insensitive: stored blobs use "authKey", which a lowercase-only
+    // pattern misses — the regex is the only path that survives deep
+    // nesting the JSON parser cannot walk.
+    private val authKeyInTextRegex = Regex("\"auth_?key\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
     private val profileAuthKeyInTextRegex = Regex("\"auth\"\\s*:\\s*\\{[^}]*?\"key\"\\s*:\\s*\"([^\"]+)\"")
     private val emailInTextRegex = Regex("\"email\"\\s*:\\s*\"([^\"]+@[^\"]+)\"")
 
