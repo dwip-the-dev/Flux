@@ -2049,7 +2049,7 @@ private fun DownloadSourcesOverlay(
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                    Text("Test / Play", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    Text("Test / Play", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, textAlign = TextAlign.Center)
                                 }
                                 LiquidGlassButton(
                                     onClick = { onStartDownload(file) },
@@ -2059,7 +2059,7 @@ private fun DownloadSourcesOverlay(
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
-                                    Text("Download", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text("Download", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp, textAlign = TextAlign.Center)
                                 }
                             }
                         }
@@ -2151,7 +2151,7 @@ private fun DownloadSourcesOverlay(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
-                                    Text("Preview Looks Good · Download", color = Color.Black, fontWeight = FontWeight.Bold)
+                                    Text("Preview Looks Good · Download", color = Color.Black, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                                 }
                             }
                         }
