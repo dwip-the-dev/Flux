@@ -65,6 +65,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // JaCoCo unit-test coverage for Qlty Cloud (see
+            // .github/workflows/qlty.yml): tests record exec data and
+            // createDebugUnitTestCoverageReport renders
+            // app/build/reports/coverage/test/debug/report.xml.
+            // Debug-only; release untouched.
+            enableUnitTestCoverage = true
+            enableAndroidTestCoverage = false
+        }
         release {
             val envKeystoreFile = System.getenv("RELEASE_KEYSTORE_FILE")
             if (rootProject.file("keystore.properties").exists() ||
