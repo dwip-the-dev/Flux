@@ -1289,7 +1289,7 @@ fun PlayerScreen(
         // panel) fall through and seek / change volume or brightness behind
         // the modal; the error card gets the same guard. The pause curtain
         // is deliberately excluded: it is the idle paused state (its own
-        // tap-to-resume still owns taps), not a modal the user opened.
+        // tap-to-show-controls still owns taps), not a modal the user opened.
         val latestGesturesBlocked by rememberUpdatedState(
             showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
                 showSleepTimerPicker || showStillWatching || playerError != null,
@@ -1843,7 +1843,9 @@ fun PlayerScreen(
             }
         }
 
-        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere restores & resumes playback — Screenshot 5)
+        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere just
+        // brings the controls back — playback stays paused until play is
+        // pressed in the controls; see PauseCurtainTapPolicy)
         AnimatedVisibility(
             visible = showPauseCurtain && !controlsLocked,
             enter = fadeIn(tween(280)),
@@ -1856,13 +1858,13 @@ fun PlayerScreen(
                     .background(playerScrim)
                     .background(Color.Black.copy(alpha = 0.18f))
                     .clickable(interactionSource = null, indication = null) {
-                        if (!controlsLocked) {
-                            showPauseCurtain = false
-                            // Resuming while muted: auto-enable subs first.
-                            if (!playIntent) {
-                                maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                        when (PauseCurtainTapPolicy.decide(controlsLocked)) {
+                            PauseCurtainTapPolicy.Action.SHOW_CONTROLS -> {
+                                showPauseCurtain = false
+                                showControls = true
+                                controlsInteractionTick++
                             }
-                            togglePlayPauseIntent()
+                            null -> Unit
                         }
                     },
             ) {

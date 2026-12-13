@@ -284,6 +284,19 @@ object PlayerStallWatchdog {
     ): Boolean = buffering && playing && (nowMs - lastProgressMs) > stallAfterMs
 }
 
+/**
+ * Tap decision for the 5-second pause curtain ("You're watching"): a tap
+ * only brings the player controls back — playback stays paused until the
+ * user presses play in the controls. It must never auto-resume. While
+ * controls are locked the tap is inert (the unlock blocker owns touches).
+ */
+object PauseCurtainTapPolicy {
+    enum class Action { SHOW_CONTROLS }
+
+    fun decide(controlsLocked: Boolean): Action? =
+        if (controlsLocked) null else Action.SHOW_CONTROLS
+}
+
 internal data class PlayerTrackInfo(
     val id: String,
     val label: String,
