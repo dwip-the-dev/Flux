@@ -39,6 +39,7 @@ debrid, torrent streaming, and subtitle superpowers built in.
 | **Knaben** | Meta-search API | Aggregates TPB, 1337x, YTS, NyaaSi & more trackers behind one API, inline magnets |
 | **Internet Archive** | Public API | Public-domain / CC films, direct download links |
 | **TMDB** | Metadata API | Discovery, search, details (needs your API key) |
+| **VidSrc (MoonGetter)** | Embed → extractor | TMDB-id VidSrc embeds resolved to direct streams by [MoonGetter](https://github.com/darkryh/MoonGetter) host extractors (Streamtape, Filemoon, Voe, Mp4Upload, Doodstream, …) — opt-in in Settings → Sources |
 | **Custom sites** | Generic scraper | Any WordPress movie site or torrent index via base URL + selector config |
 | **Your servers** | Client core | Plex / Emby / Jellyfin / MediaBrowser with sign-in flows |
 | **Torrent indexes** | Generic core | User-configured sites driven by `TorrentSiteParser` |
@@ -63,7 +64,7 @@ debrid, torrent streaming, and subtitle superpowers built in.
 
 ## 🛠️ Build
 
-**Requires:** JDK 17+ and Android SDK platform 36 / build-tools 36
+**Requires:** JDK 21 and Android SDK platform 36 / build-tools 36 (JDK 21 because MoonGetter ships Java 21 bytecode; the app itself still compiles to a Java 17 target)
 
 ```bash
 git clone https://github.com/dwip-the-dev/Flux.git

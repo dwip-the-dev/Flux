@@ -5,7 +5,7 @@ client. This guide gets you from clone to a green CI run.
 
 ## Development setup
 
-- **JDK 17+** and the **Android SDK** (platform 36, build-tools 36)
+- **JDK 21** (MoonGetter's classes are Java 21 bytecode; the app still compiles to a Java 17 target) and the **Android SDK** (platform 36, build-tools 36)
 - Point the build at your SDK:
 
   ```bash

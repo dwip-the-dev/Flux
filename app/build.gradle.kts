@@ -166,6 +166,31 @@ dependencies {
     implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
     implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39")
 
+    // MoonGetter (VidSrc embed -> host extractor): KMP library published for
+    // JVM/iOS only (no Android AAR variant in 2.0.0-beta02), so the Android
+    // app consumes the plain-JVM `-jvm` jars, same as its own Android sample
+    // consumes the JVM projects. The separate OkHttp-client module is not
+    // published for beta02; FluxMoonClient implements MoonClient over the
+    // app's existing OkHttp instead (no Ktor engine/OkHttp-5 upgrade).
+    implementation("io.github.darkryh.moongetter:moongetter-core-jvm:2.0.0-beta02")
+    // Mega/Abyss are excluded: their modules drag in ktor-client-okhttp
+    // (OkHttp 5), which silently upgrades the app's OkHttp 4.12 and changes
+    // cookie/public-suffix behavior (see HttpHardeningTest). Their
+    // extractors also need a local proxy server lifecycle Flux doesn't run.
+    implementation("io.github.darkryh.moongetter:moongetter-server-bundle-jvm:2.0.0-beta02") {
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-mega")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-mega-jvm")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-abyss")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-abyss-jvm")
+        // Vidguard is deprecated upstream and pulls Rhino, whose
+        // MethodHandle.invokeExact use needs API 26+ (app minSdk is 24).
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard-jvm")
+    }
+    // MoonClient request bodies are serializer-driven; match MoonGetter's
+    // kotlinx-serialization version instead of inheriting it transitively.
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
