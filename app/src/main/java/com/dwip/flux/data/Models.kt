@@ -272,6 +272,76 @@ sealed class ResolveResult {
     data class Failure(val message: String, val log: List<String>) : ResolveResult()
 }
 
+/**
+ * The stream the user actually played last for a history entry (the resolved
+ * [StreamOption] behind the manual pick), persisted so Continue Watching
+ * resumes on that exact stream after an app restart instead of re-searching
+ * and landing on whatever ranks first today. Headers are playback headers
+ * (Referer/Cookie/UA) captured at play time; they live in the same private
+ * prefs file as the rest of history and are excluded from backups.
+ */
+data class PersistedStreamRef(
+    val url: String,
+    val label: String? = null,
+    val isHls: Boolean = false,
+    val headers: Map<String, String> = emptyMap(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("url", url)
+        put("label", label ?: JSONObject.NULL)
+        put("isHls", isHls)
+        put("headers", JSONObject(headers))
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject?): PersistedStreamRef? {
+            if (o == null) return null
+            val url = o.optString("url").trim()
+            if (!url.startsWith("http://", ignoreCase = true) &&
+                !url.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            val headers = mutableMapOf<String, String>()
+            o.optJSONObject("headers")?.let { h ->
+                for (key in h.keys()) {
+                    val value = h.optString(key)
+                    if (key.isNotBlank() && value.isNotBlank()) headers[key] = value
+                }
+            }
+            return PersistedStreamRef(
+                url = url,
+                label = o.optString("label").takeIf { it.isNotBlank() && it != "null" },
+                isHls = o.optBoolean("isHls", false),
+                headers = headers,
+            )
+        }
+
+        /**
+         * Captures [option] for persistence: headers are sanitized (valid
+         * token names, no CR/LF in values — a poisoned header must never be
+         * replayed), capped in count and length.
+         */
+        fun fromStreamOption(option: StreamOption): PersistedStreamRef {
+            val headers = LinkedHashMap<String, String>()
+            for ((name, value) in option.headers) {
+                if (headers.size >= 16) break
+                val cleanName = name.trim()
+                val cleanValue = value.trim()
+                if (cleanName.isEmpty() || cleanName.any { it.isWhitespace() || it == ':' || it.code < 0x20 }) continue
+                if (cleanValue.any { it == '\r' || it == '\n' }) continue
+                headers[cleanName] = cleanValue.take(2048)
+            }
+            return PersistedStreamRef(
+                url = option.url.trim(),
+                label = option.label.trim().takeIf { it.isNotBlank() }?.take(200),
+                isHls = option.isHls,
+                headers = headers,
+            )
+        }
+    }
+}
+
 data class HistoryEntry(
     val item: MediaItem,
     val positionMs: Long,
@@ -283,6 +353,7 @@ data class HistoryEntry(
     val episode: Int? = null,
     val episodeTitle: String? = null,
     val episodeThumb: String? = null,
+    val lastStream: PersistedStreamRef? = null,
 ) {
     val progress: Float
         get() = if (durationMs <= 0L) 0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -298,6 +369,7 @@ data class HistoryEntry(
         put("episode", episode ?: JSONObject.NULL)
         put("episodeTitle", episodeTitle ?: JSONObject.NULL)
         put("episodeThumb", episodeThumb ?: JSONObject.NULL)
+        put("lastStream", lastStream?.toJson() ?: JSONObject.NULL)
     }
 
     companion object {
@@ -314,6 +386,7 @@ data class HistoryEntry(
                 episode = if (o.has("episode") && !o.isNull("episode")) o.optInt("episode") else null,
                 episodeTitle = o.optString("episodeTitle").takeIf { it.isNotBlank() && it != "null" },
                 episodeThumb = o.optString("episodeThumb").takeIf { it.isNotBlank() && it != "null" },
+                lastStream = PersistedStreamRef.fromJson(o.optJSONObject("lastStream")),
             )
         }
 
