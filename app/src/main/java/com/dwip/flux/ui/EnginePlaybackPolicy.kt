@@ -204,6 +204,33 @@ import kotlin.math.roundToInt
  * boundary in these files goes through here so corrupt clocks degrade
  * to a large-but-sane value instead of wrapping or persisting.
  */
+/**
+ * Buffer/cache tuning shared by the engines so short seeks (±20–30s) replay
+ * from cache instead of rebuffering: ExoPlayer gets a disk segment cache
+ * (recently played bytes stay seekable) plus a deeper load-control buffer,
+ * libmpv gets forward + backward demuxer cache. Loopback streams (the local
+ * torrent engine) bypass the disk cache — their bytes already live on disk,
+ * and re-caching them would only churn the eviction budget.
+ */
+object PlayerBufferPolicy {
+    const val MIN_BUFFER_MS = 15_000
+    const val MAX_BUFFER_MS = 60_000
+    const val PLAYBACK_BUFFER_MS = 2_500
+    const val REBUFFER_BUFFER_MS = 5_000
+    const val CACHE_SIZE_BYTES = 512L * 1024 * 1024
+    const val MPV_CACHE_SECS = "60"
+    const val MPV_MAX_BYTES = "268435456"
+
+    fun isLoopbackHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.trim('[', ']') ?: return false
+        if (h.isEmpty()) return false
+        if (h == "localhost" || h == "::1") return true
+        // 127.0.0.0/8 numeric quads only ("127.example.com" is a DNS name).
+        val parts = h.split('.')
+        return parts.size == 4 && parts[0] == "127" && parts.all { p -> p.toIntOrNull() != null }
+    }
+}
+
 object EnginePlaybackPolicy {
 
     /** 10 years in ms: above any plausible media duration, below every engine's tick-overflow threshold. */
