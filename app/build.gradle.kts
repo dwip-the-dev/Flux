@@ -5,6 +5,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// JDK 21 toolchain: MoonGetter's classes are Java 21 bytecode (class file
+// 65), so unit tests loading them need a 21 runtime. The app's own compile
+// target stays Java 17 (compileOptions below); this only selects the JDK
+// Gradle compiles/tests with (CI already uses 21; foojay in settings
+// auto-provisions locally).
+kotlin {
+    jvmToolchain(21)
+}
+
 android {
     namespace = "com.dwip.flux"
     compileSdk = 36
@@ -146,6 +155,13 @@ dependencies {
     // non-compose androidx pins in this block.
     implementation("androidx.palette:palette-ktx:1.0.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Intentional pins (transitives would otherwise silently upgrade these):
+    // MoonGetter/Ktor were compiled against Okio 3.18.2 and Kotlin stdlib
+    // 2.4.21; declaring them explicitly makes the resolved versions a
+    // reviewed choice instead of highest-wins drift (HttpHardeningTest and
+    // the full suite pass on exactly these in CI).
+    implementation("com.squareup.okio:okio:3.18.2")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
     implementation("org.jsoup:jsoup:1.18.3")
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
     // 1.11.0 is what already resolves transitively (QuickJS/mpv); declare it so the
@@ -155,6 +171,9 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+    // Segment disk cache for instant ±20-30s seeks (CacheDataSource/SimpleCache).
+    implementation("androidx.media3:media3-datasource:1.5.1")
+    implementation("androidx.media3:media3-database:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")

@@ -205,17 +205,26 @@ object CloudStreamClient {
         for (api in apis) {
             try {
                 val results = api.search(item.title).orEmpty().take(MAX_SEARCH_RESULTS)
+                // Fail closed on title: a non-exact first hit is a different
+                // movie, and its streams must never be presented as this one.
                 val bestMatch = results.firstOrNull {
                     it.name.equals(item.title, ignoreCase = true)
-                } ?: results.firstOrNull() ?: continue
+                } ?: continue
 
                 val loaded = api.load(bestMatch.url) ?: continue
                 val dataUrl = when (loaded) {
                     is TvSeriesLoadResponse -> {
                         val matchingEp = loaded.episodes.firstOrNull { ep ->
                             (season == null || ep.season == season) && (episode == null || ep.episode == episode)
-                        } ?: loaded.episodes.firstOrNull()
-                        matchingEp?.data ?: loaded.dataUrl
+                        }
+                        // Fail closed on episode too: another episode's
+                        // streams are worse than none. With no episode
+                        // requested, fall back to the series dataUrl.
+                        matchingEp?.data ?: if (season == null && episode == null) {
+                            loaded.dataUrl
+                        } else {
+                            continue
+                        }
                     }
                     is MovieLoadResponse -> loaded.dataUrl
                     else -> loaded.dataUrl

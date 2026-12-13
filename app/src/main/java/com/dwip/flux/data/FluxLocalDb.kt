@@ -248,6 +248,10 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         // writer (and vice versa) under the default rollback journal. The
         // corruption-recovery path already deletes -wal/-shm sidecars.
         runCatching { setWriteAheadLoggingEnabled(true) }
+        // Sweep expired stream-cache rows at open; otherwise they only ever
+        // get deleted lazily on same-URL re-query and the table grows with
+        // every distinct resolved URL for the app's lifetime.
+        runCatching { clearExpiredStreamCache(System.currentTimeMillis()) }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {

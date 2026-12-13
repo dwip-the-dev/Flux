@@ -10,6 +10,55 @@ import org.junit.Test
 
 class AppUpdaterTest {
 
+    private fun release(version: String, prerelease: Boolean = true) = com.dwip.flux.data.AppRelease(
+        tagName = "v$version",
+        versionName = version,
+        name = "Flux $version",
+        body = "",
+        htmlUrl = "https://github.com/dwip-the-dev/Flux/releases/tag/v$version",
+        publishedAt = "",
+        isPrerelease = prerelease,
+        apkUrl = "https://github.com/dwip-the-dev/Flux/releases/download/v$version/app-release.apk",
+        apkName = "app-release.apk",
+    )
+
+    @Test
+    fun `stable candidate prefers the latest-stable entry when present`() {
+        val stable = release("1.0.0", prerelease = false)
+        val listed = listOf(release("0.1.0-beta.12"), stable)
+        assertEquals(stable, AppUpdater.pickStableCandidate(stable, listed))
+    }
+
+    @Test
+    fun `stable candidate falls back to newest overall when no stable exists`() {
+        // Flux ships prereleases only: /releases/latest 404s, so the stable
+        // channel must fall back to the version-maximum of the full list.
+        val listed = listOf(
+            release("0.1.0-beta.2"),
+            release("0.1.0-beta.10"),
+            release("0.1.0-beta.9"),
+        )
+        assertEquals("0.1.0-beta.10", AppUpdater.pickStableCandidate(null, listed)?.versionName)
+        assertNull(AppUpdater.pickStableCandidate(null, emptyList()))
+    }
+
+    @Test
+    fun `startup bypass defeats the 24h throttle but dismissal still applies elsewhere`() {
+        val now = 100L * 24 * 60 * 60 * 1000
+        val recent = now - 60_000L
+        // Normal periodic check inside 24h: throttled.
+        assertTrue(AppUpdater.shouldThrottle(false, false, false, recent, now))
+        // Every-open startup check bypasses.
+        assertFalse(AppUpdater.shouldThrottle(false, true, false, recent, now))
+        // Force (manual) always bypasses; version change bypasses.
+        assertFalse(AppUpdater.shouldThrottle(true, false, false, recent, now))
+        assertFalse(AppUpdater.shouldThrottle(false, false, true, recent, now))
+        // Expired or bogus last-check never throttles.
+        assertFalse(AppUpdater.shouldThrottle(false, false, false, now - 48L * 60 * 60 * 1000, now))
+        assertFalse(AppUpdater.shouldThrottle(false, false, false, 0L, now))
+        assertFalse(AppUpdater.shouldThrottle(false, false, false, now + 60_000L, now))
+    }
+
     @Test
     fun `parseLatestJson fixture parses fields and prefers arm64 apk over x86`() {
         val json = """

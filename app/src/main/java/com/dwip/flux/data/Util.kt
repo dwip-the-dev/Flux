@@ -277,13 +277,21 @@ object Util {
             val maxSeeders = group.mapNotNull { it.seeders }.maxOrNull()
             val maxLeechers = group.mapNotNull { it.leechers }.maxOrNull()
             val mergedHash = best.infoHash ?: group.firstNotNullOfOrNull { it.infoHash ?: extractInfoHash(it.url) }
+            val adoptedDirectUrl = best.directUrl ?: group.firstNotNullOfOrNull { it.directUrl }
             best.copy(
                 sourceLabel = mergedSourceLabel,
                 infoHash = mergedHash,
                 size = best.size ?: group.firstNotNullOfOrNull { it.size },
                 quality = best.quality ?: group.firstNotNullOfOrNull { it.quality },
-                directUrl = best.directUrl ?: group.firstNotNullOfOrNull { it.directUrl },
-                directHeaders = if (best.directHeaders.isNotEmpty()) best.directHeaders else group.firstOrNull { it.directHeaders.isNotEmpty() }?.directHeaders.orEmpty(),
+                directUrl = adoptedDirectUrl,
+                // Headers belong to the URL they were minted for: only borrow
+                // from a group member whose directUrl is the adopted one —
+                // a foreign Referer/Cookie 403s the surviving URL.
+                directHeaders = if (best.directHeaders.isNotEmpty()) {
+                    best.directHeaders
+                } else {
+                    group.firstOrNull { it.directUrl == adoptedDirectUrl }?.directHeaders.orEmpty()
+                },
                 trackers = mergedTrackers,
                 seeders = maxSeeders,
                 leechers = maxLeechers,

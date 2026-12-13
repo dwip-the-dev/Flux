@@ -285,23 +285,49 @@ data class PersistedStreamRef(
     val label: String? = null,
     val isHls: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
+    val prefersMpv: Boolean = false,
+    val subtitles: List<SubtitleTrack> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("url", url)
         put("label", label ?: JSONObject.NULL)
         put("isHls", isHls)
+        put("prefersMpv", prefersMpv)
         put("headers", JSONObject(headers))
+        put("subtitles", org.json.JSONArray().apply {
+            subtitles.forEach { sub ->
+                put(JSONObject().apply {
+                    put("url", sub.url)
+                    put("lang", sub.lang)
+                    put("id", sub.id ?: JSONObject.NULL)
+                    put("source", sub.source)
+                })
+            }
+        })
     }
 
     companion object {
+        /**
+         * True when [url]'s host must never be persisted/replayed: ephemeral
+         * loopback (torrent engine) and other non-public hosts (metadata,
+         * link-local) die with the process or were planted by a restored
+         * backup. Public http(s) hosts only.
+         */
+        private fun isPersistableUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return false
+            }
+            val host = runCatching { java.net.URI(trimmed).host }.getOrNull().orEmpty()
+            return host.isNotBlank() && !Http.isNonPublicHost(host)
+        }
+
         fun fromJson(o: JSONObject?): PersistedStreamRef? {
             if (o == null) return null
             val url = o.optString("url").trim()
-            if (!url.startsWith("http://", ignoreCase = true) &&
-                !url.startsWith("https://", ignoreCase = true)
-            ) {
-                return null
-            }
+            if (!isPersistableUrl(url)) return null
             val headers = mutableMapOf<String, String>()
             o.optJSONObject("headers")?.let { h ->
                 for (key in h.keys()) {
@@ -309,20 +335,44 @@ data class PersistedStreamRef(
                     if (key.isNotBlank() && value.isNotBlank()) headers[key] = value
                 }
             }
+            val subs = mutableListOf<SubtitleTrack>()
+            o.optJSONArray("subtitles")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val so = arr.optJSONObject(i) ?: continue
+                    val subUrl = so.optString("url").trim()
+                    if (!subUrl.startsWith("http://", ignoreCase = true) &&
+                        !subUrl.startsWith("https://", ignoreCase = true) &&
+                        !subUrl.startsWith("file://", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+                    subs += SubtitleTrack(
+                        url = subUrl,
+                        lang = so.optString("lang").takeIf { it.isNotBlank() } ?: "und",
+                        id = so.optString("id").takeIf { it.isNotBlank() && it != "null" },
+                        source = so.optString("source").takeIf { it.isNotBlank() } ?: "Built-in",
+                    )
+                }
+            }
             return PersistedStreamRef(
                 url = url,
                 label = o.optString("label").takeIf { it.isNotBlank() && it != "null" },
                 isHls = o.optBoolean("isHls", false),
                 headers = headers,
+                prefersMpv = o.optBoolean("prefersMpv", false),
+                subtitles = subs,
             )
         }
 
         /**
-         * Captures [option] for persistence: headers are sanitized (valid
-         * token names, no CR/LF in values — a poisoned header must never be
-         * replayed), capped in count and length.
+         * Captures [option] for persistence, or null when its URL must not
+         * be persisted (loopback torrent-engine URLs, non-public hosts).
+         * Headers are sanitized (valid token names, no CR/LF in values — a
+         * poisoned header must never be replayed), capped in count/length.
          */
-        fun fromStreamOption(option: StreamOption): PersistedStreamRef {
+        fun fromStreamOption(option: StreamOption): PersistedStreamRef? {
+            val url = option.url.trim()
+            if (!isPersistableUrl(url)) return null
             val headers = LinkedHashMap<String, String>()
             for ((name, value) in option.headers) {
                 if (headers.size >= 16) break
@@ -333,10 +383,12 @@ data class PersistedStreamRef(
                 headers[cleanName] = cleanValue.take(2048)
             }
             return PersistedStreamRef(
-                url = option.url.trim(),
+                url = url,
                 label = option.label.trim().takeIf { it.isNotBlank() }?.take(200),
                 isHls = option.isHls,
                 headers = headers,
+                prefersMpv = option.prefersMpv,
+                subtitles = option.subtitles,
             )
         }
     }
@@ -724,13 +776,10 @@ data class HouseholdProfile(
         put("maxCertification", maxCertification)
         put("blockUnrated", blockUnrated)
         put("blockedAddonIds", JSONArray(blockedAddonIds))
-        put("traktClientId", traktClientId)
-        put("traktClientSecret", traktClientSecret)
-        put("traktAccessToken", traktAccessToken)
-        put("traktRefreshToken", traktRefreshToken)
-        put("traktUsername", traktUsername)
-        put("simklClientId", simklClientId)
-        put("simklAccessToken", simklAccessToken)
+        // Token fields are deliberately NOT serialized: they live only in
+        // the profile-scoped prefs keys (Prefs getters read those), and
+        // duplicating secrets into the profiles JSON made them survive
+        // disconnect and leak into every backup export.
     }
 
     companion object {

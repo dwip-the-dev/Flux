@@ -918,7 +918,9 @@ object StremioAddonClient {
             candidates.firstOrNull { cid -> prefixes.any { p -> cid.startsWith(p, ignoreCase = true) } }
         } ?: return null
 
-        val fullId = if (season != null && episode != null && season > 0 && episode > 0) {
+        // Season 0 specials keep their suffix for series-like types; movies
+        // never take one (pinned by StremioManifestUrlToleranceTest).
+        val fullId = if (stType != "movie" && season != null && episode != null && season >= 0 && episode > 0) {
             "$chosenBaseId:$season:$episode"
         } else {
             chosenBaseId
@@ -1327,13 +1329,14 @@ object StremioAddonClient {
                 // donate/configure externalUrl entries that must stay
                 // skipped (PenguCompatTest), while real external streams
                 // carry the same quality/size metadata as direct ones.
-                val metaQuality = Util.qualityOf(combinedMeta)
                 val externalText = "$label $externalUrl"
                 val externalJunk = listOf("donate", "configure", "please config").any {
                     externalText.contains(it, ignoreCase = true)
                 }
-                val looksPlayableExternal = !externalJunk &&
-                    (metaQuality != null || sizeStr != null)
+                // Kept unless junk-marked: embed-only addon streams often
+                // carry no quality/size text at all, and downstream display
+                // policy already accepts any http(s) external.
+                val looksPlayableExternal = !externalJunk
 
                 val seeders = Util.parseSeeders(combinedMeta)
                 val leechers = Util.parseLeechers(combinedMeta)

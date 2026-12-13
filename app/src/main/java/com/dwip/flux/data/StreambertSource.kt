@@ -217,7 +217,7 @@ object StreambertSource : Source {
         val isSeries = season != null || episode != null
         if (isSeries) {
             if (episode == null || episode < 1) return emptyList()
-            if ((season ?: 1) < 1) return emptyList()
+            if (season != null && season < 0) return emptyList()
         }
         val cleanImdb = normalizeImdbId(imdbId)
         val overrideTmdb = normalizeNumericId(tmdbIdOverride)
@@ -274,6 +274,10 @@ object StreambertSource : Source {
             host = Util.hostOf(embedUrl),
             sourceLabel = SOURCE_LABEL,
             directHeaders = headersFor(provider, embedUrl),
+            // Embed pages are external-only (browser flow), not playable
+            // video sources: without this they passed isPlayableVideoSource
+            // and silently failed when tapped in the player.
+            externalUrl = embedUrl,
         )
     }
 

@@ -4,6 +4,7 @@ import com.dwip.flux.data.AutoSubSyncEngine
 import com.dwip.flux.data.SubtitleCueInterval
 import com.dwip.flux.data.VadAudioChunk
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -84,6 +85,53 @@ class AutoSubSyncHardeningTest {
             abs(sync.offsetSec - trueOffsetSec) <= 0.6,
         )
         assertTrue("confidence too low: ${sync.confidence}", sync.confidence > 0.3f)
+    }
+
+    @Test
+    fun `telecine speed ratios take the rewrite path`() {
+        assertTrue(AutoSubSyncEngine.shouldRewriteWithTransform(24.0 / 23.976))
+        assertTrue(AutoSubSyncEngine.shouldRewriteWithTransform(23.976 / 24.0))
+        assertTrue(AutoSubSyncEngine.shouldRewriteWithTransform(25.0 / 23.976))
+        assertFalse(AutoSubSyncEngine.shouldRewriteWithTransform(1.0))
+    }
+
+    @Test
+    fun `range probe only accepts range-aware responses`() {
+        assertEquals(123_456L, AutoSubSyncEngine.probeTotalLength(206, "bytes 0-1/123456", "999"))
+        assertEquals(123_456L, AutoSubSyncEngine.probeTotalLength(206, null, "123456"))
+        assertEquals(123_456L, AutoSubSyncEngine.probeTotalLength(200, "bytes 0-1/123456", "999999"))
+        // A Range-ignoring 200 with only Content-Length must NOT commit to
+        // the range data source (every block fetch would then fail).
+        assertEquals(null, AutoSubSyncEngine.probeTotalLength(200, null, "123456"))
+        assertEquals(null, AutoSubSyncEngine.probeTotalLength(404, "bytes 0-1/123456", null))
+        assertEquals(null, AutoSubSyncEngine.probeTotalLength(206, null, null))
+        assertEquals(null, AutoSubSyncEngine.probeTotalLength(206, "bytes 0-1/*", "abc"))
+    }
+
+    @Test
+    fun `audio track pick honours the preferred language`() {
+        val langs = listOf<String?>(null, "es", "en")
+        assertEquals(2, AutoSubSyncEngine.pickAudioTrackIndex(langs, "English"))
+        assertEquals(1, AutoSubSyncEngine.pickAudioTrackIndex(langs, "es"))
+        assertEquals(0, AutoSubSyncEngine.pickAudioTrackIndex(langs, "fr"))
+        assertEquals(0, AutoSubSyncEngine.pickAudioTrackIndex(langs, null))
+        assertEquals(0, AutoSubSyncEngine.pickAudioTrackIndex(listOf(null, null), "en"))
+    }
+
+    @Test
+    fun `uncorrelated noise never passes the confidence gate`() {
+        // Uniform-random speech bins vs sparse cues: maximizing over
+        // offsets/speeds reaches correlation ~0.08, which the old formula
+        // inflated past the 0.12 apply-gate. The absolute floor must hold.
+        val cues = (0 until 16).map { i ->
+            SubtitleCueInterval((30_000L + i * 90_000L), (34_500L + i * 90_000L))
+        }
+        val rng = kotlin.random.Random(42)
+        val chunks = listOf(120_000L, 420_000L, 720_000L, 1_020_000L, 1_320_000L).map { startMs ->
+            VadAudioChunk(startMs = startMs, binDurationMs = 100L, bins = FloatArray(200) { rng.nextFloat() })
+        }
+        val sync = AutoSubSyncEngine.findBestAlignment(chunks, cues, maxOffsetSec = 60.0)
+        assertTrue("noise confidence ${sync.confidence} must stay below the 0.12 gate", sync.confidence < 0.12f)
     }
 
     @Test

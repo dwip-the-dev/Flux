@@ -526,6 +526,29 @@ class PlayerExtrasTest {
     }
 
     @Test
+    fun `multiword and regional language strings canonicalize by token`() {
+        // Real engine labels carry qualifiers ("English SDH") and regional
+        // codes ("en-US"); whole-string alias lookup missed both, so the
+        // +80 language score never fired and the hint was dropped.
+        val hint = PreferredSubtitleHint(label = "English SDH", langHint = "en-US")
+        val candidates = listOf(
+            candidate("3", "Spanish · ES", "es"),
+            candidate("4", "English · EN", "en"),
+        )
+        assertEquals(
+            "4",
+            (SubtitlePreferencePolicy.resolve(false, hint, candidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+        // Dutch name<->code in both directions (alias table extension).
+        val nlHint = PreferredSubtitleHint(label = "Dutch · NL", langHint = "nl")
+        val nlCandidates = listOf(candidate("8", "Nederlands", "Dutch"))
+        assertEquals(
+            "8",
+            (SubtitlePreferencePolicy.resolve(false, nlHint, nlCandidates) as SubtitlePreferenceAction.Select).trackId,
+        )
+    }
+
+    @Test
     fun `exact track id breaks ties between equally matching candidates`() {
         val hint = PreferredSubtitleHint(trackId = "7", label = "English", langHint = "en")
         val candidates = listOf(

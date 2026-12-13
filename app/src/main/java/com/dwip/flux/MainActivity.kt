@@ -194,8 +194,13 @@ private fun FluxRoot(
         }
 
         LaunchedEffect(Unit) {
+            // Every app open re-checks immediately (throttle bypassed; a
+            // dismissed version still stays dismissed); the 6h loop after
+            // that keeps the normal 24h throttle.
+            var firstCheck = true
             while (true) {
-                vm.checkForAppUpdate()
+                vm.checkForAppUpdate(bypassThrottle = firstCheck)
+                firstCheck = false
                 delay(6L * 60L * 60L * 1000L)
             }
         }
