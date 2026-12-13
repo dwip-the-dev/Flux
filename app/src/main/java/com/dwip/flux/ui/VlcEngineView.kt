@@ -450,7 +450,7 @@ internal fun VlcEngineView(
                     val added = runCatching {
                         val before = mediaPlayer.spuTracks?.size ?: 0
                         val ok = mediaPlayer.addSlave(
-                            IMedia.Slave.Type.Subtitle.ordinal,
+                            IMedia.Slave.Type.Subtitle,
                             Uri.parse(extSub.url),
                             true,
                         )
