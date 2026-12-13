@@ -247,6 +247,10 @@ private class RoutingDataSource(
         return target.open(dataSpec)
     }
 
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        (delegate ?: throw java.io.IOException("RoutingDataSource.read called before open"))
+            .read(buffer, offset, length)
+
     override fun close() {
         delegate?.close()
     }
