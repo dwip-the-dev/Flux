@@ -2,6 +2,7 @@ package com.dwip.flux
 
 import com.dwip.flux.ui.FailoverBannerPolicy
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,5 +37,14 @@ class FailoverBannerPolicyTest {
         assertFalse(FailoverBannerPolicy.shouldAutoClear(null))
         assertFalse(FailoverBannerPolicy.shouldAutoClear(""))
         assertFalse(FailoverBannerPolicy.shouldAutoClear("   "))
+    }
+
+    @Test
+    fun `manual switch clears even a sticky error or progress banner`() {
+        // Error/progress banners intentionally do NOT auto-clear; the user's
+        // manual source pick is the trigger that must remove them. Both
+        // switchPlayerOption and switchPlayerSourceFile use this policy.
+        assertNull(FailoverBannerPolicy.bannerAfterManualSwitch())
+        assertFalse(FailoverBannerPolicy.shouldAutoClear(FailoverBannerPolicy.bannerAfterManualSwitch()))
     }
 }

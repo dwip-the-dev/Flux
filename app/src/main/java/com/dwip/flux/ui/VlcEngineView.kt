@@ -110,9 +110,14 @@ internal fun VlcEngineView(
     // released native player (parent-held control bindings included).
     val vlcDisposed = remember { AtomicBoolean(false) }
     val vlcScope = rememberCoroutineScope()
-    // Subtitle URLs already hot-added via addSlave this composition, so
-    // re-picks don't stack duplicate SPU tracks.
-    var addedSubUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Subtitle URLs already hot-added via addSlave for THIS media, so
+    // re-picks don't stack duplicate SPU tracks. Keyed on the media URL:
+    // subtitles are per-media, and a set scoped only to the composition
+    // leaked across episodes/source switches (a re-picked subtitle was
+    // wrongly treated as already added and silently never rendered).
+    var addedSubUrls by remember(VlcSubtitleDedupePolicy.key(url)) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
 
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
