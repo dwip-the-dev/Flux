@@ -66,6 +66,7 @@ jobs:
         with:
           oidc: true
           files: app/build/reports/coverage/test/debug/report.xml
+          format: jacoco
           skip-missing-files: false
           skip-errors: false
           verbose: true
