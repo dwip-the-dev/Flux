@@ -5611,7 +5611,7 @@ class FluxViewModel : ViewModel() {
         return dismissed.isNotBlank() && AppUpdater.compareVersions(dismissed, versionName) == 0
     }
 
-    fun checkForAppUpdate(force: Boolean = false) {
+    fun checkForAppUpdate(force: Boolean = false, bypassThrottle: Boolean = false) {
         if (!appUpdateEnabled && !force) return
         if (!force && appUpdateChecking) return
         // A forced check supersedes an in-flight one (e.g. the user just
@@ -5636,7 +5636,7 @@ class FluxViewModel : ViewModel() {
                 val versionChanged = prefs.appUpdateLastCheckedVersion != currentAtCheck
                 // A future last-check (clock moved backwards / restored backup)
                 // must not suppress checks for up to a day repeatedly.
-                if (!force && !versionChanged && lastCheck in 1L..nowMs && nowMs - lastCheck < 24L * 60L * 60L * 1000L) return@launch
+                if (AppUpdater.shouldThrottle(force, bypassThrottle, versionChanged, lastCheck, nowMs)) return@launch
                 val channel = prefs.appUpdateChannel
                 val rel = AppUpdater.fetchLatest(channel)
                 if (mySeq != updateCheckSeq) return@launch
