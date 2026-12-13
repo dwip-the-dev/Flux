@@ -1348,7 +1348,7 @@ fun PlayerScreen(
                                 // zones (see GestureZonePolicy); a drag starting
                                 // in the middle band stays inert — no HUD, no
                                 // value change, no accidental wake.
-                                val zone = GestureZonePolicy.zoneFor(startOffset.x, size.width)
+                                val zone = GestureZonePolicy.zoneFor(startOffset.x, size.width.toFloat())
                                 dragZone = zone
                                 if (zone == GestureZonePolicy.Zone.NONE) return@detectVerticalDragGestures
                                 controlsInteractionTick++
