@@ -190,6 +190,38 @@ class ContinueWatchingResumeTest {
     }
 
     @Test
+    fun `pending resume is only consumed by a play-intent fetch`() {
+        val pending = PersistedStreamRef(url = "https://cdn.test/last.m3u8")
+        // Background detail fetch (autoPlay=false, no sheet) must not consume
+        // it — the later Play press is where the persisted stream applies.
+        assertNull(
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "550", pendingSeason = null, pendingEpisode = null,
+                item = item("550"), capturedSeason = null, capturedEpisode = null, playIntent = false,
+            )
+        )
+        assertEquals(
+            pending,
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "550", pendingSeason = null, pendingEpisode = null,
+                item = item("550"), capturedSeason = null, capturedEpisode = null, playIntent = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `pending resume does not leak into a different episode fetch`() {
+        val pending = PersistedStreamRef(url = "https://cdn.test/last.m3u8")
+        assertNull(
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "1399", pendingSeason = 1, pendingEpisode = 2,
+                item = item("1399", kind = MediaKind.SERIES),
+                capturedSeason = 1, capturedEpisode = 3, playIntent = true,
+            )
+        )
+    }
+
+    @Test
     fun `entries without a played stream yield null`() {
         val plain = HistoryEntry(item = item("550"), positionMs = 1L, durationMs = 2L, updatedAt = 1L)
         assertNull(ContinueWatchingPolicy.persistedStreamFor(plain, item("550"), season = null, episode = null))
