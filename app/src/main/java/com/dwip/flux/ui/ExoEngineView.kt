@@ -138,6 +138,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -252,12 +253,12 @@ private class RoutingDataSource(
 
     override fun getUri(): Uri? = delegate?.uri
 
-    override fun addTransferListener(transferListener: DataSource.TransferListener) {
+    override fun addTransferListener(transferListener: TransferListener) {
         cached.addTransferListener(transferListener)
         upstream.addTransferListener(transferListener)
     }
 
-    override fun getResponseHeaders(): Map<String, String> = delegate?.responseHeaders ?: emptyMap()
+    override fun getResponseHeaders(): Map<String, List<String>> = delegate?.responseHeaders ?: emptyMap()
 }
 
 @OptIn(UnstableApi::class)
@@ -296,7 +297,9 @@ internal fun ExoEngineView(
     }
     val dataSourceFactory = remember {
         LoopbackBypassDataSourceFactory(
-            cacheFactory = CacheDataSource.Factory(ExoStreamCacheHolder.get(context), httpDataSourceFactory),
+            cacheFactory = CacheDataSource.Factory()
+                .setCache(ExoStreamCacheHolder.get(context))
+                .setUpstreamDataSourceFactory(httpDataSourceFactory),
             upstreamFactory = httpDataSourceFactory,
         )
     }
