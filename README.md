@@ -64,7 +64,7 @@ debrid, torrent streaming, and subtitle superpowers built in.
 
 ## 🛠️ Build
 
-**Requires:** JDK 17+ and Android SDK platform 36 / build-tools 36
+**Requires:** JDK 21 and Android SDK platform 36 / build-tools 36 (JDK 21 because MoonGetter ships Java 21 bytecode; the app itself still compiles to a Java 17 target)
 
 ```bash
 git clone https://github.com/dwip-the-dev/Flux.git

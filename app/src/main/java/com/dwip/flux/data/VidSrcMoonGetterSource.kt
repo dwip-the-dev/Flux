@@ -2,9 +2,40 @@ package com.dwip.flux.data
 
 import com.ead.lib.moongetter.MoonFactory
 import com.ead.lib.moongetter.MoonGetter
+import com.ead.lib.moongetter.doodstream.factory.DoodstreamFactory
+import com.ead.lib.moongetter.facebook.factory.FacebookFactory
+import com.ead.lib.moongetter.filemoon.factory.FilemoonFactory
+import com.ead.lib.moongetter.fireload.factory.FireloadFactory
+import com.ead.lib.moongetter.gofile.factory.GofileFactory
+import com.ead.lib.moongetter.goodstream.factory.GoodStreamFactory
+import com.ead.lib.moongetter.googledrive.factory.GoogleDriveFactory
+import com.ead.lib.moongetter.hexload.factory.HexloadFactory
+import com.ead.lib.moongetter.lamovie.factory.LaMovieFactory
+import com.ead.lib.moongetter.lulustream.factory.LulustreamFactory
+import com.ead.lib.moongetter.mailru.factory.MailruFactory
+import com.ead.lib.moongetter.mediafire.factory.MediafireFactory
+import com.ead.lib.moongetter.mixdrop.factory.MixdropFactory
+import com.ead.lib.moongetter.models.Server
 import com.ead.lib.moongetter.models.Video
 import com.ead.lib.moongetter.models.builder.Engine
-import com.ead.lib.moongetter.server.bundle.serverBundle
+import com.ead.lib.moongetter.mp4upload.factory.Mp4UploadFactory
+import com.ead.lib.moongetter.okru.factory.OkruFactory
+import com.ead.lib.moongetter.onecloudfile.factory.OneCloudFileFactory
+import com.ead.lib.moongetter.onefichier.factory.OnefichierFactory
+import com.ead.lib.moongetter.pixeldrain.factory.PixeldrainFactory
+import com.ead.lib.moongetter.rpmstream.factory.RpmstreamFactory
+import com.ead.lib.moongetter.savefiles.factory.SavefilesFactory
+import com.ead.lib.moongetter.senvid.factory.SenvidFactory
+import com.ead.lib.moongetter.streamtape.factory.StreamtapeFactory
+import com.ead.lib.moongetter.streamwish.factory.StreamwishFactory
+import com.ead.lib.moongetter.uqload.factory.UqloadFactory
+import com.ead.lib.moongetter.vidguard.factory.VidguardFactory
+import com.ead.lib.moongetter.vihide.factory.VihideFactory
+import com.ead.lib.moongetter.vimeos.factory.VimeosFactory
+import com.ead.lib.moongetter.vk.factory.VKFactory
+import com.ead.lib.moongetter.voe.factory.VoeFactory
+import com.ead.lib.moongetter.xtwitter.factory.XTwitterFactory
+import com.ead.lib.moongetter.yourupload.factory.YourUploadFactory
 import kotlinx.coroutines.CancellationException
 import org.jsoup.Jsoup
 import java.util.Locale
@@ -49,6 +80,48 @@ object VidSrcMoonGetterSource {
     private const val MAX_LABEL_CHARS = 120
     private const val MAX_HEADER_VALUE_CHARS = 2048
     private const val MOON_TIMEOUT_MS = 60_000L
+
+    /**
+     * MoonGetter server bundle minus Mega/Abyss. Those two modules are
+     * excluded in `app/build.gradle.kts` (they pull ktor-client-okhttp ->
+     * OkHttp 5, overriding the app's OkHttp 4.12, and need a local proxy
+     * server lifecycle), so the upstream `serverBundle` array — which
+     * references their factories — cannot be used; the rest is listed
+     * explicitly, mirroring upstream's bundle order.
+     */
+    private val MOON_FACTORIES: Array<Server.Factory> = arrayOf(
+        OnefichierFactory,
+        FireloadFactory,
+        OneCloudFileFactory,
+        DoodstreamFactory,
+        FacebookFactory,
+        FilemoonFactory,
+        GofileFactory,
+        GoodStreamFactory,
+        GoogleDriveFactory,
+        HexloadFactory,
+        LaMovieFactory,
+        LulustreamFactory,
+        MailruFactory,
+        RpmstreamFactory,
+        MediafireFactory,
+        MixdropFactory,
+        Mp4UploadFactory,
+        OkruFactory,
+        PixeldrainFactory,
+        SavefilesFactory,
+        SenvidFactory,
+        StreamtapeFactory,
+        StreamwishFactory,
+        UqloadFactory,
+        VKFactory,
+        VihideFactory,
+        VimeosFactory,
+        VoeFactory,
+        XTwitterFactory,
+        VidguardFactory,
+        YourUploadFactory,
+    )
 
     @Volatile
     private var moonGetterInitialized = false
@@ -162,8 +235,9 @@ object VidSrcMoonGetterSource {
 
     /**
      * Initializes the MoonGetter singleton once, over Flux's OkHttp-backed
-     * [FluxMoonClient] and the full server bundle (Streamtape, Mp4Upload,
-     * Filemoon, Voe, Doodstream, …). Unknown-host resolution fallback stays
+     * [FluxMoonClient] and the server bundle minus Mega/Abyss (see
+     * [MOON_FACTORIES]; Streamtape, Mp4Upload, Filemoon, Voe, Doodstream, …).
+     * Unknown-host resolution fallback stays
      * at its default (enabled): it is what lets rotated host mirrors resolve.
      */
     @Synchronized
@@ -173,7 +247,7 @@ object VidSrcMoonGetterSource {
             MoonFactory.Builder()
                 .setClient(FluxMoonClient())
                 .setTimeout(MOON_TIMEOUT_MS)
-                .setEngine(Engine.Builder().onCore(serverBundle).build())
+                .setEngine(Engine.Builder().onCore(MOON_FACTORIES).build())
         )
         moonGetterInitialized = true
     }
