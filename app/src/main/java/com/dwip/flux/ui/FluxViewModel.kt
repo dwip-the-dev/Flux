@@ -458,6 +458,12 @@ class FluxViewModel : ViewModel() {
     private var pendingResumeSeason: Int? = null
     private var pendingResumeEpisode: Int? = null
 
+    // Profile generation that launched the live session; progress saves only
+    // stamp the last-stream ref when they still belong to that generation
+    // (a profile switch mid-playback must not stamp profile A's stream into
+    // profile B's history).
+    private var playbackProfileGeneration: Int = -1
+
     var watchedRecords by mutableStateOf<List<WatchedMediaRecord>>(emptyList())
         private set
 
@@ -1696,7 +1702,11 @@ class FluxViewModel : ViewModel() {
                 activeEpisodeLabel = label,
             )
             refreshDetailTint(cachedDetail.backdrop ?: cachedDetail.item.backdrop ?: cachedDetail.item.poster)
-            if (resolvedItem.source == SourceId.CINEMETA || resolvedItem.source == SourceId.ADDON) {
+            if (resolvedItem.source == SourceId.CINEMETA || resolvedItem.source == SourceId.ADDON ||
+                resolvedItem.source !in directFileSources
+            ) {
+                // Non-direct sources (e.g. TMDB, whose detail carries no files)
+                // still need the full aggregator search behind the sheet.
                 fetchStreamsForDetail(
                     item = resolvedItem,
                     season = targetSeason,
@@ -1780,6 +1790,27 @@ class FluxViewModel : ViewModel() {
                         resolveError = if (cleanFiles.isEmpty() && detailState.streamSheetOpen) "No links found on this page." else null,
                     )
                     refreshDetailTint(detail.backdrop ?: detail.item.backdrop ?: detail.item.poster)
+                    if (detail.item.source !in directFileSources) {
+                        // TMDB-style detail has no files of its own: run the
+                        // aggregator search so long-press manual streams shows
+                        // addon/indexer results instead of "No links found".
+                        val fallbackSeason = season
+                            ?: detail.episodes.map { it.season }.filter { it > 0 }.minOrNull()
+                        val fallbackEpObj = if (detail.item.kind == MediaKind.SERIES) {
+                            detail.episodes.firstOrNull { it.season == (fallbackSeason ?: 1) && (episode == null || it.episode == episode) }
+                                ?: detail.episodes.firstOrNull()
+                        } else null
+                        fetchStreamsForDetail(
+                            item = detail.item,
+                            season = fallbackSeason,
+                            episode = episode ?: fallbackEpObj?.episode,
+                            episodeLabel = episodeLabel ?: fallbackEpObj?.let {
+                                "S${it.season.toString().padStart(2, '0')}E${it.episode.toString().padStart(2, '0')} · ${it.title}"
+                            },
+                            openSheet = detailState.streamSheetOpen,
+                            autoPlay = false,
+                        )
+                    }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1841,8 +1872,23 @@ class FluxViewModel : ViewModel() {
 
         if (item.source in directFileSources) {
             val files = detailState.matchedFiles.ifEmpty { detailState.detail?.files.orEmpty() }
+            // Continue Watching: replay the exact last-played stream when it
+            // matches this title+episode (also clears any stale pending ref).
+            val persistedDirect = takePendingResumeFileLink(item, episode?.season, episode?.episode, playIntent = true)
+            if (persistedDirect != null && !openSheetOnly) {
+                resolveAndPlay(persistedDirect, forceChooser = false, episodeLabel = epLabel)
+                return
+            }
             if (openSheetOnly) {
-                detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = epLabel)
+                detailState = detailState.copy(
+                    streamSheetOpen = true,
+                    activeEpisodeLabel = epLabel,
+                    matchedFiles = if (persistedDirect != null) {
+                        listOf(persistedDirect) + detailState.matchedFiles
+                    } else {
+                        detailState.matchedFiles
+                    },
+                )
             } else {
                 val top = files.firstOrNull { Util.isPlayableVideoSource(it) } ?: files.firstOrNull()
                 if (top != null) resolveAndPlay(top, forceChooser = false, episodeLabel = epLabel)
@@ -1867,6 +1913,21 @@ class FluxViewModel : ViewModel() {
         } else null
 
         if (episode == null && item.kind == MediaKind.MOVIE && detailState.matchedFiles.isNotEmpty()) {
+            // Background detail fetch intentionally did not consume the
+            // pending resume (play-intent only) — this Play press does.
+            val persistedMovie = takePendingResumeFileLink(item, null, null, playIntent = true)
+            if (persistedMovie != null) {
+                if (openSheetOnly) {
+                    detailState = detailState.copy(
+                        streamSheetOpen = true,
+                        activeEpisodeLabel = null,
+                        matchedFiles = listOf(persistedMovie) + detailState.matchedFiles,
+                    )
+                } else {
+                    resolveAndPlay(persistedMovie, forceChooser = false, episodeLabel = null)
+                }
+                return
+            }
             if (openSheetOnly) {
                 detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = null)
             } else {
@@ -1913,15 +1974,14 @@ class FluxViewModel : ViewModel() {
         // later manual fetch for a different title/episode never inherits it.
         // The fresh source jobs below still run, so if the persisted URL has
         // expired the stall watchdog can fail over to a live option.
-        val resumeRef = pendingResumeStream?.takeIf {
-            pendingResumeItemKey == ContinueWatchingPolicy.keyFor(item) &&
-                pendingResumeSeason == capturedSeason &&
-                pendingResumeEpisode == capturedEpisode
-        }
-        pendingResumeStream = null
-        pendingResumeItemKey = null
-        pendingResumeSeason = null
-        pendingResumeEpisode = null
+        // Only a play-intent fetch (autoplay or sheet-opening play) consumes
+        // the pending resume; background detail prefetch must leave it for
+        // the actual Play press (movies fetch in the background on detail
+        // load, which previously ate the ref before Play ever ran).
+        val resumeFileLink = takePendingResumeFileLink(
+            item, capturedSeason, capturedEpisode,
+            playIntent = autoPlay || openSheet,
+        )
         // Captured at fetch start like preferredSources below: toggling Safe
         // Mode or filters mid-fetch applies from the next fetch.
         val safeMode = prefs.safeModeEnabled
@@ -2031,21 +2091,8 @@ class FluxViewModel : ViewModel() {
                 // Persisted last-played stream goes in first, so an autoplay
                 // resume launches it immediately instead of waiting on (and
                 // possibly losing to) a fresh search.
-                resumeRef?.let { ref ->
-                    publishBatch(
-                        listOf(
-                            FileLink(
-                                label = ref.label ?: "Last stream",
-                                url = ref.url,
-                                quality = Util.qualityOf(ref.label ?: ref.url),
-                                host = Util.hostOf(ref.url),
-                                sourceLabel = "Continue Watching",
-                                directUrl = ref.url,
-                                directHeaders = ref.headers,
-                                directIsHls = ref.isHls,
-                            )
-                        )
-                    )
+                resumeFileLink?.let { file ->
+                    publishBatch(listOf(file))
                 }
                 val aJob = async {
                     withTimeoutOrNull(addonTimeoutMs) {
@@ -2099,7 +2146,9 @@ class FluxViewModel : ViewModel() {
                     publishBatch(res)
                 }
                 val yJob = async {
-                    if (prefs.ytsSourceEnabled) {
+                    // YTS is movie-only: never offer its torrents for a series
+                    // (a same-title movie would otherwise autoplay).
+                    if (prefs.ytsSourceEnabled && !isSeries) {
                         val res = withTimeoutOrNull(indexerTimeoutMs) {
                             runCatching {
                                 val q = listOfNotNull(item.title, item.year).joinToString(" ")
@@ -2124,7 +2173,21 @@ class FluxViewModel : ViewModel() {
                             runCatching { KnabenSource.searchTorrentFiles(q) }
                                 .getOrDefault(emptyList())
                         } ?: emptyList()
-                        publishBatch(res)
+                        // Meta-search hits are unfiltered: keep only hits that
+                        // denote this title (year-compatible) and, for episode
+                        // requests, this exact episode — otherwise another
+                        // episode/movie can autoplay from the sheet.
+                        publishBatch(
+                            res.filter { file ->
+                                TorrentTitleFilter.matches(
+                                    label = file.label,
+                                    title = item.title,
+                                    year = item.year,
+                                    season = season,
+                                    episode = episode,
+                                )
+                            }
+                        )
                     }
                 }
                 val sbJob = async {
@@ -2579,6 +2642,10 @@ class FluxViewModel : ViewModel() {
         episodeLabel: String? = detailState.activeEpisodeLabel,
     ) {
         if (options.isEmpty()) return
+        // Per-launch resets: duration fallback and stream stamping must not
+        // leak the previous session's values into this one.
+        lastKnownDurationMs = 0L
+        playbackProfileGeneration = profileGeneration
         // A new session supersedes any in-flight failover/manual source
         // switch and next-episode prefetch for the previous session, and
         // resets the failover dedupe window for the new playback.
@@ -2973,9 +3040,14 @@ class FluxViewModel : ViewModel() {
                 // on the main dispatcher, so keep the O(n log n) pass off
                 // it (same hop publishBatch already uses).
                 val merged = withContext(Dispatchers.Default) {
+                    // Same gates as publishBatch: external-only rows can never
+                    // play in-player and must not burn resolve attempts.
+                    val playable = (aRes + nRes + csRes + vmgRes).filter {
+                        ExternalEmbedPolicy.shouldDisplay(it) && !ExternalEmbedPolicy.isOpenableExternal(it)
+                    }
                     PreferredSources.boost(
                         Util.sortStreams(
-                            Util.deduplicateStreams(aRes + nRes + csRes + vmgRes),
+                            Util.deduplicateStreams(playable),
                             DeviceCapabilities.current.decodes4kHevcMain10,
                         ),
                         prefs.preferredSourceLabels,
@@ -2989,7 +3061,7 @@ class FluxViewModel : ViewModel() {
                 }
 
                 var resolvedOpts: List<StreamOption> = emptyList()
-                for (cand in merged.take(4)) {
+                for (cand in merged.take(8)) {
                     resolvedOpts = when {
                         cand.directUrl != null -> listOf(
                             StreamOption(
@@ -3174,6 +3246,43 @@ class FluxViewModel : ViewModel() {
             lastProgressPersistMs = nowMs
         }
 
+        // Hoisted stamp computation: the last-played stream must be captured
+        // even when this tick lands inside the persist throttle or the
+        // series completion zone (both return early below), or a manual
+        // stream switch followed by a prompt exit is never persisted.
+        // Duration-less saves reuse the existing entry's duration instead of
+        // erasing a known resume to zero progress.
+        val existingEntry = history.firstOrNull {
+            ContinueWatchingPolicy.keyFor(it) == ContinueWatchingPolicy.keyFor(item) &&
+                it.season == parsedSeason && it.episode == parsedEp
+        }
+        val liveStreamRef = if (playbackProfileGeneration == profileGeneration) {
+            playerSession
+                ?.takeIf { it.item.id == item.id && (episodeLabel == null || episodeLabel == it.episodeLabel) }
+                ?.let { session -> session.options.getOrNull(session.activeIndex) }
+                ?.let { PersistedStreamRef.fromStreamOption(it) }
+        } else {
+            null
+        }
+        val stampChanged = liveStreamRef != null && liveStreamRef != existingEntry?.lastStream
+        val effectiveDurationMs = if (durationMs > 0L) durationMs else existingEntry?.durationMs ?: 0L
+        fun persistStampOnly() {
+            if (!stampChanged || liveStreamRef == null) return
+            val stamped = (existingEntry ?: HistoryEntry(
+                item = item,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = effectiveDurationMs.coerceAtLeast(0L),
+                updatedAt = nowMs,
+                episodeLabel = episodeLabel,
+                isNextUp = false,
+                season = parsedSeason,
+                episode = parsedEp,
+            )).copy(lastStream = liveStreamRef, updatedAt = nowMs)
+            val candidateHistory = LibraryWritePolicy.historySaved(history, stamped)
+            history = candidateHistory
+            enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
+        }
+
         if (!throttled && item.kind == MediaKind.SERIES && parsedSeason != null && parsedEp != null && durationMs > 60_000L && ratio >= 0.85f) {
             prefetchNextEpisodeIfNeeded(item, parsedSeason, parsedEp)
         }
@@ -3236,6 +3345,9 @@ class FluxViewModel : ViewModel() {
                 if (shouldAdvance) {
                     viewModelScope.launch { advanceNextUpAfterEpisode(item, parsedSeason, parsedEp) }
                 }
+                // Completion-zone early return must still stamp a manual
+                // stream switch that happened since the last persist.
+                persistStampOnly()
                 return
             } else {
                 if (!isItemWatched(item)) {
@@ -3299,7 +3411,7 @@ class FluxViewModel : ViewModel() {
             }
         }
 
-        if (throttled || persistThrottled) return
+        if ((throttled || persistThrottled) && !stampChanged) return
         lastHistoryPersistKey = progressKey
         lastHistoryPersistMs = nowMs
 
@@ -3319,37 +3431,31 @@ class FluxViewModel : ViewModel() {
         if (positionMs > 5_000L) {
             val dismissedKey = ContinueWatchingPolicy.keyFor(item)
             if (dismissedKey.isNotBlank() && dismissedKey in dismissedContinueWatchingKeys) {
-                dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - dismissedKey
-                prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+                val nextDismissed = dismissedContinueWatchingKeys - dismissedKey
+                dismissedContinueWatchingKeys = nextDismissed
+                enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = nextDismissed }
             }
         }
 
         // Stamp the stream actually playing right now (manual picks and
-        // in-player switches included) so Continue Watching resumes on it
-        // after a restart. Saves not tied to the live session (dying-engine
-        // ticks) preserve the previously stamped ref instead of erasing it.
-        val playedStreamRef = playerSession
-            ?.takeIf { it.item.id == item.id && (episodeLabel == null || episodeLabel == it.episodeLabel) }
-            ?.let { session -> session.options.getOrNull(session.activeIndex) }
-            ?.let { PersistedStreamRef.fromStreamOption(it) }
-            ?: history.firstOrNull {
-                ContinueWatchingPolicy.keyFor(it) == ContinueWatchingPolicy.keyFor(item) &&
-                    it.season == parsedSeason && it.episode == parsedEp
-            }?.lastStream
+        // in-player switches included, computed hoisted above) so Continue
+        // Watching resumes on it after a restart. Saves not tied to the live
+        // session preserve the previously stamped ref instead of erasing it,
+        // and duration-less saves preserve the known duration.
         val currentEntry = HistoryEntry(
             item = item,
             positionMs = positionMs.coerceAtLeast(0L),
-            durationMs = durationMs.coerceAtLeast(0L),
+            durationMs = effectiveDurationMs.coerceAtLeast(0L),
             updatedAt = System.currentTimeMillis(),
             episodeLabel = episodeLabel,
             isNextUp = false,
             season = parsedSeason,
             episode = parsedEp,
-            lastStream = playedStreamRef,
+            lastStream = liveStreamRef ?: existingEntry?.lastStream,
         )
         // Duration-less near-zero saves (dying engines) must not erase a
         // known resume entry; every other save persists on IO.
-        if (positionMs >= 5_000L || durationMs > 0L) {
+        if (positionMs >= 5_000L || effectiveDurationMs > 0L) {
             val candidateHistory = LibraryWritePolicy.historySaved(history, currentEntry)
             history = candidateHistory
             enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
@@ -3383,8 +3489,18 @@ class FluxViewModel : ViewModel() {
             enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
             return
         }
-        val targetSeason = nextEp?.season ?: season
-        val targetEp = nextEp?.episode ?: (episode + 1)
+        // Staleness guard: this advance raced an async detail fetch. If the
+        // live entry has moved on (rewound below completion, different
+        // episode) or the guide never confirmed a next episode, writing a
+        // fabricated next-up would clobber the real resume entry.
+        val currentEntry = history.firstOrNull {
+            !it.isNextUp && ContinueWatchingPolicy.keyFor(it) == ContinueWatchingPolicy.keyFor(item)
+        }
+        if (!NextUpAdvancePolicy.shouldAdvance(currentEntry, season, episode, nextEpisodeFound = nextEp != null)) {
+            return
+        }
+        val targetSeason = nextEp!!.season
+        val targetEp = nextEp.episode
 
         val nextUpEntry = HistoryEntry(
             item = item,
@@ -3408,6 +3524,51 @@ class FluxViewModel : ViewModel() {
                 recommendedEpisode = targetEp,
                 isResumeMidEpisode = false,
                 resumeProgressPct = 0f,
+            )
+        }
+    }
+
+    /**
+     * Consumes the Continue Watching pending-resume stream (see
+     * [ContinueWatchingPolicy.consumePendingForFetch]) as a playable
+     * [FileLink], or null when there is nothing to replay. Play-intent
+     * calls always clear the pending fields (consumed or discarded);
+     * background fetches leave them intact for the actual Play press.
+     */
+    private fun takePendingResumeFileLink(
+        item: MediaItem,
+        season: Int?,
+        episode: Int?,
+        playIntent: Boolean,
+    ): FileLink? {
+        val ref = ContinueWatchingPolicy.consumePendingForFetch(
+            pending = pendingResumeStream,
+            pendingItemKey = pendingResumeItemKey,
+            pendingSeason = pendingResumeSeason,
+            pendingEpisode = pendingResumeEpisode,
+            item = item,
+            capturedSeason = season,
+            capturedEpisode = episode,
+            playIntent = playIntent,
+        )
+        if (playIntent) {
+            pendingResumeStream = null
+            pendingResumeItemKey = null
+            pendingResumeSeason = null
+            pendingResumeEpisode = null
+        }
+        return ref?.let {
+            FileLink(
+                label = it.label ?: "Last stream",
+                url = it.url,
+                quality = Util.qualityOf(it.label ?: it.url),
+                host = Util.hostOf(it.url),
+                sourceLabel = "Continue Watching",
+                likelyHevc10Bit = it.prefersMpv,
+                directUrl = it.url,
+                directHeaders = it.headers,
+                directIsHls = it.isHls,
+                subtitles = it.subtitles,
             )
         }
     }
@@ -3497,6 +3658,16 @@ class FluxViewModel : ViewModel() {
         // newer switch (or the startup snapshot) supersedes it.
         val gen = ++profileGeneration
         calendarSeq++
+        // Cross-profile playback state must not survive the switch: a pending
+        // Continue Watching resume (with the old profile's stream headers),
+        // prefetched options, and detail-target overrides are profile-scoped.
+        pendingResumeStream = null
+        pendingResumeItemKey = null
+        pendingResumeSeason = null
+        pendingResumeEpisode = null
+        prefetchedNextEpisode = null
+        detailTargetOverride = null
+        streamFetchJob?.cancel()
         profileSwitcherOpen = false
         viewModelScope.launch {
             val data = profileReloadMutex.withLock {
@@ -3762,18 +3933,21 @@ class FluxViewModel : ViewModel() {
     fun createProfile(name: String, isKids: Boolean) {
         val clean = name.trim().take(24).ifBlank { return }
         val colors = listOf(0xFF2563EBL, 0xFF10B981L, 0xFFF59E0BL, 0xFFEC4899L, 0xFF8B5CF6L)
+        // Before the startup snapshot publishes, `profiles` holds defaults —
+        // basing the save on stored profiles prevents wiping custom ones.
+        val baseProfiles = if (startupSnapshotReady) profiles else prefs.getProfiles()
         val newProfile = HouseholdProfile(
             // Full timestamp: the old % 10_000 suffix repeats every 10s, so
             // recreating a same-named profile could reuse a live profile's
             // id and share its profile-scoped prefs (watchlist/history).
             id = clean.lowercase().replace(Regex("[^a-z0-9]"), "_") + "_" + System.currentTimeMillis(),
             name = clean,
-            avatarColorHex = if (isKids) 0xFF10B981L else colors[profiles.size % colors.size],
+            avatarColorHex = if (isKids) 0xFF10B981L else colors[baseProfiles.size % colors.size],
             isKids = isKids,
             maxCertification = if (isKids) "PG" else "",
             blockUnrated = isKids,
         )
-        val updated = profiles + newProfile
+        val updated = baseProfiles + newProfile
         profiles = updated
         prefs.saveProfiles(updated)
     }
@@ -3785,7 +3959,8 @@ class FluxViewModel : ViewModel() {
         // existing hashed PIN untouched (clearing is explicit).
         val incomingPin = updatedProfile.pinCode.trim()
         val sanitized = if (incomingPin.isBlank()) updatedProfile else updatedProfile.copy(pinCode = "")
-        val updated = profiles.map { if (it.id == sanitized.id) sanitized else it }
+        val baseProfiles = if (startupSnapshotReady) profiles else prefs.getProfiles()
+        val updated = baseProfiles.map { if (it.id == sanitized.id) sanitized else it }
         profiles = updated
         prefs.saveProfiles(updated)
         if (incomingPin.isNotBlank()) {
@@ -3810,7 +3985,8 @@ class FluxViewModel : ViewModel() {
             // reload still runs async via switchProfile() afterwards.
             prefs.switchProfile("main")
         }
-        val updated = profiles.filterNot { it.id == profileId }
+        val baseProfiles = if (startupSnapshotReady) profiles else prefs.getProfiles()
+        val updated = baseProfiles.filterNot { it.id == profileId }
         profiles = updated
         prefs.saveProfiles(updated)
         prefs.clearProfilePinHash(profileId)
@@ -4112,8 +4288,8 @@ class FluxViewModel : ViewModel() {
         if (key.isBlank()) return
         subscribedItemCache[key] = item
         val updated = SeriesSubscriptions.toggled(subscribedSeriesKeys, key)
-        prefs.subscribedSeriesKeys = updated
         subscribedSeriesKeys = updated
+        enqueueLibraryPersist("subscriptions") { prefs.subscribedSeriesKeys = updated }
         subscribedSeries = SeriesSubscriptions.itemsFor(updated, subscribedItemCache)
     }
 
@@ -4160,8 +4336,8 @@ class FluxViewModel : ViewModel() {
         val key = ContinueWatchingPolicy.keyFor(item)
         if (key.isBlank()) return
         val updated = CollectionsAndShuffle.toggleShuffle(shuffleSeriesKeys, key)
-        prefs.shuffleSeriesKeys = updated
         shuffleSeriesKeys = updated
+        enqueueLibraryPersist("shuffle") { prefs.shuffleSeriesKeys = updated }
     }
 
     fun isSeriesShuffleEnabled(item: MediaItem): Boolean =
@@ -4238,6 +4414,9 @@ class FluxViewModel : ViewModel() {
             if (rec.item.kind != MediaKind.SERIES || rec.isCompleted) continue
             val rKey = rec.item.imdbId ?: rec.item.id
             if (rKey in currentHistKeys) continue
+            // Explicitly hidden/dismissed items must not be resurrected by
+            // the backfill (hideHistoryItem records the dismissal).
+            if (ContinueWatchingPolicy.keyFor(rec.item) in dismissedContinueWatchingKeys) continue
             val epSet = watchedEpisodes[rKey] ?: watchedEpisodes[rec.item.id] ?: emptySet()
             if (epSet.isEmpty()) continue
             val maxPair = epSet.mapNotNull { epStr ->
@@ -4416,8 +4595,10 @@ class FluxViewModel : ViewModel() {
     /**
      * Hides [item] from history entirely (and therefore from Continue
      * Watching, which is derived from history): the history entry is
-     * deleted and any Continue-Watching dismissal for the item is dropped,
-     * so a future replay can re-enter both lists naturally.
+     * deleted and the item is recorded in the dismissed set, so the
+     * watched-records backfill cannot resurrect it after a restart.
+     * Genuine new playback progress clears the dismissal again
+     * (see savePlaybackProgress), so a future replay re-enters naturally.
      */
     fun hideHistoryItem(item: MediaItem) {
         val keys = buildSet {
@@ -4427,9 +4608,10 @@ class FluxViewModel : ViewModel() {
         }.filter { it.isNotBlank() }.toSet()
         history = prefs.removeHistoryForKeys(keys)
         val dismissedKey = ContinueWatchingPolicy.keyFor(item)
-        if (dismissedKey.isNotBlank() && dismissedKey in dismissedContinueWatchingKeys) {
-            dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - dismissedKey
-            prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+        if (dismissedKey.isNotBlank() && dismissedKey !in dismissedContinueWatchingKeys) {
+            val nextDismissed = dismissedContinueWatchingKeys + dismissedKey
+            dismissedContinueWatchingKeys = nextDismissed
+            enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = nextDismissed }
         }
     }
 
@@ -4446,7 +4628,7 @@ class FluxViewModel : ViewModel() {
         if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
             val next = dismissedContinueWatchingKeys + key
             dismissedContinueWatchingKeys = next
-            prefs.dismissedContinueWatchingKeys = next
+            enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = next }
         }
         val entry = if (key.isBlank()) null else history.firstOrNull {
             ContinueWatchingPolicy.keyFor(it) == key || it.item.id == item.id
@@ -4462,10 +4644,13 @@ class FluxViewModel : ViewModel() {
         val entry = history.firstOrNull { it.item.id == id }
         history = prefs.removeHistory(id)
         if (entry != null) {
+            // Record the dismissal so the watched-records backfill cannot
+            // resurrect this item after a restart; real replay clears it.
             val key = ContinueWatchingPolicy.keyFor(entry)
-            if (key.isNotBlank() && key in dismissedContinueWatchingKeys) {
-                dismissedContinueWatchingKeys = dismissedContinueWatchingKeys - key
-                prefs.dismissedContinueWatchingKeys = dismissedContinueWatchingKeys
+            if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
+                val nextDismissed = dismissedContinueWatchingKeys + key
+                dismissedContinueWatchingKeys = nextDismissed
+                enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = nextDismissed }
             }
         }
     }
@@ -4474,7 +4659,7 @@ class FluxViewModel : ViewModel() {
         history = prefs.clearHistory()
         if (dismissedContinueWatchingKeys.isNotEmpty()) {
             dismissedContinueWatchingKeys = emptySet()
-            prefs.dismissedContinueWatchingKeys = emptySet()
+            enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = emptySet() }
         }
     }
 
@@ -5177,12 +5362,25 @@ class FluxViewModel : ViewModel() {
                     }
                     traktUsername = prefs.traktUsername
                     traktConnected = true
-                    watchedIds = prefs.replaceWatchedIds(snap.watchedIds)
-                    watchedEpisodes = snap.watchedEpisodes.also { prefs.saveWatchedEpisodes(it) }
-                    watchedRecords = prefs.saveWatchedRecords(snap.watchedRecords)
-                    userRatings = snap.ratings.also { prefs.saveUserRatings(it) }
-                    watchlist = prefs.replaceWatchlist(snap.watchlist)
-                    history = prefs.replaceHistory(snap.history)
+                    // Merge, never wholesale-replace: a remote snapshot must not
+                    // erase local-only entries, exact positions, or the
+                    // persisted last-played stream (LibraryMergePolicy).
+                    watchedIds = prefs.replaceWatchedIds(
+                        LibraryMergePolicy.unionIds(watchedIds, snap.watchedIds)
+                    )
+                    watchedEpisodes = LibraryMergePolicy.unionEpisodes(watchedEpisodes, snap.watchedEpisodes)
+                        .also { prefs.saveWatchedEpisodes(it) }
+                    watchedRecords = prefs.saveWatchedRecords(
+                        LibraryMergePolicy.mergeRecords(watchedRecords, snap.watchedRecords)
+                    )
+                    userRatings = LibraryMergePolicy.mergeRatings(userRatings, snap.ratings)
+                        .also { prefs.saveUserRatings(it) }
+                    watchlist = prefs.replaceWatchlist(
+                        LibraryMergePolicy.mergeWatchlist(watchlist, snap.watchlist)
+                    )
+                    history = prefs.replaceHistory(
+                        LibraryMergePolicy.mergeHistory(history, snap.history)
+                    )
                     traktSyncBusy = false
                     if (!silent) {
                         traktStatusMessage = "Synced @${traktUsername.ifBlank { "Trakt" }}: ${snap.watchedIds.size} movies, ${snap.watchedEpisodes.size} shows, ${snap.watchlist.size} watchlist"
@@ -5800,11 +5998,19 @@ class FluxViewModel : ViewModel() {
             SimklAndListsClient.fetchLibrarySnapshot(prefs.simklClientId, prefs.simklAccessToken)
                 .onSuccess { snap ->
                     if (gen != simklSyncGeneration.get() || mySeq != simklSyncSeq) return@onSuccess
-                    watchedIds = prefs.replaceWatchedIds(snap.watchedIds)
-                    watchedEpisodes = snap.watchedEpisodes.also { prefs.saveWatchedEpisodes(it) }
-                    userRatings = snap.ratings.also { prefs.saveUserRatings(it) }
-                    watchlist = prefs.replaceWatchlist(snap.watchlist)
-                    history = prefs.replaceHistory(snap.history)
+                    watchedIds = prefs.replaceWatchedIds(
+                        LibraryMergePolicy.unionIds(watchedIds, snap.watchedIds)
+                    )
+                    watchedEpisodes = LibraryMergePolicy.unionEpisodes(watchedEpisodes, snap.watchedEpisodes)
+                        .also { prefs.saveWatchedEpisodes(it) }
+                    userRatings = LibraryMergePolicy.mergeRatings(userRatings, snap.ratings)
+                        .also { prefs.saveUserRatings(it) }
+                    watchlist = prefs.replaceWatchlist(
+                        LibraryMergePolicy.mergeWatchlist(watchlist, snap.watchlist)
+                    )
+                    history = prefs.replaceHistory(
+                        LibraryMergePolicy.mergeHistory(history, snap.history)
+                    )
                     simklConnected = true
                     simklSyncBusy = false
                     if (!silent) {
