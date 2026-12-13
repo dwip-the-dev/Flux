@@ -6,7 +6,6 @@ import com.ead.lib.moongetter.doodstream.factory.DoodstreamFactory
 import com.ead.lib.moongetter.facebook.factory.FacebookFactory
 import com.ead.lib.moongetter.filemoon.factory.FilemoonFactory
 import com.ead.lib.moongetter.fireload.factory.FireloadFactory
-import com.ead.lib.moongetter.gofile.factory.GofileFactory
 import com.ead.lib.moongetter.goodstream.factory.GoodStreamFactory
 import com.ead.lib.moongetter.googledrive.factory.GoogleDriveFactory
 import com.ead.lib.moongetter.hexload.factory.HexloadFactory
@@ -81,11 +80,12 @@ object VidSrcMoonGetterSource {
     private const val MOON_TIMEOUT_MS = 60_000L
 
     /**
-     * MoonGetter server bundle minus Mega/Abyss/Vidguard. Those modules are
-     * excluded in `app/build.gradle.kts` (Mega/Abyss pull
+     * MoonGetter server bundle minus Mega/Abyss/Vidguard/GoFile. Those
+     * modules are excluded in `app/build.gradle.kts` (Mega/Abyss pull
      * ktor-client-okhttp -> OkHttp 5, overriding the app's OkHttp 4.12, and
      * need a local proxy server lifecycle; deprecated Vidguard pulls Rhino,
-     * whose MethodHandle use needs API 26+), so the upstream `serverBundle`
+     * whose MethodHandle use needs API 26+; GoFile references a Vidguard
+     * util class, which R8 reports missing), so the upstream `serverBundle`
      * array — which references their factories — cannot be used; the rest is
      * listed explicitly, mirroring upstream's bundle order.
      */
@@ -96,7 +96,6 @@ object VidSrcMoonGetterSource {
         DoodstreamFactory,
         FacebookFactory,
         FilemoonFactory,
-        GofileFactory,
         GoodStreamFactory,
         GoogleDriveFactory,
         HexloadFactory,
