@@ -166,6 +166,18 @@ dependencies {
     implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
     implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39")
 
+    // MoonGetter (VidSrc embed -> host extractor): KMP library published for
+    // JVM/iOS only (no Android AAR variant in 2.0.0-beta02), so the Android
+    // app consumes the plain-JVM `-jvm` jars, same as its own Android sample
+    // consumes the JVM projects. The separate OkHttp-client module is not
+    // published for beta02; FluxMoonClient implements MoonClient over the
+    // app's existing OkHttp instead (no Ktor engine/OkHttp-5 upgrade).
+    implementation("io.github.darkryh.moongetter:moongetter-core-jvm:2.0.0-beta02")
+    implementation("io.github.darkryh.moongetter:moongetter-server-bundle-jvm:2.0.0-beta02")
+    // MoonClient request bodies are serializer-driven; match MoonGetter's
+    // kotlinx-serialization version instead of inheriting it transitively.
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
