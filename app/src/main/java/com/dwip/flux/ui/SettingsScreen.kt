@@ -2155,7 +2155,7 @@ private fun SourcesSection(
     var includeText by remember(streamIncludeText) { mutableStateOf(streamIncludeText) }
     var excludeText by remember(streamExcludeText) { mutableStateOf(streamExcludeText) }
     val preferredSourceOptions = remember(enabledAddonNames) {
-        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben", "Streambert", "Cinextma", "CinePro") + enabledAddonNames)
+        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben", "Streambert", "Cinextma", "CinePro", "VidSrc · MoonGetter") + enabledAddonNames)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
@@ -2275,6 +2275,21 @@ private fun SourcesSection(
                 LiquidGlassToggle(
                     checked = sourceToggles["cinepro"] ?: false,
                     onCheckedChange = { onToggleSource("cinepro", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("VidSrc (MoonGetter)", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("VidSrc embeds keyed by TMDB id, resolved to direct streams via MoonGetter host extractors (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["vidsrc"] ?: false,
+                    onCheckedChange = { onToggleSource("vidsrc", it) },
                     backdrop = backdrop,
                 )
             }

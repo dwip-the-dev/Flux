@@ -86,6 +86,7 @@ import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.CineproSource
 import com.dwip.flux.data.CinextmaSource
+import com.dwip.flux.data.VidSrcMoonGetterSource
 import com.dwip.flux.data.StreambertSource
 import com.dwip.flux.data.YtsSource
 import java.io.File
@@ -1106,6 +1107,7 @@ class FluxViewModel : ViewModel() {
             "streambert" to prefs.streambertSourceEnabled,
             "cinextma" to prefs.cinextmaSourceEnabled,
             "cinepro" to prefs.cineproSourceEnabled,
+            "vidsrc" to prefs.vidsrcMoonGetterEnabled,
             "episode_notifs" to prefs.episodeReleaseNotificationsEnabled,
             "app_updates" to prefs.appUpdateEnabled,
             "app_beta" to (prefs.appUpdateChannel == "beta"),
@@ -2815,6 +2817,24 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val vmgJob = async {
+                    if (prefs.vidsrcMoonGetterEnabled) {
+                        // VidSrc embed -> iframe host -> MoonGetter extraction is a
+                        // multi-request chain, so it gets the addon-sized budget
+                        // rather than the single-shot indexer one.
+                        val res = withTimeoutOrNull(addonTimeoutMs) {
+                            runCatching {
+                                VidSrcMoonGetterSource.fetchStreams(
+                                    tmdbId = moviedbId,
+                                    isSeries = isSeries,
+                                    season = season,
+                                    episode = episode,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
@@ -2825,6 +2845,7 @@ class FluxViewModel : ViewModel() {
                 sbJob.await()
                 cxJob.await()
                 cpJob.await()
+                vmgJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
@@ -4432,6 +4453,7 @@ class FluxViewModel : ViewModel() {
             "streambert" -> prefs.streambertSourceEnabled = enabled
             "cinextma" -> prefs.cinextmaSourceEnabled = enabled
             "cinepro" -> prefs.cineproSourceEnabled = enabled
+            "vidsrc" -> prefs.vidsrcMoonGetterEnabled = enabled
             "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
             "app_updates" -> updateAppUpdateEnabled(enabled)
             "app_beta" -> updateAppUpdateChannel(if (enabled) "beta" else "stable")
