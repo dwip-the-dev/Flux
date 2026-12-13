@@ -36,6 +36,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -221,6 +223,9 @@ fun PlayerScreen(
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
+    // First-time hint for the AI subtitle auto-sync row (shown small, once).
+    aiSubtitleHintSeen: Boolean = true,
+    onAiSubtitleHintSeen: () -> Unit = {},
     // Saved global player defaults ("set as default for all"); null = none
     // saved yet. The integrator loads these from Prefs/VM (keys in
     // PlayerDefaultsKeys) and persists via onSetPlayerDefaults below.
@@ -282,6 +287,7 @@ fun PlayerScreen(
     val torrentStats by TorrentStreamEngine.statsFlow.collectAsState()
     var vadSyncBusy by remember(currentOption.url) { mutableStateOf(false) }
     var vadSyncMessage by remember(currentOption.url) { mutableStateOf<String?>(null) }
+    var aiHintDismissed by remember { mutableStateOf(false) }
     var songIdBusy by remember(currentOption.url) { mutableStateOf(false) }
     var songIdStatus by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var identifiedSong by remember(currentOption.url) { mutableStateOf<IdentifiedSong?>(null) }
@@ -3100,11 +3106,14 @@ fun PlayerScreen(
                                     }
                                 }
 
-                                // Column 3: Classic -/+ Delay + Reset + Sync by ear + Font Summary
+                                // Column 3: Classic -/+ Delay + Reset + Sync by ear + Font Summary.
+                                // Scrollable so the AI sync row below Sync by ear stays
+                                // reachable on short screens (it was below the fold).
                                 Column(
                                     modifier = Modifier
                                         .weight(0.30f)
-                                        .fillMaxHeight(),
+                                        .fillMaxHeight()
+                                        .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Text("Style", style = MaterialTheme.typography.labelLarge, color = palette.textMuted)
@@ -3188,6 +3197,7 @@ fun PlayerScreen(
                                             .background(Color.White.copy(alpha = if (vadSyncBusy) 0.22f else 0.14f))
                                             .border(0.85.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(14.dp))
                                             .clickable(enabled = !vadSyncBusy) {
+                                                onAiSubtitleHintSeen()
                                                 val chosenSub = activeExternalSub
                                                     ?: allSubtitles.firstOrNull {
                                                         SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
@@ -3268,11 +3278,45 @@ fun PlayerScreen(
                                         } else {
                                             Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = Color(0xFF7CE7FF), modifier = Modifier.size(18.dp))
                                         }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
+                                            Text(
+                                                text = if (vadSyncBusy) "AI Syncing…" else "AI Auto-Sync",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (!vadSyncBusy) {
+                                                Text(
+                                                    text = "20s speech analysis",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Small first-time hint for the AI row above; gone
+                                    // for good once tapped or once AI sync is used.
+                                    if (!aiSubtitleHintSeen && !aiHintDismissed) {
                                         Text(
-                                            text = if (vadSyncBusy) "Syncing (VAD)…" else "Auto-Sync (AI VAD)",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
+                                            text = "New: AI analyzes 20s of audio and syncs subtitles automatically.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF7CE7FF),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    aiHintDismissed = true
+                                                    onAiSubtitleHintSeen()
+                                                }
+                                                .padding(vertical = 2.dp),
                                         )
                                     }
 

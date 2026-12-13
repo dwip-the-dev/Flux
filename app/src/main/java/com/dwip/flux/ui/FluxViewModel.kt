@@ -444,6 +444,10 @@ class FluxViewModel : ViewModel() {
         private set
 
     var auddApiToken by mutableStateOf("")
+
+    /** First-time hint for the AI subtitle auto-sync row; persisted via [markAiSubtitleHintSeen]. */
+    var aiSubtitleHintSeen by mutableStateOf(prefs.aiSubtitleHintSeen)
+        private set
         private set
 
     var watchedRecords by mutableStateOf<List<WatchedMediaRecord>>(emptyList())
@@ -3776,6 +3780,14 @@ class FluxViewModel : ViewModel() {
         prefs.auddApiToken = auddToken
         tmdbApiKey = prefs.tmdbApiKey
         auddApiToken = prefs.auddApiToken
+    }
+
+    /** Dismisses the first-time AI subtitle hint permanently (tap on hint or on AI Auto-Sync). */
+    fun markAiSubtitleHintSeen() {
+        if (!aiSubtitleHintSeen) {
+            aiSubtitleHintSeen = true
+            prefs.aiSubtitleHintSeen = true
+        }
     }
 
     fun toggleSourceEnabled(sourceKey: String, enabled: Boolean) {
