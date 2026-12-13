@@ -54,6 +54,48 @@ class AddonStreamToleranceTest {
     }
 
     @Test
+    fun `externalUrl-only streams are kept as external-only links`() {
+        // Spec shape: no url/infoHash, only externalUrl (must open externally).
+        // Dropping these made whole addons invisible in stream selection.
+        val links = StremioAddonClient.parseStreamsJson(
+            """{"streams":[{
+                "externalUrl":"https://addon.example.test/watch/abc",
+                "name":"Addon",
+                "description":"Movie 2024 1080p WEB-DL"
+            }]}""",
+            "TestAddon",
+        )
+        assertEquals(1, links.size)
+        assertEquals("https://addon.example.test/watch/abc", links[0].externalUrl)
+        assertEquals(null, links[0].directUrl)
+        assertTrue(links[0].isExternalOnly)
+        assertEquals("TestAddon", links[0].sourceLabel)
+    }
+
+    @Test
+    fun `external and direct streams coexist in one payload`() {
+        val links = StremioAddonClient.parseStreamsJson(
+            """{"streams":[
+                {"externalUrl":"https://addon.example.test/watch/abc","name":"Ext","description":"Movie 720p"},
+                {"url":"https://cdn.example.test/movie.mp4","name":"Direct","description":"Movie 1080p"}
+            ]}""",
+            "TestAddon",
+        )
+        assertEquals(2, links.size)
+        assertTrue(links.any { it.isExternalOnly })
+        assertTrue(links.any { it.directUrl == "https://cdn.example.test/movie.mp4" })
+    }
+
+    @Test
+    fun `non-http externalUrl is dropped`() {
+        val links = StremioAddonClient.parseStreamsJson(
+            """{"streams":[{"externalUrl":"plugin://player/abc","name":"X","description":"Movie 2024"}]}""",
+            "TestAddon",
+        )
+        assertEquals(0, links.size)
+    }
+
+    @Test
     fun `parseStreamsJson skips malformed entries and garbage hashes`() {
         val links = StremioAddonClient.parseStreamsJson(
             """{"streams":[

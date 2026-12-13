@@ -36,6 +36,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -221,6 +223,9 @@ fun PlayerScreen(
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
+    // First-time hint for the AI subtitle auto-sync row (shown small, once).
+    aiSubtitleHintSeen: Boolean = true,
+    onAiSubtitleHintSeen: () -> Unit = {},
     // Saved global player defaults ("set as default for all"); null = none
     // saved yet. The integrator loads these from Prefs/VM (keys in
     // PlayerDefaultsKeys) and persists via onSetPlayerDefaults below.
@@ -282,6 +287,7 @@ fun PlayerScreen(
     val torrentStats by TorrentStreamEngine.statsFlow.collectAsState()
     var vadSyncBusy by remember(currentOption.url) { mutableStateOf(false) }
     var vadSyncMessage by remember(currentOption.url) { mutableStateOf<String?>(null) }
+    var aiHintDismissed by remember { mutableStateOf(false) }
     var songIdBusy by remember(currentOption.url) { mutableStateOf(false) }
     var songIdStatus by remember(currentOption.url) { mutableStateOf<String?>(null) }
     var identifiedSong by remember(currentOption.url) { mutableStateOf<IdentifiedSong?>(null) }
@@ -670,7 +676,8 @@ fun PlayerScreen(
             SubtitleLanguagePreference.matches(it.lang, latestPreferredSubtitleLanguage)
         } ?: latestAllSubtitles.firstOrNull() ?: return
         activeExternalSub = external
-        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
+        // No engine flip: Exo overrides the loaded track, MPV sub-adds, and
+        // VLC addSlaves (each engine falls back/flips only on failure).
         selectExternalSubFn(external)
     }
 
@@ -1218,6 +1225,10 @@ fun PlayerScreen(
                     speed = speed,
                     startPaused = !playIntent,
                     activeExternalSub = activeExternalSub,
+                    onExternalSubUnsupported = {
+                        // VLC addSlave didn't stick; libmpv hot-adds instead.
+                        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
+                    },
                     onStateUpdate = { playing, buffering, pos, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -1278,12 +1289,12 @@ fun PlayerScreen(
         // panel) fall through and seek / change volume or brightness behind
         // the modal; the error card gets the same guard. The pause curtain
         // is deliberately excluded: it is the idle paused state (its own
-        // tap-to-resume still owns taps), not a modal the user opened.
+        // tap-to-show-controls still owns taps), not a modal the user opened.
         val latestGesturesBlocked by rememberUpdatedState(
             showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
                 showSleepTimerPicker || showStillWatching || playerError != null,
         )
-        var dragLeftSide by remember { mutableStateOf(true) }
+        var dragZone by remember { mutableStateOf(GestureZonePolicy.Zone.NONE) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1333,10 +1344,16 @@ fun PlayerScreen(
                                 // A real drag wins over a hold in progress:
                                 // end the 2x boost before brightness/volume.
                                 stopHoldSpeed()
+                                // Only the outer quarters are brightness/volume
+                                // zones (see GestureZonePolicy); a drag starting
+                                // in the middle band stays inert — no HUD, no
+                                // value change, no accidental wake.
+                                val zone = GestureZonePolicy.zoneFor(startOffset.x, size.width.toFloat())
+                                dragZone = zone
+                                if (zone == GestureZonePolicy.Zone.NONE) return@detectVerticalDragGestures
                                 controlsInteractionTick++
-                                dragLeftSide = startOffset.x < size.width / 2f
-                                gestureHudIsBrightness = dragLeftSide
-                                if (dragLeftSide) {
+                                gestureHudIsBrightness = zone == GestureZonePolicy.Zone.BRIGHTNESS
+                                if (zone == GestureZonePolicy.Zone.BRIGHTNESS) {
                                     val current = activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: brightnessLevel
                                     brightnessLevel = current
                                     gestureHudValue = current
@@ -1353,9 +1370,9 @@ fun PlayerScreen(
                             }
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            if (!latestControlsLocked && !latestGesturesBlocked) {
+                            if (dragZone != GestureZonePolicy.Zone.NONE && !latestControlsLocked && !latestGesturesBlocked) {
                                 val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
-                                if (dragLeftSide) {
+                                if (dragZone == GestureZonePolicy.Zone.BRIGHTNESS) {
                                     val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
                                     brightnessLevel = next
                                     gestureHudValue = next
@@ -1832,7 +1849,9 @@ fun PlayerScreen(
             }
         }
 
-        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere restores & resumes playback — Screenshot 5)
+        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere just
+        // brings the controls back — playback stays paused until play is
+        // pressed in the controls; see PauseCurtainTapPolicy)
         AnimatedVisibility(
             visible = showPauseCurtain && !controlsLocked,
             enter = fadeIn(tween(280)),
@@ -1845,13 +1864,13 @@ fun PlayerScreen(
                     .background(playerScrim)
                     .background(Color.Black.copy(alpha = 0.18f))
                     .clickable(interactionSource = null, indication = null) {
-                        if (!controlsLocked) {
-                            showPauseCurtain = false
-                            // Resuming while muted: auto-enable subs first.
-                            if (!playIntent) {
-                                maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                        when (PauseCurtainTapPolicy.decide(controlsLocked)) {
+                            PauseCurtainTapPolicy.Action.SHOW_CONTROLS -> {
+                                showPauseCurtain = false
+                                showControls = true
+                                controlsInteractionTick++
                             }
-                            togglePlayPauseIntent()
+                            null -> Unit
                         }
                     },
             ) {
@@ -3056,7 +3075,6 @@ fun PlayerScreen(
                                                                 preferredSubHint = null
                                                                 subsOff = false
                                                                 subPickedManuallyThisEpisode = true
-                                                                if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                                 selectExternalSubFn(pickedExternal)
                                                             }
                                                             showTrackPicker = false
@@ -3100,11 +3118,14 @@ fun PlayerScreen(
                                     }
                                 }
 
-                                // Column 3: Classic -/+ Delay + Reset + Sync by ear + Font Summary
+                                // Column 3: Classic -/+ Delay + Reset + Sync by ear + Font Summary.
+                                // Scrollable so the AI sync row below Sync by ear stays
+                                // reachable on short screens (it was below the fold).
                                 Column(
                                     modifier = Modifier
                                         .weight(0.30f)
-                                        .fillMaxHeight(),
+                                        .fillMaxHeight()
+                                        .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Text("Style", style = MaterialTheme.typography.labelLarge, color = palette.textMuted)
@@ -3188,6 +3209,7 @@ fun PlayerScreen(
                                             .background(Color.White.copy(alpha = if (vadSyncBusy) 0.22f else 0.14f))
                                             .border(0.85.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(14.dp))
                                             .clickable(enabled = !vadSyncBusy) {
+                                                onAiSubtitleHintSeen()
                                                 val chosenSub = activeExternalSub
                                                     ?: allSubtitles.firstOrNull {
                                                         SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
@@ -3241,7 +3263,6 @@ fun PlayerScreen(
                                                             )
                                                             subDelaySec = 0.0
                                                             activeExternalSub = syncedTrack
-                                                            if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                             selectExternalSubFn(syncedTrack)
                                                         } else {
                                                             subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
@@ -3268,11 +3289,45 @@ fun PlayerScreen(
                                         } else {
                                             Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = Color(0xFF7CE7FF), modifier = Modifier.size(18.dp))
                                         }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
+                                            Text(
+                                                text = if (vadSyncBusy) "AI Syncing…" else "AI Auto-Sync",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (!vadSyncBusy) {
+                                                Text(
+                                                    text = "20s speech analysis",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Small first-time hint for the AI row above; gone
+                                    // for good once tapped or once AI sync is used.
+                                    if (!aiSubtitleHintSeen && !aiHintDismissed) {
                                         Text(
-                                            text = if (vadSyncBusy) "Syncing (VAD)…" else "Auto-Sync (AI VAD)",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
+                                            text = "New: AI analyzes 20s of audio and syncs subtitles automatically.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF7CE7FF),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    aiHintDismissed = true
+                                                    onAiSubtitleHintSeen()
+                                                }
+                                                .padding(vertical = 2.dp),
                                         )
                                     }
 

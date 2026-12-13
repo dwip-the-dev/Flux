@@ -253,4 +253,95 @@ object EnginePlaybackPolicy {
             (errorCode != null && errorCode < 0) ||
             reasonCode == 4 ||
             reasonText.equals("error", ignoreCase = true)
+
+    // ------------------------------------------------- instant external subs (Exo)
+
+    /** One text track of the currently loaded ExoPlayer media item, for matching. */
+    data class ExoTextTrackCandidate(
+        val groupIndex: Int,
+        val trackIndex: Int,
+        val formatId: String?,
+        val language: String?,
+        val label: String?,
+    )
+
+    /**
+     * Picks the already-loaded Exo text track that a chosen external
+     * subtitle refers to, so selection can be a track override (instant,
+     * no media-item reload/rebuffer) instead of rebuilding the item.
+     * Ranking: exact format id (the subtitle URL, set as the Media3
+     * configuration id at load) > exact "LANG · source" label >
+     * source-in-label + language > language-code equivalence
+     * ("en" == "eng" == "English"). Ties resolve to the first candidate
+     * (deterministic). Returns null when nothing matches — the caller
+     * then falls back to rebuilding the media item (e.g. a file:// track
+     * created after load by AI sync, which the item cannot contain yet).
+     */
+    fun matchExternalSubtitleTrack(
+        candidates: List<ExoTextTrackCandidate>,
+        sub: SubtitleTrack,
+    ): ExoTextTrackCandidate? {
+        if (candidates.isEmpty()) return null
+        val exactLabel = "${sub.lang.uppercase()} · ${sub.source}"
+        fun score(c: ExoTextTrackCandidate): Int {
+            var s = 0
+            if (!c.formatId.isNullOrBlank() && c.formatId == sub.url) s += 100
+            val label = c.label.orEmpty()
+            if (label.equals(exactLabel, ignoreCase = true)) s += 80
+            val langMatches = languageCode(c.language) != null &&
+                languageCode(c.language) == languageCode(sub.lang)
+            if (langMatches) {
+                s += 40
+                if (sub.source.isNotBlank() && label.contains(sub.source, ignoreCase = true)) s += 20
+            }
+            return s
+        }
+        var best: ExoTextTrackCandidate? = null
+        var bestScore = 0
+        for (candidate in candidates) {
+            val s = score(candidate)
+            if (s > bestScore) {
+                bestScore = s
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    private val LANGUAGE_CODE_ALIASES = mapOf(
+        "english" to "en", "eng" to "en",
+        "spanish" to "es", "esp" to "es",
+        "french" to "fr", "fra" to "fr", "fre" to "fr",
+        "german" to "de", "deu" to "de", "ger" to "de",
+        "italian" to "it", "ita" to "it",
+        "portuguese" to "pt", "por" to "pt",
+        "hindi" to "hi", "hin" to "hi",
+        "japanese" to "ja", "jpn" to "ja",
+        "korean" to "ko", "kor" to "ko",
+        "chinese" to "zh", "zho" to "zh", "chi" to "zh",
+        "russian" to "ru", "rus" to "ru",
+        "arabic" to "ar", "ara" to "ar",
+        "dutch" to "nl", "nld" to "nl", "dut" to "nl",
+        "swedish" to "sv", "swe" to "sv",
+        "norwegian" to "no", "nor" to "no",
+        "danish" to "da", "dan" to "da",
+        "finnish" to "fi", "fin" to "fi",
+        "polish" to "pl", "pol" to "pl",
+        "turkish" to "tr", "tur" to "tr",
+        "indonesian" to "id", "ind" to "id",
+        "ukrainian" to "uk", "ukr" to "uk",
+        "greek" to "el", "ell" to "el", "gre" to "el",
+        "hebrew" to "he", "heb" to "he",
+        "thai" to "th", "tha" to "th",
+        "vietnamese" to "vi", "vie" to "vi",
+    )
+
+    /** ISO-639-1-ish code for a language tag/name, or null for blank/und. */
+    internal fun languageCode(raw: String?): String? {
+        val token = raw?.trim()?.lowercase()?.split('-', '_', ' ', '/')?.firstOrNull()
+            ?.filter { it.isLetter() } ?: return null
+        if (token.isEmpty() || token == "und") return null
+        LANGUAGE_CODE_ALIASES[token]?.let { return it }
+        return if (token.length == 2) token else null
+    }
 }
