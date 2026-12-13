@@ -10,7 +10,7 @@ ExoPlayer or libmpv — wrapped in a liquid-glass interface with Trakt, Simkl,
 debrid, torrent streaming, and subtitle superpowers built in.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/dwip-the-dev/Flux/android.yml?style=for-the-badge)](https://github.com/dwip-the-dev/Flux/actions/workflows/android.yml)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
+[![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.3-purple?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
 

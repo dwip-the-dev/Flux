@@ -1,0 +1,573 @@
+package com.dwip.flux.ui
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.SurfaceTexture
+import android.graphics.Typeface
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.util.TypedValue
+import android.view.LayoutInflater
+import android.view.Surface
+import android.view.TextureView
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.PlayerView
+import coil.compose.SubcomposeAsyncImage
+import com.dwip.flux.R
+import com.dwip.flux.data.AutoSubSyncEngine
+import com.dwip.flux.data.ExternalPlayerIntents
+import com.dwip.flux.data.FileLink
+import com.dwip.flux.data.Http
+import com.dwip.flux.data.IdentifiedSong
+import com.dwip.flux.data.IntroSkipKind
+import com.dwip.flux.data.IntroSkipSegment
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.PlaybackEngineMode
+import com.dwip.flux.data.SongIdClient
+import com.dwip.flux.data.SubtitleEdgeStyle
+import com.dwip.flux.data.ChapterList
+import com.dwip.flux.data.PlayerAudioConfig
+import com.dwip.flux.data.PlayerChapter
+import com.dwip.flux.data.PreferredSubtitleHint
+import com.dwip.flux.data.SelectedVideoFormat
+import com.dwip.flux.data.StillWatchingPolicy
+import com.dwip.flux.data.SubtitleFontStyle
+import com.dwip.flux.data.SubtitlePreferencePolicy
+import com.dwip.flux.data.SubtitleStyleConfig
+import com.dwip.flux.data.SubtitleTrack
+import com.dwip.flux.data.SubtitleTrackCandidate
+import com.dwip.flux.data.TorrentStreamEngine
+import com.dwip.flux.ui.glass.LiquidGlassButton
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassOrb
+import com.kashif_e.backdrop.backdrops.layerBackdrop
+import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
+import `is`.xyz.mpv.MPV
+import `is`.xyz.mpv.MPVNode
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun ExoEngineView(
+    url: String,
+    isHls: Boolean,
+    headers: Map<String, String>,
+    subtitles: List<SubtitleTrack>,
+    subtitleStyle: SubtitleStyleConfig,
+    resumePositionMs: Long,
+    resizeMode: Int,
+    speed: Float,
+    startPaused: Boolean,
+    onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
+    onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
+    // Selected video track's TrackFormat (width/height/fps/bitrate) for the
+    // stream-info panel; kept off PlayerTrackInfo so video never leaks into
+    // the audio/subtitle picker lists (which treat !isAudio as subtitle).
+    onVideoFormatChanged: (SelectedVideoFormat?) -> Unit = {},
+    onChaptersChanged: (List<PlayerChapter>) -> Unit,
+    onDecoderUnsupported: (String?) -> Unit,
+    onFatalError: (String) -> Unit,
+    onBindControls: (
+        togglePlay: () -> Unit,
+        seekTo: (Long) -> Unit,
+        setSpeed: (Float) -> Unit,
+        selectTrack: (PlayerTrackInfo?, Boolean) -> Unit,
+        selectExternalSub: (SubtitleTrack) -> Unit,
+        setPaused: (Boolean) -> Unit,
+    ) -> Unit,
+) {
+    val context = LocalContext.current
+    val dataSourceFactory = remember {
+        OkHttpDataSource.Factory(Http.playerClient).setUserAgent(Http.UA)
+    }
+    val extractorsFactory = remember {
+        DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+    }
+    val player = remember {
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .setUsage(C.USAGE_MEDIA)
+                    .build(),
+                true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+    }
+    var latestTracks by remember { mutableStateOf<Tracks>(Tracks.EMPTY) }
+    var lastRequestedAudioHint by remember { mutableStateOf<String?>(null) }
+    // Set before removeListener/release on dispose. Parent-held control
+    // bindings and already-queued listener events can still fire after
+    // release; every entry point below checks this first so a released
+    // player is never touched (Media3 throws IllegalStateException).
+    var playerReleased by remember { mutableStateOf(false) }
+
+    // Updated-state delegates so long-lived player listeners/closures never capture stale params.
+    val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
+    val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
+    val latestOnVideoFormatChanged by rememberUpdatedState(onVideoFormatChanged)
+    val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
+    val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
+    val latestOnFatalError by rememberUpdatedState(onFatalError)
+    val latestOnBindControls by rememberUpdatedState(onBindControls)
+    val latestUrl by rememberUpdatedState(url)
+    val latestIsHls by rememberUpdatedState(isHls)
+    val latestSpeed by rememberUpdatedState(speed)
+    val latestStartPaused by rememberUpdatedState(startPaused)
+
+    LaunchedEffect(player) {
+        latestOnBindControls(
+            {
+                runCatching {
+                    if (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)) player.pause() else player.play()
+                }
+            },
+            { pos ->
+                if (!playerReleased) runCatching {
+                    player.seekTo(EnginePlaybackPolicy.clampSeekMs(pos, player.duration))
+                }
+            },
+            { spd ->
+                EnginePlaybackPolicy.sanitizeSpeed(spd)?.let { safe ->
+                    runCatching { player.setPlaybackSpeed(safe) }
+                }
+            },
+            { track, isAudio ->
+                if (!playerReleased) runCatching {
+                    val trackType = if (isAudio) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
+                    if (isAudio && track != null && !track.supported) {
+                        // Unsupported audio codec (e.g. AC3/EAC3/DTS) -> hand off seamlessly to libmpv at current timestamp
+                        lastRequestedAudioHint = track.langHint ?: track.label
+                        latestOnDecoderUnsupported(lastRequestedAudioHint)
+                    } else if (track == null) {
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(trackType, true)
+                            .build()
+                    } else {
+                        val grp = latestTracks.groups.getOrNull(track.exoGroupIndex)
+                        if (grp != null && track.exoTrackIndex in 0 until grp.length) {
+                            if (isAudio) lastRequestedAudioHint = track.langHint ?: track.label
+                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                .setTrackTypeDisabled(trackType, false)
+                                .clearOverridesOfType(trackType)
+                                .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(track.exoTrackIndex)))
+                                .build()
+                            if (isAudio) {
+                                // Nudge seek slightly so demuxer reloads audio sample queue cleanly for the new track
+                                val cur = EnginePlaybackPolicy.clampReportedMs(player.currentPosition)
+                                if (cur > 0L) player.seekTo(cur)
+                            }
+                        }
+                    }
+                }
+            },
+            { extSub ->
+                if (playerReleased) {
+                    // Released player: parent-held binding fired late; no-op.
+                } else {
+                val resumeAt = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
+                val mime = when {
+                    extSub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
+                    extSub.url.contains(".ass", true) || extSub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
+                    else -> MimeTypes.APPLICATION_SUBRIP
+                }
+                val itemBuilder = Media3Item.Builder().setUri(latestUrl)
+                if (latestIsHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                itemBuilder.setSubtitleConfigurations(
+                    listOf(
+                        Media3Item.SubtitleConfiguration.Builder(Uri.parse(extSub.url))
+                            .setMimeType(mime)
+                            .setLanguage(extSub.lang)
+                            .setLabel("${extSub.lang.uppercase()} · ${extSub.source}")
+                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            .build(),
+                    ),
+                )
+                runCatching {
+                    player.setMediaItem(itemBuilder.build(), resumeAt)
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setPreferredTextLanguage(extSub.lang)
+                        .build()
+                    player.prepare()
+                }
+                }
+            },
+            { paused ->
+                // Idempotent intent setter (playWhenReady), unlike toggle:
+                // safe to call when the desired state is already current.
+                runCatching { if (paused) player.pause() else player.play() }
+            },
+        )
+    }
+
+    // Keyed on speed too (was player-only): a base-speed change must reach
+    // the engine even if the direct setSpeedFn binding lagged; re-applying
+    // the same value the speed button already set is idempotent. This does
+    // not fight press-and-hold 2x, which never changes the speed state.
+    LaunchedEffect(player, speed) {
+        if (playerReleased) return@LaunchedEffect
+        // Same finite/positive gate as the direct setSpeed binding above:
+        // setPlaybackSpeed(NaN) throws in Media3 and Inf passes its
+        // speed > 0 check, so the effect must sanitize on its own.
+        EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safe ->
+            runCatching { player.setPlaybackSpeed(safe) }
+        }
+    }
+
+    LaunchedEffect(url) {
+        if (playerReleased) return@LaunchedEffect
+        val reqHeaders = buildMap {
+            put("User-Agent", Http.UA)
+            putAll(headers)
+        }
+        dataSourceFactory.setDefaultRequestProperties(reqHeaders)
+        val builder = Media3Item.Builder().setUri(url)
+        if (isHls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        if (subtitles.isNotEmpty()) {
+            val subConfigs = subtitles.map { sub ->
+                val mime = when {
+                    sub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
+                    sub.url.contains(".ass", true) || sub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
+                    else -> MimeTypes.APPLICATION_SUBRIP
+                }
+                Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                    .setMimeType(mime)
+                    .setLanguage(sub.lang)
+                    .setLabel(sub.lang.uppercase())
+                    .build()
+            }
+            builder.setSubtitleConfigurations(subConfigs)
+        }
+        runCatching {
+            player.setMediaItem(builder.build())
+            if (resumePositionMs > 5_000L) {
+                player.seekTo(EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L))
+            }
+            player.prepare()
+            player.playWhenReady = !latestStartPaused
+        }
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playerReleased) return
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
+                    playbackState == Player.STATE_BUFFERING,
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
+                )
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (playerReleased) return
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
+                    player.playbackState == Player.STATE_BUFFERING,
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
+                )
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (playerReleased) return
+                latestTracks = tracks
+                val list = mutableListOf<PlayerTrackInfo>()
+                tracks.groups.forEachIndexed { gIdx, grp ->
+                    if (grp.type == C.TRACK_TYPE_AUDIO || grp.type == C.TRACK_TYPE_TEXT) {
+                        val isAudio = grp.type == C.TRACK_TYPE_AUDIO
+                        for (tIdx in 0 until grp.length) {
+                            val fmt = grp.getTrackFormat(tIdx)
+                            val supported = grp.isTrackSupported(tIdx)
+                            val label = listOfNotNull(
+                                fmt.label?.takeIf { it.isNotBlank() },
+                                fmt.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(),
+                            ).distinct().joinToString(" · ").ifBlank {
+                                if (isAudio) "Audio ${tIdx + 1}" else "Subtitle ${tIdx + 1}"
+                            }
+                            list += PlayerTrackInfo(
+                                id = "$gIdx:$tIdx",
+                                label = label,
+                                selected = grp.isTrackSelected(tIdx),
+                                isAudio = isAudio,
+                                supported = supported,
+                                langHint = fmt.language?.takeIf { it.isNotBlank() && it != "und" } ?: label,
+                                exoGroupIndex = gIdx,
+                                exoTrackIndex = tIdx,
+                            )
+                        }
+                    }
+                }
+                latestOnTracksChanged(list)
+                val selectedVideoFormat = tracks.groups
+                    .firstOrNull { it.type == C.TRACK_TYPE_VIDEO }
+                    ?.let { grp ->
+                        (0 until grp.length)
+                            .firstOrNull { grp.isTrackSelected(it) }
+                            ?.let { grp.getTrackFormat(it) }
+                    }
+                latestOnVideoFormatChanged(
+                    selectedVideoFormat?.let { fmt ->
+                        SelectedVideoFormat(
+                            width = fmt.width,
+                            height = fmt.height,
+                            frameRate = fmt.frameRate,
+                            bitrateBps = fmt.bitrate,
+                        )
+                    },
+                )
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (playerReleased) return
+                val cause = error.cause
+                val msg = error.message.orEmpty()
+                val isCodecCapError = cause is MediaCodecRenderer.DecoderInitializationException ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                    msg.contains("NO_EXCEEDS_CAPABILITIES", ignoreCase = true) ||
+                    msg.contains("Decoder init failed", ignoreCase = true)
+
+                if (isCodecCapError) {
+                    latestOnDecoderUnsupported(lastRequestedAudioHint)
+                } else {
+                    latestOnFatalError("${error.errorCodeName}: ${error.message ?: "Playback error"}")
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            playerReleased = true
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    LaunchedEffect(player) {
+        while (true) {
+            // Player may be released concurrently on dispose; a poll tick must never crash.
+            if (playerReleased) {
+                delay(500L)
+                continue
+            }
+            runCatching {
+                val intendedPlaying = player.isPlaying ||
+                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+                latestOnStateUpdate(
+                    intendedPlaying,
+                    player.playbackState == Player.STATE_BUFFERING,
+                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
+                    EnginePlaybackPolicy.clampReportedMs(player.duration),
+                )
+            }
+            delay(500L)
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            ((LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as? PlayerView) ?: PlayerView(ctx)).apply {
+                useController = false
+                isClickable = false
+                isFocusable = false
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                this.player = player
+            }
+        },
+        update = { pv ->
+            pv.resizeMode = resizeMode
+            pv.subtitleView?.apply {
+                setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleStyle.fontSizeSp)
+                setBottomPaddingFraction((subtitleStyle.bottomPaddingDp / 360f).coerceIn(0.03f, 0.25f))
+                val bgColor = android.graphics.Color.argb((subtitleStyle.backgroundOpacity * 255).toInt(), 0, 0, 0)
+                val edgeType = when (subtitleStyle.edgeStyle) {
+                    SubtitleEdgeStyle.DROP_SHADOW -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                    SubtitleEdgeStyle.OUTLINE -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+                    SubtitleEdgeStyle.NONE -> CaptionStyleCompat.EDGE_TYPE_NONE
+                }
+                val baseTf = when (subtitleStyle.fontStyle) {
+                    SubtitleFontStyle.SERIF -> Typeface.SERIF
+                    SubtitleFontStyle.MONOSPACE -> Typeface.MONOSPACE
+                    else -> Typeface.DEFAULT
+                }
+                val tf = if (subtitleStyle.bold || subtitleStyle.fontStyle == SubtitleFontStyle.SANS_BOLD) {
+                    Typeface.create(baseTf, Typeface.BOLD)
+                } else {
+                    baseTf
+                }
+                setStyle(
+                    CaptionStyleCompat(
+                        subtitleStyle.textColorHex.toInt(),
+                        bgColor,
+                        android.graphics.Color.TRANSPARENT,
+                        edgeType,
+                        android.graphics.Color.BLACK,
+                        tf,
+                    ),
+                )
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+    )
+}
