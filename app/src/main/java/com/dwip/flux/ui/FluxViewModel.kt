@@ -3138,7 +3138,7 @@ class FluxViewModel : ViewModel() {
         playerSession = session.copy(
             activeIndex = index,
             switchingSource = false,
-            failoverBanner = null,
+            failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
         )
     }
 
@@ -3151,7 +3151,13 @@ class FluxViewModel : ViewModel() {
         val targetEpisode = session.activeEpisode
         playerSourceJob = viewModelScope.launch {
             if (mySourceSeq != playerSourceSeq) return@launch
-            playerSession = playerSession?.copy(switchingSource = true)
+            playerSession = playerSession?.copy(
+                switchingSource = true,
+                // A manual source pick is the user's explicit "I fixed it":
+                // clear any stuck failover banner up front so it cannot
+                // survive recovery through the Sources sheet.
+                failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
+            )
             val resolved: List<StreamOption> = when {
                 file.directUrl != null -> listOf(
                     StreamOption(
@@ -3197,9 +3203,16 @@ class FluxViewModel : ViewModel() {
                     resumePositionMs = resumeAtMs,
                     sourceFiles = cleanedSources,
                     switchingSource = false,
+                    // Re-assert on the published session too: an auto-failover
+                    // job could have raised a banner while resolution ran.
+                    failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
                 )
             } else {
-                latest.copy(sourceFiles = cleanedSources, switchingSource = false)
+                latest.copy(
+                    sourceFiles = cleanedSources,
+                    switchingSource = false,
+                    failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
+                )
             }
         }
     }
