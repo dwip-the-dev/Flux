@@ -1,6 +1,8 @@
 package com.dwip.flux
 
+import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.ui.AiSyncCompletionPolicy
+import com.dwip.flux.ui.AiSyncSubtitlePolicy
 import com.dwip.flux.ui.SubtitleDelayEnginePolicy
 import com.dwip.flux.ui.VlcSubtitleDedupePolicy
 import org.junit.Assert.assertEquals
@@ -55,5 +57,35 @@ class SubtitleEngineGuardPolicyTest {
             VlcSubtitleDedupePolicy.key("https://cdn.test/ep1.mkv"),
             VlcSubtitleDedupePolicy.key("https://other.test/ep1.mkv"),
         )
+    }
+
+    private fun sub(url: String, lang: String, source: String = "OpenSubtitles v3") =
+        SubtitleTrack(url = url, lang = lang, source = source)
+
+    @Test
+    fun `ai sync candidates put the active external sub first, then preferred language`() {
+        val active = sub("https://subs.test/active.srt", "es")
+        val en1 = sub("https://subs.test/en1.srt", "en")
+        val en2 = sub("https://subs.test/en2.srt", "English")
+        val fr = sub("https://subs.test/fr.srt", "fr")
+        val ordered = AiSyncSubtitlePolicy.orderedCandidates(active, listOf(en1, fr, en2), "en")
+        assertEquals(listOf(active, en1, en2, fr), ordered)
+    }
+
+    @Test
+    fun `ai sync candidates fall back to listed order without an active sub`() {
+        val fr = sub("https://subs.test/fr.srt", "fr")
+        val en = sub("https://subs.test/en.srt", "eng")
+        assertEquals(listOf(en, fr), AiSyncSubtitlePolicy.orderedCandidates(null, listOf(fr, en), "en"))
+        assertEquals(listOf(fr, en), AiSyncSubtitlePolicy.orderedCandidates(null, listOf(fr, en), null))
+    }
+
+    @Test
+    fun `ai sync candidates drop blank urls and duplicates`() {
+        val en = sub("https://subs.test/en.srt", "en")
+        val blankActive = sub("", "en")
+        val ordered = AiSyncSubtitlePolicy.orderedCandidates(blankActive, listOf(en, en.copy(), sub("   ", "en")), "en")
+        assertEquals(listOf(en), ordered)
+        assertEquals(emptyList<SubtitleTrack>(), AiSyncSubtitlePolicy.orderedCandidates(null, listOf(sub("", "en")), "en"))
     }
 }

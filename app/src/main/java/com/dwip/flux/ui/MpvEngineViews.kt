@@ -841,10 +841,16 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     fun releaseMpv() {
         if (!released.compareAndSet(false, true)) return
+        // Stop audio immediately on the calling thread: the queued close
+        // below can sit behind a long dispatcher task, and closed-player
+        // audio leaking into the background was reported in the field.
+        // libmpv property writes are thread-safe.
+        runCatching { mpv.setPropertyBoolean("pause", true) }
         surfaceReady.cancel()
         runCatching {
             scope.launch {
                 try {
+                    runCatching { mpv.command("stop") }
                     runCatching { mpv.detachSurface() }
                     runCatching { mpv.close() }
                 } finally {
