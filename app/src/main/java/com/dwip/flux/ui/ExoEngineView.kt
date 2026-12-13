@@ -313,6 +313,45 @@ internal fun ExoEngineView(
                 if (playerReleased) {
                     // Released player: parent-held binding fired late; no-op.
                 } else {
+                // Instant path: every subtitle from the initial item is already
+                // loaded as a text track (configuration id = its URL), so
+                // selection is a track override — same mechanism the built-in
+                // track picker uses — with no setMediaItem/prepare and hence
+                // no rebuffer. Only a subtitle the item cannot contain yet
+                // (e.g. the file:// track AI sync rewrites after load) falls
+                // through to the rebuild below.
+                val instantMatch = runCatching {
+                    val groups = player.currentTracks.groups
+                    val candidates = groups.flatMapIndexed { gIdx, grp ->
+                        if (grp.type != C.TRACK_TYPE_TEXT) {
+                            emptyList()
+                        } else {
+                            (0 until grp.length).map { tIdx ->
+                                val fmt = grp.getTrackFormat(tIdx)
+                                EnginePlaybackPolicy.ExoTextTrackCandidate(
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    formatId = fmt.id,
+                                    language = fmt.language,
+                                    label = fmt.label,
+                                )
+                            }
+                        }
+                    }
+                    val match = EnginePlaybackPolicy.matchExternalSubtitleTrack(candidates, extSub)
+                    val grp = match?.let { groups.getOrNull(it.groupIndex) }
+                    if (match != null && grp != null && match.trackIndex in 0 until grp.length) {
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(match.trackIndex)))
+                            .build()
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (!instantMatch) {
                 val resumeAt = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
                 val mime = when {
                     extSub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
@@ -324,6 +363,7 @@ internal fun ExoEngineView(
                 itemBuilder.setSubtitleConfigurations(
                     listOf(
                         Media3Item.SubtitleConfiguration.Builder(Uri.parse(extSub.url))
+                            .setId(extSub.url)
                             .setMimeType(mime)
                             .setLanguage(extSub.lang)
                             .setLabel("${extSub.lang.uppercase()} · ${extSub.source}")
@@ -338,6 +378,7 @@ internal fun ExoEngineView(
                         .setPreferredTextLanguage(extSub.lang)
                         .build()
                     player.prepare()
+                }
                 }
                 }
             },
@@ -380,9 +421,14 @@ internal fun ExoEngineView(
                     else -> MimeTypes.APPLICATION_SUBRIP
                 }
                 Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                    // URL as configuration id + source-qualified label: this is
+                    // what lets selectExternalSub match an already-loaded track
+                    // and switch instantly (track override) instead of
+                    // rebuilding the whole media item (rebuffer).
+                    .setId(sub.url)
                     .setMimeType(mime)
                     .setLanguage(sub.lang)
-                    .setLabel(sub.lang.uppercase())
+                    .setLabel("${sub.lang.uppercase()} · ${sub.source}")
                     .build()
             }
             builder.setSubtitleConfigurations(subConfigs)
