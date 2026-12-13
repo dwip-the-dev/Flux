@@ -967,7 +967,10 @@ object StremioAddonClient {
                 val urlEncoded = addon.buildEndpointUrl(
                     "/stream/$encType/${encodeCatalogSegment(target.second)}.json",
                 )
-                val body = withTimeoutOrNull(12_000L) {
+                // 20s for the primary+fallback pair: slow addons (debrid
+                // checks, cold manifests) routinely exceed 12s, and a timed
+                // out addon silently never reaches stream selection.
+                val body = withTimeoutOrNull(20_000L) {
                     val p1 = runCatching { Http.get(urlPrimary, acceptJson = true) }.getOrNull()
                     if (p1 != null && p1.code in 200..299 && p1.body.contains("streams")) {
                         p1.body
@@ -1205,6 +1208,10 @@ object StremioAddonClient {
                 val infoHash = strictHash
                     ?: Util.extractInfoHash(rawInfoHash)
                     ?: Util.extractInfoHash(rawUrl.takeIf { it.startsWith("magnet:", true) })
+                // Spec shape with only an externalUrl (opens externally):
+                // keep it as an external-only link so the addon still shows
+                // in stream selection instead of vanishing entirely.
+                val externalUrl = httpUrlTextOrNull(s.optJsonText("externalUrl", allowNumber = false))
                 // Tolerant read: Android org.json optInt does not coerce numeric
                 // strings, so a string-typed "2" collapsed to 0 (wrong file)
                 // on-device while desktop tests passed. Junk now yields null
@@ -1212,7 +1219,7 @@ object StremioAddonClient {
                 val fileIdx = if (s.has("fileIdx") && !s.isNull("fileIdx")) {
                     s.optTolerantInt("fileIdx", -1).takeIf { it >= 0 }
                 } else null
-                if (direct == null && infoHash == null) continue
+                if (direct == null && infoHash == null && externalUrl == null) continue
 
                 val behavior = s.optJSONObject("behaviorHints")
                 val fileName = behavior?.optJsonText("filename", allowNumber = false)?.take(1_024)
@@ -1301,7 +1308,7 @@ object StremioAddonClient {
                 val resolvedMagnet = infoHash?.let {
                     Util.buildMagnetUri(it, fileName ?: titleFirstLine, trackers)
                 }
-                val uniqueUrl = direct ?: resolvedMagnet ?: continue
+                val uniqueUrl = direct ?: resolvedMagnet ?: externalUrl ?: continue
                 // Exact duplicate entries (same resolved URL + file index)
                 // from sloppy addons showed up as identical rows. Keying on
                 // the hash alone would wrongly collapse distinct entries
@@ -1313,6 +1320,20 @@ object StremioAddonClient {
                 // "8.1 Mbps", which a size regex can misread as a tiny "8.1 MB"
                 // file size when the real size is several GB.
                 val sizeStr = Util.formatBytes(videoBytes) ?: Util.sizeOf(combinedMeta)
+
+                // External-only streams are kept only when they look like
+                // playable content (quality/size metadata present, no
+                // donate/configure markers): addons routinely lead with
+                // donate/configure externalUrl entries that must stay
+                // skipped (PenguCompatTest), while real external streams
+                // carry the same quality/size metadata as direct ones.
+                val metaQuality = Util.qualityOf(combinedMeta)
+                val externalText = "$label $externalUrl"
+                val externalJunk = listOf("donate", "configure", "please config").any {
+                    externalText.contains(it, ignoreCase = true)
+                }
+                val looksPlayableExternal = !externalJunk &&
+                    (metaQuality != null || sizeStr != null)
 
                 val seeders = Util.parseSeeders(combinedMeta)
                 val leechers = Util.parseLeechers(combinedMeta)
@@ -1342,10 +1363,10 @@ object StremioAddonClient {
                     seeders = seeders,
                     leechers = leechers,
                     trackerSource = trackerSrc,
-                    externalUrl = null,
+                    externalUrl = if (direct == null && infoHash == null) externalUrl else null,
                     subtitles = subs,
                 )
-                if (Util.isPlayableVideoSource(link)) {
+                if (Util.isPlayableVideoSource(link) || (link.isExternalOnly && looksPlayableExternal)) {
                     results += link
                 }
             }

@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.interfaces.IMedia
 
 /**
  * libVLC engine view (third engine alongside ExoPlayer and libmpv).
@@ -37,8 +38,8 @@ import org.videolan.libvlc.MediaPlayer
  *
  * v1 limitations vs the other engines: no subtitle styling, no external
  * subtitle switching after load (the active external sub is passed as a
- * load-time ":sub-file" media option; the player screen flips to libmpv
- * when the user picks an external sub while VLC is active), no chapter
+ * load-time ":sub-file" media option; post-load picks use `addSlave`
+ * (verified, with a libmpv flip fallback when it doesn't stick)), no chapter
  * metadata, and no resize/aspect control (the libVLC 3.7 surface sizing
  * API is unverified here, so the player's resize mode is ignored under
  * VLC). Audio focus is requested on Playing and abandoned on dispose,
@@ -60,6 +61,7 @@ internal fun VlcEngineView(
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit = {},
     onFatalError: (String) -> Unit,
+    onExternalSubUnsupported: () -> Unit = {},
     onBindControls: (
         togglePlay: () -> Unit,
         seekTo: (Long) -> Unit,
@@ -110,6 +112,7 @@ internal fun VlcEngineView(
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
     val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnFatalError by rememberUpdatedState(onFatalError)
+    val latestOnExternalSubUnsupported by rememberUpdatedState(onExternalSubUnsupported)
     val latestOnBindControls by rememberUpdatedState(onBindControls)
     val latestResumePositionMs by rememberUpdatedState(resumePositionMs)
     val latestSpeed by rememberUpdatedState(speed)
@@ -436,9 +439,30 @@ internal fun VlcEngineView(
                     reportTracks(readTracks())
                 }
             },
-            { _ ->
-                // External subs are a load-time ":sub-file" option in v1;
-                // the player screen flips to libmpv on pick. No-op here.
+            { extSub ->
+                // Instant path: libVLC hot-adds slaves without restarting the
+                // media. Verified synchronously (return value + a new SPU
+                // track appeared); anything else flips to libmpv via the
+                // callback, which is exactly the previous behaviour — so a
+                // slave that silently no-ops can never strand the user
+                // subtitle-less in VLC.
+                if (!vlcDisposed.get()) {
+                    val added = runCatching {
+                        val before = mediaPlayer.spuTracks?.size ?: 0
+                        val ok = mediaPlayer.addSlave(
+                            IMedia.Slave.Type.Subtitle,
+                            Uri.parse(extSub.url),
+                            true,
+                        )
+                        val after = mediaPlayer.spuTracks?.size ?: 0
+                        ok && after > before
+                    }.getOrDefault(false)
+                    if (added) {
+                        reportTracks(readTracks())
+                    } else {
+                        latestOnExternalSubUnsupported()
+                    }
+                }
             },
             { paused ->
                 // Idempotent intent setter, unlike the toggle above: only
