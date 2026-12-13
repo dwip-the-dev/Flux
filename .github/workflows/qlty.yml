@@ -46,8 +46,9 @@ jobs:
 
       # enableUnitTestCoverage (debug build type) makes AGP record exec data
       # during the tests; createDebugUnitTestCoverageReport then renders the
-      # XML report under app/build/outputs/unit_test_code_coverage/. Running
-      # only testDebugUnitTest would leave no report to upload.
+      # XML report at app/build/reports/coverage/test/debug/report.xml (AGP 9
+      # path; exec lands in outputs/unit_test_code_coverage/). Running only
+      # testDebugUnitTest would leave no report to upload.
       - name: Run unit tests with coverage
         run: ./gradlew testDebugUnitTest createDebugUnitTestCoverageReport --stacktrace
 
@@ -64,8 +65,9 @@ jobs:
         uses: qltysh/qlty-action/coverage@v2
         with:
           oidc: true
-          files: app/build/outputs/unit_test_code_coverage/debugUnitTest/report.xml
+          files: app/build/reports/coverage/test/debug/report.xml
           skip-missing-files: false
+          skip-errors: false
           verbose: true
 
   check:
