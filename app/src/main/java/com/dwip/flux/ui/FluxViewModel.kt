@@ -448,7 +448,6 @@ class FluxViewModel : ViewModel() {
     /** First-time hint for the AI subtitle auto-sync row; persisted via [markAiSubtitleHintSeen]. */
     var aiSubtitleHintSeen by mutableStateOf(prefs.aiSubtitleHintSeen)
         private set
-        private set
 
     var watchedRecords by mutableStateOf<List<WatchedMediaRecord>>(emptyList())
         private set
