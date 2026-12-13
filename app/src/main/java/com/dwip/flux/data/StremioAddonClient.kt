@@ -918,7 +918,9 @@ object StremioAddonClient {
             candidates.firstOrNull { cid -> prefixes.any { p -> cid.startsWith(p, ignoreCase = true) } }
         } ?: return null
 
-        val fullId = if (season != null && episode != null && season >= 0 && episode > 0) {
+        // Season 0 specials keep their suffix for series-like types; movies
+        // never take one (pinned by StremioManifestUrlToleranceTest).
+        val fullId = if (stType != "movie" && season != null && episode != null && season >= 0 && episode > 0) {
             "$chosenBaseId:$season:$episode"
         } else {
             chosenBaseId

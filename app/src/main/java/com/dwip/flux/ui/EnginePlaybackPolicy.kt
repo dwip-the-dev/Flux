@@ -281,6 +281,30 @@ object EnginePlaybackPolicy {
             reasonCode == 4 ||
             reasonText.equals("error", ignoreCase = true)
 
+    /**
+     * Subtitle MIME type for [url]: decided by the URI *path* extension
+     * (query strings on signed CDN URLs routinely contain misleading
+     * substrings), falling back to body sniffing when a [bodyHint] is
+     * available and the path is extensionless. Unknown shapes default to
+     * SubRip, matching ExoPlayer's most common subtitle format.
+     */
+    fun subtitleMimeType(url: String, bodyHint: String? = null): String {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            path.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+            path.endsWith(".ass") || path.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+            path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.TEXT_TTML
+            bodyHint != null -> when {
+                bodyHint.trimStart().startsWith("WEBVTT") -> MimeTypes.TEXT_VTT
+                bodyHint.contains("[Script Info]") || bodyHint.contains("Dialogue:") -> MimeTypes.TEXT_SSA
+                bodyHint.contains("<tt", ignoreCase = true) ||
+                    bodyHint.contains("<subtitle", ignoreCase = true) -> MimeTypes.TEXT_TTML
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+            else -> MimeTypes.APPLICATION_SUBRIP
+        }
+    }
+
     // ------------------------------------------------- instant external subs (Exo)
 
     /** One text track of the currently loaded ExoPlayer media item, for matching. */
@@ -332,7 +356,12 @@ object EnginePlaybackPolicy {
                 best = candidate
             }
         }
-        return best
+        // Only exact-identity matches (format id = URL, or exact
+        // "LANG · source" label) may take the instant path. A language-only
+        // match could be a built-in track that merely shares the language —
+        // selecting it would silently hijack the external/AI-synced sub the
+        // user actually picked, so those fall through to the rebuild path.
+        return if (bestScore >= 80) best else null
     }
 
     private val LANGUAGE_CODE_ALIASES = mapOf(

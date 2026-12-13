@@ -710,10 +710,18 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun addExternalSubtitle(sub: SubtitleTrack, onUpdated: (List<PlayerTrackInfo>) -> Unit = {}) = exec {
-        if (sub.url.isNotBlank() && readTracks().none { it.externalSub?.url == sub.url }) {
-            mpv.command("sub-add", sub.url, "select", "${sub.lang.uppercase()} · ${sub.source}", sub.lang)
+        val existing = readTracks().firstOrNull { !it.isAudio && it.externalSub?.url == sub.url }
+        when {
+            // Already added (e.g. at load): switching is not adding — select
+            // the existing track, or the first-listed sub stays selected
+            // while UI state claims this one.
+            existing != null -> setSubtitleTrack(existing.id, onUpdated)
+            sub.url.isNotBlank() -> {
+                mpv.command("sub-add", sub.url, "select", "${sub.lang.uppercase()} · ${sub.source}", sub.lang)
+                onUpdated(readTracks())
+            }
+            else -> onUpdated(readTracks())
         }
-        onUpdated(readTracks())
     }
 
     fun setSubtitleDelay(delaySec: Double) {

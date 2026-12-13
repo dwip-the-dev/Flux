@@ -13,6 +13,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -22,6 +23,7 @@ import com.dwip.flux.data.Http
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.SubtitleTrack
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
@@ -107,6 +109,10 @@ internal fun VlcEngineView(
     // this before touching mediaPlayer so nothing runs against a
     // released native player (parent-held control bindings included).
     val vlcDisposed = remember { AtomicBoolean(false) }
+    val vlcScope = rememberCoroutineScope()
+    // Subtitle URLs already hot-added via addSlave this composition, so
+    // re-picks don't stack duplicate SPU tracks.
+    var addedSubUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
@@ -441,26 +447,45 @@ internal fun VlcEngineView(
             },
             { extSub ->
                 // Instant path: libVLC hot-adds slaves without restarting the
-                // media. Verified synchronously (return value + a new SPU
-                // track appeared); anything else flips to libmpv via the
-                // callback, which is exactly the previous behaviour — so a
-                // slave that silently no-ops can never strand the user
-                // subtitle-less in VLC.
+                // media. Track discovery is asynchronous on libVLC's input
+                // thread, so verify by polling for SPU growth (~1.5s) before
+                // declaring failure; anything else flips to libmpv via the
+                // callback (the previous behaviour), so a slave that silently
+                // no-ops can never strand the user subtitle-less in VLC.
                 if (!vlcDisposed.get()) {
-                    val added = runCatching {
-                        val before = mediaPlayer.spuTracks?.size ?: 0
-                        val ok = mediaPlayer.addSlave(
-                            IMedia.Slave.Type.Subtitle,
-                            Uri.parse(extSub.url),
-                            true,
-                        )
-                        val after = mediaPlayer.spuTracks?.size ?: 0
-                        ok && after > before
-                    }.getOrDefault(false)
-                    if (added) {
+                    if (extSub.url in addedSubUrls) {
                         reportTracks(readTracks())
                     } else {
-                        latestOnExternalSubUnsupported()
+                        vlcScope.launch {
+                            val verified = runCatching {
+                                val before = mediaPlayer.spuTracks?.size ?: 0
+                                val ok = mediaPlayer.addSlave(
+                                    IMedia.Slave.Type.Subtitle,
+                                    Uri.parse(extSub.url),
+                                    true,
+                                )
+                                if (!ok) {
+                                    false
+                                } else {
+                                    var grew = false
+                                    repeat(10) {
+                                        if ((mediaPlayer.spuTracks?.size ?: 0) > before) {
+                                            grew = true
+                                            return@repeat
+                                        }
+                                        delay(150L)
+                                    }
+                                    grew
+                                }
+                            }.getOrDefault(false)
+                            if (vlcDisposed.get()) return@launch
+                            if (verified) {
+                                addedSubUrls = addedSubUrls + extSub.url
+                                reportTracks(readTracks())
+                            } else if (latestActiveExternalSub?.url == extSub.url) {
+                                latestOnExternalSubUnsupported()
+                            }
+                        }
                     }
                 }
             },

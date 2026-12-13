@@ -138,6 +138,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -221,7 +222,9 @@ private object ExoStreamCacheHolder {
 }
 
 /**
- * Routes each open() to the disk cache or straight upstream by host:
+ * Routes each open() by scheme/host: `file://`/`content://` (AI-synced
+ * subtitle files) go to the platform datasource — the OkHttp upstream
+ * throws "Malformed URL" for them and the subtitle silently never loads;
  * loopback streams (the local torrent engine on 127.0.0.1) bypass the
  * cache — their bytes already live on disk and re-caching them would churn
  * the eviction budget; everything else goes through [CacheDataSource].
@@ -230,19 +233,30 @@ private object ExoStreamCacheHolder {
 private class LoopbackBypassDataSourceFactory(
     private val cacheFactory: DataSource.Factory,
     private val upstreamFactory: DataSource.Factory,
+    private val fileFactory: DataSource.Factory,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource =
-        RoutingDataSource(cacheFactory.createDataSource(), upstreamFactory.createDataSource())
+        RoutingDataSource(
+            cacheFactory.createDataSource(),
+            upstreamFactory.createDataSource(),
+            fileFactory.createDataSource(),
+        )
 }
 
 private class RoutingDataSource(
     private val cached: DataSource,
     private val upstream: DataSource,
+    private val fileSource: DataSource,
 ) : DataSource {
     private var delegate: DataSource? = null
 
     override fun open(dataSpec: DataSpec): Long {
-        val target = if (PlayerBufferPolicy.isLoopbackHost(dataSpec.uri.host)) upstream else cached
+        val scheme = dataSpec.uri.scheme?.lowercase()
+        val target = when {
+            scheme == "file" || scheme == "content" -> fileSource
+            PlayerBufferPolicy.isLoopbackHost(dataSpec.uri.host) -> upstream
+            else -> cached
+        }
         delegate = target
         return target.open(dataSpec)
     }
@@ -260,6 +274,7 @@ private class RoutingDataSource(
     override fun addTransferListener(transferListener: TransferListener) {
         cached.addTransferListener(transferListener)
         upstream.addTransferListener(transferListener)
+        fileSource.addTransferListener(transferListener)
     }
 
     override fun getResponseHeaders(): Map<String, List<String>> = delegate?.responseHeaders ?: emptyMap()
@@ -305,6 +320,7 @@ internal fun ExoEngineView(
                 .setCache(ExoStreamCacheHolder.get(context))
                 .setUpstreamDataSourceFactory(httpDataSourceFactory),
             upstreamFactory = httpDataSourceFactory,
+            fileFactory = DefaultDataSource.Factory(context.applicationContext),
         )
     }
     val extractorsFactory = remember {
@@ -446,11 +462,7 @@ internal fun ExoEngineView(
                 }.getOrDefault(false)
                 if (!instantMatch) {
                 val resumeAt = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
-                val mime = when {
-                    extSub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
-                    extSub.url.contains(".ass", true) || extSub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
-                    else -> MimeTypes.APPLICATION_SUBRIP
-                }
+                val mime = EnginePlaybackPolicy.subtitleMimeType(extSub.url)
                 val itemBuilder = Media3Item.Builder().setUri(latestUrl)
                 if (latestIsHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 itemBuilder.setSubtitleConfigurations(
@@ -499,20 +511,21 @@ internal fun ExoEngineView(
 
     LaunchedEffect(url) {
         if (playerReleased) return@LaunchedEffect
-        val reqHeaders = buildMap {
-            put("User-Agent", Http.UA)
-            putAll(headers)
-        }
+        // Exactly one User-Agent on the wire: the datasource factory's own
+        // (addon-supplied UA wins case-insensitively, else the app UA);
+        // default request properties must not carry a second competing
+        // entry (Media3 appends its UA after applying properties).
+        val addonUserAgent = headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?.takeIf { it.isNotBlank() }
+        httpDataSourceFactory.setUserAgent(addonUserAgent ?: Http.UA)
+        val reqHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
         httpDataSourceFactory.setDefaultRequestProperties(reqHeaders)
         val builder = Media3Item.Builder().setUri(url)
         if (isHls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         if (subtitles.isNotEmpty()) {
             val subConfigs = subtitles.map { sub ->
-                val mime = when {
-                    sub.url.contains(".vtt", true) -> MimeTypes.TEXT_VTT
-                    sub.url.contains(".ass", true) || sub.url.contains(".ssa", true) -> MimeTypes.TEXT_SSA
-                    else -> MimeTypes.APPLICATION_SUBRIP
-                }
+                val mime = EnginePlaybackPolicy.subtitleMimeType(sub.url)
                 Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                     // URL as configuration id + source-qualified label: this is
                     // what lets selectExternalSub match an already-loaded track
