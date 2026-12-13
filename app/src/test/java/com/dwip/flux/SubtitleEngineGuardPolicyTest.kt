@@ -2,7 +2,10 @@ package com.dwip.flux
 
 import com.dwip.flux.ui.AiSyncCompletionPolicy
 import com.dwip.flux.ui.SubtitleDelayEnginePolicy
+import com.dwip.flux.ui.VlcSubtitleDedupePolicy
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -33,5 +36,24 @@ class SubtitleEngineGuardPolicyTest {
         assertFalse(AiSyncCompletionPolicy.shouldApply(null, "https://cdn.test/a.mkv"))
         assertFalse(AiSyncCompletionPolicy.shouldApply("", ""))
         assertFalse(AiSyncCompletionPolicy.shouldApply("https://cdn.test/a.mkv", null))
+    }
+
+    @Test
+    fun `vlc subtitle dedupe key changes with the media so a new episode starts empty`() {
+        // The addSlave dedupe set is remembered under this key. If it were
+        // keyed on the composition only, a subtitle picked on episode 1 and
+        // re-picked on episode 2 would be skipped and never render.
+        assertEquals(
+            VlcSubtitleDedupePolicy.key("https://cdn.test/ep1.mkv"),
+            VlcSubtitleDedupePolicy.key("https://cdn.test/ep1.mkv"),
+        )
+        assertNotEquals(
+            VlcSubtitleDedupePolicy.key("https://cdn.test/ep1.mkv"),
+            VlcSubtitleDedupePolicy.key("https://cdn.test/ep2.mkv"),
+        )
+        assertNotEquals(
+            VlcSubtitleDedupePolicy.key("https://cdn.test/ep1.mkv"),
+            VlcSubtitleDedupePolicy.key("https://other.test/ep1.mkv"),
+        )
     }
 }

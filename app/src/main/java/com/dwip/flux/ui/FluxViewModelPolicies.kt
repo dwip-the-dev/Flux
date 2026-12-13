@@ -140,6 +140,17 @@ object FailoverBannerPolicy {
         val text = banner?.trim().orEmpty()
         return text.startsWith("Playing backup:") || text.startsWith("Auto-failover:")
     }
+
+    /**
+     * A manual stream pick (either a different option or a different source
+     * file) is an explicit "I fixed it" trigger: every failover banner —
+     * success, error, or trying-backup progress — is cleared. Error banners
+     * otherwise stay until exactly this user action, but the source-file
+     * path used to copy the session without clearing them, so the red
+     * "All backup sources failed" toast stuck forever after recovering
+     * through the Sources sheet.
+     */
+    fun bannerAfterManualSwitch(): String? = null
 }
 
 /**
