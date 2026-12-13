@@ -195,23 +195,55 @@ object AppUpdater {
      */
     suspend fun fetchLatest(channel: String): AppRelease? {
         try {
+            val isBeta = channel.trim().equals("beta", ignoreCase = true)
             val page = Http.get(fetchUrl(channel), acceptJson = true)
-            if (page.code !in 200..299 || page.body.isBlank()) return null
-            return if (channel.trim().equals("beta", ignoreCase = true)) {
+            if (isBeta) {
+                if (page.code !in 200..299 || page.body.isBlank()) return null
                 // GitHub orders by publish date, not version: a later-published
                 // maintenance hotfix on an older line must not shadow a higher
                 // beta. Take the maximum by version comparison instead.
-                parseReleasesJson(page.body)
+                return parseReleasesJson(page.body)
                     .maxWithOrNull { a, b -> compareVersions(a.versionName, b.versionName) }
-            } else {
-                parseLatestJson(page.body)
             }
+            val latest = if (page.code in 200..299 && page.body.isNotBlank()) {
+                parseLatestJson(page.body)
+            } else {
+                null
+            }
+            if (latest != null) return latest
+            // No stable release exists (GitHub's /releases/latest 404s when a
+            // repo ships prereleases only — Flux's case): fall back to the
+            // newest overall so default-channel users still get prompts.
+            // Once a real stable ships, /latest above wins again.
+            val listPage = Http.get(fetchUrl("beta"), acceptJson = true)
+            if (listPage.code !in 200..299 || listPage.body.isBlank()) return null
+            return pickStableCandidate(null, parseReleasesJson(listPage.body))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             return null
         }
     }
+
+    /** Stable-channel pick: the `/latest` entry when present, else the version-maximum of [listed]. */
+    internal fun pickStableCandidate(latest: AppRelease?, listed: List<AppRelease>): AppRelease? =
+        latest ?: listed.maxWithOrNull { a, b -> compareVersions(a.versionName, b.versionName) }
+
+    /**
+     * 24h check throttle decision: throttled only for non-force, non-bypass,
+     * same-version checks with a plausible recent last-check. Startup checks
+     * pass [bypassThrottle] so every app open re-checks (dismissal of a
+     * specific version is still honored by the caller).
+     */
+    internal fun shouldThrottle(
+        force: Boolean,
+        bypassThrottle: Boolean,
+        versionChanged: Boolean,
+        lastCheckMs: Long,
+        nowMs: Long,
+    ): Boolean =
+        !force && !bypassThrottle && !versionChanged &&
+            lastCheckMs in 1L..nowMs && nowMs - lastCheckMs < 24L * 60L * 60L * 1000L
 
     /**
      * Downloads [apkUrl] to [target] (parent dirs created), reporting
