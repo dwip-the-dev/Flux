@@ -32,11 +32,15 @@
 # its AAR consumer rules keep only telemetry classes, so keep the surface
 # SileroVadEngine uses (session creation degrades silently to DSP otherwise).
 -keep class ai.onnxruntime.** { *; }
-# MoonGetter: server factories are instantiated via Server.Factory objects
-# referenced from app code; keep the whole surface reachable-safe (release
-# R8 otherwise risks stripping extractor classes only used reflectively
-# through the bundle).
--keep class com.ead.lib.moongetter.** { *; }
+# MoonGetter: Flux builds its own engine from the explicit Server.Factory
+# objects in VidSrcMoonGetterSource.MOON_FACTORIES, so every extractor it uses
+# is held by direct reference and kept by reachability. Do NOT keep the whole
+# com.ead.lib.moongetter.** surface: that also retains server-bundle's
+# BundleFileKt, whose <clinit> references the Abyss/Vidguard/GoFile factories
+# excluded in build.gradle.kts, and R8 then fails with "Missing class
+# ...AbyssFactory" (release-only). Keeping this package was a broad
+# precautionary rule and broke the beta.13 release build; beta.12 shipped
+# without it. Extractor classes are safe via the direct factory references.
 -keep class org.libtorrent4j.swig.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
