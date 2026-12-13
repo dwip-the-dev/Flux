@@ -135,7 +135,14 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -190,6 +197,69 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/**
+ * Process-wide disk segment cache for ExoPlayer. SimpleCache allows only
+ * one instance per directory, so it is created lazily once and shared by
+ * every engine instance. Recently downloaded segments stay on disk (LRU
+ * eviction at [PlayerBufferPolicy.CACHE_SIZE_BYTES]), which is what makes
+ * ±20–30s seeks replay from cache instead of re-fetching over the network.
+ */
+@OptIn(UnstableApi::class)
+private object ExoStreamCacheHolder {
+    @Volatile
+    private var cache: SimpleCache? = null
+
+    fun get(context: Context): SimpleCache =
+        cache ?: synchronized(this) {
+            cache ?: SimpleCache(
+                File(context.applicationContext.cacheDir, "exo_stream_cache"),
+                LeastRecentlyUsedCacheEvictor(PlayerBufferPolicy.CACHE_SIZE_BYTES),
+                StandaloneDatabaseProvider(context.applicationContext),
+            ).also { cache = it }
+        }
+}
+
+/**
+ * Routes each open() to the disk cache or straight upstream by host:
+ * loopback streams (the local torrent engine on 127.0.0.1) bypass the
+ * cache — their bytes already live on disk and re-caching them would churn
+ * the eviction budget; everything else goes through [CacheDataSource].
+ */
+@OptIn(UnstableApi::class)
+private class LoopbackBypassDataSourceFactory(
+    private val cacheFactory: DataSource.Factory,
+    private val upstreamFactory: DataSource.Factory,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource =
+        RoutingDataSource(cacheFactory.createDataSource(), upstreamFactory.createDataSource())
+}
+
+private class RoutingDataSource(
+    private val cached: DataSource,
+    private val upstream: DataSource,
+) : DataSource {
+    private var delegate: DataSource? = null
+
+    override fun open(dataSpec: DataSpec): Long {
+        val target = if (PlayerBufferPolicy.isLoopbackHost(dataSpec.uri.host)) upstream else cached
+        delegate = target
+        return target.open(dataSpec)
+    }
+
+    override fun close() {
+        delegate?.close()
+    }
+
+    override fun getUri(): Uri? = delegate?.uri
+
+    override fun addTransferListener(transferListener: DataSource.TransferListener) {
+        cached.addTransferListener(transferListener)
+        upstream.addTransferListener(transferListener)
+    }
+
+    override fun getResponseHeaders(): Map<String, String> = delegate?.responseHeaders ?: emptyMap()
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 internal fun ExoEngineView(
@@ -221,8 +291,14 @@ internal fun ExoEngineView(
     ) -> Unit,
 ) {
     val context = LocalContext.current
-    val dataSourceFactory = remember {
+    val httpDataSourceFactory = remember {
         OkHttpDataSource.Factory(Http.playerClient).setUserAgent(Http.UA)
+    }
+    val dataSourceFactory = remember {
+        LoopbackBypassDataSourceFactory(
+            cacheFactory = CacheDataSource.Factory(ExoStreamCacheHolder.get(context), httpDataSourceFactory),
+            upstreamFactory = httpDataSourceFactory,
+        )
     }
     val extractorsFactory = remember {
         DefaultExtractorsFactory()
@@ -231,6 +307,16 @@ internal fun ExoEngineView(
     }
     val player = remember {
         ExoPlayer.Builder(context)
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                        PlayerBufferPolicy.MIN_BUFFER_MS,
+                        PlayerBufferPolicy.MAX_BUFFER_MS,
+                        PlayerBufferPolicy.PLAYBACK_BUFFER_MS,
+                        PlayerBufferPolicy.REBUFFER_BUFFER_MS,
+                    )
+                    .build()
+            )
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -410,7 +496,7 @@ internal fun ExoEngineView(
             put("User-Agent", Http.UA)
             putAll(headers)
         }
-        dataSourceFactory.setDefaultRequestProperties(reqHeaders)
+        httpDataSourceFactory.setDefaultRequestProperties(reqHeaders)
         val builder = Media3Item.Builder().setUri(url)
         if (isHls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         if (subtitles.isNotEmpty()) {

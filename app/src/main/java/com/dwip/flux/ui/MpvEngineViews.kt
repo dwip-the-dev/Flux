@@ -505,6 +505,12 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             mpv.setOptionString("tls-verify", "no")
             mpv.setOptionString("force-window", "no")
             mpv.setOptionString("idle", "once")
+            // Seek cache: keep ~60s ahead buffered and retain already-played
+            // bytes (backwards cache) so ±20-30s seeks replay instantly
+            // instead of re-fetching from the network.
+            mpv.setOptionString("cache-secs", PlayerBufferPolicy.MPV_CACHE_SECS)
+            mpv.setOptionString("demuxer-max-bytes", PlayerBufferPolicy.MPV_MAX_BYTES)
+            mpv.setOptionString("demuxer-max-back-bytes", PlayerBufferPolicy.MPV_MAX_BYTES)
             mpv.setPropertyBoolean("keep-open", true)
             mpv.observeProperty("pause", MPV.mpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("paused-for-cache", MPV.mpvFormat.MPV_FORMAT_FLAG)
