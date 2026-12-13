@@ -1294,7 +1294,7 @@ fun PlayerScreen(
             showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
                 showSleepTimerPicker || showStillWatching || playerError != null,
         )
-        var dragLeftSide by remember { mutableStateOf(true) }
+        var dragZone by remember { mutableStateOf(GestureZonePolicy.Zone.NONE) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1344,10 +1344,16 @@ fun PlayerScreen(
                                 // A real drag wins over a hold in progress:
                                 // end the 2x boost before brightness/volume.
                                 stopHoldSpeed()
+                                // Only the outer quarters are brightness/volume
+                                // zones (see GestureZonePolicy); a drag starting
+                                // in the middle band stays inert — no HUD, no
+                                // value change, no accidental wake.
+                                val zone = GestureZonePolicy.zoneFor(startOffset.x, size.width)
+                                dragZone = zone
+                                if (zone == GestureZonePolicy.Zone.NONE) return@detectVerticalDragGestures
                                 controlsInteractionTick++
-                                dragLeftSide = startOffset.x < size.width / 2f
-                                gestureHudIsBrightness = dragLeftSide
-                                if (dragLeftSide) {
+                                gestureHudIsBrightness = zone == GestureZonePolicy.Zone.BRIGHTNESS
+                                if (zone == GestureZonePolicy.Zone.BRIGHTNESS) {
                                     val current = activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: brightnessLevel
                                     brightnessLevel = current
                                     gestureHudValue = current
@@ -1364,9 +1370,9 @@ fun PlayerScreen(
                             }
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            if (!latestControlsLocked && !latestGesturesBlocked) {
+                            if (dragZone != GestureZonePolicy.Zone.NONE && !latestControlsLocked && !latestGesturesBlocked) {
                                 val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
-                                if (dragLeftSide) {
+                                if (dragZone == GestureZonePolicy.Zone.BRIGHTNESS) {
                                     val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
                                     brightnessLevel = next
                                     gestureHudValue = next

@@ -290,6 +290,27 @@ object PlayerStallWatchdog {
  * user presses play in the controls. It must never auto-resume. While
  * controls are locked the tap is inert (the unlock blocker owns touches).
  */
+/**
+ * Which edge gesture a vertical drag starting at [x] of a [width]-px-wide
+ * player surface belongs to. Only the outer quarters are brightness
+ * (left) / volume (right); the middle half is deliberately inert so
+ * ordinary center-screen drags can never accidentally change volume or
+ * brightness. Degenerate widths are inert.
+ */
+object GestureZonePolicy {
+    enum class Zone { BRIGHTNESS, VOLUME, NONE }
+
+    fun zoneFor(x: Float, width: Float): Zone {
+        if (width <= 0f) return Zone.NONE
+        val fraction = x / width
+        return when {
+            fraction < 0.25f -> Zone.BRIGHTNESS
+            fraction > 0.75f -> Zone.VOLUME
+            else -> Zone.NONE
+        }
+    }
+}
+
 object PauseCurtainTapPolicy {
     enum class Action { SHOW_CONTROLS }
 
