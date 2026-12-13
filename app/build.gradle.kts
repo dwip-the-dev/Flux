@@ -186,6 +186,10 @@ dependencies {
         // MethodHandle.invokeExact use needs API 26+ (app minSdk is 24).
         exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard")
         exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard-jvm")
+        // GoFile (experimental upstream) references a util class from the
+        // excluded Vidguard module; R8 release build fails on it missing.
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-gofile")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-gofile-jvm")
     }
     // MoonClient request bodies are serializer-driven; match MoonGetter's
     // kotlinx-serialization version instead of inheriting it transitively.
