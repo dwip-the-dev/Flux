@@ -2670,6 +2670,25 @@ class FluxViewModel : ViewModel() {
      * step through remaining StreamOptions first, then resolve the next unused FileLink in
      * [PlayerSession.sourceFiles] until one actually plays (up to 6 fallback attempts).
      */
+    /**
+     * Auto-clears a success failover banner ("Playing backup: …" /
+     * "Auto-failover: …") after a few seconds so it does not stick on screen
+     * for the whole session. Guarded by exact banner text + item, so a newer
+     * banner (another failover, an error) is never cleared by an older timer,
+     * and a closed/replaced session is left alone.
+     */
+    private fun scheduleFailoverBannerClear(expectedBanner: String, itemId: String) {
+        if (!FailoverBannerPolicy.shouldAutoClear(expectedBanner)) return
+        viewModelScope.launch {
+            delay(4_000L)
+            playerSession?.let { cur ->
+                if (cur.item.id == itemId && cur.failoverBanner == expectedBanner) {
+                    playerSession = cur.copy(failoverBanner = null)
+                }
+            }
+        }
+    }
+
     fun tryAutoFailover(failedReason: String, resumeAtMs: Long) {
         val session = playerSession ?: return
         val failKey = session.options.getOrNull(session.activeIndex)?.url
@@ -2687,11 +2706,13 @@ class FluxViewModel : ViewModel() {
 
         if (session.activeIndex + 1 < session.options.size) {
             val nextOpt = session.options[session.activeIndex + 1]
+            val banner = "Auto-failover: ${nextOpt.label}"
             playerSession = session.copy(
                 activeIndex = session.activeIndex + 1,
                 resumePositionMs = resumeAtMs,
-                failoverBanner = "Auto-failover: ${nextOpt.label}",
+                failoverBanner = banner,
             )
+            scheduleFailoverBannerClear(banner, session.item.id)
             return
         }
 
@@ -2762,13 +2783,15 @@ class FluxViewModel : ViewModel() {
                 val latestAfter = playerSession ?: return@launch
                 if (!stillCurrent(latestAfter)) return@launch
                 if (resolved.isNotEmpty()) {
+                    val banner = "Playing backup: ${file.sourceLabel.ifBlank { file.host }} · ${file.quality ?: "Stream"}"
                     playerSession = latestAfter.copy(
                         options = resolved,
                         activeIndex = 0,
                         resumePositionMs = resumeAtMs,
                         switchingSource = false,
-                        failoverBanner = "Playing backup: ${file.sourceLabel.ifBlank { file.host }} · ${file.quality ?: "Stream"}",
+                        failoverBanner = banner,
                     )
+                    scheduleFailoverBannerClear(banner, latestAfter.item.id)
                     return@launch
                 }
             }

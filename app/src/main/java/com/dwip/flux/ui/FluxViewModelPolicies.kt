@@ -128,6 +128,21 @@ object FailoverGuard {
 }
 
 /**
+ * Pure failover-banner lifetime policy: success banners ("Playing backup: …",
+ * "Auto-failover: …") are informational — playback has recovered, so they
+ * auto-clear after a short delay. Error/progress banners (all sources
+ * failed, trying-backup progress, raw failure reasons) stay until the user
+ * acts (manual switch clears them). Previously success banners were set
+ * on failover and never removed, sticking on screen for the whole session.
+ */
+object FailoverBannerPolicy {
+    fun shouldAutoClear(banner: String?): Boolean {
+        val text = banner?.trim().orEmpty()
+        return text.startsWith("Playing backup:") || text.startsWith("Auto-failover:")
+    }
+}
+
+/**
  * Pure 30s persist-throttle for playback-progress saves: the same
  * title+episode may persist at most once per [THROTTLE_MS]. Duration-less
  * saves (close paths) always persist, a backwards wall-clock jump never
