@@ -67,7 +67,8 @@ android {
     buildTypes {
         debug {
             // JaCoCo unit-test coverage for Qlty Cloud (see
-            // .github/workflows/qlty.yml): testDebugUnitTest then emits
+            // .github/workflows/qlty.yml): tests record exec data and
+            // createDebugUnitTestCoverageReport renders
             // app/build/outputs/unit_test_code_coverage/debugUnitTest/report.xml.
             // Debug-only; release untouched.
             enableUnitTestCoverage = true

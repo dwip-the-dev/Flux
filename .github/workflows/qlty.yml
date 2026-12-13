@@ -44,14 +44,18 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      # enableUnitTestCoverage (debug build type) makes AGP emit the JaCoCo
-      # report under app/build/outputs/unit_test_code_coverage/.
+      # enableUnitTestCoverage (debug build type) makes AGP record exec data
+      # during the tests; createDebugUnitTestCoverageReport then renders the
+      # XML report under app/build/outputs/unit_test_code_coverage/. Running
+      # only testDebugUnitTest would leave no report to upload.
       - name: Run unit tests with coverage
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: ./gradlew testDebugUnitTest createDebugUnitTestCoverageReport --stacktrace
 
       - name: Locate coverage report
         if: always()
-        run: find app/build/outputs/unit_test_code_coverage -type f 2>/dev/null | head -50 || true
+        run: |
+          find app/build/outputs/unit_test_code_coverage -type f 2>/dev/null | head -50 || true
+          find app/build -name "report.xml" -path "*coverage*" 2>/dev/null | head -20 || true
 
       - name: Upload coverage to Qlty Cloud
         if: >-
@@ -61,7 +65,7 @@ jobs:
         with:
           oidc: true
           files: app/build/outputs/unit_test_code_coverage/debugUnitTest/report.xml
-          skip-missing-files: true
+          skip-missing-files: false
           verbose: true
 
   check:
