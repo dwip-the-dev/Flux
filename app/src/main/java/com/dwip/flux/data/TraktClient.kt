@@ -17,29 +17,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
-data class TraktSyncSnapshot(
-    val username: String?,
-    val watchedIds: Set<String>,
-    val watchedEpisodes: Map<String, Set<String>>,
-    val ratings: Map<String, Int>,
-    val watchlist: List<MediaItem>,
-    val history: List<HistoryEntry>,
-    val watchedRecords: List<WatchedMediaRecord> = emptyList(),
-    val hiddenShowIds: Set<String> = emptySet(),
-    val activitiesSig: String = "",
-)
-
-data class TraktRefreshedTokens(
-    val accessToken: String,
-    val refreshToken: String,
-)
-
-sealed class TraktTokenPoll {
-    data class Success(val accessToken: String, val refreshToken: String, val username: String?) : TraktTokenPoll()
-    object Pending : TraktTokenPoll()
-    data class Failed(val reason: String) : TraktTokenPoll()
-}
-
 object TraktClient {
     private const val API = "https://api.trakt.tv"
 
