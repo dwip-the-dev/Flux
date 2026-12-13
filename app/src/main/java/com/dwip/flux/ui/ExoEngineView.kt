@@ -359,6 +359,13 @@ internal fun ExoEngineView(
     // player is never touched (Media3 throws IllegalStateException).
     var playerReleased by remember { mutableStateOf(false) }
 
+    // Last position this engine actually reached (polls + explicit seeks +
+    // the initial resume target). The subtitle-rebuild fallback resumes from
+    // currentPosition, which reads 0 while a fresh item is still buffering —
+    // without this memory a sub pick during buffering restarted playback
+    // from the beginning.
+    var lastKnownPositionMs by remember { mutableLongStateOf(0L) }
+
     // Updated-state delegates so long-lived player listeners/closures never capture stale params.
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
@@ -371,6 +378,7 @@ internal fun ExoEngineView(
     val latestIsHls by rememberUpdatedState(isHls)
     val latestSpeed by rememberUpdatedState(speed)
     val latestStartPaused by rememberUpdatedState(startPaused)
+    val latestSubtitles by rememberUpdatedState(subtitles)
 
     LaunchedEffect(player) {
         latestOnBindControls(
@@ -382,6 +390,7 @@ internal fun ExoEngineView(
             { pos ->
                 if (!playerReleased) runCatching {
                     player.seekTo(EnginePlaybackPolicy.clampSeekMs(pos, player.duration))
+                    lastKnownPositionMs = EnginePlaybackPolicy.clampSeekMs(pos, 0L)
                 }
             },
             { spd ->
@@ -461,25 +470,42 @@ internal fun ExoEngineView(
                     }
                 }.getOrDefault(false)
                 if (!instantMatch) {
-                val resumeAt = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
-                val mime = EnginePlaybackPolicy.subtitleMimeType(extSub.url)
+                // Rebuild with every known subtitle (latest list, plus the
+                // pick when it is not in it — e.g. an AI-synced file://
+                // track created after load) so later picks instant-match.
+                // Clear TEXT overrides: a stale built-in override from an
+                // earlier selection otherwise outranks this item's
+                // DEFAULT-flagged external track and the pick silently
+                // never shows (the timing-adjust engine flip used to mask
+                // it by reloading under MPV).
+                val curPos = runCatching { EnginePlaybackPolicy.clampReportedMs(player.currentPosition) }.getOrDefault(0L)
+                val resumeAt = if (curPos > 0L) curPos else lastKnownPositionMs
                 val itemBuilder = Media3Item.Builder().setUri(latestUrl)
                 if (latestIsHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                val subsForItem = if (latestSubtitles.any { it.url == extSub.url }) {
+                    latestSubtitles
+                } else {
+                    latestSubtitles + extSub
+                }
                 itemBuilder.setSubtitleConfigurations(
-                    listOf(
-                        Media3Item.SubtitleConfiguration.Builder(Uri.parse(extSub.url))
-                            .setId(extSub.url)
-                            .setMimeType(mime)
-                            .setLanguage(extSub.lang)
-                            .setLabel("${extSub.lang.uppercase()} · ${extSub.source}")
-                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                            .build(),
-                    ),
+                    subsForItem.map { sub ->
+                        Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                            .setId(sub.url)
+                            .setMimeType(EnginePlaybackPolicy.subtitleMimeType(sub.url))
+                            .setLanguage(sub.lang)
+                            .setLabel("${sub.lang.uppercase()} · ${sub.source}")
+                            .apply {
+                                if (sub.url == extSub.url) setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            }
+                            .build()
+                    },
                 )
                 runCatching {
                     player.setMediaItem(itemBuilder.build(), resumeAt)
+                    lastKnownPositionMs = resumeAt
                     player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                         .setPreferredTextLanguage(extSub.lang)
                         .build()
                     player.prepare()
@@ -539,11 +565,16 @@ internal fun ExoEngineView(
             }
             builder.setSubtitleConfigurations(subConfigs)
         }
+        // Start position goes through setMediaItem's startPositionMs (the
+        // canonical resume-seek API) instead of seekTo-before-prepare.
+        val startMs = if (resumePositionMs > 5_000L) {
+            EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L)
+        } else {
+            0L
+        }
+        lastKnownPositionMs = startMs
         runCatching {
-            player.setMediaItem(builder.build())
-            if (resumePositionMs > 5_000L) {
-                player.seekTo(EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L))
-            }
+            player.setMediaItem(builder.build(), startMs)
             player.prepare()
             player.playWhenReady = !latestStartPaused
         }
@@ -651,6 +682,9 @@ internal fun ExoEngineView(
         onDispose {
             playerReleased = true
             player.removeListener(listener)
+            // Pause before release so audio stops synchronously on close,
+            // never leaking into the background.
+            runCatching { player.pause() }
             player.release()
         }
     }
@@ -665,10 +699,12 @@ internal fun ExoEngineView(
             runCatching {
                 val intendedPlaying = player.isPlaying ||
                     (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+                val pos = EnginePlaybackPolicy.clampReportedMs(player.currentPosition)
+                if (pos > 0L) lastKnownPositionMs = pos
                 latestOnStateUpdate(
                     intendedPlaying,
                     player.playbackState == Player.STATE_BUFFERING,
-                    EnginePlaybackPolicy.clampReportedMs(player.currentPosition),
+                    pos,
                     EnginePlaybackPolicy.clampReportedMs(player.bufferedPosition),
                     EnginePlaybackPolicy.clampReportedMs(player.duration),
                 )

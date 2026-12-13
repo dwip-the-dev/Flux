@@ -332,6 +332,28 @@ object AiSyncCompletionPolicy {
         !syncUrl.isNullOrBlank() && syncUrl == currentUrl
 }
 
+/**
+ * Download order for AI auto-sync's subtitle text: the currently active
+ * external sub first (it is what the user is watching), then preferred-
+ * language tracks, then the rest — so when the first URL is dead/403 the
+ * caller can fall through to the next candidate instead of failing on the
+ * first pick. Blank URLs (built-in placeholders carry none) never qualify:
+ * they cannot be downloaded, and offering one used to surface as the
+ * misleading "Could not download subtitle text for VAD.".
+ */
+object AiSyncSubtitlePolicy {
+    fun orderedCandidates(
+        activeExternal: SubtitleTrack?,
+        all: List<SubtitleTrack>,
+        preferredLanguage: String?,
+    ): List<SubtitleTrack> {
+        val usable = all.filter { it.url.isNotBlank() }
+        val langOrdered = SubtitleLanguagePreference.orderByPreferred(usable, preferredLanguage)
+        val head = activeExternal?.takeIf { it.url.isNotBlank() }
+        return (listOfNotNull(head) + langOrdered).distinctBy { it.url }
+    }
+}
+
 object PauseCurtainTapPolicy {
     enum class Action { SHOW_CONTROLS }
 
