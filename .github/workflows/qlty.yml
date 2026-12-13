@@ -67,6 +67,10 @@ jobs:
           oidc: true
           files: app/build/reports/coverage/test/debug/report.xml
           format: jacoco
+          # AGP's JaCoCo XML carries package-relative paths
+          # (com/dwip/flux/...); prefix them to the real source root so
+          # validation finds the files on disk.
+          add-prefix: app/src/main/java
           skip-missing-files: false
           skip-errors: false
           verbose: true
