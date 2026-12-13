@@ -266,6 +266,20 @@ class BackupRestoreTest {
     }
 
     @Test
+    fun `sensitiveKeys flags history entries carrying stream cookies`() {
+        val data = BackupData(
+            version = 1,
+            exportedAtMs = 0L,
+            entries = mapOf<String, Any?>(
+                "history_json" to "[]",
+                "p_main_history_json" to "[]",
+                "theme" to "dark",
+            ),
+        )
+        assertEquals(listOf("history_json", "p_main_history_json"), BackupRestore.sensitiveKeys(data))
+    }
+
+    @Test
     fun `sensitiveKeys empty when nothing matches`() {
         val data = roundTrip(mapOf("theme" to "dark", "volume" to 5))
         assertEquals(emptyList<String>(), BackupRestore.sensitiveKeys(data))

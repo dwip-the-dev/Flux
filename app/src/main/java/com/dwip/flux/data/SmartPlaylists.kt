@@ -180,7 +180,12 @@ data class SmartPlaylist(
             if (raw.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).map { idx -> fromJson(arr.optJSONObject(idx)) }
+                (0 until arr.length()).mapNotNull { idx ->
+                    // Skip non-object garbage and empty objects instead of
+                    // fabricating "Untitled" playlists that then persist.
+                    val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                    fromJson(obj).takeIf { it.groups.isNotEmpty() || it.name != "Untitled Smart Playlist" }
+                }
             }.getOrDefault(emptyList())
         }
 
