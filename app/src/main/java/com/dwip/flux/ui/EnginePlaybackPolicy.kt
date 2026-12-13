@@ -231,6 +231,20 @@ object PlayerBufferPolicy {
     }
 }
 
+/**
+ * Scope key for libVLC's "already hot-added via addSlave" dedupe set.
+ *
+ * Subtitle SPU tracks belong to one media, not to the composable: keying the
+ * set on the composition alone leaked a previous episode's URLs into the
+ * next one, so re-picking the same subtitle after Next episode (or a source
+ * switch) was treated as already added and `addSlave` was skipped — the menu
+ * showed a selected track while nothing rendered. The key must change with
+ * the media URL so a fresh set starts empty for every new stream.
+ */
+object VlcSubtitleDedupePolicy {
+    fun key(mediaUrl: String): String = mediaUrl
+}
+
 object EnginePlaybackPolicy {
 
     /** 10 years in ms: above any plausible media duration, below every engine's tick-overflow threshold. */
