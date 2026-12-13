@@ -346,7 +346,7 @@ object VidSrcMoonGetterSource {
      * closed) when nothing resolves — wrong-id embeds would play the wrong
      * title, which is worse than no source at all.
      */
-    private suspend fun resolveTmdbId(
+    internal suspend fun resolveTmdbId(
         explicit: Int?,
         imdbId: String?,
         title: String?,

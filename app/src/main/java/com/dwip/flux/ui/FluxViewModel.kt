@@ -2060,7 +2060,10 @@ class FluxViewModel : ViewModel() {
                     if (nuvioPluginsEnabled && !safeMode) {
                         withTimeoutOrNull(pluginTimeoutMs) {
                             runCatching {
-                                NuvioPluginClient.fetchPluginStreamsStreaming(nuvioPlugins, moviedbId, item.kind, season, episode) { batch ->
+                                NuvioPluginClient.fetchPluginStreamsStreaming(
+                                    nuvioPlugins, moviedbId, item.kind, season, episode,
+                                    imdbId = item.imdbId, title = item.title, year = item.year,
+                                ) { batch ->
                                     val filtered = if (nuvioGroupByRepo) batch.distinctBy { it.sourceLabel } else batch
                                     publishBatch(filtered)
                                 }
@@ -2143,9 +2146,11 @@ class FluxViewModel : ViewModel() {
                 }
                 val cpJob = async {
                     if (prefs.cineproSourceEnabled) {
-                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                        // Streaming per extractor: an early extractor's results
+                        // reach the sheet even if a later one hangs to timeout.
+                        withTimeoutOrNull(indexerTimeoutMs) {
                             runCatching {
-                                CineproSource.findForMeta(
+                                CineproSource.findForMetaStreaming(
                                     imdbId = item.imdbId,
                                     tmdbId = moviedbId,
                                     title = item.title,
@@ -2153,10 +2158,11 @@ class FluxViewModel : ViewModel() {
                                     isSeries = isSeries,
                                     season = season,
                                     episode = episode,
-                                )
-                            }.getOrDefault(emptyList())
-                        } ?: emptyList()
-                        publishBatch(res)
+                                ) { batch ->
+                                    publishBatch(batch)
+                                }
+                            }
+                        }
                     }
                 }
                 val cxJob = async {
@@ -2934,7 +2940,10 @@ class FluxViewModel : ViewModel() {
                 val aRes = StremioAddonClient.fetchAddonStreams(addons, item, moviedbId, nextEp.season, nextEp.episode)
                 // Safe Mode skips plugin jobs here too (background prefetch).
                 val nRes = if (nuvioPluginsEnabled && !safeModeEnabled) {
-                    NuvioPluginClient.fetchPluginStreams(nuvioPlugins, moviedbId, item.kind, nextEp.season, nextEp.episode)
+                    NuvioPluginClient.fetchPluginStreams(
+                        nuvioPlugins, moviedbId, item.kind, nextEp.season, nextEp.episode,
+                        imdbId = item.imdbId, title = item.title, year = item.year,
+                    )
                 } else emptyList()
                 val csRes = mutableListOf<FileLink>()
                 if (!safeModeEnabled && cloudStreamEnabled && cloudStreamPlugins.any { it.enabled }) {

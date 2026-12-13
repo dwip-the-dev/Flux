@@ -60,13 +60,14 @@ object CineproSource {
     /**
      * All CinePro extractors for one title/episode, fail-closed per extractor.
      *
-     * @param tmdbId numeric TMDB id (also accepts `"tmdb:27205"` / `"tmdb/27205"`).
-     * @param imdbId accepted for signature symmetry with the other sources;
-     *   no ported extractor is IMDb-keyed, so it is currently unused except
-     *   that a bare IMDb id is (correctly) never mistaken for a TMDB id.
-     * @param title/year likewise unused (TMDB-keyed extraction only).
+     * @param tmdbId numeric TMDB id (also accepts `"tmdb:27205"` / `"tmdb/27205"`);
+     *   when absent it is resolved from [imdbId] (TMDB `/find`) or
+     *   [title]/[year] search via [VidSrcMoonGetterSource.resolveTmdbId] —
+     *   without that, titles whose meta lacks `moviedb_id` made this whole
+     *   source invisible.
      * @param isSeries true for TV; season/episode are then required — a
      *   series call without them returns empty rather than a movie stream.
+     *   Season 0 specials are valid.
      */
     suspend fun findForMeta(
         imdbId: String? = null,
@@ -76,10 +77,30 @@ object CineproSource {
         isSeries: Boolean = false,
         season: Int? = null,
         episode: Int? = null,
+    ): List<FileLink> = findForMetaStreaming(imdbId, tmdbId, title, year, isSeries, season, episode) {}
+
+    /**
+     * Streaming variant of [findForMeta]: [onBatch] fires per extractor as
+     * soon as it returns, so a slow later extractor (or the caller's job
+     * timeout) can never discard earlier extractors' results — the old
+     * all-or-nothing return lost everything when the budget expired.
+     * Returns the same deduped/sorted aggregate as [findForMeta].
+     */
+    suspend fun findForMetaStreaming(
+        imdbId: String? = null,
+        tmdbId: String? = null,
+        title: String = "",
+        year: String? = null,
+        isSeries: Boolean = false,
+        season: Int? = null,
+        episode: Int? = null,
+        onBatch: suspend (List<FileLink>) -> Unit,
     ): List<FileLink> {
-        val tmdb = normalizeTmdbId(tmdbId) ?: return emptyList()
+        val tmdb = normalizeTmdbId(tmdbId)
+            ?: VidSrcMoonGetterSource.resolveTmdbId(null, imdbId, title, year, isSeries)?.toString()
+            ?: return emptyList()
         val tv = isSeries || season != null
-        if (tv && (season == null || episode == null || season < 1 || episode < 1)) {
+        if (tv && (season == null || episode == null || season < 0 || episode < 1)) {
             return emptyList()
         }
         val s = if (tv) season else null
@@ -87,13 +108,18 @@ object CineproSource {
 
         val out = mutableListOf<FileLink>()
         suspend fun collect(block: suspend () -> List<FileLink>) {
-            try {
-                out += block()
+            val res = try {
+                block()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
                 // Fail closed per extractor: one dead upstream must not
                 // lose the fields the others returned.
+                emptyList()
+            }
+            if (res.isNotEmpty()) {
+                out += res
+                onBatch(res)
             }
         }
 
