@@ -676,7 +676,8 @@ fun PlayerScreen(
             SubtitleLanguagePreference.matches(it.lang, latestPreferredSubtitleLanguage)
         } ?: latestAllSubtitles.firstOrNull() ?: return
         activeExternalSub = external
-        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
+        // No engine flip: Exo overrides the loaded track, MPV sub-adds, and
+        // VLC addSlaves (each engine falls back/flips only on failure).
         selectExternalSubFn(external)
     }
 
@@ -1224,6 +1225,10 @@ fun PlayerScreen(
                     speed = speed,
                     startPaused = !playIntent,
                     activeExternalSub = activeExternalSub,
+                    onExternalSubUnsupported = {
+                        // VLC addSlave didn't stick; libmpv hot-adds instead.
+                        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
+                    },
                     onStateUpdate = { playing, buffering, pos, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -3062,7 +3067,6 @@ fun PlayerScreen(
                                                                 preferredSubHint = null
                                                                 subsOff = false
                                                                 subPickedManuallyThisEpisode = true
-                                                                if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                                 selectExternalSubFn(pickedExternal)
                                                             }
                                                             showTrackPicker = false
@@ -3251,7 +3255,6 @@ fun PlayerScreen(
                                                             )
                                                             subDelaySec = 0.0
                                                             activeExternalSub = syncedTrack
-                                                            if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
                                                             selectExternalSubFn(syncedTrack)
                                                         } else {
                                                             subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
