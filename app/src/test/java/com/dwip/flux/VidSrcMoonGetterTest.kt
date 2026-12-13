@@ -214,4 +214,98 @@ class VidSrcMoonGetterTest {
             ).isEmpty()
         )
     }
+
+    @Test
+    fun `quality falls back to the token in the file url`() {
+        val links = VidSrcMoonGetterSource.videosToFileLinks(
+            serverName = "Streamwish",
+            videos = listOf(video(quality = null, url = "https://cdnwish.test/movie.720p.WEB.mp4")),
+            referer = "https://streamwish.test/e/xyz",
+        )
+        assertEquals(1, links.size)
+        assertEquals("720p", links[0].quality)
+    }
+
+    // ------------------------------------------------------------ iframe preference
+
+    @Test
+    fun `player iframe wins over an earlier ad iframe`() {
+        val html = """
+            <iframe src="https://ads.example.test/banner.html"></iframe>
+            <iframe id="player_iframe" src="https://filemoon.to/e/zz9"></iframe>
+        """.trimIndent()
+        assertEquals(
+            "https://filemoon.to/e/zz9",
+            VidSrcMoonGetterSource.extractIframeSrc(html, "https://vidsrc.net/embed/movie?tmdb=550"),
+        )
+    }
+
+    @Test
+    fun `class-marked player iframe wins over an earlier plain iframe`() {
+        val html = """
+            <iframe src="https://ads.example.test/banner.html"></iframe>
+            <iframe class="video-player" src="https://voe.sx/e/qwerty"></iframe>
+        """.trimIndent()
+        assertEquals(
+            "https://voe.sx/e/qwerty",
+            VidSrcMoonGetterSource.extractIframeSrc(html, "https://vidsrc.net/embed/movie?tmdb=550"),
+        )
+    }
+
+    // ------------------------------------------------------------ TMDB id picking
+
+    private fun hit(id: String, title: String, kind: com.dwip.flux.data.MediaKind, year: String?) =
+        com.dwip.flux.data.MediaItem(
+            id = id, title = title, poster = null,
+            source = com.dwip.flux.data.SourceId.TMDB, year = year, kind = kind,
+        )
+
+    @Test
+    fun `explicit tmdb id beats find and search candidates`() {
+        assertEquals(
+            550,
+            VidSrcMoonGetterSource.pickTmdbId(
+                explicit = 550, imdbFindId = 999,
+                searchHits = listOf(hit("111", "Fight Club", com.dwip.flux.data.MediaKind.MOVIE, "1999")),
+                title = "Fight Club", year = "1999", wantSeries = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `imdb find id beats title search hits`() {
+        assertEquals(
+            999,
+            VidSrcMoonGetterSource.pickTmdbId(
+                explicit = null, imdbFindId = 999,
+                searchHits = listOf(hit("111", "Fight Club", com.dwip.flux.data.MediaKind.MOVIE, "1999")),
+                title = "Fight Club", year = "1999", wantSeries = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `search fallback prefers matching kind and year`() {
+        val hits = listOf(
+            hit("1399", "Game of Thrones", com.dwip.flux.data.MediaKind.SERIES, "2011"),
+            hit("222", "Game of Thrones", com.dwip.flux.data.MediaKind.MOVIE, "2011"),
+        )
+        assertEquals(
+            1399,
+            VidSrcMoonGetterSource.pickTmdbId(
+                explicit = null, imdbFindId = null, searchHits = hits,
+                title = "Game of Thrones", year = "2011", wantSeries = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `no candidate anywhere yields null`() {
+        assertNull(
+            VidSrcMoonGetterSource.pickTmdbId(
+                explicit = null, imdbFindId = null, searchHits = emptyList(),
+                title = "Nope", year = null, wantSeries = false,
+            )
+        )
+    }
 }

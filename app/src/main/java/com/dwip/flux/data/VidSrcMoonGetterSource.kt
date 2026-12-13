@@ -162,22 +162,28 @@ object VidSrcMoonGetterSource {
     // ------------------------------------------------------------- page mining
 
     /**
-     * First usable player `<iframe src>` in [html], absolutized against
-     * [pageUrl]. Blank/placeholder frames (`about:blank`, `javascript:`,
-     * `data:`, src-less) are skipped; the first real http(s) frame wins, in
-     * document order. Null when the page carries no static player frame
+     * Player `<iframe src>` in [html], absolutized against [pageUrl].
+     * Blank/placeholder frames (`about:blank`, `javascript:`, `data:`,
+     * src-less) are skipped. Embed pages routinely carry ad/tracker frames
+     * before the player, so a frame whose id/class mentions "player" wins
+     * over document order; with no player-marked frame, the first usable
+     * http(s) frame wins. Null when the page carries no static player frame
      * (the JS-gated shape — see [extractDataApiUrl]).
      */
     internal fun extractIframeSrc(html: String, pageUrl: String): String? {
         if (html.isBlank()) return null
         val doc = runCatching { Jsoup.parse(html, pageUrl) }.getOrNull() ?: return null
+        val usable = mutableListOf<Pair<Boolean, String>>()
         for (frame in doc.select("iframe[src]")) {
             val raw = frame.attr("src").trim()
             if (!isUsableFrameSrc(raw)) continue
             val resolved = absolutize(pageUrl, frame.absUrl("src").ifBlank { raw })
-            if (isUsableHttpUrl(resolved)) return resolved
+            if (!isUsableHttpUrl(resolved)) continue
+            val marked = frame.attr("id").lowercase(Locale.US).contains("player") ||
+                frame.attr("class").lowercase(Locale.US).contains("player")
+            usable += marked to resolved
         }
-        return null
+        return (usable.firstOrNull { it.first } ?: usable.firstOrNull())?.second
     }
 
     /**
@@ -313,12 +319,77 @@ object VidSrcMoonGetterSource {
         return out
     }
 
+    // ------------------------------------------------------------- TMDB id resolution
+
+    private val IMDB_ID_REGEX = Regex("(?i)^tt\\d{7,}$")
+
+    /**
+     * Pure picking order for TMDB id resolution: an explicit id wins, then
+     * the IMDb `/find` result, then the best title-search hit (kind/year
+     * aware, via [CinextmaSource.pickTmdbIdFromSearch]). Null when no
+     * candidate carries an id — callers fail closed rather than guessing.
+     */
+    internal fun pickTmdbId(
+        explicit: Int?,
+        imdbFindId: Int?,
+        searchHits: List<MediaItem>,
+        title: String,
+        year: String?,
+        wantSeries: Boolean,
+    ): Int? =
+        explicit ?: imdbFindId ?: CinextmaSource.pickTmdbIdFromSearch(searchHits, title, year, wantSeries)
+
+    /**
+     * Resolves a TMDB id for [fetchStreams]: explicit [tmdbId] first, then
+     * IMDb id through TMDB `/find` (Flux's own configured TMDB credential,
+     * same as [CinextmaSource]), then a title search. Returns null (fail
+     * closed) when nothing resolves — wrong-id embeds would play the wrong
+     * title, which is worse than no source at all.
+     */
+    private suspend fun resolveTmdbId(
+        explicit: Int?,
+        imdbId: String?,
+        title: String?,
+        year: String?,
+        wantSeries: Boolean,
+    ): Int? {
+        explicit?.let { return it }
+        val imdb = imdbId?.trim()?.lowercase(Locale.US)?.takeIf { IMDB_ID_REGEX.matches(it) }
+        val findId = imdb?.let { guarded { resolveTmdbIdByImdb(it, wantSeries) } }
+        if (findId != null) return findId
+        val hits = if (!title.isNullOrBlank()) {
+            guarded { TmdbSource.search(title) } ?: emptyList()
+        } else {
+            emptyList()
+        }
+        return pickTmdbId(null, null, hits, title.orEmpty(), year, wantSeries)
+    }
+
+    private suspend fun resolveTmdbIdByImdb(imdbId: String, wantSeries: Boolean): Int? {
+        val key = TmdbSource.apiKeyProvider().trim()
+        if (key.isBlank()) return null
+        val url = CinextmaSource.buildFindUrl(imdbId, key)
+        val body = if (TmdbSource.canUseBoundedGet(key)) {
+            val page = guarded { Http.get(url, acceptJson = true) } ?: return null
+            if (page.code !in 200..299 || page.body.isBlank()) return null
+            page.body
+        } else {
+            val headers = TmdbSource.authHeaders(key) + mapOf("Accept" to "application/json")
+            val res = guarded { Http.request(url, headers = headers) } ?: return null
+            if (res.code !in 200..299 || res.body.isBlank()) return null
+            res.body
+        }
+        return CinextmaSource.parseFindJson(body, wantSeries)
+    }
+
     // ------------------------------------------------------------- pipeline
 
     /**
      * Direct streams for a title keyed by TMDB id ([tmdbId] accepts the
-     * shapes Flux items carry: `"550"`, `"tmdb:550"`, `MediaDetail.moviedbId`;
-     * null/blank/unparseable yields empty). Series require both [season]
+     * shapes Flux items carry: `"550"`, `"tmdb:550"`, `MediaDetail.moviedbId`).
+     * When no explicit TMDB id is carried, it is resolved from [imdbId]
+     * (TMDB `/find`) or [title]/[year] search — see [resolveTmdbId]; when
+     * nothing resolves, the result is empty. Series require both [season]
      * and [episode]. See class KDoc for the two shapes handled and the
      * [CineproSource.VidApi] fallback.
      */
@@ -327,8 +398,17 @@ object VidSrcMoonGetterSource {
         isSeries: Boolean,
         season: Int?,
         episode: Int?,
+        imdbId: String? = null,
+        title: String? = null,
+        year: String? = null,
     ): List<FileLink> {
-        val id = CinextmaSource.parseTmdbIdArg(tmdbId) ?: return emptyList()
+        val id = resolveTmdbId(
+            explicit = CinextmaSource.parseTmdbIdArg(tmdbId),
+            imdbId = imdbId,
+            title = title,
+            year = year,
+            wantSeries = isSeries,
+        ) ?: return emptyList()
         val embedUrl = buildEmbedUrl(id, isSeries, season, episode) ?: return emptyList()
 
         val candidates = mutableListOf<String>()

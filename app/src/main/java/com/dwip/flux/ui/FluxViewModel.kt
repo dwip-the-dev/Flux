@@ -2143,6 +2143,9 @@ class FluxViewModel : ViewModel() {
                                     isSeries = isSeries,
                                     season = season,
                                     episode = episode,
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = item.year,
                                 )
                             }.getOrDefault(emptyList())
                         } ?: emptyList()
@@ -2871,6 +2874,23 @@ class FluxViewModel : ViewModel() {
                         csRes += batch
                     }
                 }
+                val vmgRes = if (prefs.vidsrcMoonGetterEnabled) {
+                    withTimeoutOrNull(25_000L) {
+                        runCatching {
+                            VidSrcMoonGetterSource.fetchStreams(
+                                tmdbId = moviedbId,
+                                isSeries = true,
+                                season = nextEp.season,
+                                episode = nextEp.episode,
+                                imdbId = item.imdbId,
+                                title = item.title,
+                                year = item.year,
+                            )
+                        }.getOrDefault(emptyList())
+                    } ?: emptyList()
+                } else {
+                    emptyList()
+                }
 
                 // Dedupe+sort of the merged candidate list: this job runs
                 // on the main dispatcher, so keep the O(n log n) pass off
@@ -2878,7 +2898,7 @@ class FluxViewModel : ViewModel() {
                 val merged = withContext(Dispatchers.Default) {
                     PreferredSources.boost(
                         Util.sortStreams(
-                            Util.deduplicateStreams(aRes + nRes + csRes),
+                            Util.deduplicateStreams(aRes + nRes + csRes + vmgRes),
                             DeviceCapabilities.current.decodes4kHevcMain10,
                         ),
                         prefs.preferredSourceLabels,
