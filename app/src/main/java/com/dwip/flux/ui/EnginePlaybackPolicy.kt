@@ -293,12 +293,12 @@ object EnginePlaybackPolicy {
         return when {
             path.endsWith(".vtt") -> MimeTypes.TEXT_VTT
             path.endsWith(".ass") || path.endsWith(".ssa") -> MimeTypes.TEXT_SSA
-            path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.TEXT_TTML
+            path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
             bodyHint != null -> when {
                 bodyHint.trimStart().startsWith("WEBVTT") -> MimeTypes.TEXT_VTT
                 bodyHint.contains("[Script Info]") || bodyHint.contains("Dialogue:") -> MimeTypes.TEXT_SSA
                 bodyHint.contains("<tt", ignoreCase = true) ||
-                    bodyHint.contains("<subtitle", ignoreCase = true) -> MimeTypes.TEXT_TTML
+                    bodyHint.contains("<subtitle", ignoreCase = true) -> MimeTypes.APPLICATION_TTML
                 else -> MimeTypes.APPLICATION_SUBRIP
             }
             else -> MimeTypes.APPLICATION_SUBRIP
