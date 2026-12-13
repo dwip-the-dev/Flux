@@ -374,6 +374,26 @@ fun PlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember(currentOption.url) { mutableStateOf(false) }
     var scrubFraction by remember(currentOption.url) { mutableFloatStateOf(0f) }
+    // Timestamp of the last user-initiated seek (skip orbs, seekbar, chapter,
+    // segment). The resume guard below lets a genuine seek to the start win
+    // over the anti-restart hold for a short grace window.
+    var lastExplicitSeekAtMs by remember { mutableLongStateOf(0L) }
+
+    // Accept a reported position unless it is a fresh engine's near-zero
+    // pre-resume report about to clobber a real held position (the
+    // "stream restarts from the beginning" bug after engine switches,
+    // failovers and subtitle rebuilds). See ResumePositionGuard.
+    fun acceptReportedPosition(pos: Long, buffering: Boolean): Boolean {
+        if (isScrubbing) return false
+        if (buffering && pos == 0L && positionMs > 5_000L) return false
+        return !ResumePositionGuard.shouldHoldPosition(
+            heldMs = positionMs,
+            reportedMs = pos,
+            scrubbing = isScrubbing,
+            nowMs = SystemClock.elapsedRealtime(),
+            lastExplicitSeekAtMs = lastExplicitSeekAtMs,
+        )
+    }
     // Audio hint kept per episode (was per-url, which lost a manual pick on
     // source failover within the same episode) and seeded from the saved
     // player default at episode start; a manual pick overwrites the seed.
@@ -699,6 +719,7 @@ fun PlayerScreen(
         val signedStepMs = EscalatingSkipPolicy.signedStepMs(stepMs, direction)
         val target = EscalatingSkipPolicy.clampedSeekTarget(positionMs, signedStepMs, durationMs)
         seekToFn(target)
+        lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
         controlsInteractionTick++
         seekPulseLabel = EscalatingSkipPolicy.formatLabel(signedStepMs)
         seekPulseTick++
@@ -718,6 +739,12 @@ fun PlayerScreen(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
 
         onDispose {
+            // Belt-and-braces stop-audio-on-close: engines release themselves
+            // in their own dispose effects, but an explicit pause intent here
+            // guarantees no engine can keep decoding after the screen leaves
+            // composition (field report: audio continuing in the background
+            // after closing the player). Bindings guard released players.
+            latestApplyPausedIntent(true)
             latestOnSaveProgress(latestSession.item, latestPositionMsForSave, latestDurationMsForSave, latestSession.episodeLabel)
             controller?.show(WindowInsetsCompat.Type.systemBars())
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1144,7 +1171,7 @@ fun PlayerScreen(
                             playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
                         )
                         isBuffering = buffering
-                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                        if (acceptReportedPosition(pos, buffering)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
                         bufferedMs = buf.coerceAtLeast(0L)
@@ -1206,7 +1233,7 @@ fun PlayerScreen(
                             playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
                         )
                         isBuffering = buffering
-                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                        if (acceptReportedPosition(pos, buffering)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
                         // libmpv reports no cache-ahead position here; mirror the
@@ -1261,7 +1288,7 @@ fun PlayerScreen(
                             playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
                         )
                         isBuffering = buffering
-                        if (!isScrubbing && !(buffering && pos == 0L && positionMs > 5_000L)) {
+                        if (acceptReportedPosition(pos, buffering)) {
                             positionMs = pos.coerceAtLeast(0L)
                         }
                         // libVLC reports no cache-ahead position here; mirror
@@ -1667,7 +1694,10 @@ fun PlayerScreen(
                 activeSkipSegment?.let { seg ->
                     LiquidGlassButton(
                         onClick = {
-                            seekToFn(EscalatingSkipPolicy.clampedSeekTarget(seg.endMs, 250L, durationMs))
+                            val segTarget = EscalatingSkipPolicy.clampedSeekTarget(seg.endMs, 250L, durationMs)
+                            positionMs = segTarget
+                            lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
+                            seekToFn(segTarget)
                             controlsInteractionTick++
                         },
                         backdrop = glassBackdrop,
@@ -2341,6 +2371,7 @@ fun PlayerScreen(
                                 if (SeekbarTimePolicy.canScrub(durationMs)) {
                                     val target = (scrubFraction * durationMs).toLong()
                                     positionMs = target
+                                    lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
                                     seekToFn(target)
                                 }
                                 isScrubbing = false
@@ -2797,7 +2828,10 @@ fun PlayerScreen(
                     // A malformed container can list a chapter starting past
                     // the known duration; seeking there would end playback
                     // instead of landing at the end. Clamp like the skip seek.
-                    seekToFn(EscalatingSkipPolicy.clampedSeekTarget(target, 0L, durationMs))
+                    val chapterTarget = EscalatingSkipPolicy.clampedSeekTarget(target, 0L, durationMs)
+                    positionMs = chapterTarget
+                    lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
+                    seekToFn(chapterTarget)
                     showChapters = false
                     controlsInteractionTick++
                 },
@@ -3225,12 +3259,12 @@ fun PlayerScreen(
                                             .border(0.85.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(14.dp))
                                             .clickable(enabled = !vadSyncBusy) {
                                                 onAiSubtitleHintSeen()
-                                                val chosenSub = activeExternalSub
-                                                    ?: allSubtitles.firstOrNull {
-                                                        SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
-                                                    }
-                                                    ?: allSubtitles.firstOrNull()
-                                                if (chosenSub == null) {
+                                                val candidates = AiSyncSubtitlePolicy.orderedCandidates(
+                                                    activeExternal = activeExternalSub,
+                                                    all = allSubtitles,
+                                                    preferredLanguage = preferredSubtitleLanguage,
+                                                )
+                                                if (candidates.isEmpty()) {
                                                     vadSyncMessage = "Select an online subtitle track first for Auto-Sync."
                                                     return@clickable
                                                 }
@@ -3238,17 +3272,43 @@ fun PlayerScreen(
                                                 vadSyncMessage = "Starting multi-chunk VAD sync…"
                                                 val syncSourceUrl = currentOption.url
                                                 playerScope.launch {
-                                                    val subBody = withContext(Dispatchers.IO) {
-                                                        val u = chosenSub.url
-                                                        if (u.startsWith("file://") || u.startsWith("/")) {
-                                                            runCatching { File(u.removePrefix("file://")).readText() }.getOrDefault("")
-                                                        } else {
-                                                            runCatching { Http.get(u).body }.getOrDefault("")
+                                                    // Download via Http.request, NOT Http.get: subtitle
+                                                    // files are served as attachments/octet-stream,
+                                                    // which Http.get deliberately discards as
+                                                    // "binary" (blank body) — that made AI sync
+                                                    // always fail with "Could not download…".
+                                                    // Try candidates in order until one yields
+                                                    // real subtitle text (a dead first URL must
+                                                    // not sink the whole sync).
+                                                    fun looksLikeSubtitles(body: String): Boolean {
+                                                        val t = body.trimStart()
+                                                        return t.startsWith("WEBVTT") ||
+                                                            body.contains("-->") ||
+                                                            body.contains("Dialogue:") ||
+                                                            t.contains("<tt xmlns") ||
+                                                            (t.startsWith("<?xml") && body.contains("</tt>"))
+                                                    }
+                                                    var chosenSub = candidates.first()
+                                                    var subBody = ""
+                                                    for (candidate in candidates) {
+                                                        val body = withContext(Dispatchers.IO) {
+                                                            val u = candidate.url
+                                                            if (u.startsWith("file://") || u.startsWith("/")) {
+                                                                runCatching { File(u.removePrefix("file://")).readText() }.getOrDefault("")
+                                                            } else {
+                                                                val res = runCatching { Http.request(u) }.getOrNull()
+                                                                if (res != null && res.code in 200..299) res.body else ""
+                                                            }
+                                                        }
+                                                        if (body.isNotBlank() && looksLikeSubtitles(body)) {
+                                                            chosenSub = candidate
+                                                            subBody = body
+                                                            break
                                                         }
                                                     }
                                                     if (subBody.isBlank()) {
                                                         vadSyncBusy = false
-                                                        vadSyncMessage = "Could not download subtitle text for VAD."
+                                                        vadSyncMessage = "Could not download subtitle text for AI sync."
                                                         return@launch
                                                     }
                                                     val res = AutoSubSyncEngine.autoSyncFromMedia(
@@ -3365,14 +3425,27 @@ fun PlayerScreen(
                                         )
                                     }
 
+                                    // AI-sync status as a small pill button at the bottom
+                                    // of the sync buttons (same chip language as
+                                    // Reset); tap it to dismiss.
                                     vadSyncMessage?.let { msg ->
-                                        Text(
-                                            text = msg,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color(0xFF6EE7B7),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .border(0.7.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                                                .clickable { vadSyncMessage = null }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = msg,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF6EE7B7),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
 
                                     Spacer(modifier = Modifier.weight(1f))

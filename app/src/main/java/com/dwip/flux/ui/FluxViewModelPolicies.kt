@@ -135,6 +135,35 @@ object FailoverGuard {
  * acts (manual switch clears them). Previously success banners were set
  * on failover and never removed, sticking on screen for the whole session.
  */
+/**
+ * Anti-regression guard for the displayed position: a freshly loaded engine
+ * (engine switch, failover, subtitle rebuild) reports position ~0 until its
+ * resume seek lands. Without this, those near-zero reports overwrite a real
+ * mid-episode position and the stream appears to restart from the beginning
+ * (and a later MPV/VLC resume computed from the clobbered state stays at 0).
+ * A genuine user seek to the start wins via the scrubbing flag or a recent
+ * explicit-seek timestamp; the guard never holds past that grace window.
+ */
+object ResumePositionGuard {
+    const val MIN_HELD_MS = 5_000L
+    const val SEEK_GRACE_MS = 2_500L
+
+    fun shouldHoldPosition(
+        heldMs: Long,
+        reportedMs: Long,
+        scrubbing: Boolean,
+        nowMs: Long,
+        lastExplicitSeekAtMs: Long,
+    ): Boolean {
+        if (scrubbing) return false
+        if (heldMs <= MIN_HELD_MS || reportedMs >= MIN_HELD_MS) return false
+        val seekRecent = lastExplicitSeekAtMs > 0L &&
+            nowMs >= lastExplicitSeekAtMs &&
+            nowMs - lastExplicitSeekAtMs <= SEEK_GRACE_MS
+        return !seekRecent
+    }
+}
+
 object FailoverBannerPolicy {
     fun shouldAutoClear(banner: String?): Boolean {
         val text = banner?.trim().orEmpty()
