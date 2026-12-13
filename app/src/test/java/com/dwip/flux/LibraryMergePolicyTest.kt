@@ -18,8 +18,8 @@ import org.junit.Test
  */
 class LibraryMergePolicyTest {
 
-    private fun item(id: String, imdbId: String? = null) = MediaItem(
-        id = id, title = "T$id", poster = null, source = SourceId.TMDB, imdbId = imdbId,
+    private fun item(id: String, imdbId: String? = null, kind: MediaKind = MediaKind.MOVIE) = MediaItem(
+        id = id, title = "T$id", poster = null, source = SourceId.TMDB, imdbId = imdbId, kind = kind,
     )
 
     private fun entry(
@@ -65,8 +65,8 @@ class LibraryMergePolicyTest {
 
     @Test
     fun `episodes are keyed separately`() {
-        val local = entry(item("1", kind()), updatedAt = 100L, season = 1, episode = 2, lastStream = ref)
-        val remote = entry(item("1", kind()), updatedAt = 200L, season = 1, episode = 3)
+        val local = entry(item("1", kind = MediaKind.SERIES), updatedAt = 100L, season = 1, episode = 2, lastStream = ref)
+        val remote = entry(item("1", kind = MediaKind.SERIES), updatedAt = 200L, season = 1, episode = 3)
         val merged = LibraryMergePolicy.mergeHistory(listOf(local), listOf(remote))
         assertEquals(2, merged.size)
     }
@@ -97,6 +97,4 @@ class LibraryMergePolicyTest {
         assertEquals(200L, merged.first { it.item.id == "1" }.lastWatchedAtMs)
         assertTrue(merged.any { it.item.id == "2" })
     }
-
-    private fun kind() = MediaKind.SERIES
 }

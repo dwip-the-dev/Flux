@@ -284,6 +284,7 @@ fun PlayerScreen(
         return
     }
     val currentOption = currentOptionOrNull
+    val latestCurrentOption by rememberUpdatedState(currentOption)
     val torrentStats by TorrentStreamEngine.statsFlow.collectAsState()
     var vadSyncBusy by remember(currentOption.url) { mutableStateOf(false) }
     var vadSyncMessage by remember(currentOption.url) { mutableStateOf<String?>(null) }
@@ -403,6 +404,14 @@ fun PlayerScreen(
     // saved player default instead of always 0.
     var subDelaySec by remember(currentOption.url) {
         mutableStateOf(PlayerDefaultsPolicy.clampedSubDelaySec(playerDefaults?.subDelaySec ?: 0.0))
+    }
+    // Subtitle delay only renders under libmpv: whenever a delay is in
+    // effect (seeded default, manual stepper, AI sync, or retained across
+    // an engine cycle) stay on MPV instead of silently losing the delay.
+    LaunchedEffect(subDelaySec, activeEngine) {
+        if (SubtitleDelayEnginePolicy.requiresMpv(subDelaySec) && activeEngine != ActiveEngine.MPV) {
+            activeEngine = ActiveEngine.MPV
+        }
     }
     // Keyed per episode, NOT per source url: a failover mid-episode must not
     // reset the accumulator (flaky sources would otherwise never reach the
@@ -901,8 +910,8 @@ fun PlayerScreen(
     // Re-apply the built-in subtitle choice / subs-off when tracks arrive on
     // a fresh engine (or source). External subs take precedence: MPV
     // re-adds them on FILE_LOADED and VLC passes them as a load-time option,
-    // while Exo has no such path, so Exo re-selects here when nothing is
-    // currently selected. The handled-key guard makes this run once per
+    // while Exo re-selects here (instant track match, rebuild fallback).
+    // The handled-key guard makes this run once per
     // (engine,url,hint) combination; a manual pick changes the hint/subsOff
     // key parts, re-running the effect, where the already-selected match
     // (or an already-off track type) makes the re-selection a no-op.
@@ -912,7 +921,13 @@ fun PlayerScreen(
         if (subPrefHandledKey == handledKey) return@LaunchedEffect
         val extSub = activeExternalSub
         if (extSub != null) {
-            if (activeEngine == ActiveEngine.EXO && tracks.none { it.selected && !it.isAudio }) {
+            // Always re-apply on Exo: its previous "only when nothing is
+            // selected" guard let an auto-selected built-in track silently
+            // replace the chosen external (incl. AI-synced file:// tracks,
+            // which are never in the load-time item). selectExternalSub now
+            // instant-matches loaded tracks, so re-applying is cheap and the
+            // handled-key latch above still bounds it to once per combo.
+            if (activeEngine == ActiveEngine.EXO) {
                 selectExternalSubFn(extSub)
             }
             subPrefHandledKey = handledKey
@@ -3221,6 +3236,7 @@ fun PlayerScreen(
                                                 }
                                                 vadSyncBusy = true
                                                 vadSyncMessage = "Starting multi-chunk VAD sync…"
+                                                val syncSourceUrl = currentOption.url
                                                 playerScope.launch {
                                                     val subBody = withContext(Dispatchers.IO) {
                                                         val u = chosenSub.url
@@ -3241,11 +3257,20 @@ fun PlayerScreen(
                                                         headers = currentOption.headers,
                                                         subtitleText = subBody,
                                                         durationHintMs = durationMs.takeIf { it > 0L } ?: 2_400_000L,
+                                                        audioHint = preferredAudioHint,
                                                         onProgress = { msg -> vadSyncMessage = msg },
                                                     )
+                                                    // The stream may have been switched while the
+                                                    // (multi-second) analysis ran: never apply a
+                                                    // result computed for the previous source.
+                                                    if (!AiSyncCompletionPolicy.shouldApply(syncSourceUrl, latestCurrentOption.url)) {
+                                                        vadSyncBusy = false
+                                                        vadSyncMessage = "Source changed — sync not applied."
+                                                        return@launch
+                                                    }
                                                     vadSyncBusy = false
                                                     res.onSuccess { sync ->
-                                                        if (kotlin.math.abs(sync.speedRatio - 1.0) > 0.002) {
+                                                        if (AutoSubSyncEngine.shouldRewriteWithTransform(sync.speedRatio)) {
                                                             val rewritten = AutoSubSyncEngine.rewriteSrtWithTransform(
                                                                 rawSrt = subBody,
                                                                 offsetSec = sync.offsetSec,
@@ -3256,14 +3281,23 @@ fun PlayerScreen(
                                                                 "vad_synced_${System.currentTimeMillis()}." +
                                                                     AutoSubSyncEngine.subtitleFileExtension(subBody),
                                                             )
-                                                            runCatching { withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) } }
-                                                            val syncedTrack = chosenSub.copy(
-                                                                url = "file://${tmpFile.absolutePath}",
-                                                                source = "${chosenSub.source} · VAD Synced",
-                                                            )
-                                                            subDelaySec = 0.0
-                                                            activeExternalSub = syncedTrack
-                                                            selectExternalSubFn(syncedTrack)
+                                                            val writeOk = runCatching {
+                                                                withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) }
+                                                            }.isSuccess && tmpFile.exists() && tmpFile.length() > 0L
+                                                            if (writeOk) {
+                                                                val syncedTrack = chosenSub.copy(
+                                                                    url = "file://${tmpFile.absolutePath}",
+                                                                    source = "${chosenSub.source} · VAD Synced",
+                                                                )
+                                                                subDelaySec = 0.0
+                                                                activeExternalSub = syncedTrack
+                                                                selectExternalSubFn(syncedTrack)
+                                                                vadSyncMessage = sync.message
+                                                            } else {
+                                                                // Never select a track whose file was not
+                                                                // written: keep the original subtitle.
+                                                                vadSyncMessage = "Could not save synced subtitles — original track kept."
+                                                            }
                                                         } else {
                                                             subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
                                                             if (activeExternalSub == null) {
@@ -3273,8 +3307,8 @@ fun PlayerScreen(
                                                             if (activeEngine != ActiveEngine.MPV && kotlin.math.abs(sync.offsetSec) > 0.01) {
                                                                 activeEngine = ActiveEngine.MPV
                                                             }
+                                                            vadSyncMessage = sync.message
                                                         }
-                                                        vadSyncMessage = sync.message
                                                     }.onFailure { err ->
                                                         vadSyncMessage = err.message ?: "VAD sync failed; use Sync by ear."
                                                     }

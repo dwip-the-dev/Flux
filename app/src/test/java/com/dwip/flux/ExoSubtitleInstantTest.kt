@@ -51,22 +51,70 @@ class ExoSubtitleInstantTest {
     }
 
     @Test
-    fun `language codes match across iso variants and long names`() {
+    fun `language-only matches do not instant-match (fallback rebuild loads the right sub)`() {
+        // A same-language built-in track must never hijack selection of an
+        // external/AI-synced subtitle: only exact format-id (the URL) or
+        // exact "LANG · source" label may take the instant path.
         val byCode = listOf(candidate(language = "en"))
-        assertEquals(0, EnginePlaybackPolicy.matchExternalSubtitleTrack(byCode, sub(lang = "eng"))?.trackIndex)
-        assertEquals(0, EnginePlaybackPolicy.matchExternalSubtitleTrack(byCode, sub(lang = "English"))?.trackIndex)
+        assertNull(EnginePlaybackPolicy.matchExternalSubtitleTrack(byCode, sub(lang = "eng")))
+        assertNull(EnginePlaybackPolicy.matchExternalSubtitleTrack(byCode, sub(lang = "English")))
         val byLongName = listOf(candidate(language = "English"))
-        assertEquals(0, EnginePlaybackPolicy.matchExternalSubtitleTrack(byLongName, sub(lang = "en-US"))?.trackIndex)
+        assertNull(EnginePlaybackPolicy.matchExternalSubtitleTrack(byLongName, sub(lang = "en-US")))
     }
 
     @Test
-    fun `ambiguous language-only matches resolve deterministically to the first`() {
+    fun `ambiguous language-only candidates yield null`() {
         val candidates = listOf(
             candidate(track = 0, language = "en", label = "EN"),
             candidate(track = 1, language = "en", label = "EN"),
         )
-        val match = EnginePlaybackPolicy.matchExternalSubtitleTrack(candidates, sub(source = "OpenSubtitles"))
-        assertEquals(0, match?.trackIndex)
+        assertNull(EnginePlaybackPolicy.matchExternalSubtitleTrack(candidates, sub(source = "OpenSubtitles")))
+    }
+
+    @Test
+    fun `subtitle mime follows the uri path, not query substrings`() {
+        // Extensionless signed CDN urls with tokens: path decides.
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_VTT,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.vtt?token=abc123"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_SSA,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.ass?token=x"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_TTML,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.ttml"),
+        )
+        // A .vtt appearing only in the query must not flip an .srt path.
+        assertEquals(
+            androidx.media3.common.MimeTypes.APPLICATION_SUBRIP,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.srt?next=.vtt"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.APPLICATION_SUBRIP,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.SRT?token=x"),
+        )
+    }
+
+    @Test
+    fun `subtitle mime sniffs body when the path has no extension`() {
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_VTT,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345?token=x", bodyHint = "WEBVTT\n\n00:01.000 --> 00:04.000"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_SSA,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345", bodyHint = "[Script Info]\nTitle: x"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_TTML,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345", bodyHint = "<?xml version=\"1.0\"?><tt xmlns=\"http://www.w3.org/ns/ttml\">"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.APPLICATION_SUBRIP,
+            EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345"),
+        )
     }
 
     @Test
