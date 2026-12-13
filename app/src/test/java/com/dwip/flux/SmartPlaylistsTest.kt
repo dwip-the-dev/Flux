@@ -485,6 +485,15 @@ class SmartPlaylistsTest {
     }
 
     @Test
+    fun `listFromJson skips garbage elements instead of fabricating playlists`() {
+        val parsed = SmartPlaylist.listFromJson(
+            """[42,"text",null,{}, {"name":"Real","groups":[[{"field":"kind","operator":"equals","value":"movie"}]]}]"""
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("Real", parsed[0].name)
+    }
+
+    @Test
     fun `json parsing caps groups and rules per group`() {
         val manyGroups = (1..13).joinToString(",") {
             """[{"field":"genre","operator":"equals","value":"Drama"}]"""

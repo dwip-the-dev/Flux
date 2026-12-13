@@ -61,6 +61,9 @@ object BackupRestore {
         // carry raw HTTP headers, and the PKCE verifier / OAuth state are
         // single-use secrets with no marker substring.
         "code_verifier", "oauth_state", "household_profiles", "stremio_addons", "downloads_v1",
+        // History entries carry persisted stream URLs + playback Cookie
+        // headers (PersistedStreamRef.lastStream) — flag them sensitive.
+        "history",
     )
 
     // Preference keys whose String value is used verbatim as a base URL by
