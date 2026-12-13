@@ -1321,6 +1321,20 @@ object StremioAddonClient {
                 // file size when the real size is several GB.
                 val sizeStr = Util.formatBytes(videoBytes) ?: Util.sizeOf(combinedMeta)
 
+                // External-only streams are kept only when they look like
+                // playable content (quality/size metadata present, no
+                // donate/configure markers): addons routinely lead with
+                // donate/configure externalUrl entries that must stay
+                // skipped (PenguCompatTest), while real external streams
+                // carry the same quality/size metadata as direct ones.
+                val metaQuality = Util.qualityOf(combinedMeta)
+                val externalText = "$label $externalUrl"
+                val externalJunk = listOf("donate", "configure", "please config").any {
+                    externalText.contains(it, ignoreCase = true)
+                }
+                val looksPlayableExternal = !externalJunk &&
+                    (metaQuality != null || sizeStr != null)
+
                 val seeders = Util.parseSeeders(combinedMeta)
                 val leechers = Util.parseLeechers(combinedMeta)
                 val trackerSrc = Util.parseTrackerSource(combinedMeta)
@@ -1352,7 +1366,7 @@ object StremioAddonClient {
                     externalUrl = if (direct == null && infoHash == null) externalUrl else null,
                     subtitles = subs,
                 )
-                if (Util.isPlayableVideoSource(link) || link.isExternalOnly) {
+                if (Util.isPlayableVideoSource(link) || (link.isExternalOnly && looksPlayableExternal)) {
                     results += link
                 }
             }
