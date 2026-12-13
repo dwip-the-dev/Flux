@@ -83,7 +83,7 @@ class ExoSubtitleInstantTest {
             EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.ass?token=x"),
         )
         assertEquals(
-            androidx.media3.common.MimeTypes.TEXT_TTML,
+            androidx.media3.common.MimeTypes.APPLICATION_TTML,
             EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/en.ttml"),
         )
         // A .vtt appearing only in the query must not flip an .srt path.
@@ -108,7 +108,7 @@ class ExoSubtitleInstantTest {
             EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345", bodyHint = "[Script Info]\nTitle: x"),
         )
         assertEquals(
-            androidx.media3.common.MimeTypes.TEXT_TTML,
+            androidx.media3.common.MimeTypes.APPLICATION_TTML,
             EnginePlaybackPolicy.subtitleMimeType("https://cdn.test/subs/12345", bodyHint = "<?xml version=\"1.0\"?><tt xmlns=\"http://www.w3.org/ns/ttml\">"),
         )
         assertEquals(
