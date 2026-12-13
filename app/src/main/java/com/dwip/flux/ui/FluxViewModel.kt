@@ -86,6 +86,7 @@ import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.CineproSource
 import com.dwip.flux.data.CinextmaSource
+import com.dwip.flux.data.PersistedStreamRef
 import com.dwip.flux.data.VidSrcMoonGetterSource
 import com.dwip.flux.data.StreambertSource
 import com.dwip.flux.data.YtsSource
@@ -448,6 +449,14 @@ class FluxViewModel : ViewModel() {
     /** First-time hint for the AI subtitle auto-sync row; persisted via [markAiSubtitleHintSeen]. */
     var aiSubtitleHintSeen by mutableStateOf(prefs.aiSubtitleHintSeen)
         private set
+
+    // Continue Watching resume: the exact stream last played for the entry
+    // the user tapped, consumed by the next fetchStreamsForDetail for that
+    // item+episode (see openHistoryOrNextUp / fetchStreamsForDetail).
+    private var pendingResumeStream: PersistedStreamRef? = null
+    private var pendingResumeItemKey: String? = null
+    private var pendingResumeSeason: Int? = null
+    private var pendingResumeEpisode: Int? = null
 
     var watchedRecords by mutableStateOf<List<WatchedMediaRecord>>(emptyList())
         private set
@@ -1899,6 +1908,20 @@ class FluxViewModel : ViewModel() {
         }
         val capturedSeason = capturedEpisodePair?.first
         val capturedEpisode = capturedEpisodePair?.second
+        // Continue Watching resume: replay the exact stream last played for
+        // this item+episode (set by openHistoryOrNextUp), consumed here so a
+        // later manual fetch for a different title/episode never inherits it.
+        // The fresh source jobs below still run, so if the persisted URL has
+        // expired the stall watchdog can fail over to a live option.
+        val resumeRef = pendingResumeStream?.takeIf {
+            pendingResumeItemKey == ContinueWatchingPolicy.keyFor(item) &&
+                pendingResumeSeason == capturedSeason &&
+                pendingResumeEpisode == capturedEpisode
+        }
+        pendingResumeStream = null
+        pendingResumeItemKey = null
+        pendingResumeSeason = null
+        pendingResumeEpisode = null
         // Captured at fetch start like preferredSources below: toggling Safe
         // Mode or filters mid-fetch applies from the next fetch.
         val safeMode = prefs.safeModeEnabled
@@ -2005,6 +2028,25 @@ class FluxViewModel : ViewModel() {
         streamFetchJob = viewModelScope.launch {
             val isSeries = item.kind == MediaKind.SERIES || season != null
             coroutineScope {
+                // Persisted last-played stream goes in first, so an autoplay
+                // resume launches it immediately instead of waiting on (and
+                // possibly losing to) a fresh search.
+                resumeRef?.let { ref ->
+                    publishBatch(
+                        listOf(
+                            FileLink(
+                                label = ref.label ?: "Last stream",
+                                url = ref.url,
+                                quality = Util.qualityOf(ref.label ?: ref.url),
+                                host = Util.hostOf(ref.url),
+                                sourceLabel = "Continue Watching",
+                                directUrl = ref.url,
+                                directHeaders = ref.headers,
+                                directIsHls = ref.isHls,
+                            )
+                        )
+                    )
+                }
                 val aJob = async {
                     withTimeoutOrNull(addonTimeoutMs) {
                         runCatching {
@@ -3250,6 +3292,18 @@ class FluxViewModel : ViewModel() {
             }
         }
 
+        // Stamp the stream actually playing right now (manual picks and
+        // in-player switches included) so Continue Watching resumes on it
+        // after a restart. Saves not tied to the live session (dying-engine
+        // ticks) preserve the previously stamped ref instead of erasing it.
+        val playedStreamRef = playerSession
+            ?.takeIf { it.item.id == item.id && (episodeLabel == null || episodeLabel == it.episodeLabel) }
+            ?.let { session -> session.options.getOrNull(session.activeIndex) }
+            ?.let { PersistedStreamRef.fromStreamOption(it) }
+            ?: history.firstOrNull {
+                ContinueWatchingPolicy.keyFor(it) == ContinueWatchingPolicy.keyFor(item) &&
+                    it.season == parsedSeason && it.episode == parsedEp
+            }?.lastStream
         val currentEntry = HistoryEntry(
             item = item,
             positionMs = positionMs.coerceAtLeast(0L),
@@ -3259,6 +3313,7 @@ class FluxViewModel : ViewModel() {
             isNextUp = false,
             season = parsedSeason,
             episode = parsedEp,
+            lastStream = playedStreamRef,
         )
         // Duration-less near-zero saves (dying engines) must not erase a
         // known resume entry; every other save persists on IO.
@@ -3326,6 +3381,15 @@ class FluxViewModel : ViewModel() {
     }
 
     fun openHistoryOrNextUp(entry: HistoryEntry) {
+        // Resume on the exact stream last played for this entry (consumed by
+        // the next fetchStreamsForDetail for this item+episode; any manual
+        // pick elsewhere is guarded by item/episode matching there).
+        pendingResumeStream = ContinueWatchingPolicy.persistedStreamFor(
+            entry, entry.item, season = entry.season, episode = entry.episode,
+        )
+        pendingResumeItemKey = ContinueWatchingPolicy.keyFor(entry.item)
+        pendingResumeSeason = entry.season
+        pendingResumeEpisode = entry.episode
         openDetail(entry.item)
         if (entry.season != null && entry.episode != null) {
             // Recorded before the copy below so the async detail completion

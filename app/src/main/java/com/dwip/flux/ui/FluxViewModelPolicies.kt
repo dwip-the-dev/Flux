@@ -16,6 +16,7 @@ import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
 import com.dwip.flux.data.CollectionsAndShuffle
 import com.dwip.flux.data.EpisodeReleaseNotifier
+import com.dwip.flux.data.PersistedStreamRef
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.CloudStreamClient
@@ -571,6 +572,31 @@ object ContinueWatchingPolicy {
         val clean = dismissedKeys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
         if (clean.isEmpty()) return entries
         return entries.filterNot { keyFor(it) in clean }
+    }
+
+    /**
+     * The persisted last-played stream for resuming [entry]'s title, or null
+     * when there is nothing safe to replay: no stream was ever stamped, the
+     * entry is a next-up marker (its episode was never played), the title
+     * key ([keyFor]) differs, or the requested season/episode is a different
+     * episode than the one that was played. A null season/episode on either
+     * side (movies) does not block the match.
+     */
+    fun persistedStreamFor(
+        entry: HistoryEntry,
+        item: MediaItem,
+        season: Int?,
+        episode: Int?,
+    ): PersistedStreamRef? {
+        if (entry.isNextUp) return null
+        val ref = entry.lastStream ?: return null
+        if (keyFor(entry) != keyFor(item)) return null
+        if (entry.season != null && season != null && entry.season != season) return null
+        if (entry.episode != null && episode != null && entry.episode != episode) return null
+        return ref.takeIf {
+            it.url.startsWith("http://", ignoreCase = true) ||
+                it.url.startsWith("https://", ignoreCase = true)
+        }
     }
 }
 
