@@ -264,6 +264,22 @@ class PenguCompatTest {
     }
 
     @Test
+    fun `pickStreamTypeAndId appends season zero specials`() {
+        val addon = StremioAddonConfig(
+            id = "com.example", name = "Example", baseUrl = "https://example.test",
+            supportsStreams = true, streamTypes = listOf("series"),
+        )
+        val special = MediaItem(
+            id = "tt9999999", title = "Show Special", poster = null,
+            source = SourceId.ADDON, kind = MediaKind.SERIES, imdbId = "tt9999999",
+        )
+        assertEquals(
+            "series" to "tt9999999:0:3",
+            StremioAddonClient.pickStreamTypeAndId(addon, special, season = 0, episode = 3),
+        )
+    }
+
+    @Test
     fun `resolver cache round trips headers and tolerates legacy entries`() {
         val resolver = StreamResolver()
         val json = resolver.serializeOptions(
