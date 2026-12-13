@@ -1,3 +1,10 @@
+// JDK toolchain auto-provisioning (app module pins jvmToolchain(21) because
+// MoonGetter ships Java 21 bytecode; without a local JDK 21 this downloads
+// one instead of failing unit tests with UnsupportedClassVersionError).
+plugins {
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+}
+
 pluginManagement {
     repositories {
         google()
