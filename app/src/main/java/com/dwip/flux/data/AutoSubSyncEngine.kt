@@ -40,10 +40,11 @@ data class VadAudioChunk(
  * Multi-chunk Voice Activity Detector (VAD) subtitle-audio auto-synchronizer.
  *
  * Instead of sampling a single 10s linear clip (which fails on silence/music or >10s intro
- * offsets), samples 6-8 spaced 12-second audio windows via HTTP Range requests (or local file
- * seeking), extracts speech-band (300-3400 Hz) + ZCR + adaptive-floor voice activity into
+ * offsets), samples 7 spaced 20-second audio windows spread across the whole runtime
+ * (see [chunkTargets]) via HTTP Range requests (or local file seeking), extracts
+ * speech-band (300-3400 Hz) + ZCR + adaptive-floor voice activity into
  * 100ms binary/weighted frames, and cross-correlates against subtitle cue intervals across
- * +/-60s and common FPS ratios (1.0, 25/23.976, 23.976/25).
+ * +/-60s and common FPS ratios (1.0, 25/23.976, 23.976/25, 24/23.976, 23.976/24).
  *
  * Upgrades on top of that DSP baseline, each fully defensive (any failure silently
  * keeps the previous behaviour): decoded mono PCM is also fed to the Silero ONNX VAD
@@ -55,7 +56,7 @@ data class VadAudioChunk(
 object AutoSubSyncEngine {
 
     private const val BIN_MS = 100L
-    private const val CHUNK_DURATION_MS = 12_000L
+    internal const val CHUNK_DURATION_MS = 20_000L
 
     // Defensive bounds for untrusted subtitle bodies / public API inputs.
     // Legitimate tracks have at most a few thousand cues and the extractor
@@ -113,6 +114,31 @@ object AutoSubSyncEngine {
             }
         }
         return out.sortedBy { it.startMs }
+    }
+
+    /**
+     * Where the 20-second analysis windows start for a stream of
+     * [durationMs]: seven windows spread across the usable timeline
+     * (skipping the opening 45s and the last 45s of credits), so the FPS
+     * drift estimate gets a full-runtime baseline instead of extrapolating
+     * from the first minutes. Pure and deterministic for unit tests.
+     * Degenerate durations collapse to fewer (or zero) windows: a stream
+     * no longer than one window yields a single window at 0, and a
+     * non-positive duration yields none (caller fails closed).
+     */
+    internal fun chunkTargets(
+        durationMs: Long,
+        chunkDurationMs: Long = CHUNK_DURATION_MS,
+    ): List<Long> {
+        if (durationMs <= 0L) return emptyList()
+        val chunk = chunkDurationMs.coerceAtLeast(1L)
+        if (durationMs <= chunk) return listOf(0L)
+        val start = minOf(45_000L, durationMs - chunk)
+        val latestStart = maxOf(start, durationMs - 45_000L - chunk)
+        val span = latestStart - start
+        if (span <= 0L) return listOf(start)
+        val fractions = listOf(0.0, 0.16, 0.33, 0.50, 0.66, 0.83, 1.0)
+        return fractions.map { fraction -> start + (span * fraction).toLong() }.distinct()
     }
 
     private fun toMillis(hStr: String, mStr: String, sStr: String, msStr: String): Long {
@@ -226,6 +252,8 @@ object AutoSubSyncEngine {
             1.0,
             25.0 / 23.976, // PAL 25fps subtitle playing on 23.976fps stream
             23.976 / 25.0, // 23.976fps subtitle playing on 25fps stream
+            24.0 / 23.976, // 24fps (theatrical) subtitle playing on 23.976fps stream
+            23.976 / 24.0, // 23.976fps subtitle playing on a 24fps stream
         )
         val maxSteps = ((safeMaxOffsetSec * 10.0) / 2.0).toInt() // 0.2s coarse step
         var bestScore = Double.NEGATIVE_INFINITY
@@ -535,14 +563,11 @@ object AutoSubSyncEngine {
                 durationHintMs
             }.coerceAtLeast(300_000L)
 
-            // 7 spaced windows across the first ~20 minutes, skipping opening 45s & credits
-            val maxSampleEndMs = min(formatDurationMs - 45_000L, 20 * 60_000L).coerceAtLeast(120_000L)
-            val targets = listOf(60_000L, 180_000L, 330_000L, 510_000L, 720_000L, 930_000L, 1_140_000L)
-                .filter { it + CHUNK_DURATION_MS <= maxSampleEndMs }
-                .ifEmpty {
-                    val span = (maxSampleEndMs - 30_000L).coerceAtLeast(60_000L)
-                    (0 until 5).map { idx -> 25_000L + (span * idx) / 5L }
-                }
+            // 20-second windows spread across the whole runtime (see
+            // chunkTargets): a drift baseline from the first minutes alone
+            // extrapolates badly over a two-hour film.
+            val targets = chunkTargets(formatDurationMs)
+            if (targets.isEmpty()) return emptyList()
 
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return emptyList()
             val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
