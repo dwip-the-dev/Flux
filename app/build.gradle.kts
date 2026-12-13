@@ -182,6 +182,10 @@ dependencies {
         exclude(group = "io.github.darkryh.moongetter", module = "moongetter-mega-jvm")
         exclude(group = "io.github.darkryh.moongetter", module = "moongetter-abyss")
         exclude(group = "io.github.darkryh.moongetter", module = "moongetter-abyss-jvm")
+        // Vidguard is deprecated upstream and pulls Rhino, whose
+        // MethodHandle.invokeExact use needs API 26+ (app minSdk is 24).
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard")
+        exclude(group = "io.github.darkryh.moongetter", module = "moongetter-vidguard-jvm")
     }
     // MoonClient request bodies are serializer-driven; match MoonGetter's
     // kotlinx-serialization version instead of inheriting it transitively.

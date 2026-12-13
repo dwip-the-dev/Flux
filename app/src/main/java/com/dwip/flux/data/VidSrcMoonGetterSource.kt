@@ -29,7 +29,6 @@ import com.ead.lib.moongetter.senvid.factory.SenvidFactory
 import com.ead.lib.moongetter.streamtape.factory.StreamtapeFactory
 import com.ead.lib.moongetter.streamwish.factory.StreamwishFactory
 import com.ead.lib.moongetter.uqload.factory.UqloadFactory
-import com.ead.lib.moongetter.vidguard.factory.VidguardFactory
 import com.ead.lib.moongetter.vihide.factory.VihideFactory
 import com.ead.lib.moongetter.vimeos.factory.VimeosFactory
 import com.ead.lib.moongetter.vk.factory.VKFactory
@@ -82,12 +81,13 @@ object VidSrcMoonGetterSource {
     private const val MOON_TIMEOUT_MS = 60_000L
 
     /**
-     * MoonGetter server bundle minus Mega/Abyss. Those two modules are
-     * excluded in `app/build.gradle.kts` (they pull ktor-client-okhttp ->
-     * OkHttp 5, overriding the app's OkHttp 4.12, and need a local proxy
-     * server lifecycle), so the upstream `serverBundle` array — which
-     * references their factories — cannot be used; the rest is listed
-     * explicitly, mirroring upstream's bundle order.
+     * MoonGetter server bundle minus Mega/Abyss/Vidguard. Those modules are
+     * excluded in `app/build.gradle.kts` (Mega/Abyss pull
+     * ktor-client-okhttp -> OkHttp 5, overriding the app's OkHttp 4.12, and
+     * need a local proxy server lifecycle; deprecated Vidguard pulls Rhino,
+     * whose MethodHandle use needs API 26+), so the upstream `serverBundle`
+     * array — which references their factories — cannot be used; the rest is
+     * listed explicitly, mirroring upstream's bundle order.
      */
     private val MOON_FACTORIES: Array<Server.Factory> = arrayOf(
         OnefichierFactory,
@@ -119,7 +119,6 @@ object VidSrcMoonGetterSource {
         VimeosFactory,
         VoeFactory,
         XTwitterFactory,
-        VidguardFactory,
         YourUploadFactory,
     )
 
