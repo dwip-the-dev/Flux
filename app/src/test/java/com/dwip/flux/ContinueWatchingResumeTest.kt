@@ -79,7 +79,7 @@ class ContinueWatchingResumeTest {
                     "Cookie" to "session=abc",
                 ),
             )
-        )
+        )!!
         assertEquals("https://host.test/e/1", ref.headers["Referer"])
         assertEquals("session=abc", ref.headers["Cookie"])
         assertTrue(!ref.headers.containsKey("Bad Header"))
@@ -137,6 +137,87 @@ class ContinueWatchingResumeTest {
             ContinueWatchingPolicy.persistedStreamFor(
                 entry, item("1399", kind = MediaKind.SERIES), season = 1, episode = 2,
             )?.url,
+        )
+    }
+
+    @Test
+    fun `loopback torrent urls are never persisted`() {
+        // Torrent-engine options point at an ephemeral 127.0.0.1 server that
+        // dies with the process; persisting one poisons Continue Watching
+        // with a permanently dead resume URL.
+        assertNull(
+            PersistedStreamRef.fromStreamOption(
+                StreamOption(label = "Torrent", url = "http://127.0.0.1:54321/stream/token.mkv")
+            )
+        )
+        val planted = PersistedStreamRef(url = "http://127.0.0.1:9999/stream/x.mkv")
+        assertNull(PersistedStreamRef.fromJson(planted.toJson()))
+    }
+
+    @Test
+    fun `ref preserves prefersMpv and embedded subtitles`() {
+        val ref = PersistedStreamRef.fromStreamOption(
+            StreamOption(
+                label = "1080p HEVC",
+                url = "https://cdn.test/hevc.mkv",
+                prefersMpv = true,
+                subtitles = listOf(
+                    com.dwip.flux.data.SubtitleTrack(url = "https://cdn.test/en.srt", lang = "en", source = "Addon"),
+                ),
+            )
+        )!!
+        assertTrue(ref.prefersMpv)
+        assertEquals(1, ref.subtitles.size)
+        val restored = PersistedStreamRef.fromJson(ref.toJson())!!
+        assertTrue(restored.prefersMpv)
+        assertEquals("https://cdn.test/en.srt", restored.subtitles[0].url)
+        assertEquals("en", restored.subtitles[0].lang)
+    }
+
+    @Test
+    fun `household profile json never carries tokens`() {
+        val profile = com.dwip.flux.data.HouseholdProfile(
+            id = "main", name = "Main",
+            traktClientSecret = "s", traktAccessToken = "a", traktRefreshToken = "r",
+            simklAccessToken = "sa",
+        )
+        val json = profile.toJson()
+        assertTrue(!json.has("traktClientSecret"))
+        assertTrue(!json.has("traktAccessToken"))
+        assertTrue(!json.has("traktRefreshToken"))
+        assertTrue(!json.has("simklAccessToken"))
+        assertTrue(!json.has("simklClientId"))
+    }
+
+    @Test
+    fun `pending resume is only consumed by a play-intent fetch`() {
+        val pending = PersistedStreamRef(url = "https://cdn.test/last.m3u8")
+        // Background detail fetch (autoPlay=false, no sheet) must not consume
+        // it — the later Play press is where the persisted stream applies.
+        assertNull(
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "550", pendingSeason = null, pendingEpisode = null,
+                item = item("550"), capturedSeason = null, capturedEpisode = null, playIntent = false,
+            )
+        )
+        assertEquals(
+            pending,
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "550", pendingSeason = null, pendingEpisode = null,
+                item = item("550"), capturedSeason = null, capturedEpisode = null, playIntent = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `pending resume does not leak into a different episode fetch`() {
+        val pending = PersistedStreamRef(url = "https://cdn.test/last.m3u8")
+        assertNull(
+            ContinueWatchingPolicy.consumePendingForFetch(
+                pending = pending, pendingItemKey = "1399", pendingSeason = 1, pendingEpisode = 2,
+                item = item("1399", kind = MediaKind.SERIES),
+                capturedSeason = 1, capturedEpisode = 3, playIntent = true,
+            )
         )
     }
 

@@ -469,11 +469,21 @@ object SubtitlePreferencePolicy {
             .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
             .trim().replace(Regex("""\s+"""), " ")
 
-    /** Unifies common ISO codes and English display names ("en" == "English"). */
-    private fun canonicalLanguage(raw: String?): String {
+    /**
+     * Unifies common ISO codes and English display names ("en" == "English").
+     * Tokenizes first (real engine labels carry qualifiers/regions like
+     * "English SDH" / "en-US"): the first token that maps through the alias
+     * table, or the first 2-letter code token, wins; unknown multiword
+     * strings fall back to the whole normalized form (legacy behavior).
+     */
+    internal fun canonicalLanguage(raw: String?): String {
         val normalized = normalize(raw)
-        if (normalized == "und" || normalized == "unknown") return ""
-        return LANGUAGE_ALIASES[normalized] ?: normalized
+        if (normalized.isEmpty() || normalized == "und" || normalized == "unknown") return ""
+        for (token in normalized.split(' ')) {
+            LANGUAGE_ALIASES[token]?.let { return it }
+            if (token.length == 2) return token
+        }
+        return normalized
     }
 
     private val LANGUAGE_ALIASES = mapOf(
@@ -491,6 +501,13 @@ object SubtitlePreferencePolicy {
         "bn" to "bengali", "ben" to "bengali", "bengali" to "bengali",
         "bg" to "bulgarian", "bul" to "bulgarian", "bulgarian" to "bulgarian",
         "zh" to "chinese", "zho" to "chinese", "chi" to "chinese", "chinese" to "chinese",
+        "nl" to "dutch", "nld" to "dutch", "dut" to "dutch", "dutch" to "dutch",
+        "tr" to "turkish", "tur" to "turkish", "turkish" to "turkish",
+        "sv" to "swedish", "swe" to "swedish", "swedish" to "swedish",
+        "da" to "danish", "dan" to "danish", "danish" to "danish",
+        "fi" to "finnish", "fin" to "finnish", "finnish" to "finnish",
+        "cs" to "czech", "ces" to "czech", "cze" to "czech", "czech" to "czech",
+        "hu" to "hungarian", "hun" to "hungarian", "hungarian" to "hungarian",
     )
 }
 

@@ -28,6 +28,15 @@
 -keep class com.dokar.quickjs.** { *; }
 # libtorrent4j (+ SWIG glue): JNI/SWIG-generated bindings.
 -keep class org.libtorrent4j.** { *; }
+# ONNX Runtime: native library resolves Java entry points by name from JNI;
+# its AAR consumer rules keep only telemetry classes, so keep the surface
+# SileroVadEngine uses (session creation degrades silently to DSP otherwise).
+-keep class ai.onnxruntime.** { *; }
+# MoonGetter: server factories are instantiated via Server.Factory objects
+# referenced from app code; keep the whole surface reachable-safe (release
+# R8 otherwise risks stripping extractor classes only used reflectively
+# through the bundle).
+-keep class com.ead.lib.moongetter.** { *; }
 -keep class org.libtorrent4j.swig.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;

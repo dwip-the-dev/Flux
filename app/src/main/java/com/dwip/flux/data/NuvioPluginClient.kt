@@ -197,9 +197,12 @@ object NuvioPluginClient {
         kind: MediaKind,
         season: Int? = null,
         episode: Int? = null,
+        imdbId: String? = null,
+        title: String? = null,
+        year: String? = null,
     ): List<FileLink> = coroutineScope {
         val out = java.util.Collections.synchronizedList(mutableListOf<FileLink>())
-        fetchPluginStreamsStreaming(plugins, tmdbId, kind, season, episode) { chunk ->
+        fetchPluginStreamsStreaming(plugins, tmdbId, kind, season, episode, imdbId, title, year) { chunk ->
             out.addAll(chunk)
         }
         out.toList()
@@ -211,10 +214,18 @@ object NuvioPluginClient {
         kind: MediaKind,
         season: Int? = null,
         episode: Int? = null,
+        imdbId: String? = null,
+        title: String? = null,
+        year: String? = null,
         onBatch: suspend (List<FileLink>) -> Unit,
     ) = coroutineScope {
-        val numericTmdb = tmdbId?.removePrefix("tmdb:")?.trim()?.takeIf { it.isNotBlank() } ?: return@coroutineScope
-        val mediaType = if (kind == MediaKind.SERIES) "tv" else "movie"
+        // A series request (season present) is TV even when the item kind is
+        // UNKNOWN; without a TMDB id, resolve from IMDb/title like the other
+        // TMDB-keyed sources instead of silently skipping every plugin.
+        val mediaType = if (kind == MediaKind.SERIES || season != null) "tv" else "movie"
+        val numericTmdb = tmdbId?.removePrefix("tmdb:")?.trim()?.takeIf { it.isNotBlank() }
+            ?: VidSrcMoonGetterSource.resolveTmdbId(null, imdbId, title, year, mediaType == "tv")?.toString()
+            ?: return@coroutineScope
         val active = plugins.filter { plugin ->
             plugin.enabled && (
                 plugin.supportedTypes.isEmpty() ||

@@ -204,6 +204,33 @@ import kotlin.math.roundToInt
  * boundary in these files goes through here so corrupt clocks degrade
  * to a large-but-sane value instead of wrapping or persisting.
  */
+/**
+ * Buffer/cache tuning shared by the engines so short seeks (±20–30s) replay
+ * from cache instead of rebuffering: ExoPlayer gets a disk segment cache
+ * (recently played bytes stay seekable) plus a deeper load-control buffer,
+ * libmpv gets forward + backward demuxer cache. Loopback streams (the local
+ * torrent engine) bypass the disk cache — their bytes already live on disk,
+ * and re-caching them would only churn the eviction budget.
+ */
+object PlayerBufferPolicy {
+    const val MIN_BUFFER_MS = 15_000
+    const val MAX_BUFFER_MS = 60_000
+    const val PLAYBACK_BUFFER_MS = 2_500
+    const val REBUFFER_BUFFER_MS = 5_000
+    const val CACHE_SIZE_BYTES = 512L * 1024 * 1024
+    const val MPV_CACHE_SECS = "60"
+    const val MPV_MAX_BYTES = "268435456"
+
+    fun isLoopbackHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.trim('[', ']') ?: return false
+        if (h.isEmpty()) return false
+        if (h == "localhost" || h == "::1") return true
+        // 127.0.0.0/8 numeric quads only ("127.example.com" is a DNS name).
+        val parts = h.split('.')
+        return parts.size == 4 && parts[0] == "127" && parts.all { p -> p.toIntOrNull() != null }
+    }
+}
+
 object EnginePlaybackPolicy {
 
     /** 10 years in ms: above any plausible media duration, below every engine's tick-overflow threshold. */
@@ -253,6 +280,30 @@ object EnginePlaybackPolicy {
             (errorCode != null && errorCode < 0) ||
             reasonCode == 4 ||
             reasonText.equals("error", ignoreCase = true)
+
+    /**
+     * Subtitle MIME type for [url]: decided by the URI *path* extension
+     * (query strings on signed CDN URLs routinely contain misleading
+     * substrings), falling back to body sniffing when a [bodyHint] is
+     * available and the path is extensionless. Unknown shapes default to
+     * SubRip, matching ExoPlayer's most common subtitle format.
+     */
+    fun subtitleMimeType(url: String, bodyHint: String? = null): String {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            path.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+            path.endsWith(".ass") || path.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+            path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+            bodyHint != null -> when {
+                bodyHint.trimStart().startsWith("WEBVTT") -> MimeTypes.TEXT_VTT
+                bodyHint.contains("[Script Info]") || bodyHint.contains("Dialogue:") -> MimeTypes.TEXT_SSA
+                bodyHint.contains("<tt", ignoreCase = true) ||
+                    bodyHint.contains("<subtitle", ignoreCase = true) -> MimeTypes.APPLICATION_TTML
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+            else -> MimeTypes.APPLICATION_SUBRIP
+        }
+    }
 
     // ------------------------------------------------- instant external subs (Exo)
 
@@ -305,7 +356,12 @@ object EnginePlaybackPolicy {
                 best = candidate
             }
         }
-        return best
+        // Only exact-identity matches (format id = URL, or exact
+        // "LANG · source" label) may take the instant path. A language-only
+        // match could be a built-in track that merely shares the language —
+        // selecting it would silently hijack the external/AI-synced sub the
+        // user actually picked, so those fall through to the rebuild path.
+        return if (bestScore >= 80) best else null
     }
 
     private val LANGUAGE_CODE_ALIASES = mapOf(

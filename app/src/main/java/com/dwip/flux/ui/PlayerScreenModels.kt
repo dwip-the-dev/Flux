@@ -311,6 +311,27 @@ object GestureZonePolicy {
     }
 }
 
+/**
+ * A non-zero subtitle delay only renders under libmpv (`sub-delay`); Exo/VLC
+ * have no equivalent runtime delay. Whenever a delay is in effect the player
+ * must be on MPV — including delays seeded from saved defaults at load and
+ * delays retained across a manual engine cycle — instead of silently
+ * showing undelayed subtitles under Exo/VLC.
+ */
+object SubtitleDelayEnginePolicy {
+    fun requiresMpv(delaySec: Double): Boolean = delaySec.isFinite() && kotlin.math.abs(delaySec) > 0.001
+}
+
+/**
+ * An AI auto-sync result may only be applied to the exact stream URL it was
+ * started on. The analysis runs for seconds; a source/episode switch in the
+ * meantime must not inherit the previous stream's synced file or delay.
+ */
+object AiSyncCompletionPolicy {
+    fun shouldApply(syncUrl: String?, currentUrl: String?): Boolean =
+        !syncUrl.isNullOrBlank() && syncUrl == currentUrl
+}
+
 object PauseCurtainTapPolicy {
     enum class Action { SHOW_CONTROLS }
 

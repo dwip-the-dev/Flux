@@ -68,6 +68,12 @@ object AutoSubSyncEngine {
     private const val MAX_OFFSET_SEC = 300.0
     private const val MAX_TIMESTAMP_MS = 24L * 3_600_000L
     private const val AUTO_SYNC_TIMEOUT_MS = 180_000L
+
+    // Absolute correlation floor: below this, the best (offset, speed) over the
+    // whole search grid is noise-level (maximizing over ~600 offsets x 5 speeds
+    // inflates weak correlations past the confidence gate on music/sparse
+    // dialogue), so confidence is capped under the caller's 0.12 apply-gate.
+    private const val MIN_CORRELATION_FLOOR = 0.15
     private const val CHUNK_DECODE_TIMEOUT_MS = 20_000L
 
     private val srtVttRegex = Regex(
@@ -243,8 +249,10 @@ object AutoSubSyncEngine {
                 subSq += centeredSub * centeredSub
             }
             val denom = audioNorm * sqrt(subSq).coerceAtLeast(1e-5)
-            // Prefer speed=1.0 gently unless drift clearly improves correlation
-            val penalty = if (abs(speed - 1.0) > 0.002) 0.015 else 0.0
+            // Prefer speed=1.0 gently unless drift clearly improves correlation.
+            // Any non-1.0 candidate takes the penalty (telecine diff is only
+            // ~0.001, below the old 0.002 threshold, and must not win for free).
+            val penalty = if (speed != 1.0) 0.015 else 0.0
             return (dot / denom) - penalty
         }
 
@@ -331,9 +339,14 @@ object AutoSubSyncEngine {
         }
 
         val rawConfidence = ((bestScore * 2.5) + ((bestScore - secondBestScore) * 3.0)).toFloat()
-        val confidence = if (rawConfidence.isFinite()) rawConfidence.coerceIn(0f, 1f) else 0f
+        val coercedConfidence = if (rawConfidence.isFinite()) rawConfidence.coerceIn(0f, 1f) else 0f
+        val confidence = if (bestScore < MIN_CORRELATION_FLOOR) {
+            minOf(coercedConfidence, 0.05f)
+        } else {
+            coercedConfidence
+        }
         val roundedOffset = (bestOffsetSec * 20.0).roundToLong() / 20.0
-        val fpsLabel = if (abs(bestSpeed - 1.0) > 0.002) {
+        val fpsLabel = if (bestSpeed != 1.0) {
             String.format(Locale.US, " · FPS %.4fx", bestSpeed)
         } else {
             ""
@@ -355,6 +368,43 @@ object AutoSubSyncEngine {
                 "Weak speech correlation (${boundedChunks.size} chunks); kept best estimate ${String.format(Locale.US, "%+.2fs", roundedOffset)}"
             },
         )
+    }
+
+    /**
+     * True when a sync result must be applied by rewriting the subtitle file
+     * (any detected FPS-ratio drift, telecine included) instead of a constant
+     * delay. Candidate speeds are discrete, so exact inequality is correct —
+     * the old `> 0.002` epsilon silently swallowed every 24↔23.976 result.
+     */
+    internal fun shouldRewriteWithTransform(speedRatio: Double): Boolean = speedRatio != 1.0
+
+    /**
+     * Picks which audio track (by index into [languages]) to analyze for VAD:
+     * the first whose canonical language matches [hint], else the first track.
+     * Containers often lead with commentary/descriptive audio whose activity
+     * correlates with nothing.
+     */
+    internal fun pickAudioTrackIndex(languages: List<String?>, hint: String?): Int {
+        val wanted = SubtitlePreferencePolicy.canonicalLanguage(hint)
+        if (wanted.isNotEmpty()) {
+            val idx = languages.indexOfFirst { SubtitlePreferencePolicy.canonicalLanguage(it) == wanted }
+            if (idx >= 0) return idx
+        }
+        return 0
+    }
+
+    /**
+     * Total size from a Range probe, or null when the response does not prove
+     * Range support. A Content-Range header (any 2xx) proves it; a bare 206
+     * Content-Length is trusted; a Range-ignoring 200 Content-Length is NOT
+     * (committing to the range source then fails every block).
+     */
+    internal fun probeTotalLength(code: Int, contentRange: String?, contentLength: String?): Long? {
+        if (code !in 200..299) return null
+        val totalFromRange = contentRange?.substringAfter('/')?.trim()?.toLongOrNull()
+        if (totalFromRange != null && totalFromRange > 1024L) return totalFromRange
+        if (code == 206) return contentLength?.toLongOrNull()?.takeIf { it > 1024L }
+        return null
     }
 
     /** File extension matching the subtitle format actually present in [body]. */
@@ -485,6 +535,7 @@ object AutoSubSyncEngine {
         headers: Map<String, String>,
         subtitleText: String,
         durationHintMs: Long,
+        audioHint: String? = null,
         onProgress: (String) -> Unit = {},
     ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -500,6 +551,7 @@ object AutoSubSyncEngine {
                 mediaUrl = mediaUrl,
                 headers = headers,
                 durationHintMs = durationHintMs,
+                audioHint = audioHint,
                 onProgress = onProgress,
             )
             if (chunks.isEmpty()) {
@@ -524,6 +576,7 @@ object AutoSubSyncEngine {
         mediaUrl: String,
         headers: Map<String, String>,
         durationHintMs: Long,
+        audioHint: String? = null,
         onProgress: (String) -> Unit,
     ): List<VadAudioChunk> {
         val extractor = MediaExtractor()
@@ -543,18 +596,25 @@ object AutoSubSyncEngine {
                 extractor.setDataSource(mediaUrl)
             }
 
-            var audioTrack = -1
-            var audioFormat: MediaFormat? = null
+            // Pick the audio track matching the preferred language when the
+            // container offers several (commentary/descriptive dubs correlate
+            // with nothing); falls back to the first audio track.
+            val audioIndices = mutableListOf<Int>()
+            val audioFormats = mutableListOf<MediaFormat>()
+            val audioLanguages = mutableListOf<String?>()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
-                    audioTrack = i
-                    audioFormat = fmt
-                    break
+                    audioIndices += i
+                    audioFormats += fmt
+                    audioLanguages += fmt.getString(MediaFormat.KEY_LANGUAGE)
                 }
             }
-            if (audioTrack < 0 || audioFormat == null) return emptyList()
+            if (audioIndices.isEmpty()) return emptyList()
+            val pickedPos = pickAudioTrackIndex(audioLanguages, audioHint)
+            val audioTrack = audioIndices[pickedPos]
+            val audioFormat = audioFormats[pickedPos]
             extractor.selectTrack(audioTrack)
 
             val formatDurationMs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
@@ -872,10 +932,7 @@ object AutoSubSyncEngine {
             .build()
         return runCatching {
             Http.playerClient.newCall(req).execute().use { res ->
-                val cr = res.header("Content-Range") // e.g., bytes 0-1/123456789
-                val totalFromRange = cr?.substringAfter('/')?.trim()?.toLongOrNull()
-                if (totalFromRange != null && totalFromRange > 1024L) return@use totalFromRange
-                res.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1024L } ?: -1L
+                probeTotalLength(res.code, res.header("Content-Range"), res.header("Content-Length")) ?: -1L
             }
         }.getOrDefault(-1L)
     }

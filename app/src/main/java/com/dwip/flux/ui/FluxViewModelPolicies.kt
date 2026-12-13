@@ -128,6 +128,21 @@ object FailoverGuard {
 }
 
 /**
+ * Pure failover-banner lifetime policy: success banners ("Playing backup: …",
+ * "Auto-failover: …") are informational — playback has recovered, so they
+ * auto-clear after a short delay. Error/progress banners (all sources
+ * failed, trying-backup progress, raw failure reasons) stay until the user
+ * acts (manual switch clears them). Previously success banners were set
+ * on failover and never removed, sticking on screen for the whole session.
+ */
+object FailoverBannerPolicy {
+    fun shouldAutoClear(banner: String?): Boolean {
+        val text = banner?.trim().orEmpty()
+        return text.startsWith("Playing backup:") || text.startsWith("Auto-failover:")
+    }
+}
+
+/**
  * Pure 30s persist-throttle for playback-progress saves: the same
  * title+episode may persist at most once per [THROTTLE_MS]. Duration-less
  * saves (close paths) always persist, a backwards wall-clock jump never
@@ -582,6 +597,30 @@ object ContinueWatchingPolicy {
      * episode than the one that was played. A null season/episode on either
      * side (movies) does not block the match.
      */
+    /**
+     * Decides whether a stashed pending-resume stream may be consumed by
+     * this fetch: only play-intent fetches (autoplay or sheet-opening play)
+     * consume it — background detail prefetch must not eat the ref before
+     * the user's actual Play press (movies hit exactly that path) — and
+     * only when item+episode still match. The caller clears the pending
+     * fields whenever [playIntent] is true (consumed or discarded).
+     */
+    fun consumePendingForFetch(
+        pending: PersistedStreamRef?,
+        pendingItemKey: String?,
+        pendingSeason: Int?,
+        pendingEpisode: Int?,
+        item: MediaItem,
+        capturedSeason: Int?,
+        capturedEpisode: Int?,
+        playIntent: Boolean,
+    ): PersistedStreamRef? {
+        if (!playIntent || pending == null) return null
+        if (pendingItemKey != keyFor(item)) return null
+        if (pendingSeason != capturedSeason || pendingEpisode != capturedEpisode) return null
+        return pending
+    }
+
     fun persistedStreamFor(
         entry: HistoryEntry,
         item: MediaItem,
@@ -597,6 +636,140 @@ object ContinueWatchingPolicy {
             it.url.startsWith("http://", ignoreCase = true) ||
                 it.url.startsWith("https://", ignoreCase = true)
         }
+    }
+}
+
+/**
+ * Pure merge policy for Trakt/Simkl full-library sync: a remote snapshot must
+ * never wholesale-replace local state. Newer entry wins per item+episode,
+ * the loser's persisted last-played stream is carried over when the winner
+ * has none, local-only entries survive, and watched sets union.
+ */
+object LibraryMergePolicy {
+
+    private fun historyKey(entry: HistoryEntry): String =
+        "${ContinueWatchingPolicy.keyFor(entry)}|${entry.season}|${entry.episode}"
+
+    fun mergeHistory(local: List<HistoryEntry>, remote: List<HistoryEntry>): List<HistoryEntry> {
+        val byKey = LinkedHashMap<String, HistoryEntry>()
+        for (entry in remote) byKey[historyKey(entry)] = entry
+        for (entry in local) {
+            val key = historyKey(entry)
+            val existing = byKey[key]
+            byKey[key] = when {
+                existing == null -> entry
+                entry.updatedAt >= existing.updatedAt ->
+                    if (entry.lastStream == null) entry.copy(lastStream = existing.lastStream) else entry
+                else -> if (existing.lastStream == null) existing.copy(lastStream = entry.lastStream) else existing
+            }
+        }
+        return byKey.values.sortedByDescending { it.updatedAt }
+    }
+
+    fun unionIds(local: Set<String>, remote: Set<String>): Set<String> = local + remote
+
+    fun unionEpisodes(
+        local: Map<String, Set<String>>,
+        remote: Map<String, Set<String>>,
+    ): Map<String, Set<String>> {
+        val out = LinkedHashMap<String, MutableSet<String>>()
+        remote.forEach { (key, eps) -> out[key] = eps.toMutableSet() }
+        local.forEach { (key, eps) -> out.getOrPut(key) { mutableSetOf() }.addAll(eps) }
+        return out
+    }
+
+    /** Local ratings win per key; remote-only keys are kept. */
+    fun mergeRatings(local: Map<String, Int>, remote: Map<String, Int>): Map<String, Int> = remote + local
+
+    fun mergeWatchlist(local: List<MediaItem>, remote: List<MediaItem>): List<MediaItem> {
+        val seen = HashSet<String>()
+        val out = mutableListOf<MediaItem>()
+        for (item in remote + local) {
+            if (seen.add(ContinueWatchingPolicy.keyFor(item))) out += item
+        }
+        return out
+    }
+
+    fun mergeRecords(
+        local: List<WatchedMediaRecord>,
+        remote: List<WatchedMediaRecord>,
+    ): List<WatchedMediaRecord> {
+        val byKey = LinkedHashMap<String, WatchedMediaRecord>()
+        for (record in remote) byKey[ContinueWatchingPolicy.keyFor(record.item)] = record
+        for (record in local) {
+            val key = ContinueWatchingPolicy.keyFor(record.item)
+            val existing = byKey[key]
+            if (existing == null || record.lastWatchedAtMs >= existing.lastWatchedAtMs) {
+                byKey[key] = record
+            }
+        }
+        return byKey.values.sortedByDescending { it.lastWatchedAtMs }
+    }
+}
+
+/**
+ * Pure filter for meta-search torrent hits (Knaben et al.): a hit is only
+ * selectable for the requested title when its label actually denotes that
+ * title (year-compatible when the label carries a year) and, for episode
+ * requests, carries the exact SxxExx/NNxNN token. Unfiltered hits let the
+ * sheet (and autoplay) land on another episode or a same-name movie.
+ */
+object TorrentTitleFilter {
+
+    private val EPISODE_TOKEN = Regex("""(?i)\bS(\d{1,3})E(\d{1,3})\b|\b(\d{1,3})x(\d{1,3})\b""")
+    private val YEAR_TOKEN = Regex("""\b(?:19|20)\d{2}\b""")
+
+    fun matches(
+        label: String,
+        title: String,
+        year: String?,
+        season: Int?,
+        episode: Int?,
+    ): Boolean {
+        val lowerLabel = label.lowercase()
+        val normalizedTitle = normalize(title)
+        if (normalizedTitle.isNotEmpty() && !lowerLabel.contains(normalizedTitle)) {
+            val tokens = normalizedTitle.split(' ').filter { it.length > 1 }
+            if (tokens.isEmpty() || !tokens.all { lowerLabel.contains(it) }) return false
+        }
+        if (season != null && episode != null) {
+            val match = EPISODE_TOKEN.find(label) ?: return false
+            val foundSeason = match.groupValues[1].ifBlank { match.groupValues[3] }.toIntOrNull() ?: return false
+            val foundEpisode = match.groupValues[2].ifBlank { match.groupValues[4] }.toIntOrNull() ?: return false
+            if (foundSeason != season || foundEpisode != episode) return false
+        }
+        val wantedYear = year?.trim()?.toIntOrNull()
+        if (wantedYear != null) {
+            val years = YEAR_TOKEN.findAll(label).mapNotNull { it.value.toIntOrNull() }.toList()
+            if (years.isNotEmpty() && wantedYear !in years) return false
+        }
+        return true
+    }
+
+    private fun normalize(raw: String): String =
+        raw.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+}
+
+/**
+ * Pure guard for next-episode advancement after completion: the async
+ * advance (detail fetch in flight) must not clobber the live resume entry
+ * when the user has rewound or moved on, and must never fabricate a next
+ * episode the guide doesn't contain.
+ */
+object NextUpAdvancePolicy {
+
+    fun shouldAdvance(
+        current: HistoryEntry?,
+        completedSeason: Int,
+        completedEpisode: Int,
+        nextEpisodeFound: Boolean,
+    ): Boolean {
+        if (!nextEpisodeFound) return false
+        if (current == null) return true
+        if (current.isNextUp) return false
+        return current.season == completedSeason &&
+            current.episode == completedEpisode &&
+            current.progress >= 0.80f
     }
 }
 
