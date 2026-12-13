@@ -1,0 +1,101 @@
+# Qlty configuration — used by both Qlty CLI (`qlty check` in CI) and
+# Qlty Cloud (the GitHub app that grades maintainability/security/coverage).
+# Based on Qlty's generated Kotlin template (qltysh/example-kotlin), adapted
+# for this Android project: Android test source sets count as tests, Gradle
+# caches are excluded, and formatting-only plugins report as comments
+# instead of failing the build on the pre-existing codebase.
+config_version = "0"
+
+exclude_patterns = [
+  "*_min.*",
+  "*-min.*",
+  "*.min.*",
+  "**/*.d.ts",
+  "**/.gradle/**",
+  "**/.yarn/**",
+  "**/bower_components/**",
+  "**/build/**",
+  "**/cache/**",
+  "**/config/**",
+  "**/db/**",
+  "**/deps/**",
+  "**/dist/**",
+  "**/extern/**",
+  "**/external/**",
+  "**/generated/**",
+  "**/Godeps/**",
+  "**/gradlew/**",
+  "**/mvnw/**",
+  "**/node_modules/**",
+  "**/protos/**",
+  "**/seed/**",
+  "**/target/**",
+  "**/testdata/**",
+  "**/vendor/**",
+  "**/assets/**",
+]
+
+test_patterns = [
+  "**/test/**",
+  "**/androidTest/**",
+  "**/spec/**",
+  "**/*.test.*",
+  "**/*.spec.*",
+  "**/*_test.*",
+  "**/*_spec.*",
+  "**/test_*.*",
+  "**/spec_*.*",
+]
+
+[smells]
+mode = "comment"
+
+[[source]]
+name = "default"
+default = true
+
+[[plugin]]
+name = "actionlint"
+
+[[plugin]]
+name = "checkov"
+
+[[plugin]]
+name = "markdownlint"
+mode = "comment"
+
+[[plugin]]
+name = "prettier"
+mode = "comment"
+
+[[plugin]]
+name = "radarlint-kotlin"
+mode = "monitor"
+
+[[plugin]]
+name = "ripgrep"
+mode = "comment"
+
+[[plugin]]
+name = "trivy"
+drivers = [
+  "config",
+]
+
+[[plugin]]
+name = "trufflehog"
+
+[[plugin]]
+name = "yamllint"
+
+[[triage]]
+match.file_patterns = [".github/workflows/*"]
+match.rules = ["yamllint:line-length"]
+set.ignored = true
+
+# Prettier normalizes inline comments to one leading space, which conflicts
+# with yamllint's default two-space requirement
+[[triage]]
+match.file_patterns = [".github/workflows/*"]
+match.rules = ["yamllint:comments"]
+set.ignored = true
