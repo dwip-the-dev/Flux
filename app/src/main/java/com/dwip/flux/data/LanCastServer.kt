@@ -95,6 +95,9 @@ class FluxLanServer(
     private var phoneDurationMsValue: Long = 0L
 
     @Volatile
+    private var phoneSpeedValue: Float = 1f
+
+    @Volatile
     private var streamSeq: Int = 0
 
     @Volatile
@@ -139,10 +142,11 @@ class FluxLanServer(
 
     val isRunning: Boolean get() = running.get()
 
-    fun updatePhoneState(posMs: Long, paused: Boolean, durationMs: Long) {
+    fun updatePhoneState(posMs: Long, paused: Boolean, durationMs: Long, speed: Float) {
         phonePosMsValue = posMs.coerceAtLeast(0L)
         phonePausedValue = paused
         phoneDurationMsValue = durationMs.coerceAtLeast(0L)
+        phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
     }
 
     fun transcodeFailure(): String? = transcoder?.failure
@@ -365,6 +369,7 @@ class FluxLanServer(
                     .put("phonePosMs", phonePosMsValue)
                     .put("phonePaused", phonePausedValue)
                     .put("phoneDurationMs", phoneDurationMsValue)
+                    .put("phoneSpeed", phoneSpeedValue.toDouble())
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")

@@ -140,10 +140,11 @@ __HLS_SCRIPT__
     if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
     v.muted = !!st.audioToPhone;
     if (typeof st.phonePosMs === 'undefined') return;
+    var baseRate = (typeof st.phoneSpeed === 'number' && isFinite(st.phoneSpeed) && st.phoneSpeed > 0) ? st.phoneSpeed : 1;
     var targetMs = Math.max(0, st.phonePosMs - subOffsetMs);
     if (st.phonePaused) {
       if (!v.paused) v.pause();
-      if (v.playbackRate !== 1) v.playbackRate = 1;
+      if (v.playbackRate !== baseRate) v.playbackRate = baseRate;
       return;
     }
     if (v.paused) { var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
@@ -151,13 +152,13 @@ __HLS_SCRIPT__
     var drift = v.currentTime * 1000 - targetMs;
     if (drift > 300 || drift < -300) {
       try { v.currentTime = targetMs / 1000; } catch (e) {}
-      v.playbackRate = 1;
+      v.playbackRate = baseRate;
     } else if (drift > 40) {
-      v.playbackRate = Math.max(0.97, 1 - drift / 10000);
+      v.playbackRate = Math.max(baseRate * 0.97, baseRate * (1 - drift / 10000));
     } else if (drift < -40) {
-      v.playbackRate = Math.min(1.03, 1 - drift / 10000);
-    } else if (v.playbackRate !== 1) {
-      v.playbackRate = 1;
+      v.playbackRate = Math.min(baseRate * 1.03, baseRate * (1 - drift / 10000));
+    } else if (v.playbackRate !== baseRate) {
+      v.playbackRate = baseRate;
     }
   }
   setInterval(function(){
