@@ -3623,8 +3623,9 @@ class FluxViewModel : ViewModel() {
     // -------------------------------------------------------------------------
     // Play on PC (LAN cast): phone-hosted server + PC browser stream page.
     // The server instance itself is stateless UI-wise; lanCastUi mirrors its
-    // lifecycle for the player dialog. Playback sync itself lives in
-    // PlayerScreen (it owns the engine bindings), driven by LanSyncPolicy.
+    // lifecycle for the player dialog. Playback itself lives in
+    // PlayerScreen (it owns the engine bindings); the phone is the timeline
+    // master and the PC page mirrors it via /state.
     // -------------------------------------------------------------------------
 
     val lanServer = FluxLanServer(FluxApp.instance.cacheDir)

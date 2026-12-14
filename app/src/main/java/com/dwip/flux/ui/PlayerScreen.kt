@@ -1055,55 +1055,16 @@ fun PlayerScreen(
         }
     }
 
-    // Phone-audio sync slave: the PC page is master (its beacons land in
-    // lanServer.pcSnapshot()). Drives the existing engine bindings; stale
-    // beacons (>3s, e.g. page closed) never touch the engine, and any
-    // rate nudge is restored to the user's base speed on the way out.
-    LaunchedEffect(lanCastUi.running, lanCastUi.audioToPhone) {
+    // Phone-master mirror push: while casting, the phone timeline is the
+    // source of truth and the PC page follows it (see the page's mirror
+    // poll). Pushes position/pause at 2x/sec for /state consumers; the PC
+    // applies seek/rate corrections itself, so no engine fighting happens here.
+    LaunchedEffect(lanCastUi.running) {
         val server = lanServer
-        if (server == null || !lanCastUi.running || !lanCastUi.audioToPhone) return@LaunchedEffect
-        var lastRate = 1f
-        var syncPausedByUs = false
-        try {
-            while (true) {
-                val pc = server.pcSnapshot()
-                if (!isScrubbing && SystemClock.elapsedRealtime() - pc.updatedAtMs < 3_000L) {
-                    when (val action = LanSyncPolicy.decide(pc.posMs, pc.paused, positionMs, playIntent)) {
-                        LanSyncAction.None -> Unit
-                        LanSyncAction.PausePhone -> {
-                            applyPausedIntent(true)
-                            syncPausedByUs = true
-                        }
-                        LanSyncAction.PlayPhone -> {
-                            // Only auto-resume a pause WE imposed; a manual
-                            // phone pause while the PC plays stays paused.
-                            if (syncPausedByUs) {
-                                applyPausedIntent(false)
-                                syncPausedByUs = false
-                            }
-                        }
-                        is LanSyncAction.SeekPhone -> {
-                            positionMs = action.positionMs
-                            lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
-                            seekToFn(action.positionMs)
-                            // Keep lastRate tracking the rate actually applied
-                            // to the engine: resetting it to 1f here without
-                            // resetting the engine would skip the restore call
-                            // on the next in-deadband beacon.
-                        }
-                        is LanSyncAction.AdjustSpeed -> {
-                            val targetRate = if (action.rate == 1f) speed else action.rate
-                            if (kotlin.math.abs(targetRate - lastRate) > 0.005f) {
-                                setSpeedFn(targetRate)
-                                lastRate = targetRate
-                            }
-                        }
-                    }
-                }
-                delay(500L)
-            }
-        } finally {
-            if (lastRate != 1f) setSpeedFn(speed)
+        if (server == null || !lanCastUi.running) return@LaunchedEffect
+        while (true) {
+            server.updatePhoneState(positionMs, !playIntent, durationMs)
+            delay(500L)
         }
     }
 
@@ -1259,6 +1220,8 @@ fun PlayerScreen(
                     resizeMode = resizeMode,
                     speed = speed,
                     startPaused = !playIntent,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
                     onStateUpdate = { playing, buffering, pos, buf, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -1321,6 +1284,8 @@ fun PlayerScreen(
                     resizeMode = resizeMode,
                     speed = speed,
                     startPaused = !playIntent,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
                     onStateUpdate = { playing, buffering, pos, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -1371,6 +1336,8 @@ fun PlayerScreen(
                     resumePositionMs = positionMs,
                     speed = speed,
                     startPaused = !playIntent,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
                     activeExternalSub = activeExternalSub,
                     onExternalSubUnsupported = {
                         // VLC addSlave didn't stick; libmpv hot-adds instead.
@@ -1418,6 +1385,17 @@ fun PlayerScreen(
                     },
                 )
             }
+        }
+
+        // LAN-cast mirror: while the PC page is connected the phone screen
+        // stays black (VLC-style) — engines also disable their video track in
+        // audioOnly mode. Non-clickable, so taps still reach the gesture layer.
+        if (lanCastUi.running && lanCastUi.pcConnected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            )
         }
 
         // Gesture layer (Tap = show/hide HUD · Double-tap L/R = escalating

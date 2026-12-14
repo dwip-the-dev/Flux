@@ -38,22 +38,15 @@ data class LanStream(
     val audioLangHint: String? = null,
 )
 
-/** Latest playback beacon from the PC page (`POST /sync`). */
-data class LanPcState(
-    val posMs: Long = 0L,
-    val paused: Boolean = true,
-    val durationMs: Long = 0L,
-    val updatedAtMs: Long = 0L,
-)
+
 
 /**
  * Phone-hosted LAN server for Play-on-PC: serves a minimal stream page at
  * `/`, range-proxies the current direct media at `/stream`, rewrites and
  * proxies HLS playlists/segments (under `/hls/` and `/seg/`), serves
- * subtitle text at `/subtitle`, and accepts playback beacons at
- * `POST /sync` so the phone
- * can route audio to its own speaker in sync with the PC video (see
- * `LanSyncPolicy`, driven from PlayerScreen).
+ * subtitle text at `/subtitle`, and publishes the phone playback state at
+ * `/state` so the PC page mirrors the phone timeline (phone is master;
+ * the page applies seek/rate corrections itself).
  *
  * Raw sockets on purpose: no new dependency, full control over Range
  * passthrough (browser `<video>` seeking depends on 206 relaying), and
@@ -71,8 +64,16 @@ class FluxLanServer(private val cacheDir: File) {
     @Volatile
     private var stream: LanStream? = null
 
+    // Phone-master mirror state, pushed by PlayerScreen at 2x/sec; the PC
+    // page polls /state and follows this timeline (seek/rate corrections).
     @Volatile
-    private var pcState = LanPcState()
+    private var phonePosMsValue: Long = 0L
+
+    @Volatile
+    private var phonePausedValue: Boolean = true
+
+    @Volatile
+    private var phoneDurationMsValue: Long = 0L
 
     @Volatile
     private var streamSeq: Int = 0
@@ -108,9 +109,7 @@ class FluxLanServer(private val cacheDir: File) {
     @Volatile
     private var transcoder: LanCastTranscoder? = null
 
-    /** Source-timeline position the active transcode started at; PC beacons are normalized by it. */
-    @Volatile
-    private var transcodeBaseMs: Long = 0L
+
 
     private val running = AtomicBoolean(false)
     private val connectedFired = AtomicBoolean(false)
@@ -121,7 +120,11 @@ class FluxLanServer(private val cacheDir: File) {
 
     val isRunning: Boolean get() = running.get()
 
-    fun pcSnapshot(): LanPcState = pcState
+    fun updatePhoneState(posMs: Long, paused: Boolean, durationMs: Long) {
+        phonePosMsValue = posMs.coerceAtLeast(0L)
+        phonePausedValue = paused
+        phoneDurationMsValue = durationMs.coerceAtLeast(0L)
+    }
 
     fun transcodeFailure(): String? = transcoder?.failure
 
@@ -135,7 +138,6 @@ class FluxLanServer(private val cacheDir: File) {
         this.stream = stream
         this.onPcConnected = onPcConnected
         connectedFired.set(false)
-        pcState = LanPcState()
         streamSeq = 0
         variantUrls = emptyList()
         segmentUrls = emptyList()
@@ -185,7 +187,6 @@ class FluxLanServer(private val cacheDir: File) {
         segmentUrlsByVariant = emptyMap()
         subtitleCacheUrl = null
         subtitleCacheText = ""
-        pcState = LanPcState(posMs = stream.resumeMs.coerceAtLeast(0L), paused = true, updatedAtMs = 0L)
         if (stream.transcode) startTranscoder(stream) else stopTranscoder()
     }
 
@@ -204,14 +205,12 @@ class FluxLanServer(private val cacheDir: File) {
         val dir = File(cacheDir, "lancast_${System.currentTimeMillis()}")
         val tc = LanCastTranscoder(forStream, dir)
         transcoder = tc
-        transcodeBaseMs = forStream.resumeMs.coerceAtLeast(0L)
         tc.start()
     }
 
     private fun stopTranscoder() {
         val tc = transcoder ?: return
         transcoder = null
-        transcodeBaseMs = 0L
         runCatching { tc.stop() }
         runCatching { tc.segmentDir.deleteRecursively() }
     }
@@ -330,29 +329,19 @@ class FluxLanServer(private val cacheDir: File) {
             }
             path == "/subtitle" -> serveSubtitle(out, snap)
             path == "/state" -> {
+                markConnected()
                 val json = JSONObject()
                     .put("audioToPhone", audioToPhone)
                     .put("streamSeq", streamSeq)
                     .put("title", snap?.title.orEmpty())
+                    .put("phonePosMs", phonePosMsValue)
+                    .put("phonePaused", phonePausedValue)
+                    .put("phoneDurationMs", phoneDurationMsValue)
+                    .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")
+                    .put("transcodeAudioNote", transcoder?.audioNote ?: "")
                 writeText(out, 200, "application/json", json.toString())
-            }
-            path == "/sync" && method == "POST" -> {
-                val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
-                if (json != null) {
-                    // Transcoded timelines start at the resume point; normalize
-                    // beacons back to the source timeline the phone syncs against.
-                    val baseOffset = if (transcoder != null) transcodeBaseMs else 0L
-                    pcState = LanPcState(
-                        posMs = (json.optLong("posMs", 0L) + baseOffset).coerceAtLeast(0L),
-                        paused = json.optBoolean("paused", true),
-                        durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
-                        updatedAtMs = SystemClock.elapsedRealtime(),
-                    )
-                    markConnected()
-                }
-                writeText(out, 200, "application/json", "{}")
             }
             else -> writeText(out, 404, "text/plain", "Not found")
         }
@@ -414,7 +403,7 @@ class FluxLanServer(private val cacheDir: File) {
         // Retention window: keep the last 20s behind the playhead on disk
         // (backward seeks stay playable) while everything generated ahead
         // of the playhead remains listed as the forward buffer.
-        val playheadUs = (pcState.posMs - transcodeBaseMs).coerceAtLeast(0L) * 1000L
+        val playheadUs = (phonePosMsValue - tc.timelineBaseMs()).coerceAtLeast(0L) * 1000L
         tc.pruneBeforeUs(playheadUs - 20_000_000L)
         val seqBase = tc.segmentBaseIndex()
         val durations = tc.segmentDurations().toMutableList()

@@ -947,42 +947,9 @@ object LanCastPolicy {
 // phone automatically. The only persisted FluxStream setting is the default
 // audio routing (see Prefs.lanCastAudioPhone).
 
-/** One sync-loop decision for the phone-audio slave (PC page is master). */
-sealed interface LanSyncAction {
-    data object None : LanSyncAction
-    data object PausePhone : LanSyncAction
-    data object PlayPhone : LanSyncAction
-    data class SeekPhone(val positionMs: Long) : LanSyncAction
-    data class AdjustSpeed(val rate: Float) : LanSyncAction
-}
-
-/**
- * Pure drift policy for phone-speaker audio following the PC browser video:
- * pause/play follow the PC; drift beyond [SEEK_THRESHOLD_MS] seeks the phone
- * to the PC position; smaller drift nudges playback rate back toward sync
- * (phone ahead → slower, behind → faster), clamped to a subtle range so the
- * correction is inaudible. Exact/near-exact sync resets to 1.0x.
- */
-object LanSyncPolicy {
-    const val SEEK_THRESHOLD_MS = 300L
-    const val DEADBAND_MS = 40L
-
-    fun decide(
-        pcPosMs: Long,
-        pcPaused: Boolean,
-        phonePosMs: Long,
-        phonePaused: Boolean,
-    ): LanSyncAction {
-        if (pcPaused) return if (!phonePaused) LanSyncAction.PausePhone else LanSyncAction.None
-        if (phonePaused) return LanSyncAction.PlayPhone
-        val drift = phonePosMs - pcPosMs
-        if (drift > SEEK_THRESHOLD_MS || drift < -SEEK_THRESHOLD_MS) {
-            return LanSyncAction.SeekPhone(pcPosMs.coerceAtLeast(0L))
-        }
-        if (drift in -DEADBAND_MS..DEADBAND_MS) return LanSyncAction.AdjustSpeed(1f)
-        return LanSyncAction.AdjustSpeed((1f - drift / 10_000f).coerceIn(0.97f, 1.03f))
-    }
-}
+// Phone-master mirror sync has no phone-side policy: PlayerScreen pushes
+// its timeline to the server (/state) and the PC page applies seek/rate
+// corrections itself (see LanCastPage).
 
 /**
  * Rewrites an HLS playlist for the phone-hosted proxy: segment, key and map

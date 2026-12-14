@@ -58,6 +58,8 @@ internal fun VlcEngineView(
     resumePositionMs: Long,
     speed: Float,
     startPaused: Boolean = false,
+    audioOnly: Boolean = false,
+    muted: Boolean = false,
     activeExternalSub: SubtitleTrack? = null,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
@@ -128,7 +130,15 @@ internal fun VlcEngineView(
     val latestResumePositionMs by rememberUpdatedState(resumePositionMs)
     val latestSpeed by rememberUpdatedState(speed)
     val latestStartPaused by rememberUpdatedState(startPaused)
+    val latestAudioOnly by rememberUpdatedState(audioOnly)
     val latestActiveExternalSub by rememberUpdatedState(activeExternalSub)
+
+    // LAN-cast mirror mode: mute silences the phone in PC-audio routing
+    // (video-off applies at media load via :no-video; the black overlay
+    // covers the transition for mid-stream toggles).
+    LaunchedEffect(muted) {
+        if (!vlcDisposed.get()) runCatching { mediaPlayer.volume = if (muted) 0 else 100 }
+    }
 
     // Audio focus, mirroring the libmpv engine: request (empty listener) when
     // playback actually starts so the system can duck/pause us correctly when
@@ -333,6 +343,7 @@ internal fun VlcEngineView(
             // external sub as a load-time media option instead.
             val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
             subFile?.takeIf { it.isNotBlank() }?.let { m.addOption(":sub-file=$it") }
+            if (latestAudioOnly) m.addOption(":no-video")
             mediaPlayer.media = m
             m
         }.getOrNull()

@@ -117,6 +117,9 @@ class LanCastTranscoder(
 
     fun segmentBaseIndex(): Int = writer?.baseIndex() ?: 0
 
+    /** Source-timeline position (ms) the generated TS timeline starts at. */
+    fun timelineBaseMs(): Long = writer?.baseTimelineMs() ?: 0L
+
     fun openSegmentDurationSec(): Double = writer?.openSegmentDurationSec() ?: 0.0
 
     private fun fail(message: String) {
@@ -828,6 +831,10 @@ internal class TsSegmentWriter(
     }
 
     fun baseIndex(): Int = baseIndexValue
+
+    /** Source-timeline start (ms) of the generated timeline: first sample PTS. */
+    @Synchronized
+    fun baseTimelineMs(): Long = if (baseUs < 0) 0L else baseUs / 1000L
 
     /**
      * Drops completed segments ending at or before [thresholdUs] (files

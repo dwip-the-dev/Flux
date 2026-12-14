@@ -204,6 +204,8 @@ internal fun MpvEngineView(
     resizeMode: Int,
     speed: Float,
     startPaused: Boolean,
+    audioOnly: Boolean = false,
+    muted: Boolean = false,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
@@ -451,6 +453,16 @@ internal fun MpvEngineView(
     // change without that call (e.g. a lagging binding) never landed.
     LaunchedEffect(speed) {
         if (speed > 0f) hostView.setSpeed(speed.toDouble())
+    }
+
+    // LAN-cast mirror mode: video off (phone screen black) while the PC
+    // mirrors playback; mute silences the phone in PC-audio routing.
+    LaunchedEffect(audioOnly) {
+        hostView.setVideoEnabled(!audioOnly)
+    }
+
+    LaunchedEffect(muted) {
+        hostView.setMuted(muted)
     }
 
     LaunchedEffect(resizeMode) {
@@ -818,6 +830,14 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     fun setSpeed(speed: Double) {
         val safeSpeed = EnginePlaybackPolicy.sanitizeSpeed(speed) ?: return
         exec { mpv.setPropertyDouble("speed", safeSpeed) }
+    }
+
+    fun setVideoEnabled(enabled: Boolean) = exec {
+        mpv.setPropertyString("vid", if (enabled) "auto" else "no")
+    }
+
+    fun setMuted(muted: Boolean) = exec {
+        mpv.setPropertyBoolean("mute", muted)
     }
 
     fun applyResizeMode(mode: Int) {
