@@ -43,7 +43,17 @@ internal object LanCastPage {
             .replace("__AUDIOLABEL__", audioLabel)
             .replace(
                 "__AUDIOLANG__",
-                (stream.audioLangHint ?: "").replace("\\", "\\\\").replace("\"", "\\\""),
+                // Script-context escaping: backslash/quote for the JS
+                // string, plus < (and line separators) so an attacker-
+                // controlled track label can never close the inline
+                // <script> element and inject code into the PC page.
+                (stream.audioLangHint ?: "")
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"")
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                    .replace("\u2028", "\\u2028")
+                    .replace("\u2029", "\\u2029"),
             )
             .replace("__HLS_SCRIPT__", hlsScript)
     }
@@ -119,6 +129,8 @@ __HLS_SCRIPT__
   // Start muted regardless of routing so autoplay is never blocked;
   // unmute on the first user gesture when sound belongs on the PC.
   var lastAudioToPhone = ('__AUDIOPHONE__' === '1');
+  var loadedAudioToPhone = lastAudioToPhone;
+  var routingReloadDone = false;
   var userGestured = false;
   v.muted = true;
 
@@ -264,6 +276,15 @@ __HLS_SCRIPT__
     }
     lastStateOkWall = Date.now();
     if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
+    // If the page loaded in phone-audio mode, the server stripped the
+    // separate audio renditions from the master it fetched — switching
+    // routing to the PC afterwards needs a fresh master, so reload once.
+    if (!routingReloadDone && loadedAudioToPhone && st.audioToPhone === false &&
+        '__ISHLS__' === '1') {
+      routingReloadDone = true;
+      location.reload();
+      return;
+    }
     applyAudioRouting(st);
     if (typeof st.phonePosMs === 'undefined') return;
     var baseRate = (typeof st.phoneSpeed === 'number' && isFinite(st.phoneSpeed) && st.phoneSpeed > 0) ? st.phoneSpeed : 1;
