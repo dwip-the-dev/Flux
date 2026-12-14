@@ -144,7 +144,7 @@ __HLS_SCRIPT__
       if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
       v.muted = !!st.audioToPhone;
       var el = document.getElementById('am');
-      if (el) el.textContent = st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker';
+      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker');
     }).catch(function(){});
   }, 2000);
 

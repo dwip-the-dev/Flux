@@ -927,6 +927,8 @@ object LanCastPolicy {
  *  - [COMPATIBLE_ONLY]: block with an explanation (phone playback unaffected);
  *  - [AUTO_SWITCH]: starting a cast switches to another source option the
  *    browser can play, when one exists;
+ *  - [TRANSCODE]: transcode/remux on the phone (MediaCodec H.264 or TS remux)
+ *    and serve browser-playable segments to the PC;
  *  - [TRY_ANYWAY]: serve as-is (works for mislabelled containers browsers can
  *    actually decode; true 10-bit/MKV stays black on the PC).
  */
@@ -937,6 +939,7 @@ enum class LanCastQualityMode(
 ) {
     COMPATIBLE_ONLY("compatible_only", "Compatible only", "Compatible"),
     AUTO_SWITCH("auto_switch", "Auto-switch", "Auto-switch"),
+    TRANSCODE("transcode", "Transcode on phone", "Transcode"),
     TRY_ANYWAY("try_anyway", "Try anyway", "Try anyway");
 
     companion object {

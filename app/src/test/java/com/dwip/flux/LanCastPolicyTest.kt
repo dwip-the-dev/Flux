@@ -1,7 +1,9 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.SubtitleTextDecoder
+import com.dwip.flux.data.TsSegmentWriter
 import com.dwip.flux.ui.HlsPlaylistRewriter
+import com.dwip.flux.ui.LanCastQualityMode
 import com.dwip.flux.ui.LanCastPolicy
 import com.dwip.flux.ui.LanSyncAction
 import com.dwip.flux.ui.LanSyncPolicy
@@ -170,6 +172,33 @@ class LanCastPolicyTest {
         assertTrue(rewritten.contains("/hls/v/0?t=tok"))
         assertTrue(rewritten.contains("/hls/v/1?t=tok"))
         assertFalse(rewritten.contains("low/index.m3u8"))
+    }
+
+    @Test
+    fun `quality mode storage round-trips and defaults safely`() {
+        assertEquals(LanCastQualityMode.TRANSCODE, LanCastQualityMode.fromStorage("transcode"))
+        assertEquals(LanCastQualityMode.AUTO_SWITCH, LanCastQualityMode.fromStorage("auto_switch"))
+        assertEquals(LanCastQualityMode.TRY_ANYWAY, LanCastQualityMode.fromStorage("try_anyway"))
+        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage("bogus"))
+        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage(null))
+    }
+
+    @Test
+    fun `ts writer emits sync-byte segments with recorded durations`() {
+        val dir = java.nio.file.Files.createTempDirectory("tsw").toFile()
+        val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
+        val frame = byteArrayOf(0, 0, 0, 1, 0x67, 1, 2, 3)
+        writer.writeVideoSample(frame, 0L, isKeyFrame = true)
+        writer.writeVideoSample(frame, 1_000_000L, isKeyFrame = false)
+        writer.finish()
+        val seg = java.io.File(dir, "seg_00000.ts")
+        assertTrue(seg.exists())
+        val bytes = seg.readBytes()
+        assertTrue(bytes.isNotEmpty())
+        assertEquals(0x47, bytes[0].toInt() and 0xFF)
+        assertEquals(0, bytes.size % 188)
+        assertEquals(listOf(1.0), writer.segmentDurations())
+        assertTrue(writer.isFinished())
     }
 
     @Test

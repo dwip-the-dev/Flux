@@ -5,9 +5,11 @@ import com.dwip.flux.ui.HlsPlaylistRewriter
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -17,6 +19,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -29,6 +32,8 @@ data class LanStream(
     val title: String = "",
     val resumeMs: Long = 0L,
     val subtitleUrl: String? = null,
+    /** True when the phone must transcode/remux this stream for the PC browser (10-bit/MKV/etc.). */
+    val transcode: Boolean = false,
 )
 
 /** Latest playback beacon from the PC page (`POST /sync`). */
@@ -55,7 +60,7 @@ data class LanPcState(
  * the user opens); threads are daemons and client sockets are tracked so
  * [stop] tears everything down immediately.
  */
-class FluxLanServer {
+class FluxLanServer(private val cacheDir: File) {
 
     /** Audio routing: true = sound plays on the phone speaker (PC muted). */
     @Volatile
@@ -97,6 +102,9 @@ class FluxLanServer {
 
     @Volatile
     private var onPcConnected: (() -> Unit)? = null
+
+    @Volatile
+    private var transcoder: LanCastTranscoder? = null
 
     private val running = AtomicBoolean(false)
     private val connectedFired = AtomicBoolean(false)
@@ -156,6 +164,7 @@ class FluxLanServer {
         port = chosenPort
         running.set(true)
         thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(socket) }
+        if (stream.transcode) startTranscoder(stream)
         return "http://$ip:$chosenPort/?t=$token"
     }
 
@@ -169,15 +178,32 @@ class FluxLanServer {
         subtitleCacheUrl = null
         subtitleCacheText = ""
         pcState = LanPcState(posMs = stream.resumeMs.coerceAtLeast(0L), paused = true, updatedAtMs = 0L)
+        if (stream.transcode) startTranscoder(stream) else stopTranscoder()
     }
 
     fun stop() {
+        stopTranscoder()
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
         port = -1
         synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
         runCatching { executor.shutdownNow() }
+    }
+
+    private fun startTranscoder(forStream: LanStream) {
+        stopTranscoder()
+        val dir = File(cacheDir, "lancast_${SystemClock.currentTimeMillis()}")
+        val tc = LanCastTranscoder(forStream, dir)
+        transcoder = tc
+        tc.start()
+    }
+
+    private fun stopTranscoder() {
+        val tc = transcoder ?: return
+        transcoder = null
+        runCatching { tc.stop() }
+        runCatching { tc.segmentDir.deleteRecursively() }
     }
 
     fun lanUrl(): String? {
@@ -248,7 +274,8 @@ class FluxLanServer {
                     return
                 }
                 markConnected()
-                val html = LanCastPage.html(token, snap, audioToPhone, streamSeq)
+                val pageStream = if (transcoder != null) snap.copy(isHls = true) else snap
+                val html = LanCastPage.html(token, pageStream, audioToPhone, streamSeq)
                 writeText(out, 200, "text/html; charset=utf-8", html)
             }
             path == "/stream" -> {
@@ -257,8 +284,14 @@ class FluxLanServer {
             }
             path == "/hls/master.m3u8" -> {
                 if (snap == null) { writeText(out, 404, "text/plain", "No stream"); return }
-                servePlaylist(out, snap.url, isMaster = true)
+                if (transcoder != null) {
+                    serveGeneratedMaster(out)
+                } else {
+                    servePlaylist(out, snap.url, isMaster = true)
+                }
             }
+            path == "/hls/gen.m3u8" -> serveGeneratedMedia(out)
+            path.startsWith("/genseg/") -> serveGeneratedSegment(out, path.removePrefix("/genseg/"), headers["range"])
             path.startsWith("/hls/v") -> {
                 // "/hls/v/{idx}" (current) and legacy "/hls/v{idx}.m3u8".
                 val idx = path.removePrefix("/hls/v/").removePrefix("/hls/v").removeSuffix(".m3u8").toIntOrNull()
@@ -284,6 +317,8 @@ class FluxLanServer {
                     .put("audioToPhone", audioToPhone)
                     .put("streamSeq", streamSeq)
                     .put("title", snap?.title.orEmpty())
+                    .put("transcoding", transcoder != null)
+                    .put("transcodeError", transcoder?.failure ?: "")
                 writeText(out, 200, "application/json", json.toString())
             }
             path == "/sync" && method == "POST" -> {
@@ -342,6 +377,93 @@ class FluxLanServer {
             }
         } catch (e: Exception) {
             runCatching { writeText(out, 502, "text/plain", "Upstream fetch failed") }
+        }
+    }
+
+    private fun serveGeneratedMaster(out: OutputStream) {
+        val text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\n/hls/gen.m3u8?t=$token\n"
+        writeText(out, 200, "application/vnd.apple.mpegurl", text)
+    }
+
+    private fun serveGeneratedMedia(out: OutputStream) {
+        val tc = transcoder
+        if (tc == null) {
+            writeText(out, 404, "text/plain", "No transcode session")
+            return
+        }
+        val durations = tc.segmentDurations()
+        val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 6.0).toInt())
+        val sb = StringBuilder()
+        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')
+        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n")
+        durations.forEachIndexed { i, d ->
+            sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", d)).append(",\n")
+            sb.append("/genseg/seg_").append(i.toString().padStart(5, '0'))
+                .append(".ts?t=").append(token).append('\n')
+        }
+        if (tc.isFinished()) sb.append("#EXT-X-ENDLIST\n")
+        writeText(out, 200, "application/vnd.apple.mpegurl", sb.toString())
+    }
+
+    private fun serveGeneratedSegment(out: OutputStream, name: String, rangeHeader: String?) {
+        val tc = transcoder
+        if (tc == null || !name.startsWith("seg_") || !name.endsWith(".ts") || name.contains('/')) {
+            writeText(out, 404, "text/plain", "Unknown segment")
+            return
+        }
+        val file = File(tc.segmentDir, name)
+        if (!file.exists()) {
+            writeText(out, 404, "text/plain", "Unknown segment")
+            return
+        }
+        serveFileRange(out, file, rangeHeader)
+    }
+
+    private fun serveFileRange(out: OutputStream, file: File, rangeHeader: String?) {
+        val length = file.length()
+        var start = 0L
+        var end = length - 1
+        var code = 200
+        val range = rangeHeader?.trim()
+        if (!range.isNullOrEmpty() && range.startsWith("bytes=")) {
+            val spec = range.removePrefix("bytes=").substringBefore(',').trim()
+            val dash = spec.indexOf('-')
+            if (dash >= 0) {
+                val s = spec.substring(0, dash)
+                val e = spec.substring(dash + 1)
+                if (s.isEmpty() && e.isNotEmpty()) {
+                    val suffix = e.toLongOrNull() ?: 0L
+                    start = (length - suffix).coerceAtLeast(0L)
+                } else {
+                    start = s.toLongOrNull() ?: 0L
+                    if (e.isNotEmpty()) end = e.toLongOrNull() ?: end
+                }
+                if (start > end || start >= length) {
+                    writeHead(out, 416, "text/plain", null, "bytes */$length", null)
+                    return
+                }
+                code = 206
+            }
+        }
+        writeHead(
+            out,
+            code,
+            "video/mp2t",
+            (end - start + 1).toString(),
+            if (code == 206) "bytes $start-$end/$length" else null,
+            "bytes",
+        )
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            var remaining = end - start + 1
+            val buffer = ByteArray(64 * 1024)
+            while (remaining > 0) {
+                val n = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                if (n == -1) break
+                out.write(buffer, 0, n)
+                remaining -= n
+            }
+            out.flush()
         }
     }
 
