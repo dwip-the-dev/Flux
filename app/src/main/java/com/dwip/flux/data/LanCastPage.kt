@@ -151,9 +151,10 @@ __HLS_SCRIPT__
     }
     if (v.paused) { suppressUntil = Date.now() + 1200; var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
     if (!isFinite(v.duration)) return;
+    if (v.readyState < 3) return;
     var drift = v.currentTime * 1000 - targetMs;
     if (drift > 300 || drift < -300) {
-      suppressUntil = Date.now() + 1200;
+      suppressUntil = Date.now() + 2500;
       try { v.currentTime = targetMs / 1000; } catch (e) {}
       v.playbackRate = baseRate;
     } else if (drift > 40) {
@@ -191,11 +192,11 @@ __HLS_SCRIPT__
 
   if ('__ISHLS__' === '1'){
     if (window.Hls && window.Hls.isSupported()){
-      var h = new Hls({ maxBufferLength: 60, maxMaxBufferLength: 120 });
+      var h = new Hls({ maxBufferLength: 60, maxMaxBufferLength: 120, capLevelToPlayerSize: false });
       h.loadSource('/hls/master.m3u8?t=' + token);
       h.attachMedia(v);
       h.on(Hls.Events.ERROR, function(ev, data){ if (data && data.fatal){ var el=document.getElementById('am'); if (el) el.textContent='Playback failed — try another source'; } });
-      h.on(Hls.Events.MANIFEST_PARSED, seekStart);
+      h.on(Hls.Events.MANIFEST_PARSED, function(){ seekStart(); try { if (h.levels && h.levels.length > 1) h.currentLevel = h.levels.length - 1; } catch (e) {} });
     } else {
       v.src = '/hls/master.m3u8?t=' + token;
       v.addEventListener('loadedmetadata', seekStart);
