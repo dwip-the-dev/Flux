@@ -171,7 +171,7 @@ dependencies {
     // the full suite pass on exactly these in CI).
     implementation("com.squareup.okio:okio:3.18.2")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
-    implementation("org.jsoup:jsoup:1.18.3")
+    implementation("org.jsoup:jsoup:1.24.1")
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
     // 1.11.0 is what already resolves transitively (QuickJS/mpv); declare it so the
     // build file describes the build instead of silently resolving a different version.
