@@ -466,7 +466,7 @@ class FluxLanServer(
                     audioToPhone,
                     streamSeq,
                     subtitleOffsetMs = if (transcoding) {
-                        transcoder?.timelineBaseMs()?.takeIf { it > 0L } ?: snap.resumeMs
+                        transcoder?.timelineBaseMs()?.takeIf { it != 0L } ?: snap.resumeMs
                     } else {
                         0L
                     },

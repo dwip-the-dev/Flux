@@ -39,7 +39,7 @@ internal object LanCastPage {
             .replace("__TOKEN__", token)
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
-            .replace("__SUBOFFSET__", subtitleOffsetMs.coerceAtLeast(0L).toString())
+            .replace("__SUBOFFSET__", subtitleOffsetMs.toString())
             .replace("__SUBFONTSIZE__", fontSizePx.toString())
             .replace("__SUBBG__", String.format(java.util.Locale.US, "%.2f", bgAlpha.coerceIn(0f, 1f)))
             .replace("__SUBCOLOR__", textColorCss)
