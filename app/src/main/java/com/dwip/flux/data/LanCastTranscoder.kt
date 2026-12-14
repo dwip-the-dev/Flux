@@ -39,6 +39,9 @@ class LanCastTranscoder(
         private set
 
     @Volatile
+    private var workerStartWallMs: Long = 0L
+
+    @Volatile
     private var writer: TsSegmentWriter? = null
 
     @Volatile
@@ -60,6 +63,7 @@ class LanCastTranscoder(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        workerStartWallMs = System.currentTimeMillis()
         segmentDir.mkdirs()
         thread = thread(name = "FluxLanTranscode", isDaemon = true) { runWorker() }
     }
@@ -79,6 +83,16 @@ class LanCastTranscoder(
 
     private fun fail(message: String) {
         failure = message
+    }
+
+    /** No video sample at all after 90s: surface a stall instead of buffering forever on the PC. */
+    private fun checkStalled(writer: TsSegmentWriter) {
+        if (failure != null) return
+        if (writer.lastVideoPtsUs() >= 0) return
+        if (System.currentTimeMillis() - workerStartWallMs > 90_000L) {
+            fail("Transcode stalled: no video data from the source yet")
+            running.set(false)
+        }
     }
 
     private fun runWorker() {
@@ -176,6 +190,7 @@ class LanCastTranscoder(
         val pps = vFormat.getByteBuffer("csd-1")?.let { bufferCopy(it) }
         val scratch = ByteArray(4 * 1024 * 1024)
         while (running.get()) {
+            checkStalled(writer)
             val size = ex.readSampleData(ByteBuffer.wrap(scratch), 0)
             if (size < 0) break
             val track = ex.sampleTrackIndex
@@ -255,9 +270,8 @@ class LanCastTranscoder(
         ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
         val decMime = vFormat.getString(MediaFormat.KEY_MIME)
             ?: throw IllegalStateException("bad video mime")
-        val dec = MediaCodec.createDecoderByType(decMime)
+        val dec = createDecoderFor(vFormat, decMime)
         decoder = dec
-        dec.configure(vFormat, null, null, 0)
         dec.start()
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder = enc
@@ -276,6 +290,7 @@ class LanCastTranscoder(
         val info = MediaCodec.BufferInfo()
 
         while (running.get()) {
+            checkStalled(writer)
             if (!inputEos) {
                 val inIdx = dec.dequeueInputBuffer(5_000)
                 if (inIdx >= 0) {
@@ -385,6 +400,44 @@ class LanCastTranscoder(
         }
     }
 
+    /**
+     * Decoder for [vFormat], requesting a scaled-down output (max 1280 wide)
+     * for oversized sources so byte-buffer transcoding stays
+     * realtime-capable on phone hardware. Falls back to the source format
+     * when the scaled configure is rejected; the encoder then follows the
+     * actual output format either way.
+     */
+    private fun createDecoderFor(vFormat: MediaFormat, decMime: String): MediaCodec {
+        val srcW = if (vFormat.containsKey(MediaFormat.KEY_WIDTH)) vFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
+        val srcH = if (vFormat.containsKey(MediaFormat.KEY_HEIGHT)) vFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        if (srcW > 1280 && srcH > 0) {
+            val scaledH = ((srcH * 1280 / srcW) / 2 * 2).coerceAtLeast(2)
+            val scaledDec = runCatching {
+                val scaled = MediaFormat()
+                scaled.setString(MediaFormat.KEY_MIME, decMime)
+                scaled.setInteger(MediaFormat.KEY_WIDTH, 1280)
+                scaled.setInteger(MediaFormat.KEY_HEIGHT, scaledH)
+                for (key in listOf("csd-0", "csd-1")) {
+                    if (vFormat.containsKey(key)) {
+                        vFormat.getByteBuffer(key)?.let { scaled.setByteBuffer(key, it) }
+                    }
+                }
+                for (key in listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_COLOR_FORMAT)) {
+                    if (vFormat.containsKey(key)) {
+                        scaled.setInteger(key, vFormat.getInteger(key))
+                    }
+                }
+                val dec = MediaCodec.createDecoderByType(decMime)
+                dec.configure(scaled, null, null, 0)
+                dec
+            }.getOrNull()
+            if (scaledDec != null) return scaledDec
+        }
+        val dec = MediaCodec.createDecoderByType(decMime)
+        dec.configure(vFormat, null, null, 0)
+        return dec
+    }
+
     private fun configureEncoder(
         enc: MediaCodec,
         decOutFormat: MediaFormat,
@@ -410,7 +463,7 @@ class LanCastTranscoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, chosen)
             setInteger(MediaFormat.KEY_BIT_RATE, if (h > 900) 4_000_000 else 2_500_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 6)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             if (decOutFormat.containsKey("stride")) {
                 setInteger("stride", decOutFormat.getInteger("stride"))
             }
@@ -507,7 +560,7 @@ internal class TsSegmentWriter(
         const val VIDEO_PID = 0x101
         const val AUDIO_PID = 0x102
         const val PMT_PID = 0x100
-        const val SEGMENT_SECONDS_US = 6_000_000L
+        const val SEGMENT_SECONDS_US = 2_000_000L
     }
 
     private var out: FileOutputStream? = null

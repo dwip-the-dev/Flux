@@ -3635,17 +3635,11 @@ class FluxViewModel : ViewModel() {
     /** FluxStream defaults (Settings → FluxStream), persisted via Prefs. */
     var lanCastAudioPhone by mutableStateOf(prefs.lanCastAudioPhone)
 
-    var lanCastQualityMode by mutableStateOf(LanCastQualityMode.fromStorage(prefs.lanCastQualityMode))
-
     fun startLanCast(stream: LanStream) {
         if (lanServer.isRunning) {
             // Already serving (source/episode switched while PC connected):
-            // retarget only, keep port and token — but never onto a stream
-            // the PC page cannot play.
-            if (lanCastQualityMode != LanCastQualityMode.TRY_ANYWAY &&
-                lanCastQualityMode != LanCastQualityMode.TRANSCODE &&
-                !LanCastPolicy.isBrowserPlayable(stream.url, stream.isHls)
-            ) return
+            // retarget only, keep port and token. Unsupported streams are
+            // transcoded by the server itself (see LanStream.transcode).
             lanServer.updateStream(stream)
             if (!lanCastUi.running) {
                 lanServer.lanUrl()?.let { url ->
@@ -3694,11 +3688,6 @@ class FluxViewModel : ViewModel() {
         lanCastAudioPhone = toPhone
         lanServer.audioToPhone = toPhone
         lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
-    }
-
-    fun updateLanCastQualityMode(mode: LanCastQualityMode) {
-        prefs.lanCastQualityMode = mode.storageValue
-        lanCastQualityMode = mode
     }
 
     fun closePlayer() {

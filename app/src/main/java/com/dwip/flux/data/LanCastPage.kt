@@ -161,6 +161,7 @@ __HLS_SCRIPT__
       var h = new Hls();
       h.loadSource('/hls/master.m3u8?t=' + token);
       h.attachMedia(v);
+      h.on(Hls.Events.ERROR, function(ev, data){ if (data && data.fatal){ var el=document.getElementById('am'); if (el) el.textContent='Playback failed — try another source'; } });
       h.on(Hls.Events.MANIFEST_PARSED, seekStart);
     } else {
       v.src = '/hls/master.m3u8?t=' + token;
