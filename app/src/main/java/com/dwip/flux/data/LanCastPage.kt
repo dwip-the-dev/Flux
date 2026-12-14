@@ -165,12 +165,14 @@ __HLS_SCRIPT__
   }
   // PC-side transport controls post back to the phone (bidirectional mirror);
   // mirror-applied changes are suppressed above so they don't echo back.
-  function postControl(action, posMs){
-    var body = JSON.stringify({ action: action, posMs: posMs });
+  function postControl(action, posMs, playing){
+    var bodyObj = { action: action, posMs: posMs };
+    if (typeof playing !== 'undefined') bodyObj.playing = playing;
+    var body = JSON.stringify(bodyObj);
     fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
   }
-  v.addEventListener('play', function(){ if (Date.now() > suppressUntil) postControl('play', 0); });
-  v.addEventListener('pause', function(){ if (Date.now() > suppressUntil) postControl('pause', 0); });
+  v.addEventListener('play', function(){ postControl('pcState', 0, true); if (Date.now() > suppressUntil) postControl('play', 0); });
+  v.addEventListener('pause', function(){ postControl('pcState', 0, false); if (Date.now() > suppressUntil) postControl('pause', 0); });
   v.addEventListener('seeked', function(){ if (Date.now() > suppressUntil) postControl('seek', Math.round(v.currentTime * 1000) + subOffsetMs); });
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});

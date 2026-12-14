@@ -1248,8 +1248,8 @@ fun PlayerScreen(
                     resizeMode = resizeMode,
                     speed = speed,
                     startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
                     onStateUpdate = { playing, buffering, pos, buf, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -1312,8 +1312,8 @@ fun PlayerScreen(
                     resizeMode = resizeMode,
                     speed = speed,
                     startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
                     onStateUpdate = { playing, buffering, pos, dur ->
                         val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
                         lastReportedPosMs = pos
@@ -1364,8 +1364,8 @@ fun PlayerScreen(
                     resumePositionMs = positionMs,
                     speed = speed,
                     startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && !lanCastUi.audioToPhone,
+                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
+                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
                     activeExternalSub = activeExternalSub,
                     onExternalSubUnsupported = {
                         // VLC addSlave didn't stick; libmpv hot-adds instead.
@@ -1418,7 +1418,7 @@ fun PlayerScreen(
         // LAN-cast mirror: while the PC page is connected the phone screen
         // stays black (VLC-style) — engines also disable their video track in
         // audioOnly mode. Non-clickable, so taps still reach the gesture layer.
-        if (lanCastUi.running && lanCastUi.pcConnected) {
+        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
