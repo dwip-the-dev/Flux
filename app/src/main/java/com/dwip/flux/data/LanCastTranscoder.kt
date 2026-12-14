@@ -544,6 +544,11 @@ class LanCastTranscoder(
         dec.start()
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder = enc
+        val srcBitrate = if (vFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
+            vFormat.getInteger(MediaFormat.KEY_BIT_RATE)
+        } else {
+            0
+        }
         val encCaps = runCatching {
             enc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }.getOrNull()
@@ -592,7 +597,7 @@ class LanCastTranscoder(
                     decIdx = dec.dequeueOutputBuffer(info, 0)
                 }
                 if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
-                    configureEncoder(enc, dec.outputFormat, encCaps)
+                    configureEncoder(enc, dec.outputFormat, encCaps, srcBitrate)
                     encoderReady = true
                 }
             }
@@ -721,6 +726,7 @@ class LanCastTranscoder(
         enc: MediaCodec,
         decOutFormat: MediaFormat,
         caps: MediaCodecInfo.CodecCapabilities?,
+        srcBitrate: Int = 0,
     ) {
         val w = decOutFmtInt(decOutFormat, MediaFormat.KEY_WIDTH)
         val h = decOutFmtInt(decOutFormat, MediaFormat.KEY_HEIGHT)
@@ -741,9 +747,10 @@ class LanCastTranscoder(
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, chosen)
             setInteger(MediaFormat.KEY_BIT_RATE, when {
-                h > 1000 -> 12_000_000
-                h > 700 -> 8_000_000
-                else -> 5_000_000
+                srcBitrate > 0 -> srcBitrate.coerceIn(6_000_000, 30_000_000)
+                h > 1000 -> 20_000_000
+                h > 700 -> 14_000_000
+                else -> 10_000_000
             })
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
