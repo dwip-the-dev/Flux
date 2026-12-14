@@ -177,7 +177,7 @@ dependencies {
     // build file describes the build instead of silently resolving a different version.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     // Segment disk cache for instant ±20-30s seeks (CacheDataSource/SimpleCache).
