@@ -34,6 +34,8 @@ data class LanStream(
     val subtitleUrl: String? = null,
     /** True when the phone must transcode/remux this stream for the PC browser (10-bit/MKV/etc.). */
     val transcode: Boolean = false,
+    /** Preferred audio language (from the player's audio hint) for track selection. */
+    val audioLangHint: String? = null,
 )
 
 /** Latest playback beacon from the PC page (`POST /sync`). */
@@ -120,6 +122,8 @@ class FluxLanServer(private val cacheDir: File) {
     val isRunning: Boolean get() = running.get()
 
     fun pcSnapshot(): LanPcState = pcState
+
+    fun transcodeFailure(): String? = transcoder?.failure
 
     /**
      * Binds the first free port in 8765..8775 and starts accepting.
@@ -407,14 +411,26 @@ class FluxLanServer(private val cacheDir: File) {
             writeText(out, 404, "text/plain", "No transcode session")
             return
         }
-        val durations = tc.segmentDurations()
-        val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 6.0).toInt())
+        // Retention window: keep the last 20s behind the playhead on disk
+        // (backward seeks stay playable) while everything generated ahead
+        // of the playhead remains listed as the forward buffer.
+        val playheadUs = (pcState.posMs - transcodeBaseMs).coerceAtLeast(0L) * 1000L
+        tc.pruneBeforeUs(playheadUs - 20_000_000L)
+        val seqBase = tc.segmentBaseIndex()
+        val durations = tc.segmentDurations().toMutableList()
+        // Include the still-open segment once it holds >=1s of media: with
+        // long-GOP sources the first rotation can be many seconds away, and
+        // listing the growing file (always packet-aligned) starts playback
+        // almost immediately instead of after the first full segment.
+        val openDur = tc.openSegmentDurationSec()
+        if (openDur >= 1.0) durations += openDur
+        val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
         sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')
-        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n")
+        sb.append("#EXT-X-MEDIA-SEQUENCE:").append(seqBase).append('\n')
         durations.forEachIndexed { i, d ->
             sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", d)).append(",\n")
-            sb.append("/genseg/seg_").append(i.toString().padStart(5, '0'))
+            sb.append("/genseg/seg_").append((seqBase + i).toString().padStart(5, '0'))
                 .append(".ts?t=").append(token).append('\n')
         }
         if (tc.isFinished()) sb.append("#EXT-X-ENDLIST\n")
@@ -495,13 +511,23 @@ class FluxLanServer(private val cacheDir: File) {
             writeText(out, 502, "text/plain", "Playlist fetch failed")
             return
         }
-        // Master playlists reference nested media playlists — those must go
-        // through the /hls/v route so THEIR segment lines get rewritten too;
-        // media playlists reference segments under their variant scope.
-        val uriPrefix = if (isMaster) "/hls/v" else "/seg/$variantIndex"
+        // Detect the actual playlist kind: many "master" URLs are really
+        // single-level media playlists. Masters reference nested media
+        // playlists (route them via /hls/v so their segment lines are
+        // rewritten too); media playlists reference segments, scoped under
+        // their variant (0 when served directly as the master response).
+        val actualMaster = text.contains("#EXT-X-STREAM-INF")
+        val uriPrefix = when {
+            isMaster && actualMaster -> "/hls/v"
+            isMaster -> "/seg/0"
+            else -> "/seg/$variantIndex"
+        }
         val (rewritten, urls) = HlsPlaylistRewriter.rewrite(text, playlistUrl, token, uriPrefix)
-        if (isMaster) {
+        if (isMaster && actualMaster) {
             variantUrls = urls
+        } else if (isMaster) {
+            segmentUrls = urls
+            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
         } else {
             segmentUrls = urls
             if (variantIndex >= 0) {

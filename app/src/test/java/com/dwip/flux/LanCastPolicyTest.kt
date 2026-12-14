@@ -3,7 +3,6 @@ package com.dwip.flux
 import com.dwip.flux.data.SubtitleTextDecoder
 import com.dwip.flux.data.TsSegmentWriter
 import com.dwip.flux.ui.HlsPlaylistRewriter
-import com.dwip.flux.ui.LanCastQualityMode
 import com.dwip.flux.ui.LanCastPolicy
 import com.dwip.flux.ui.LanSyncAction
 import com.dwip.flux.ui.LanSyncPolicy
@@ -34,6 +33,39 @@ class LanCastPolicyTest {
         assertFalse(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.avi?next=.mp4", isHls = false))
         assertFalse(LanCastPolicy.isBrowserPlayable("http://127.0.0.1:12345/stream.mkv", isHls = false))
         assertFalse(LanCastPolicy.isBrowserPlayable("", isHls = false))
+    }
+
+    @Test
+    fun `needsTranscode covers torrent loopback and direct files`() {
+        // Torrent-served MP4 plays directly in the browser via proxy...
+        assertFalse(LanCastPolicy.needsTranscode("http://127.0.0.1:54321/abc/file.mp4", isHls = false))
+        // ...torrent MKV (and every other non-browser container) transcodes.
+        assertTrue(LanCastPolicy.needsTranscode("http://127.0.0.1:54321/abc/file.mkv", isHls = false))
+        assertTrue(LanCastPolicy.needsTranscode("https://cdn.test/movie.avi", isHls = false))
+        assertTrue(LanCastPolicy.needsTranscode("https://cdn.test/movie.hevc.mkv?token=x", isHls = false))
+        assertFalse(LanCastPolicy.needsTranscode("https://cdn.test/movie.mp4?token=x", isHls = false))
+        assertFalse(LanCastPolicy.needsTranscode("https://cdn.test/anything", isHls = true))
+    }
+
+    @Test
+    fun `looksHls honors the flag and the manifest extension`() {
+        assertTrue(LanCastPolicy.looksHls("https://cdn.test/live", isHls = true))
+        assertTrue(LanCastPolicy.looksHls("https://cdn.test/master.m3u8?sig=1", isHls = false))
+        assertFalse(LanCastPolicy.looksHls("https://cdn.test/movie.mp4", isHls = false))
+        assertFalse(LanCastPolicy.looksHls("https://cdn.test/movie.mkv", isHls = false))
+    }
+
+    @Test
+    fun `pickAudioIndex matches canonical language, else first`() {
+        val langs = listOf("es", "eng", "hin")
+        assertEquals(1, LanCastPolicy.pickAudioIndex(langs, "en"))
+        assertEquals(1, LanCastPolicy.pickAudioIndex(langs, "English"))
+        assertEquals(2, LanCastPolicy.pickAudioIndex(langs, "hi"))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, "fr"))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, null))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, ""))
+        assertEquals(-1, LanCastPolicy.pickAudioIndex(emptyList(), "en"))
+        assertEquals(1, LanCastPolicy.pickAudioIndex(listOf(null, "en"), "en"))
     }
 
     @Test
@@ -175,15 +207,6 @@ class LanCastPolicyTest {
     }
 
     @Test
-    fun `quality mode storage round-trips and defaults safely`() {
-        assertEquals(LanCastQualityMode.TRANSCODE, LanCastQualityMode.fromStorage("transcode"))
-        assertEquals(LanCastQualityMode.AUTO_SWITCH, LanCastQualityMode.fromStorage("auto_switch"))
-        assertEquals(LanCastQualityMode.TRY_ANYWAY, LanCastQualityMode.fromStorage("try_anyway"))
-        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage("bogus"))
-        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage(null))
-    }
-
-    @Test
     fun `ts writer emits sync-byte segments with recorded durations`() {
         val dir = java.nio.file.Files.createTempDirectory("tsw").toFile()
         val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
@@ -214,6 +237,28 @@ class LanCastPolicyTest {
         assertTrue(java.io.File(dir, "seg_00000.ts").exists())
         assertTrue(java.io.File(dir, "seg_00001.ts").exists())
         assertTrue(writer.isFinished())
+    }
+
+    @Test
+    fun `ts writer prune keeps a twenty second retention window`() {
+        val dir = java.nio.file.Files.createTempDirectory("tsw3").toFile()
+        val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
+        val frame = byteArrayOf(0, 0, 0, 1, 0x65, 9, 9)
+        // 15 segments of 2s each (keyframe rotation), media time 0..30s.
+        for (s in 0 until 15) {
+            writer.writeVideoSample(frame, s * 2_000_000L, isKeyFrame = true)
+        }
+        writer.writeVideoSample(frame, 30_000_000L, isKeyFrame = false)
+        writer.finish()
+        assertEquals(15, writer.segmentDurations().size)
+        assertEquals(0, writer.baseIndex())
+        // Playhead at 30s: prune everything ending at or before 10s.
+        writer.pruneBefore(10_000_000L)
+        assertEquals(5, writer.baseIndex())
+        assertEquals(10, writer.segmentDurations().size)
+        assertFalse(java.io.File(dir, "seg_00000.ts").exists())
+        assertTrue(java.io.File(dir, "seg_00005.ts").exists())
+        assertTrue(java.io.File(dir, "seg_00014.ts").exists())
     }
 
     @Test

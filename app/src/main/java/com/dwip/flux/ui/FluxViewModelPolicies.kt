@@ -919,34 +919,33 @@ object LanCastPolicy {
         return path.endsWith(".mp4") || path.endsWith(".webm") ||
             path.endsWith(".mov") || path.endsWith(".m4v") || path.endsWith(".m3u8")
     }
-}
 
-/**
- * What Play-on-PC does when the current stream is one a PC browser cannot
- * decode (10-bit HEVC, MKV, AVI…), set in Settings → FluxStream:
- *  - [COMPATIBLE_ONLY]: block with an explanation (phone playback unaffected);
- *  - [AUTO_SWITCH]: starting a cast switches to another source option the
- *    browser can play, when one exists;
- *  - [TRANSCODE]: transcode/remux on the phone (MediaCodec H.264 or TS remux)
- *    and serve browser-playable segments to the PC;
- *  - [TRY_ANYWAY]: serve as-is (works for mislabelled containers browsers can
- *    actually decode; true 10-bit/MKV stays black on the PC).
- */
-enum class LanCastQualityMode(
-    val storageValue: String,
-    val label: String,
-    val hubBadge: String,
-) {
-    COMPATIBLE_ONLY("compatible_only", "Compatible only", "Compatible"),
-    AUTO_SWITCH("auto_switch", "Auto-switch", "Auto-switch"),
-    TRANSCODE("transcode", "Transcode on phone", "Transcode"),
-    TRY_ANYWAY("try_anyway", "Try anyway", "Try anyway");
+    /** True when the stream's URL is an HLS manifest (flagged or by extension). */
+    fun looksHls(url: String, isHls: Boolean): Boolean =
+        isHls || url.trim().substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8")
 
-    companion object {
-        fun fromStorage(value: String?): LanCastQualityMode =
-            entries.firstOrNull { it.storageValue == value } ?: COMPATIBLE_ONLY
+    /** True when the PC browser cannot play this stream directly and the phone must transcode/remux it. */
+    fun needsTranscode(url: String, isHls: Boolean): Boolean = !isBrowserPlayable(url, isHls)
+
+    /**
+     * Index into [languages] of the audio track to use: first language match
+     * for [hint] (canonicalized like subtitle prefs, so "en" matches "eng"),
+     * else the first track, or -1 when there are no audio tracks.
+     */
+    fun pickAudioIndex(languages: List<String?>, hint: String?): Int {
+        if (languages.isEmpty()) return -1
+        if (!hint.isNullOrBlank()) {
+            val match = languages.indexOfFirst { SubtitleLanguagePreference.matches(it, hint) }
+            if (match >= 0) return match
+        }
+        return 0
     }
 }
+
+// Play-on-PC has no quality-mode choice anymore: browser-playable streams
+// are proxied as-is and everything else (10-bit/MKV/…) is transcoded on the
+// phone automatically. The only persisted FluxStream setting is the default
+// audio routing (see Prefs.lanCastAudioPhone).
 
 /** One sync-loop decision for the phone-audio slave (PC page is master). */
 sealed interface LanSyncAction {

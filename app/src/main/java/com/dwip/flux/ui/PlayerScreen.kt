@@ -249,7 +249,6 @@ fun PlayerScreen(
     onSaveProgress: (MediaItem, Long, Long, String?) -> Unit,
     // Play-on-PC LAN cast: phone-hosted server + PC browser stream page.
     lanCastUi: LanCastUiState = LanCastUiState(),
-    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
     lanServer: FluxLanServer? = null,
     onStartLanCast: (LanStream) -> Unit = {},
     onStopLanCast: () -> Unit = {},
@@ -323,6 +322,7 @@ fun PlayerScreen(
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
     var showLanCastDialog by remember { mutableStateOf(false) }
+    var lanTranscodeError by remember { mutableStateOf<String?>(null) }
     var showChapters by remember { mutableStateOf(false) }
     var showStreamInfo by remember { mutableStateOf(false) }
     var showSleepTimerPicker by remember { mutableStateOf(false) }
@@ -1021,7 +1021,7 @@ fun PlayerScreen(
     fun currentLanStream(option: StreamOption = currentOption): LanStream = LanStream(
         url = option.url,
         headers = option.headers,
-        isHls = option.isHls,
+        isHls = LanCastPolicy.looksHls(option.url, option.isHls),
         title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
             .joinToString(" · "),
         resumeMs = positionMs,
@@ -1030,8 +1030,8 @@ fun PlayerScreen(
         } else {
             option.subtitles.firstOrNull()?.url
         },
-        transcode = lanCastQualityMode == LanCastQualityMode.TRANSCODE &&
-            !LanCastPolicy.isBrowserPlayable(option.url, option.isHls),
+        transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
+        audioLangHint = preferredAudioHint,
     )
 
     // Retarget the LAN server when the stream changes under it (source
@@ -1039,15 +1039,19 @@ fun PlayerScreen(
     // running (stream update only, same port and token); the PC page
     // reloads itself when it sees the stream sequence change.
     LaunchedEffect(currentOption.url, lanCastUi.running) {
-        // Only retarget onto browser-playable streams (unless Try-anyway):
-        // switching to MKV etc. mid-cast keeps the PC page on the previous
-        // playable stream instead of reloading into an unplayable one.
-        if (lanCastUi.running &&
-            (lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
-                lanCastQualityMode == LanCastQualityMode.TRANSCODE ||
-                LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls))
-        ) {
+        // Always retarget: unsupported streams are transcoded by the server.
+        if (lanCastUi.running) {
             onStartLanCast(currentLanStream())
+        }
+    }
+
+    // Surface transcode failures in the Play-on-PC dialog instead of an
+    // endless spinner on the PC page (the page header gets the same via /state).
+    LaunchedEffect(showLanCastDialog, lanCastUi.running) {
+        if (!showLanCastDialog || !lanCastUi.running) return@LaunchedEffect
+        while (true) {
+            lanTranscodeError = lanServer?.transcodeFailure()
+            delay(2_000L)
         }
     }
 
@@ -2977,13 +2981,6 @@ fun PlayerScreen(
 
         if (showLanCastDialog) {
             val playable = LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)
-            val compatibleIndex = session.options.indexOfFirst {
-                LanCastPolicy.isBrowserPlayable(it.url, it.isHls)
-            }
-            val canStart = playable ||
-                lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
-                lanCastQualityMode == LanCastQualityMode.TRANSCODE ||
-                (lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH && compatibleIndex >= 0)
             AlertDialog(
                 onDismissRequest = { showLanCastDialog = false },
                 title = { Text("Play on PC") },
@@ -2991,19 +2988,10 @@ fun PlayerScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!lanCastUi.running) {
                             Text(
-                                text = when {
-                                    playable ->
-                                        "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
-                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH && compatibleIndex >= 0 ->
-                                        "This stream can't play in a PC browser. Starting will switch to a compatible source (${session.options[compatibleIndex].label}) instead."
-                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH ->
-                                        "No browser-playable source among the current options. Pick another source, or change the FluxStream quality option in Settings."
-                                    lanCastQualityMode == LanCastQualityMode.TRANSCODE ->
-                                        "This stream (10-bit/MKV) will be transcoded on your phone to a format the PC browser can play. It uses battery and may take a few seconds to start."
-                                    lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ->
-                                        "This format usually can't play in a PC browser (10-bit/MKV). Starting anyway — the PC page may stay black."
-                                    else ->
-                                        "This stream format can't play in a PC browser yet. MP4, WebM and HLS streams are supported. Tip: Settings → FluxStream can auto-switch to a compatible source."
+                                text = if (playable) {
+                                    "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
+                                } else {
+                                    "This stream will be transcoded on your phone so the PC browser can play it. It uses battery and may take a few seconds to start."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -3051,22 +3039,20 @@ fun PlayerScreen(
                         lanCastUi.error?.let { err ->
                             Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
                         }
+                        lanTranscodeError?.let { err ->
+                            Text(
+                                "Transcode failed: $err",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFFF7A7A),
+                            )
+                        }
                     }
                 },
                 confirmButton = {
                     if (!lanCastUi.running) {
                         TextButton(
-                            enabled = canStart,
                             onClick = {
-                                if (!playable &&
-                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH &&
-                                    compatibleIndex >= 0
-                                ) {
-                                    onSwitchOption(compatibleIndex)
-                                    onStartLanCast(currentLanStream(session.options[compatibleIndex]))
-                                } else {
-                                    onStartLanCast(currentLanStream())
-                                }
+                                onStartLanCast(currentLanStream())
                                 controlsInteractionTick++
                             },
                         ) { Text("Start server") }
