@@ -327,8 +327,15 @@ __HLS_SCRIPT__
           }
         }
         if (h.subtitleTracks && h.subtitleTracks.length > 0) {
+          // External subtitle active on the phone: our overlay carries it,
+          // so embedded renditions must stay OFF even though the hint
+          // language would match one (fresh loads strip them server-side;
+          // mid-cast switches rely on this).
+          if (st.subtitleOverlay) {
+            if (h.subtitleTrack !== -1) h.subtitleTrack = -1;
+          }
           var si = -1;
-          if (st.subtitleLangHint) {
+          if (!st.subtitleOverlay && st.subtitleLangHint) {
             var wantS = String(st.subtitleLangHint).toLowerCase();
             for (var sj = 0; sj < h.subtitleTracks.length; sj++) {
               var slang = (h.subtitleTracks[sj].lang || '').toLowerCase();

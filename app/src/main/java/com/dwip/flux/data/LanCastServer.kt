@@ -568,6 +568,7 @@ class FluxLanServer(
                     .put("phoneStateSeq", phoneStateSeq.get())
                     .put("audioLangHint", audioLangValue ?: "")
                     .put("subtitleLangHint", subtitleLangValue ?: "")
+                    .put("subtitleOverlay", snap?.subtitleUrl != null)
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")
