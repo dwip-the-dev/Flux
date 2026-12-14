@@ -221,6 +221,15 @@ data class DiagnosticState(
     val lines: List<String> = emptyList(),
 )
 
+/** Play-on-PC LAN cast session shown in the player dialog. */
+data class LanCastUiState(
+    val running: Boolean = false,
+    val url: String? = null,
+    val pcConnected: Boolean = false,
+    val audioToPhone: Boolean = true,
+    val error: String? = null,
+)
+
 data class AddonInstallState(
     val busy: Boolean = false,
     val message: String? = null,

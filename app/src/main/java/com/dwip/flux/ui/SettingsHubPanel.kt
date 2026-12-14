@@ -56,6 +56,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -159,6 +160,7 @@ internal fun SettingsHubPanel(
     torBoxKey: String,
     allDebridKey: String,
     engineMode: PlaybackEngineMode,
+    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
     subtitleStyle: SubtitleStyleConfig,
     downloadConfig: DownloadConfig,
     traktConnected: Boolean,
@@ -274,6 +276,15 @@ internal fun SettingsHubPanel(
                         PlaybackEngineMode.VLC -> "VLC"
                     },
                     onClick = { onOpen(SettingsDestination.PLAYBACK) },
+                )
+                SettingsHairline()
+                SettingsHubTile(
+                    icon = Icons.Rounded.Cast,
+                    iconTint = Color(0xFF93C5FD),
+                    title = "FluxStream",
+                    subtitle = "Play on PC over local WiFi · phone-speaker audio",
+                    badge = lanCastQualityMode.hubBadge,
+                    onClick = { onOpen(SettingsDestination.FLUX_STREAM) },
                 )
                 SettingsHairline()
                 SettingsHubTile(

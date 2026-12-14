@@ -1,0 +1,582 @@
+package com.dwip.flux.data
+
+import android.os.SystemClock
+import com.dwip.flux.ui.HlsPlaylistRewriter
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.security.SecureRandom
+import java.util.Collections
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/** Snapshot of the stream the LAN server currently serves to the PC page. */
+data class LanStream(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val isHls: Boolean = false,
+    val title: String = "",
+    val resumeMs: Long = 0L,
+    val subtitleUrl: String? = null,
+)
+
+/** Latest playback beacon from the PC page (`POST /sync`). */
+data class LanPcState(
+    val posMs: Long = 0L,
+    val paused: Boolean = true,
+    val durationMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+/**
+ * Phone-hosted LAN server for Play-on-PC: serves a minimal stream page at
+ * `/`, range-proxies the current direct media at `/stream`, rewrites and
+ * proxies HLS playlists/segments (under `/hls/` and `/seg/`), serves
+ * subtitle text at `/subtitle`, and accepts playback beacons at
+ * `POST /sync` so the phone
+ * can route audio to its own speaker in sync with the PC video (see
+ * `LanSyncPolicy`, driven from PlayerScreen).
+ *
+ * Raw sockets on purpose: no new dependency, full control over Range
+ * passthrough (browser `<video>` seeking depends on 206 relaying), and
+ * `Connection: close` framing keeps every response trivially correct.
+ * Every route requires the per-start token (`?t=…`, embedded in the link
+ * the user opens); threads are daemons and client sockets are tracked so
+ * [stop] tears everything down immediately.
+ */
+class FluxLanServer {
+
+    /** Audio routing: true = sound plays on the phone speaker (PC muted). */
+    @Volatile
+    var audioToPhone: Boolean = true
+
+    @Volatile
+    private var stream: LanStream? = null
+
+    @Volatile
+    private var pcState = LanPcState()
+
+    @Volatile
+    private var streamSeq: Int = 0
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var port: Int = -1
+
+    @Volatile
+    private var token: String = ""
+
+    @Volatile
+    private var variantUrls: List<String> = emptyList()
+
+    @Volatile
+    private var segmentUrls: List<String> = emptyList()
+
+    /** Per-variant segment lists so a quality switch mid-flight cannot serve another variant's segment bytes under this index. */
+    @Volatile
+    private var segmentUrlsByVariant: Map<Int, List<String>> = emptyMap()
+
+    @Volatile
+    private var subtitleCacheUrl: String? = null
+
+    @Volatile
+    private var subtitleCacheText: String = ""
+
+    @Volatile
+    private var onPcConnected: (() -> Unit)? = null
+
+    private val running = AtomicBoolean(false)
+    private val connectedFired = AtomicBoolean(false)
+    private val clients: MutableSet<Socket> = Collections.synchronizedSet(mutableSetOf())
+
+    @Volatile
+    private var executor = newExecutor()
+
+    val isRunning: Boolean get() = running.get()
+
+    fun pcSnapshot(): LanPcState = pcState
+
+    /**
+     * Binds the first free port in 8765..8775 and starts accepting.
+     * Returns the shareable LAN URL (with token). Throws [IOException]
+     * when no port/address is available. Must be called off the main thread.
+     */
+    fun start(stream: LanStream, onPcConnected: () -> Unit): String {
+        check(!running.get()) { "LAN server already running" }
+        this.stream = stream
+        this.onPcConnected = onPcConnected
+        connectedFired.set(false)
+        pcState = LanPcState()
+        streamSeq = 0
+        variantUrls = emptyList()
+        segmentUrls = emptyList()
+        segmentUrlsByVariant = emptyMap()
+        subtitleCacheUrl = null
+        subtitleCacheText = ""
+        token = randomToken()
+        executor = newExecutor()
+        var bound: ServerSocket? = null
+        var lastError: Exception? = null
+        var chosenPort = -1
+        for (candidate in 8765..8775) {
+            try {
+                bound = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(candidate))
+                }
+                chosenPort = candidate
+                break
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        val socket = bound ?: throw (lastError as? IOException ?: IOException("no free LAN port"))
+        val ip = lanIpv4()
+        if (ip == null) {
+            // Nothing is listening yet: close the bound socket and fail
+            // cleanly, so a retry starts from a clean state instead of
+            // finding a half-started server in updateStream-only mode.
+            runCatching { socket.close() }
+            throw IOException("no LAN address")
+        }
+        serverSocket = socket
+        port = chosenPort
+        running.set(true)
+        thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(socket) }
+        return "http://$ip:$chosenPort/?t=$token"
+    }
+
+    /** Points the server at a new stream (source/episode switch); the open PC page reloads itself via `/state`. */
+    fun updateStream(stream: LanStream) {
+        this.stream = stream
+        streamSeq += 1
+        variantUrls = emptyList()
+        segmentUrls = emptyList()
+        segmentUrlsByVariant = emptyMap()
+        subtitleCacheUrl = null
+        subtitleCacheText = ""
+        pcState = LanPcState(posMs = stream.resumeMs.coerceAtLeast(0L), paused = true, updatedAtMs = 0L)
+    }
+
+    fun stop() {
+        running.set(false)
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        port = -1
+        synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
+        runCatching { executor.shutdownNow() }
+    }
+
+    fun lanUrl(): String? {
+        if (!running.get() || port <= 0) return null
+        val ip = lanIpv4() ?: return null
+        return "http://$ip:$port/?t=$token"
+    }
+
+    // ------------------------------------------------------------ HTTP core
+
+    private fun acceptLoop(listen: ServerSocket) {
+        while (running.get()) {
+            val client = try {
+                listen.accept()
+            } catch (e: Exception) {
+                if (!running.get()) break else continue
+            }
+            clients.add(client)
+            try {
+                executor.execute { handle(client) }
+            } catch (e: Exception) {
+                clients.remove(client)
+                runCatching { client.close() }
+            }
+        }
+    }
+
+    private fun handle(client: Socket) {
+        try {
+            client.use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = 30_000
+                val input = socket.getInputStream().buffered()
+                val head = readRequestHead(input) ?: return
+                val parts = head.first.split(" ").filter { it.isNotEmpty() }
+                if (parts.size < 2) return
+                val method = parts[0].uppercase()
+                val target = parts[1]
+                val headers = head.second
+                val body = readBody(input, headers["content-length"]?.toIntOrNull() ?: 0)
+                route(socket.getOutputStream(), method, target, headers, body)
+            }
+        } catch (e: Exception) {
+            // Client went away mid-response, or we were stopped: nothing to do.
+        } finally {
+            clients.remove(client)
+        }
+    }
+
+    private fun route(
+        out: OutputStream,
+        method: String,
+        target: String,
+        headers: Map<String, String>,
+        body: ByteArray,
+    ) {
+        val path = target.substringBefore('?')
+        val query = parseQuery(target.substringAfter('?', ""))
+        if (query["t"] != token) {
+            writeText(out, 403, "text/plain", "Forbidden")
+            return
+        }
+        val snap = stream
+        when {
+            path == "/" || path == "/index.html" -> {
+                if (snap == null) {
+                    writeText(out, 404, "text/plain", "No stream selected")
+                    return
+                }
+                markConnected()
+                val html = LanCastPage.html(token, snap, audioToPhone, streamSeq)
+                writeText(out, 200, "text/html; charset=utf-8", html)
+            }
+            path == "/stream" -> {
+                if (snap == null) { writeText(out, 404, "text/plain", "No stream"); return }
+                proxy(out, snap.url, snap.headers, headers["range"])
+            }
+            path == "/hls/master.m3u8" -> {
+                if (snap == null) { writeText(out, 404, "text/plain", "No stream"); return }
+                servePlaylist(out, snap.url, isMaster = true)
+            }
+            path.startsWith("/hls/v") -> {
+                // "/hls/v/{idx}" (current) and legacy "/hls/v{idx}.m3u8".
+                val idx = path.removePrefix("/hls/v/").removePrefix("/hls/v").removeSuffix(".m3u8").toIntOrNull()
+                val url = idx?.let { variantUrls.getOrNull(it) }
+                if (url == null) { writeText(out, 404, "text/plain", "Unknown variant"); return }
+                servePlaylist(out, url, isMaster = false, variantIndex = idx)
+            }
+            path.startsWith("/seg/") -> {
+                val parts = path.removePrefix("/seg/").split("/")
+                val list = if (parts.size == 2) {
+                    parts[0].toIntOrNull()?.let { segmentUrlsByVariant[it] } ?: segmentUrls
+                } else {
+                    segmentUrls
+                }
+                val idx = parts.last().toIntOrNull()
+                val url = idx?.let { list.getOrNull(it) }
+                if (url == null) { writeText(out, 404, "text/plain", "Unknown segment"); return }
+                proxy(out, url, snap?.headers.orEmpty(), headers["range"])
+            }
+            path == "/subtitle" -> serveSubtitle(out, snap)
+            path == "/state" -> {
+                val json = JSONObject()
+                    .put("audioToPhone", audioToPhone)
+                    .put("streamSeq", streamSeq)
+                    .put("title", snap?.title.orEmpty())
+                writeText(out, 200, "application/json", json.toString())
+            }
+            path == "/sync" && method == "POST" -> {
+                val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+                if (json != null) {
+                    pcState = LanPcState(
+                        posMs = json.optLong("posMs", 0L).coerceAtLeast(0L),
+                        paused = json.optBoolean("paused", true),
+                        durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
+                        updatedAtMs = SystemClock.elapsedRealtime(),
+                    )
+                    markConnected()
+                }
+                writeText(out, 200, "application/json", "{}")
+            }
+            else -> writeText(out, 404, "text/plain", "Not found")
+        }
+    }
+
+    // ------------------------------------------------------------- upstream
+
+    private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
+        try {
+            val builder = Request.Builder().url(url)
+            for ((name, value) in headers) {
+                runCatching { builder.addHeader(name, value) }
+            }
+            // Media must never be gzip-transformed: it would corrupt byte
+            // ranges and add latency for zero benefit on a LAN.
+            builder.header("Accept-Encoding", "identity")
+            range?.let { runCatching { builder.header("Range", it) } }
+            val response = Http.playerClient.newCall(builder.build()).execute()
+            response.use { resp ->
+                val bodyStream = resp.body?.byteStream()
+                if (bodyStream == null) {
+                    writeText(out, 502, "text/plain", "Upstream empty response")
+                    return
+                }
+                bodyStream.use { input ->
+                    writeHead(
+                        out,
+                        code = resp.code,
+                        contentType = resp.header("Content-Type"),
+                        contentLength = resp.header("Content-Length"),
+                        contentRange = resp.header("Content-Range"),
+                        acceptRanges = resp.header("Accept-Ranges"),
+                    )
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n == -1) break
+                        out.write(buffer, 0, n)
+                    }
+                    out.flush()
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { writeText(out, 502, "text/plain", "Upstream fetch failed") }
+        }
+    }
+
+    private fun servePlaylist(
+        out: OutputStream,
+        playlistUrl: String,
+        isMaster: Boolean,
+        variantIndex: Int = -1,
+    ) {
+        val snap = stream
+        val text = fetchTextCapped(playlistUrl, snap?.headers.orEmpty(), 1_000_000)
+        if (text == null) {
+            writeText(out, 502, "text/plain", "Playlist fetch failed")
+            return
+        }
+        // Master playlists reference nested media playlists — those must go
+        // through the /hls/v route so THEIR segment lines get rewritten too;
+        // media playlists reference segments under their variant scope.
+        val uriPrefix = if (isMaster) "/hls/v" else "/seg/$variantIndex"
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(text, playlistUrl, token, uriPrefix)
+        if (isMaster) {
+            variantUrls = urls
+        } else {
+            segmentUrls = urls
+            if (variantIndex >= 0) {
+                segmentUrlsByVariant = segmentUrlsByVariant + (variantIndex to urls)
+            }
+        }
+        writeText(out, 200, "application/vnd.apple.mpegurl", rewritten)
+    }
+
+    private fun serveSubtitle(out: OutputStream, snap: LanStream?) {
+        val subUrl = snap?.subtitleUrl
+        if (subUrl.isNullOrBlank()) {
+            writeText(out, 404, "text/plain", "No subtitle")
+            return
+        }
+        if (subtitleCacheUrl == subUrl && subtitleCacheText.isNotEmpty()) {
+            writeText(out, 200, "text/plain; charset=utf-8", subtitleCacheText)
+            return
+        }
+        val text = fetchBytesCapped(subUrl, emptyMap(), 4_000_000)?.let { SubtitleTextDecoder.decode(it) }
+        if (text.isNullOrBlank()) {
+            writeText(out, 502, "text/plain", "Subtitle fetch failed")
+            return
+        }
+        subtitleCacheUrl = subUrl
+        subtitleCacheText = text
+        writeText(out, 200, "text/plain; charset=utf-8", text)
+    }
+
+    /** Blocking upstream GET with a hard size cap; null on any failure. */
+    private fun fetchBytesCapped(url: String, headers: Map<String, String>, capBytes: Int): ByteArray? {
+        return try {
+            val builder = Request.Builder().url(url)
+            for ((name, value) in headers) {
+                runCatching { builder.addHeader(name, value) }
+            }
+            Http.playerClient.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val input = resp.body?.byteStream() ?: return null
+                input.use { streamIn ->
+                    val acc = ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = streamIn.read(buffer)
+                        if (n == -1) break
+                        total += n
+                        if (total > capBytes) return null
+                        acc.write(buffer, 0, n)
+                    }
+                    acc.toByteArray()
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun fetchTextCapped(url: String, headers: Map<String, String>, capBytes: Int): String? =
+        fetchBytesCapped(url, headers, capBytes)?.toString(Charsets.UTF_8)
+
+    // --------------------------------------------------------------- helpers
+
+    private fun markConnected() {
+        if (connectedFired.compareAndSet(false, true)) {
+            runCatching { onPcConnected?.invoke() }
+        }
+    }
+
+    private fun newExecutor() = Executors.newFixedThreadPool(16) { r ->
+        Thread(r, "FluxLan").apply { isDaemon = true }
+    }
+
+    private fun randomToken(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+        val rnd = SecureRandom()
+        return (1..10).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+    }
+
+    private fun lanIpv4(): String? = runCatching {
+        val ifaces = NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+        val preferred = ifaces
+            .filter { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+        val any = ifaces
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+        (preferred ?: any)?.hostAddress
+    }.getOrNull()
+
+    private fun parseQuery(query: String): Map<String, String> {
+        if (query.isBlank()) return emptyMap()
+        val out = mutableMapOf<String, String>()
+        for (pair in query.split("&")) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                out[pair.substring(0, eq)] = pair.substring(eq + 1)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Reads the request head line-by-line until the blank line (16 KB cap).
+     * Line-based parsing cannot lose sync on header values that merely
+     * contain CR bytes, unlike a terminator-scan over raw bytes.
+     */
+    private fun readRequestHead(input: InputStream): Pair<String, Map<String, String>>? {
+        val headers = mutableMapOf<String, String>()
+        var requestLine: String? = null
+        var total = 0
+        while (true) {
+            val lineBytes = readLineBytes(input, 8192) ?: break
+            total += lineBytes.size
+            if (total > 16_384) break
+            val line = lineBytes.toString(Charsets.ISO_8859_1).trimEnd('\r')
+            if (line.isEmpty()) break
+            if (requestLine == null) {
+                requestLine = line
+            } else {
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase()] =
+                        line.substring(colon + 1).trim()
+                }
+            }
+        }
+        val first = requestLine ?: return null
+        return first to headers
+    }
+
+    /** Reads one LF-terminated line (returned without the LF), capped. */
+    private fun readLineBytes(input: InputStream, cap: Int): ByteArray? {
+        val acc = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (acc.size() > 0) acc.toByteArray() else null
+            if (b == 10) break
+            acc.write(b)
+            if (acc.size() > cap) break
+        }
+        return acc.toByteArray()
+    }
+
+    private fun readBody(input: InputStream, contentLength: Int): ByteArray {
+        if (contentLength <= 0) return ByteArray(0)
+        val capped = minOf(contentLength, 64 * 1024)
+        val buffer = ByteArray(capped)
+        var read = 0
+        while (read < capped) {
+            val n = input.read(buffer, read, capped - read)
+            if (n == -1) break
+            read += n
+        }
+        return if (read == capped) buffer else buffer.copyOf(read)
+    }
+
+    private fun writeText(out: OutputStream, code: Int, contentType: String, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        writeHead(out, code, contentType, bytes.size.toString(), null, null)
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun writeHead(
+        out: OutputStream,
+        code: Int,
+        contentType: String?,
+        contentLength: String?,
+        contentRange: String?,
+        acceptRanges: String?,
+    ) {
+        val reason = when (code) {
+            200 -> "OK"
+            206 -> "Partial Content"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            416 -> "Range Not Satisfiable"
+            500 -> "Internal Server Error"
+            502 -> "Bad Gateway"
+            else -> ""
+        }
+        val sb = StringBuilder("HTTP/1.1 $code $reason\r\n")
+        contentType?.let { sb.append("Content-Type: ").append(it).append("\r\n") }
+        contentLength?.let { sb.append("Content-Length: ").append(it).append("\r\n") }
+        contentRange?.let { sb.append("Content-Range: ").append(it).append("\r\n") }
+        acceptRanges?.let { sb.append("Accept-Ranges: ").append(it).append("\r\n") }
+        sb.append("Cache-Control: no-store\r\n")
+        sb.append("Connection: close\r\n")
+        sb.append("\r\n")
+        out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+}
+
+/**
+ * Subtitle bytes to text: strict UTF-8 first (most modern sources), falling
+ * back to windows-1252 for the large share of catalogue subtitles encoded
+ * in Latin-1 — those previously rendered as replacement-character garbage
+ * in the PC overlay.
+ */
+internal object SubtitleTextDecoder {
+    fun decode(bytes: ByteArray): String {
+        val strictUtf8 = runCatching {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        }.getOrNull()
+        if (!strictUtf8.isNullOrBlank()) return strictUtf8
+        val win1252 = runCatching { java.nio.charset.Charset.forName("windows-1252") }.getOrNull()
+        return if (win1252 != null) bytes.toString(win1252) else bytes.toString(Charsets.ISO_8859_1)
+    }
+}

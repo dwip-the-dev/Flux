@@ -905,3 +905,119 @@ object PastedStream {
         return tidy.ifBlank { hostFor(trimmed) }.ifBlank { "Pasted stream" }
     }
 }
+
+/**
+ * Play-on-PC (LAN cast) decisions: which streams a PC browser can play at
+ * all in v1. Browsers play MP4/WebM/MOV/M4V progressively and HLS via
+ * MSE/native support; MKV/AVI/HEVC-10bit/torrent-loopback streams stay
+ * phone-only until a transcode path exists.
+ */
+object LanCastPolicy {
+    fun isBrowserPlayable(url: String, isHls: Boolean): Boolean {
+        if (isHls) return true
+        val path = url.trim().substringBefore('?').substringBefore('#').lowercase()
+        return path.endsWith(".mp4") || path.endsWith(".webm") ||
+            path.endsWith(".mov") || path.endsWith(".m4v") || path.endsWith(".m3u8")
+    }
+}
+
+/**
+ * What Play-on-PC does when the current stream is one a PC browser cannot
+ * decode (10-bit HEVC, MKV, AVI…), set in Settings → FluxStream:
+ *  - [COMPATIBLE_ONLY]: block with an explanation (phone playback unaffected);
+ *  - [AUTO_SWITCH]: starting a cast switches to another source option the
+ *    browser can play, when one exists;
+ *  - [TRY_ANYWAY]: serve as-is (works for mislabelled containers browsers can
+ *    actually decode; true 10-bit/MKV stays black on the PC).
+ */
+enum class LanCastQualityMode(
+    val storageValue: String,
+    val label: String,
+    val hubBadge: String,
+) {
+    COMPATIBLE_ONLY("compatible_only", "Compatible only", "Compatible"),
+    AUTO_SWITCH("auto_switch", "Auto-switch", "Auto-switch"),
+    TRY_ANYWAY("try_anyway", "Try anyway", "Try anyway");
+
+    companion object {
+        fun fromStorage(value: String?): LanCastQualityMode =
+            entries.firstOrNull { it.storageValue == value } ?: COMPATIBLE_ONLY
+    }
+}
+
+/** One sync-loop decision for the phone-audio slave (PC page is master). */
+sealed interface LanSyncAction {
+    data object None : LanSyncAction
+    data object PausePhone : LanSyncAction
+    data object PlayPhone : LanSyncAction
+    data class SeekPhone(val positionMs: Long) : LanSyncAction
+    data class AdjustSpeed(val rate: Float) : LanSyncAction
+}
+
+/**
+ * Pure drift policy for phone-speaker audio following the PC browser video:
+ * pause/play follow the PC; drift beyond [SEEK_THRESHOLD_MS] seeks the phone
+ * to the PC position; smaller drift nudges playback rate back toward sync
+ * (phone ahead → slower, behind → faster), clamped to a subtle range so the
+ * correction is inaudible. Exact/near-exact sync resets to 1.0x.
+ */
+object LanSyncPolicy {
+    const val SEEK_THRESHOLD_MS = 300L
+    const val DEADBAND_MS = 40L
+
+    fun decide(
+        pcPosMs: Long,
+        pcPaused: Boolean,
+        phonePosMs: Long,
+        phonePaused: Boolean,
+    ): LanSyncAction {
+        if (pcPaused) return if (!phonePaused) LanSyncAction.PausePhone else LanSyncAction.None
+        if (phonePaused) return LanSyncAction.PlayPhone
+        val drift = phonePosMs - pcPosMs
+        if (drift > SEEK_THRESHOLD_MS || drift < -SEEK_THRESHOLD_MS) {
+            return LanSyncAction.SeekPhone(pcPosMs.coerceAtLeast(0L))
+        }
+        if (drift in -DEADBAND_MS..DEADBAND_MS) return LanSyncAction.AdjustSpeed(1f)
+        return LanSyncAction.AdjustSpeed((1f - drift / 10_000f).coerceIn(0.97f, 1.03f))
+    }
+}
+
+/**
+ * Rewrites an HLS playlist for the phone-hosted proxy: segment, key and map
+ * URIs become local `/seg/{index}?t=…` references and their absolute URLs
+ * (resolved against the playlist URL) are returned in encounter order, so
+ * the server can proxy them by index. Non-URI lines pass through untouched.
+ */
+object HlsPlaylistRewriter {
+    private val URI_ATTR = Regex("""URI="([^"]+)"""")
+
+    fun rewrite(
+        playlistText: String,
+        playlistUrl: String,
+        token: String,
+        uriPrefix: String = "/seg",
+    ): Pair<String, List<String>> {
+        val urls = mutableListOf<String>()
+        fun segRef(absoluteUrl: String): String {
+            val idx = urls.size
+            urls += absoluteUrl
+            return "$uriPrefix/$idx?t=$token"
+        }
+        fun resolve(raw: String): String =
+            runCatching { java.net.URI(playlistUrl).resolve(raw.trim()).toString() }
+                .getOrDefault(raw.trim())
+        val outLines = playlistText.lineSequence().map { rawLine ->
+            val line = rawLine.trimEnd('\r')
+            val trimmed = line.trim()
+            when {
+                trimmed.isEmpty() -> line
+                trimmed.startsWith("#EXT-X-KEY") || trimmed.startsWith("#EXT-X-MAP") -> {
+                    URI_ATTR.replace(line) { m -> "URI=\"${segRef(resolve(m.groupValues[1]))}\"" }
+                }
+                trimmed.startsWith("#") -> line
+                else -> segRef(resolve(trimmed))
+            }
+        }
+        return outLines.joinToString("\n") to urls
+    }
+}
