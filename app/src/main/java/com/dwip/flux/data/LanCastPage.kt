@@ -80,6 +80,7 @@ __HLS_SCRIPT__
   var startMs = __STARTMS__;
   var subOffsetMs = __SUBOFFSET__;
   var suppressUntil = 0;
+  var suppressNextSeek = false;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -151,9 +152,12 @@ __HLS_SCRIPT__
     }
     if (v.paused) { suppressUntil = Date.now() + 1200; var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
     if (!isFinite(v.duration)) return;
+    if (v.readyState < 3) return;
     var drift = v.currentTime * 1000 - targetMs;
     if (drift > 300 || drift < -300) {
       suppressUntil = Date.now() + 1200;
+      suppressNextSeek = true;
+      setTimeout(function(){ suppressNextSeek = false; }, 2500);
       try { v.currentTime = targetMs / 1000; } catch (e) {}
       v.playbackRate = baseRate;
     } else if (drift > 40) {
@@ -174,7 +178,10 @@ __HLS_SCRIPT__
   }
   v.addEventListener('play', function(){ postControl('pcState', 0, true); if (Date.now() > suppressUntil) postControl('play', 0); });
   v.addEventListener('pause', function(){ postControl('pcState', 0, false); if (Date.now() > suppressUntil) postControl('pause', 0); });
-  v.addEventListener('seeked', function(){ if (Date.now() > suppressUntil) postControl('seek', Math.round(v.currentTime * 1000) + subOffsetMs); });
+  v.addEventListener('seeked', function(){
+    if (suppressNextSeek) { suppressNextSeek = false; return; }
+    postControl('seek', Math.round(v.currentTime * 1000) + subOffsetMs);
+  });
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});
   }, 500);
@@ -191,11 +198,11 @@ __HLS_SCRIPT__
 
   if ('__ISHLS__' === '1'){
     if (window.Hls && window.Hls.isSupported()){
-      var h = new Hls({ maxBufferLength: 60, maxMaxBufferLength: 120 });
+      var h = new Hls({ maxBufferLength: 600, maxMaxBufferLength: 900, maxBufferSize: 1000000000, backBufferLength: 120, capLevelToPlayerSize: false });
       h.loadSource('/hls/master.m3u8?t=' + token);
       h.attachMedia(v);
       h.on(Hls.Events.ERROR, function(ev, data){ if (data && data.fatal){ var el=document.getElementById('am'); if (el) el.textContent='Playback failed — try another source'; } });
-      h.on(Hls.Events.MANIFEST_PARSED, seekStart);
+      h.on(Hls.Events.MANIFEST_PARSED, function(){ seekStart(); try { if (h.levels && h.levels.length > 1) h.currentLevel = h.levels.length - 1; } catch (e) {} });
     } else {
       v.src = '/hls/master.m3u8?t=' + token;
       v.addEventListener('loadedmetadata', seekStart);
