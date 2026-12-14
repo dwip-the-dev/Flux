@@ -292,6 +292,10 @@ internal fun ExoEngineView(
     resizeMode: Int,
     speed: Float,
     startPaused: Boolean,
+    // LAN-cast mirror mode: video track disabled (phone screen black, VLC-style)
+    // while the PC mirrors playback; muted silences the phone in PC-audio routing.
+    audioOnly: Boolean = false,
+    muted: Boolean = false,
     onStateUpdate: (playing: Boolean, buffering: Boolean, posMs: Long, bufMs: Long, durMs: Long) -> Unit,
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     // Selected video track's TrackFormat (width/height/fps/bitrate) for the
@@ -533,6 +537,20 @@ internal fun ExoEngineView(
         EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safe ->
             runCatching { player.setPlaybackSpeed(safe) }
         }
+    }
+
+    LaunchedEffect(player, audioOnly) {
+        if (playerReleased) return@LaunchedEffect
+        runCatching {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, audioOnly)
+                .build()
+        }
+    }
+
+    LaunchedEffect(player, muted) {
+        if (playerReleased) return@LaunchedEffect
+        runCatching { player.volume = if (muted) 0f else 1f }
     }
 
     LaunchedEffect(url) {

@@ -19,6 +19,9 @@ internal object LanCastPage {
         audioToPhone: Boolean,
         streamSeq: Int,
         subtitleOffsetMs: Long = 0L,
+        fontSizePx: Int = 26,
+        bgAlpha: Float = 0.55f,
+        textColorCss: String = "#ffffff",
     ): String {
         val hlsScript = if (stream.isHls) {
             """<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>""" + "\n"
@@ -31,6 +34,9 @@ internal object LanCastPage {
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
             .replace("__SUBOFFSET__", subtitleOffsetMs.coerceAtLeast(0L).toString())
+            .replace("__SUBFONTSIZE__", fontSizePx.toString())
+            .replace("__SUBBG__", String.format(java.util.Locale.US, "%.2f", bgAlpha.coerceIn(0f, 1f)))
+            .replace("__SUBCOLOR__", textColorCss)
             .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
             .replace("__ISHLS__", if (stream.isHls) "1" else "0")
             .replace("__STREAMSEQ__", streamSeq.toString())
@@ -58,7 +64,7 @@ internal object LanCastPage {
   .wrap{position:relative;height:100%}
   video{width:100%;height:100%;background:#000}
   #subs{position:absolute;left:50%;transform:translateX(-50%);bottom:9%;max-width:88%;text-align:center;z-index:2;pointer-events:none}
-  #subs div{display:inline-block;background:rgba(0,0,0,.55);color:#fff;font-size:clamp(15px,2.4vw,26px);line-height:1.35;padding:4px 12px;border-radius:8px}
+  #subs div{display:inline-block;background:rgba(0,0,0,__SUBBG__);color:__SUBCOLOR__;font-size:__SUBFONTSIZE__px;line-height:1.35;padding:4px 12px;border-radius:8px;text-shadow:0 1px 3px #000}
 </style>
 __HLS_SCRIPT__
 </head>
@@ -84,7 +90,6 @@ __HLS_SCRIPT__
     if (seekDone) return;
     seekDone = true;
     if (startMs > 0) { try { v.currentTime = startMs / 1000; } catch (e) {} }
-    syncNow();
     var p = v.play();
     if (p && p.catch) { p.catch(function(){}); }
   }
@@ -130,29 +135,42 @@ __HLS_SCRIPT__
     if (subs.innerHTML !== cur) subs.innerHTML = cur;
   }, 200);
 
-  var lastSync = 0;
-  function syncNow(){
-    var now = Date.now();
-    if (now - lastSync < 300) return;
-    lastSync = now;
-    var body = JSON.stringify({
-      posMs: Math.round(v.currentTime * 1000),
-      paused: v.paused,
-      durationMs: isFinite(v.duration) ? Math.round(v.duration * 1000) : 0
-    });
-    fetch('/sync?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+  // Mirror mode: the phone timeline is master; this page follows it.
+  function applyMirror(st){
+    if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
+    v.muted = !!st.audioToPhone;
+    if (typeof st.phonePosMs === 'undefined') return;
+    var targetMs = Math.max(0, st.phonePosMs - subOffsetMs);
+    if (st.phonePaused) {
+      if (!v.paused) v.pause();
+      if (v.playbackRate !== 1) v.playbackRate = 1;
+      return;
+    }
+    if (v.paused) { var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
+    if (!isFinite(v.duration)) return;
+    var drift = v.currentTime * 1000 - targetMs;
+    if (drift > 300 || drift < -300) {
+      try { v.currentTime = targetMs / 1000; } catch (e) {}
+      v.playbackRate = 1;
+    } else if (drift > 40) {
+      v.playbackRate = Math.max(0.97, 1 - drift / 10000);
+    } else if (drift < -40) {
+      v.playbackRate = Math.min(1.03, 1 - drift / 10000);
+    } else if (v.playbackRate !== 1) {
+      v.playbackRate = 1;
+    }
   }
-  v.addEventListener('play', syncNow);
-  v.addEventListener('pause', syncNow);
-  v.addEventListener('seeked', syncNow);
-  setInterval(syncNow, 500);
+  setInterval(function(){
+    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});
+  }, 500);
 
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(function(st){
+      if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
       if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
       v.muted = !!st.audioToPhone;
       var el = document.getElementById('am');
-      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker');
+      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker'));
     }).catch(function(){});
   }, 2000);
 
@@ -172,6 +190,7 @@ __HLS_SCRIPT__
     v.addEventListener('loadedmetadata', seekStart);
   }
   loadSubtitle();
+  setInterval(loadSubtitle, 15000);
 })();
 </script>
 </body>

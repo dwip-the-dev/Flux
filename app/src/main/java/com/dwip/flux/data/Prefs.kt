@@ -269,6 +269,27 @@ class Prefs(context: Context) {
         get() = safeGetBoolean(KEY_LAN_CAST_AUDIO_PHONE, true)
         set(value) = prefs.edit().putBoolean(KEY_LAN_CAST_AUDIO_PHONE, value).apply()
 
+    /**
+     * Persistent Play-on-PC link token: generated once and reused across
+     * server restarts so the bookmarked PC link never changes. The getter
+     * generates + persists on first read.
+     */
+    var lanCastToken: String
+        get() {
+            val existing = safeGetString(KEY_LAN_CAST_TOKEN, "").orEmpty().trim()
+            if (existing.isNotEmpty()) return existing
+            val generated = generateLanCastToken()
+            prefs.edit().putString(KEY_LAN_CAST_TOKEN, generated).apply()
+            return generated
+        }
+        set(value) = prefs.edit().putString(KEY_LAN_CAST_TOKEN, value.trim()).apply()
+
+    private fun generateLanCastToken(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+        val rnd = SecureRandom()
+        return (1..10).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+    }
+
 
 
     var appUpdateDismissedVersion: String
@@ -1232,6 +1253,7 @@ class Prefs(context: Context) {
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_LAN_CAST_AUDIO_PHONE = "lan_cast_audio_phone_v1"
+        private const val KEY_LAN_CAST_TOKEN = "lan_cast_token_v1"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
         private const val KEY_APP_UPDATE_LAST_CHECK_AT = "app_update_last_check_at"
         private const val KEY_APP_UPDATE_LAST_CHECKED_VERSION = "app_update_last_checked_version"
