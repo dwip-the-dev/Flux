@@ -84,7 +84,6 @@ __HLS_SCRIPT__
     if (seekDone) return;
     seekDone = true;
     if (startMs > 0) { try { v.currentTime = startMs / 1000; } catch (e) {} }
-    syncNow();
     var p = v.play();
     if (p && p.catch) { p.catch(function(){}); }
   }
@@ -130,29 +129,42 @@ __HLS_SCRIPT__
     if (subs.innerHTML !== cur) subs.innerHTML = cur;
   }, 200);
 
-  var lastSync = 0;
-  function syncNow(){
-    var now = Date.now();
-    if (now - lastSync < 300) return;
-    lastSync = now;
-    var body = JSON.stringify({
-      posMs: Math.round(v.currentTime * 1000),
-      paused: v.paused,
-      durationMs: isFinite(v.duration) ? Math.round(v.duration * 1000) : 0
-    });
-    fetch('/sync?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+  // Mirror mode: the phone timeline is master; this page follows it.
+  function applyMirror(st){
+    if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
+    v.muted = !!st.audioToPhone;
+    if (typeof st.phonePosMs === 'undefined') return;
+    var targetMs = Math.max(0, st.phonePosMs - subOffsetMs);
+    if (st.phonePaused) {
+      if (!v.paused) v.pause();
+      if (v.playbackRate !== 1) v.playbackRate = 1;
+      return;
+    }
+    if (v.paused) { var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
+    if (!isFinite(v.duration)) return;
+    var drift = v.currentTime * 1000 - targetMs;
+    if (drift > 300 || drift < -300) {
+      try { v.currentTime = targetMs / 1000; } catch (e) {}
+      v.playbackRate = 1;
+    } else if (drift > 40) {
+      v.playbackRate = Math.max(0.97, 1 - drift / 10000);
+    } else if (drift < -40) {
+      v.playbackRate = Math.min(1.03, 1 - drift / 10000);
+    } else if (v.playbackRate !== 1) {
+      v.playbackRate = 1;
+    }
   }
-  v.addEventListener('play', syncNow);
-  v.addEventListener('pause', syncNow);
-  v.addEventListener('seeked', syncNow);
-  setInterval(syncNow, 500);
+  setInterval(function(){
+    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});
+  }, 500);
 
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(function(st){
+      if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
       if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
       v.muted = !!st.audioToPhone;
       var el = document.getElementById('am');
-      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker');
+      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker'));
     }).catch(function(){});
   }, 2000);
 
