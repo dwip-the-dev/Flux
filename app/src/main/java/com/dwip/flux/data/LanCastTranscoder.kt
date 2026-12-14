@@ -1043,9 +1043,17 @@ internal class TsSegmentWriter(
 
     private class PendingVideo(val data: ByteArray, val ptsUs: Long, val isKey: Boolean)
 
+    private class PendingAudio(val data: ByteArray, val ptsUs: Long, val isAac: Boolean)
+
     // Decode-order samples awaiting DTS assignment (see emitOldestLocked).
     private val reorderBuffer = ArrayDeque<PendingVideo>()
     private val pendingPtsSorted = mutableListOf<Long>()
+
+    // Audio arriving before the video timeline is primed (baseUs unset
+    // until the reorder window emits) is buffered here and flushed once
+    // the base exists, instead of being silently dropped — the separate
+    // audio extractor thread normally wins that race at stream start.
+    private val pendingAudio = ArrayDeque<PendingAudio>()
 
     private var out: FileOutputStream? = null
     private var segmentIndex = 0
@@ -1120,6 +1128,19 @@ internal class TsSegmentWriter(
         segmentSampleCount += 1
         lastPtsUs = sample.ptsUs
         lastVideoPtsUsValue = sample.ptsUs
+        flushBufferedAudioLocked()
+    }
+
+    private fun flushBufferedAudioLocked() {
+        if (baseUs < 0) return
+        while (pendingAudio.isNotEmpty()) {
+            val audio = pendingAudio.removeFirst()
+            if (audio.ptsUs < baseUs) continue
+            if (needsTables(audio.ptsUs)) writeTables(audio.ptsUs)
+            val payload = if (audio.isAac) adtsFrame(audio.data) else audio.data
+            writePes(AUDIO_PID, false, payload, audio.ptsUs)
+            lastPtsUs = audio.ptsUs
+        }
     }
 
     private fun flushReorderLocked() {
@@ -1129,8 +1150,12 @@ internal class TsSegmentWriter(
     @Synchronized
     fun writeAudioSampleAac(rawFrame: ByteArray, ptsUs: Long) {
         if (finishedFlag) return
-        if (baseUs < 0 || ptsUs < baseUs) return
         if (rawFrame.size > 8184) return
+        if (baseUs < 0) {
+            if (pendingAudio.size < 512) pendingAudio.addLast(PendingAudio(rawFrame, ptsUs, isAac = true))
+            return
+        }
+        if (ptsUs < baseUs) return
         ensureStarted(ptsUs)
         if (needsTables(ptsUs)) writeTables(ptsUs)
         writePes(AUDIO_PID, false, adtsFrame(rawFrame), ptsUs)
@@ -1140,7 +1165,11 @@ internal class TsSegmentWriter(
     @Synchronized
     fun writeAudioSampleRaw(data: ByteArray, ptsUs: Long) {
         if (finishedFlag) return
-        if (baseUs < 0 || ptsUs < baseUs) return
+        if (baseUs < 0) {
+            if (pendingAudio.size < 512) pendingAudio.addLast(PendingAudio(data, ptsUs, isAac = false))
+            return
+        }
+        if (ptsUs < baseUs) return
         ensureStarted(ptsUs)
         if (needsTables(ptsUs)) writeTables(ptsUs)
         writePes(AUDIO_PID, false, data, ptsUs)
@@ -1185,6 +1214,7 @@ internal class TsSegmentWriter(
         if (finishedFlag) return
         finishedFlag = true
         flushReorderLocked()
+        flushBufferedAudioLocked()
         val o = out ?: return
         if (segmentStartUs >= 0 && segmentSampleCount > 0) {
             durations += maxOf(0.1, (segmentMaxPtsUs - segmentStartUs) / 1_000_000.0)

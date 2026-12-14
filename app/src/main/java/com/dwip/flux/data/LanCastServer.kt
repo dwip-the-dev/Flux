@@ -130,6 +130,9 @@ class FluxLanServer(
     private var port: Int = -1
 
     @Volatile
+    private var boundIp: String? = null
+
+    @Volatile
     private var token: String = savedToken.ifBlank { randomToken() }
 
     /**
@@ -260,6 +263,7 @@ class FluxLanServer(
                 val socket = bound
                     ?: throw (lastError as? IOException ?: IOException("no free LAN port"))
                 serverSocket = socket
+                boundIp = ip
                 port = chosenPort
                 thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(socket) }
                 if (stream.transcode) startTranscoder(stream)
@@ -268,6 +272,7 @@ class FluxLanServer(
                 running.set(false)
                 runCatching { serverSocket?.close() }
                 serverSocket = null
+                boundIp = null
                 port = -1
                 throw e
             }
@@ -299,7 +304,12 @@ class FluxLanServer(
             }
             if (!running.get()) return
             if (stream.transcode) {
-                if (old == null || old.url != stream.url || old.transcode != stream.transcode) {
+                // The transcoder picks its source audio track once from
+                // the hint: a mid-cast audio-language change needs a
+                // restart, but not a page reload (not a core change).
+                if (old == null || old.url != stream.url || old.transcode != stream.transcode ||
+                    old.audioLangHint != stream.audioLangHint
+                ) {
                     startTranscoder(stream)
                 }
             } else {
@@ -318,6 +328,7 @@ class FluxLanServer(
             }
             runCatching { serverSocket?.close() }
             serverSocket = null
+            boundIp = null
             port = -1
             synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
             synchronized(activeCalls) { activeCalls.toList() }.forEach { runCatching { it.cancel() } }
@@ -350,6 +361,34 @@ class FluxLanServer(
         if (!running.get() || port <= 0) return null
         val ip = lanIpv4() ?: return null
         return "http://$ip:$port/?t=$token"
+    }
+
+    /**
+     * If the preferred LAN address changed since bind (WiFi roam), rebind
+     * the same port on the new address so the advertised link actually
+     * accepts connections. The old accept loop exits via its generation
+     * check once its socket is closed.
+     */
+    fun refreshBindingIfNeeded() {
+        synchronized(lifecycleLock) {
+            if (!running.get() || port <= 0) return
+            val ip = lanIpv4() ?: return
+            if (ip == boundIp) return
+            val currentPort = port
+            val replacement = try {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(ip, currentPort))
+                }
+            } catch (e: Exception) {
+                return
+            }
+            val previous = serverSocket
+            serverSocket = replacement
+            boundIp = ip
+            runCatching { previous?.close() }
+            thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(replacement) }
+        }
     }
 
     // ------------------------------------------------------------ HTTP core
@@ -723,7 +762,13 @@ class FluxLanServer(
             }
             .map { line ->
                 if (stripAudio && line.trim().startsWith("#EXT-X-STREAM-INF")) {
-                    Regex(",AUDIO=\"[^\"]*\"").replace(line, "")
+                    // Attribute order is not fixed: AUDIO may be first
+                    // (after the colon), middle, or last. Remove it in
+                    // every position or the variant keeps referencing a
+                    // deleted audio group and fails to play.
+                    line.replace(Regex(":AUDIO=\"[^\"]*\",\""), ":")
+                        .replace(Regex(",AUDIO=\"[^\"]*\""), "")
+                        .replace(Regex(":AUDIO=\"[^\"]*\""), ":")
                 } else {
                     line
                 }

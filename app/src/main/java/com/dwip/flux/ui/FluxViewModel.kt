@@ -3657,6 +3657,7 @@ class FluxViewModel : ViewModel() {
         lanPollJob?.cancel()
         lanPollJob = viewModelScope.launch {
             while (lanCastUi.running) {
+                lanServer.refreshBindingIfNeeded()
                 val playing = lanServer.pcPlayingNow()
                 val connected = lanServer.pcConnectedNow()
                 val url = lanServer.lanUrl()
