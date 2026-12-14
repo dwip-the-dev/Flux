@@ -1074,7 +1074,12 @@ fun PlayerScreen(
         val server = lanServer
         if (server == null || !lanCastUi.running) return@LaunchedEffect
         while (true) {
-            server.updatePhoneState(positionMs, !playIntent, durationMs)
+            server.updatePhoneState(
+                positionMs,
+                !playIntent,
+                durationMs,
+                if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
+            )
             delay(500L)
         }
     }

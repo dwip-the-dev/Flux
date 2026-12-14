@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +51,33 @@ import org.videolan.libvlc.interfaces.IMedia
  * playing=intended / buffering=intended && !isPlaying like the other
  * engines, so the stall watchdog and pause curtain behave identically.
  */
+private fun buildVlcMedia(
+    libVlc: LibVLC,
+    url: String,
+    headers: Map<String, String>,
+    subtitleUrl: String?,
+    audioOnly: Boolean,
+): Media {
+    val m = Media(libVlc, Uri.parse(url))
+    m.addOption(":network-caching=1500")
+    // Header keys arrive verbatim from addon/resolver JSON and are not
+    // case-normalized (the MPV engine already looks its User-Agent up
+    // case-insensitively); an exact-case lookup here silently dropped e.g.
+    // "user-agent" and left libVLC's default UA to be 403'd. Fall back to
+    // Http.UA like Exo/MPV do.
+    fun headerValue(name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    m.addOption(":http-user-agent=${headerValue("User-Agent") ?: Http.UA}")
+    headerValue("Referer")?.let { m.addOption(":http-referrer=$it") }
+    headerValue("Cookie")?.let { m.addOption(":http-cookie=$it") }
+    // External subs cannot be switched after load in v1 (libVLC 3.7's slave
+    // API is unusable here); pass the active/first external sub as a
+    // load-time media option instead.
+    subtitleUrl?.takeIf { it.isNotBlank() }?.let { m.addOption(":sub-file=$it") }
+    if (audioOnly) m.addOption(":no-video")
+    return m
+}
+
 @Composable
 internal fun VlcEngineView(
     url: String,
@@ -90,6 +118,8 @@ internal fun VlcEngineView(
     }
     val mediaPlayer = remember { MediaPlayer(libVlc) }
     var seekedInitial by remember(url) { mutableStateOf(false) }
+    var pendingSeekMs by remember { mutableLongStateOf(-1L) }
+    var audioOnlyReloadArmed by remember { mutableStateOf(false) }
     // A seek issued before the Playing event (scrub during buffering) must
     // not be overwritten by the initial resume seek on Playing.
     var userSeekedBeforePlay by remember(url) { mutableStateOf(false) }
@@ -279,7 +309,15 @@ internal fun VlcEngineView(
                             playIntent = true
                             requestAudioFocus()
                         }
-                        if (!seekedInitial && latestResumePositionMs > 5_000L) {
+                        if (pendingSeekMs >= 0L) {
+                            val targetMs = pendingSeekMs
+                            pendingSeekMs = -1L
+                            seekedInitial = true
+                            runCatching {
+                                val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
+                                mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(targetMs, durMs))
+                            }
+                        } else if (!seekedInitial && latestResumePositionMs > 5_000L) {
                             seekedInitial = true
                             if (!userSeekedBeforePlay) {
                                 runCatching {
@@ -326,24 +364,8 @@ internal fun VlcEngineView(
         expectingPlay = !latestStartPaused
         val previousMedia = currentMedia
         val media = runCatching {
-            val m = Media(libVlc, Uri.parse(url))
-            m.addOption(":network-caching=1500")
-            // Header keys arrive verbatim from addon/resolver JSON and are
-            // not case-normalized (the MPV engine already looks its
-            // User-Agent up case-insensitively); an exact-case lookup here
-            // silently dropped e.g. "user-agent" and left libVLC's default
-            // UA to be 403'd. Fall back to Http.UA like Exo/MPV do.
-            fun headerValue(name: String): String? =
-                headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
-            m.addOption(":http-user-agent=${headerValue("User-Agent") ?: Http.UA}")
-            headerValue("Referer")?.let { m.addOption(":http-referrer=$it") }
-            headerValue("Cookie")?.let { m.addOption(":http-cookie=$it") }
-            // External subs cannot be switched after load in v1 (libVLC
-            // 3.7's slave API is unusable here); pass the active/first
-            // external sub as a load-time media option instead.
             val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
-            subFile?.takeIf { it.isNotBlank() }?.let { m.addOption(":sub-file=$it") }
-            if (latestAudioOnly) m.addOption(":no-video")
+            val m = buildVlcMedia(libVlc, url, headers, subFile, latestAudioOnly)
             mediaPlayer.media = m
             m
         }.getOrNull()
@@ -359,6 +381,32 @@ internal fun VlcEngineView(
         val playStarted = latestStartPaused || !playThrew
         if (media == null || !playStarted) {
             latestOnFatalError("libVLC playback error")
+        }
+    }
+
+    // LAN-cast mirror toggles reload the media so :no-video applies (and
+    // undoes) immediately instead of waiting for the next load, preserving
+    // the current position via pendingSeekMs.
+    LaunchedEffect(audioOnly) {
+        if (!audioOnlyReloadArmed) {
+            audioOnlyReloadArmed = true
+            return@LaunchedEffect
+        }
+        if (vlcDisposed.get()) return@LaunchedEffect
+        val posMs = runCatching { mediaPlayer.time }.getOrDefault(0L).coerceAtLeast(0L)
+        pendingSeekMs = posMs
+        userSeekedBeforePlay = true
+        val previousMedia = currentMedia
+        val media = runCatching {
+            val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
+            val m = buildVlcMedia(libVlc, url, headers, subFile, audioOnly)
+            mediaPlayer.media = m
+            m
+        }.getOrNull()
+        if (media != null) {
+            currentMedia = media
+            runCatching { previousMedia?.release() }
+            runCatching { mediaPlayer.play() }
         }
     }
 
