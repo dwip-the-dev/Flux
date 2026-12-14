@@ -19,6 +19,9 @@ internal object LanCastPage {
         audioToPhone: Boolean,
         streamSeq: Int,
         subtitleOffsetMs: Long = 0L,
+        fontSizePx: Int = 26,
+        bgAlpha: Float = 0.55f,
+        textColorCss: String = "#ffffff",
     ): String {
         val hlsScript = if (stream.isHls) {
             """<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>""" + "\n"
@@ -31,6 +34,9 @@ internal object LanCastPage {
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
             .replace("__SUBOFFSET__", subtitleOffsetMs.coerceAtLeast(0L).toString())
+            .replace("__SUBFONTSIZE__", fontSizePx.toString())
+            .replace("__SUBBG__", String.format(java.util.Locale.US, "%.2f", bgAlpha.coerceIn(0f, 1f)))
+            .replace("__SUBCOLOR__", textColorCss)
             .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
             .replace("__ISHLS__", if (stream.isHls) "1" else "0")
             .replace("__STREAMSEQ__", streamSeq.toString())
@@ -58,7 +64,7 @@ internal object LanCastPage {
   .wrap{position:relative;height:100%}
   video{width:100%;height:100%;background:#000}
   #subs{position:absolute;left:50%;transform:translateX(-50%);bottom:9%;max-width:88%;text-align:center;z-index:2;pointer-events:none}
-  #subs div{display:inline-block;background:rgba(0,0,0,.55);color:#fff;font-size:clamp(15px,2.4vw,26px);line-height:1.35;padding:4px 12px;border-radius:8px}
+  #subs div{display:inline-block;background:rgba(0,0,0,__SUBBG__);color:__SUBCOLOR__;font-size:__SUBFONTSIZE__px;line-height:1.35;padding:4px 12px;border-radius:8px;text-shadow:0 1px 3px #000}
 </style>
 __HLS_SCRIPT__
 </head>
@@ -184,6 +190,7 @@ __HLS_SCRIPT__
     v.addEventListener('loadedmetadata', seekStart);
   }
   loadSubtitle();
+  setInterval(loadSubtitle, 15000);
 })();
 </script>
 </body>

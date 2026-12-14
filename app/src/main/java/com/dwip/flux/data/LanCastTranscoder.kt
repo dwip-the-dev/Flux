@@ -109,6 +109,46 @@ class LanCastTranscoder(
 
     fun isFinished(): Boolean = writer?.isFinished() == true
 
+    // Embedded text-subtitle extraction (source-timeline cues for /subtitle).
+    private val cueLock = Any()
+    private val cues = mutableListOf<LanCue>()
+    private var pendingCueStartUs = -1L
+    private var pendingCueText: String? = null
+
+    private fun addSubtitleSample(bytes: ByteArray, ptsUs: Long) {
+        val text = subtitleSampleToText(bytes)
+        if (text.isEmpty()) return
+        synchronized(cueLock) {
+            val prevText = pendingCueText
+            if (prevText != null && pendingCueStartUs >= 0) {
+                cues += LanCue(pendingCueStartUs, ptsUs.coerceAtLeast(pendingCueStartUs + 1), prevText)
+            }
+            pendingCueStartUs = ptsUs
+            pendingCueText = text
+        }
+    }
+
+    private fun flushPendingCue(endUs: Long) {
+        synchronized(cueLock) {
+            val text = pendingCueText
+            if (text != null && pendingCueStartUs >= 0) {
+                cues += LanCue(pendingCueStartUs, maxOf(endUs, pendingCueStartUs + 1), text)
+                pendingCueText = null
+                pendingCueStartUs = -1L
+            }
+        }
+    }
+
+    fun extractedCuesSnapshot(): List<LanCue> = synchronized(cueLock) {
+        val base = cues.toList()
+        val text = pendingCueText
+        if (text != null && pendingCueStartUs >= 0) {
+            base + LanCue(pendingCueStartUs, pendingCueStartUs + 3_000_000L, text)
+        } else {
+            base
+        }
+    }
+
     fun segmentDurations(): List<Double> = writer?.segmentDurations() ?: emptyList()
 
     fun pruneBeforeUs(thresholdUs: Long) {
@@ -155,6 +195,7 @@ class LanCastTranscoder(
             extractor = ex
             ex.setDataSource(stream.url, stream.headers)
             var videoTrack = -1
+            var subtitleTrack = -1
             val audioTracks = mutableListOf<Pair<Int, String?>>()
             for (i in 0 until ex.trackCount) {
                 val fmt = ex.getTrackFormat(i)
@@ -168,6 +209,7 @@ class LanCastTranscoder(
                     }
                     audioTracks += i to lang
                 }
+                if (subtitleTrack < 0 && mime.startsWith("text/")) subtitleTrack = i
             }
             val audioTrack = LanCastPolicy.pickAudioIndex(
                 audioTracks.map { it.second },
@@ -213,10 +255,12 @@ class LanCastTranscoder(
             if (vMime == MediaFormat.MIMETYPE_VIDEO_AVC) {
                 ex.selectTrack(videoTrack)
                 if (audioCopyable && audioTrack >= 0) ex.selectTrack(audioTrack)
+                if (subtitleTrack >= 0) ex.selectTrack(subtitleTrack)
                 ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w)
+                remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w, subtitleTrack)
             } else {
                 if (audioTrack >= 0) startAudioThread(startUs, w, aMime, audioTrack)
+                if (subtitleTrack >= 0) startSubtitleThread(startUs, subtitleTrack)
                 try {
                     transcodeLoop(ex, videoTrack, vFormat, w)
                 } finally {
@@ -250,10 +294,12 @@ class LanCastTranscoder(
         audioTrack: Int,
         aMime: String?,
         writer: TsSegmentWriter,
+        subtitleTrack: Int = -1,
     ) {
         val sps = vFormat.getByteBuffer("csd-0")?.let { bufferCopy(it) }
         val pps = vFormat.getByteBuffer("csd-1")?.let { bufferCopy(it) }
         val scratch = ByteArray(4 * 1024 * 1024)
+        var lastSubPtsUs = -1L
         while (running.get()) {
             val size = ex.readSampleData(ByteBuffer.wrap(scratch), 0)
             if (size < 0) break
@@ -265,6 +311,9 @@ class LanCastTranscoder(
             if (track == videoTrack) {
                 writer.writeVideoSample(avccToAnnexB(data, sps, pps, isKey), pts, isKey)
                 noteVideoProgress(pts)
+            } else if (track == subtitleTrack && subtitleTrack >= 0) {
+                lastSubPtsUs = pts
+                addSubtitleSample(data, pts)
             } else if (track == audioTrack) {
                 if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
                     writer.writeAudioSampleAac(data, pts)
@@ -274,6 +323,7 @@ class LanCastTranscoder(
             }
             ex.advance()
         }
+        flushPendingCue(lastSubPtsUs + 3_000_000L)
     }
 
     // ---------------------------------------------------------- transcode path
@@ -449,6 +499,32 @@ class LanCastTranscoder(
             runCatching { dec.release() }
             runCatching { enc.stop() }
             runCatching { enc.release() }
+        }
+    }
+
+    /** Embedded text-subtitle extraction thread (transcode path; remux interleaves instead). */
+    private fun startSubtitleThread(startUs: Long, subtitleTrackIndex: Int) {
+        thread(name = "FluxLanTranscodeSub", isDaemon = true) {
+            var lastPts = -1L
+            try {
+                val ex3 = MediaExtractor()
+                ex3.setDataSource(stream.url, stream.headers)
+                if (subtitleTrackIndex < 0 || subtitleTrackIndex >= ex3.trackCount) return@thread
+                ex3.selectTrack(subtitleTrackIndex)
+                ex3.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val scratch = ByteArray(256 * 1024)
+                while (running.get()) {
+                    val size = ex3.readSampleData(ByteBuffer.wrap(scratch), 0)
+                    if (size < 0) break
+                    lastPts = ex3.sampleTime
+                    addSubtitleSample(scratch.copyOf(size), lastPts)
+                    ex3.advance()
+                }
+            } catch (e: Exception) {
+                // Embedded captions are best-effort; external subs still serve.
+            } finally {
+                flushPendingCue(lastPts + 3_000_000L)
+            }
         }
     }
 
@@ -713,6 +789,32 @@ class LanCastTranscoder(
         out.write(pps)
         return out.toByteArray()
     }
+}
+
+/** One extracted text-subtitle cue in source-timeline microseconds. */
+internal data class LanCue(
+    val startUs: Long,
+    val endUs: Long,
+    val text: String,
+)
+
+/**
+ * Converts one embedded subtitle sample to plain display text: ASS/SSA
+ * dialogue lines keep only their text field (styling tags stripped, `\N`
+ * line breaks flattened); SRT/VTT samples pass through with tags stripped.
+ */
+internal fun subtitleSampleToText(bytes: ByteArray): String {
+    val raw = bytes.toString(Charsets.UTF_8).trim()
+    if (raw.isEmpty()) return ""
+    val text = if (raw.startsWith("Dialogue:", ignoreCase = true)) {
+        raw.substringAfter("Dialogue:").split(",", limit = 10).lastOrNull() ?: raw
+    } else {
+        raw
+    }
+    return text.replace(Regex("\\{[^}]*\\}"), "")
+        .replace("\\N", " ")
+        .replace("\\n", " ")
+        .trim()
 }
 
 /** Converts AVCC (length-prefixed) H.264 samples to Annex-B for TS carriage. */
