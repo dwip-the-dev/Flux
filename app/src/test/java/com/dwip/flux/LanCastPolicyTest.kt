@@ -3,7 +3,6 @@ package com.dwip.flux
 import com.dwip.flux.data.SubtitleTextDecoder
 import com.dwip.flux.data.TsSegmentWriter
 import com.dwip.flux.ui.HlsPlaylistRewriter
-import com.dwip.flux.ui.LanCastQualityMode
 import com.dwip.flux.ui.LanCastPolicy
 import com.dwip.flux.ui.LanSyncAction
 import com.dwip.flux.ui.LanSyncPolicy
@@ -172,15 +171,6 @@ class LanCastPolicyTest {
         assertTrue(rewritten.contains("/hls/v/0?t=tok"))
         assertTrue(rewritten.contains("/hls/v/1?t=tok"))
         assertFalse(rewritten.contains("low/index.m3u8"))
-    }
-
-    @Test
-    fun `quality mode storage round-trips and defaults safely`() {
-        assertEquals(LanCastQualityMode.TRANSCODE, LanCastQualityMode.fromStorage("transcode"))
-        assertEquals(LanCastQualityMode.AUTO_SWITCH, LanCastQualityMode.fromStorage("auto_switch"))
-        assertEquals(LanCastQualityMode.TRY_ANYWAY, LanCastQualityMode.fromStorage("try_anyway"))
-        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage("bogus"))
-        assertEquals(LanCastQualityMode.COMPATIBLE_ONLY, LanCastQualityMode.fromStorage(null))
     }
 
     @Test

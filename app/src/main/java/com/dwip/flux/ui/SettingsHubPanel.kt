@@ -160,7 +160,7 @@ internal fun SettingsHubPanel(
     torBoxKey: String,
     allDebridKey: String,
     engineMode: PlaybackEngineMode,
-    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
+    lanCastAudioPhone: Boolean = true,
     subtitleStyle: SubtitleStyleConfig,
     downloadConfig: DownloadConfig,
     traktConnected: Boolean,
@@ -283,7 +283,7 @@ internal fun SettingsHubPanel(
                     iconTint = Color(0xFF93C5FD),
                     title = "FluxStream",
                     subtitle = "Play on PC over local WiFi · phone-speaker audio",
-                    badge = lanCastQualityMode.hubBadge,
+                    badge = if (lanCastAudioPhone) "Phone audio" else "PC audio",
                     onClick = { onOpen(SettingsDestination.FLUX_STREAM) },
                 )
                 SettingsHairline()

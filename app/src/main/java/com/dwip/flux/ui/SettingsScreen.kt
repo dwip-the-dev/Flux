@@ -283,9 +283,7 @@ fun SettingsScreen(
     onAutoPlayChange: (Boolean) -> Unit,
     onEngineChange: (PlaybackEngineMode) -> Unit,
     lanCastAudioPhone: Boolean = true,
-    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
     onLanCastAudioPhoneChange: (Boolean) -> Unit = {},
-    onLanCastQualityModeChange: (LanCastQualityMode) -> Unit = {},
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
     onResetSubtitleStyle: () -> Unit,
     onPreferredSubtitleLanguageChange: (String) -> Unit = {},
@@ -344,7 +342,7 @@ fun SettingsScreen(
                 torBoxKey = torBoxKey,
                 allDebridKey = allDebridKey,
                 engineMode = engineMode,
-                lanCastQualityMode = lanCastQualityMode,
+                lanCastAudioPhone = lanCastAudioPhone,
                 subtitleStyle = subtitleStyle,
                 downloadConfig = downloadConfig,
                 traktConnected = traktConnected,
@@ -534,11 +532,9 @@ fun SettingsScreen(
 
             SettingsDestination.FLUX_STREAM -> FluxStreamPanel(
                 audioToPhone = lanCastAudioPhone,
-                qualityMode = lanCastQualityMode,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onAudioPhoneChange = onLanCastAudioPhoneChange,
-                onQualityModeChange = onLanCastQualityModeChange,
             )
 
             SettingsDestination.SUBTITLES -> SubtitlesPanel(

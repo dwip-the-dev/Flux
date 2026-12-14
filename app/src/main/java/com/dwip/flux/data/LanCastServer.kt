@@ -121,6 +121,8 @@ class FluxLanServer(private val cacheDir: File) {
 
     fun pcSnapshot(): LanPcState = pcState
 
+    fun transcodeFailure(): String? = transcoder?.failure
+
     /**
      * Binds the first free port in 8765..8775 and starts accepting.
      * Returns the shareable LAN URL (with token). Throws [IOException]
@@ -408,7 +410,7 @@ class FluxLanServer(private val cacheDir: File) {
             return
         }
         val durations = tc.segmentDurations()
-        val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 6.0).toInt())
+        val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
         sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')
         sb.append("#EXT-X-MEDIA-SEQUENCE:0\n")
