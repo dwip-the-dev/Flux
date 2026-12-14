@@ -411,6 +411,12 @@ class FluxLanServer(private val cacheDir: File) {
             writeText(out, 404, "text/plain", "No transcode session")
             return
         }
+        // Retention window: keep the last 20s behind the playhead on disk
+        // (backward seeks stay playable) while everything generated ahead
+        // of the playhead remains listed as the forward buffer.
+        val playheadUs = (pcState.posMs - transcodeBaseMs).coerceAtLeast(0L) * 1000L
+        tc.pruneBeforeUs(playheadUs - 20_000_000L)
+        val seqBase = tc.segmentBaseIndex()
         val durations = tc.segmentDurations().toMutableList()
         // Include the still-open segment once it holds >=1s of media: with
         // long-GOP sources the first rotation can be many seconds away, and
@@ -421,10 +427,10 @@ class FluxLanServer(private val cacheDir: File) {
         val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
         sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')
-        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n")
+        sb.append("#EXT-X-MEDIA-SEQUENCE:").append(seqBase).append('\n')
         durations.forEachIndexed { i, d ->
             sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", d)).append(",\n")
-            sb.append("/genseg/seg_").append(i.toString().padStart(5, '0'))
+            sb.append("/genseg/seg_").append((seqBase + i).toString().padStart(5, '0'))
                 .append(".ts?t=").append(token).append('\n')
         }
         if (tc.isFinished()) sb.append("#EXT-X-ENDLIST\n")

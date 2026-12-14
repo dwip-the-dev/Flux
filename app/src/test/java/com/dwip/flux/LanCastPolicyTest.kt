@@ -240,6 +240,28 @@ class LanCastPolicyTest {
     }
 
     @Test
+    fun `ts writer prune keeps a twenty second retention window`() {
+        val dir = java.nio.file.Files.createTempDirectory("tsw3").toFile()
+        val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
+        val frame = byteArrayOf(0, 0, 0, 1, 0x65, 9, 9)
+        // 15 segments of 2s each (keyframe rotation), media time 0..30s.
+        for (s in 0 until 15) {
+            writer.writeVideoSample(frame, s * 2_000_000L, isKeyFrame = true)
+        }
+        writer.writeVideoSample(frame, 30_000_000L, isKeyFrame = false)
+        writer.finish()
+        assertEquals(15, writer.segmentDurations().size)
+        assertEquals(0, writer.baseIndex())
+        // Playhead at 30s: prune everything ending at or before 10s.
+        writer.pruneBefore(10_000_000L)
+        assertEquals(5, writer.baseIndex())
+        assertEquals(10, writer.segmentDurations().size)
+        assertFalse(java.io.File(dir, "seg_00000.ts").exists())
+        assertTrue(java.io.File(dir, "seg_00005.ts").exists())
+        assertTrue(java.io.File(dir, "seg_00014.ts").exists())
+    }
+
+    @Test
     fun `subtitle decoder falls back to windows-1252 for latin1 bytes`() {
         val latin1 = "1\n00:00:01,000 --> 00:00:02,000\nCafé über\n"
             .toByteArray(java.nio.charset.Charset.forName("windows-1252"))

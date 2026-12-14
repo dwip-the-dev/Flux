@@ -39,6 +39,11 @@ class LanCastTranscoder(
     var failure: String? = null
         private set
 
+    /** Non-fatal audio limitation (e.g. a codec this device cannot decode); shown on the PC page. */
+    @Volatile
+    var audioNote: String? = null
+        private set
+
     @Volatile
     private var workerStartWallMs: Long = 0L
 
@@ -75,6 +80,16 @@ class LanCastTranscoder(
         lastAdvanceWallMs = workerStartWallMs
         segmentDir.mkdirs()
         thread = thread(name = "FluxLanTranscode", isDaemon = true) { runWorker() }
+        // Independent watchdog: extractor reads can block indefinitely inside
+        // setDataSource/readSampleData, so the stall check must not depend on
+        // the worker thread reaching its next loop iteration.
+        thread(name = "FluxLanWatchdog", isDaemon = true) {
+            while (running.get()) {
+                Thread.sleep(5_000L)
+                if (!running.get()) break
+                checkStalled()
+            }
+        }
     }
 
     fun stop() {
@@ -96,34 +111,39 @@ class LanCastTranscoder(
 
     fun segmentDurations(): List<Double> = writer?.segmentDurations() ?: emptyList()
 
+    fun pruneBeforeUs(thresholdUs: Long) {
+        writer?.pruneBefore(thresholdUs)
+    }
+
+    fun segmentBaseIndex(): Int = writer?.baseIndex() ?: 0
+
     fun openSegmentDurationSec(): Double = writer?.openSegmentDurationSec() ?: 0.0
 
     private fun fail(message: String) {
         failure = message
     }
 
+    /** Records forward video progress (called at every video sample write). */
+    private fun noteVideoProgress(ptsUs: Long) {
+        lastSeenVideoPts = ptsUs
+        lastAdvanceWallMs = System.currentTimeMillis()
+    }
+
     /**
-     * Stall watchdog: no video sample at all within 90s of start, or no
-     * forward video progress for 45s afterwards, surfaces a failure instead
-     * of buffering forever on the PC.
+     * Stall watchdog (own thread): no video sample at all within 90s of
+     * start, or no forward video progress for 45s afterwards, surfaces a
+     * failure instead of buffering forever on the PC. Runs independently of
+     * extractor reads, which can block indefinitely on a stalled source.
      */
-    private fun checkStalled(writer: TsSegmentWriter) {
+    private fun checkStalled() {
         if (failure != null) return
-        val pts = writer.lastVideoPtsUs()
-        val now = System.currentTimeMillis()
-        if (pts != lastSeenVideoPts) {
-            lastSeenVideoPts = pts
-            lastAdvanceWallMs = now
-            return
-        }
-        val limit = if (pts < 0) 90_000L else 45_000L
-        if (now - lastAdvanceWallMs > limit) {
-            fail(
-                if (pts < 0) "Transcode stalled: no video data from the source yet"
-                else "Transcode stalled mid-stream"
-            )
-            running.set(false)
-        }
+        if (lastSeenVideoPts >= 0 && System.currentTimeMillis() - lastAdvanceWallMs <= 45_000L) return
+        if (lastSeenVideoPts < 0 && System.currentTimeMillis() - workerStartWallMs <= 90_000L) return
+        fail(
+            if (lastSeenVideoPts < 0) "Transcode stalled: no video data from the source yet"
+            else "Transcode stalled mid-stream"
+        )
+        stop()
     }
 
     private fun runWorker() {
@@ -176,11 +196,10 @@ class LanCastTranscoder(
             }
             val w = TsSegmentWriter(
                 segmentDir = segmentDir,
-                hasAudio = audioCopyable,
-                audioStreamType = when (aMime) {
-                    MediaFormat.MIMETYPE_AUDIO_AAC -> 0x0F
-                    MediaFormat.MIMETYPE_AUDIO_MPEG -> 0x03
-                    else -> 0
+                hasAudio = audioTrack >= 0 && aMime != null,
+                audioStreamType = when {
+                    audioCopyable && aMime == MediaFormat.MIMETYPE_AUDIO_MPEG -> 0x03
+                    else -> 0x0F
                 },
                 aacSampleRateIndex = sampleRateIndex(audioRate),
                 aacChannels = audioChannels,
@@ -194,7 +213,7 @@ class LanCastTranscoder(
                 ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w)
             } else {
-                if (audioCopyable) startAudioCopyThread(startUs, w, aMime, audioTrack)
+                if (audioTrack >= 0) startAudioThread(startUs, w, aMime, audioTrack)
                 try {
                     transcodeLoop(ex, videoTrack, vFormat, w)
                 } finally {
@@ -233,7 +252,6 @@ class LanCastTranscoder(
         val pps = vFormat.getByteBuffer("csd-1")?.let { bufferCopy(it) }
         val scratch = ByteArray(4 * 1024 * 1024)
         while (running.get()) {
-            checkStalled(writer)
             val size = ex.readSampleData(ByteBuffer.wrap(scratch), 0)
             if (size < 0) break
             val track = ex.sampleTrackIndex
@@ -243,6 +261,7 @@ class LanCastTranscoder(
             val data = scratch.copyOf(size)
             if (track == videoTrack) {
                 writer.writeVideoSample(avccToAnnexB(data, sps, pps, isKey), pts, isKey)
+                noteVideoProgress(pts)
             } else if (track == audioTrack) {
                 if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
                     writer.writeAudioSampleAac(data, pts)
@@ -256,7 +275,7 @@ class LanCastTranscoder(
 
     // ---------------------------------------------------------- transcode path
 
-    private fun startAudioCopyThread(
+    private fun startAudioThread(
         startUs: Long,
         writer: TsSegmentWriter,
         aMime: String?,
@@ -272,24 +291,41 @@ class LanCastTranscoder(
                 val audioTrack = audioTrackIndex
                 ex2.selectTrack(audioTrack)
                 ex2.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                val scratch = ByteArray(1024 * 1024)
-                while (running.get()) {
-                    val size = ex2.readSampleData(ByteBuffer.wrap(scratch), 0)
-                    if (size < 0) break
-                    val pts = ex2.sampleTime
-                    val data = scratch.copyOf(size)
-                    ex2.advance()
-                    // Interleave gate: never let copied audio run ahead of the
-                    // encoded video (segment rotation is video-driven, so
-                    // ungated audio lands in the wrong segments).
+                // Interleave gate: never let audio run ahead of the encoded
+                // video (segment rotation is video-driven, so ungated audio
+                // lands in the wrong segments).
+                fun writeGated(pts: Long, write: () -> Unit) {
                     while (running.get() && !videoDone && pts > writer.lastVideoPtsUs() + 500_000L) {
                         Thread.sleep(10)
                     }
-                    if (!running.get()) break
-                    if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
-                        writer.writeAudioSampleAac(data, pts)
-                    } else {
-                        writer.writeAudioSampleRaw(data, pts)
+                    if (running.get()) write()
+                }
+                val copyable = aMime == MediaFormat.MIMETYPE_AUDIO_AAC ||
+                    aMime == MediaFormat.MIMETYPE_AUDIO_MPEG
+                if (copyable) {
+                    val scratch = ByteArray(1024 * 1024)
+                    while (running.get()) {
+                        val size = ex2.readSampleData(ByteBuffer.wrap(scratch), 0)
+                        if (size < 0) break
+                        val pts = ex2.sampleTime
+                        val data = scratch.copyOf(size)
+                        ex2.advance()
+                        writeGated(pts) {
+                            if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                                writer.writeAudioSampleAac(data, pts)
+                            } else {
+                                writer.writeAudioSampleRaw(data, pts)
+                            }
+                        }
+                    }
+                } else {
+                    try {
+                        runAudioTranscodeLoop(ex2, audioTrack, aMime ?: "", writer)
+                    } catch (e: Exception) {
+                        if (running.get()) {
+                            audioNote =
+                                "This stream's audio can't be converted for PC playback — use Phone audio"
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -298,6 +334,118 @@ class LanCastTranscoder(
             } finally {
                 runCatching { audioExtractor?.release() }
             }
+        }
+    }
+
+    /**
+     * Decode non-copyable audio (AC-3/E-AC-3/DTS/Opus…) to PCM and re-encode
+     * as AAC for the TS stream. Throws when the device has no decoder for
+     * the source codec; the caller turns that into a visible audio note.
+     */
+    private fun runAudioTranscodeLoop(
+        ex2: MediaExtractor,
+        audioTrack: Int,
+        aMime: String,
+        writer: TsSegmentWriter,
+    ) {
+        val fmt = ex2.getTrackFormat(audioTrack)
+        val channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        } else {
+            2
+        }
+        val rate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        } else {
+            44100
+        }
+        val dec = MediaCodec.createDecoderByType(aMime)
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        fun writeEncodedAac(frame: ByteArray, pts: Long) {
+            while (running.get() && !videoDone && pts > writer.lastVideoPtsUs() + 500_000L) {
+                Thread.sleep(10)
+            }
+            if (running.get()) writer.writeAudioSampleAac(frame, pts)
+        }
+        try {
+            dec.configure(fmt, null, null, 0)
+            dec.start()
+            val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, channels, rate).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+            }
+            enc.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc.start()
+            val info = MediaCodec.BufferInfo()
+            var inputEos = false
+            var decoderEos = false
+            var encoderEosQueued = false
+            while (running.get()) {
+                if (!inputEos) {
+                    val inIdx = dec.dequeueInputBuffer(5_000)
+                    if (inIdx >= 0) {
+                        val inBuf = dec.getInputBuffer(inIdx)!!
+                        val size = ex2.readSampleData(inBuf, 0)
+                        if (size < 0) {
+                            dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEos = true
+                        } else {
+                            dec.queueInputBuffer(inIdx, 0, size, ex2.sampleTime, 0)
+                            ex2.advance()
+                        }
+                    }
+                }
+                var decIdx = dec.dequeueOutputBuffer(info, 5_000)
+                while (decIdx >= 0) {
+                    val flags = info.flags
+                    if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                        val outBuf = dec.getOutputBuffer(decIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val encInIdx = enc.dequeueInputBuffer(5_000)
+                        if (encInIdx >= 0) {
+                            val encIn = enc.getInputBuffer(encInIdx)!!
+                            encIn.clear()
+                            val n = minOf(outBuf.remaining(), encIn.remaining())
+                            val chunk = ByteArray(n)
+                            outBuf.get(chunk)
+                            encIn.put(chunk)
+                            enc.queueInputBuffer(encInIdx, 0, n, info.presentationTimeUs, 0)
+                        }
+                    }
+                    dec.releaseOutputBuffer(decIdx, false)
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderEos = true
+                    decIdx = dec.dequeueOutputBuffer(info, 0)
+                }
+                if (decoderEos && !encoderEosQueued) {
+                    val encInIdx = enc.dequeueInputBuffer(5_000)
+                    if (encInIdx >= 0) {
+                        enc.queueInputBuffer(encInIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        encoderEosQueued = true
+                    }
+                }
+                var encIdx = enc.dequeueOutputBuffer(info, if (encoderEosQueued) 5_000 else 0)
+                while (encIdx >= 0) {
+                    val flags = info.flags
+                    if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                        val outBuf = enc.getOutputBuffer(encIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val copy = ByteArray(info.size)
+                        outBuf.get(copy)
+                        writeEncodedAac(copy, info.presentationTimeUs)
+                    }
+                    enc.releaseOutputBuffer(encIdx, false)
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                    encIdx = enc.dequeueOutputBuffer(info, 0)
+                }
+            }
+        } finally {
+            runCatching { dec.stop() }
+            runCatching { dec.release() }
+            runCatching { enc.stop() }
+            runCatching { enc.release() }
         }
     }
 
@@ -333,7 +481,6 @@ class LanCastTranscoder(
         val info = MediaCodec.BufferInfo()
 
         while (running.get()) {
-            checkStalled(writer)
             if (!inputEos) {
                 val inIdx = dec.dequeueInputBuffer(5_000)
                 if (inIdx >= 0) {
@@ -438,6 +585,7 @@ class LanCastTranscoder(
                             }
                             writer.writeVideoSample(payload, info.presentationTimeUs, isKey)
                             lastProgressWallMs = System.currentTimeMillis()
+                            noteVideoProgress(info.presentationTimeUs)
                         }
                     }
                     enc.releaseOutputBuffer(encIdx, false)
@@ -626,6 +774,11 @@ internal class TsSegmentWriter(
     private var patCc = 0
     private var pmtCc = 0
     private val durations = mutableListOf<Double>()
+    private val segmentStartsUs = mutableListOf<Long>()
+
+    /** Absolute index of the first retained segment (advances as old segments are pruned). */
+    @Volatile
+    private var baseIndexValue = 0
 
     @Volatile
     private var finishedFlag = false
@@ -674,6 +827,26 @@ internal class TsSegmentWriter(
         lastPtsUs = ptsUs
     }
 
+    fun baseIndex(): Int = baseIndexValue
+
+    /**
+     * Drops completed segments ending at or before [thresholdUs] (files
+     * deleted; the retained window starts at [baseIndex]). Keeps the last
+     * ~20s behind the playhead re-playable while bounding disk use.
+     */
+    @Synchronized
+    fun pruneBefore(thresholdUs: Long) {
+        while (durations.isNotEmpty()) {
+            val segEndUs = segmentStartsUs[0] + (durations[0] * 1_000_000).toLong()
+            if (segEndUs > thresholdUs) break
+            durations.removeAt(0)
+            segmentStartsUs.removeAt(0)
+            val name = "seg_${baseIndexValue.toString().padStart(5, '0')}.ts"
+            baseIndexValue += 1
+            runCatching { File(segmentDir, name).delete() }
+        }
+    }
+
     @Synchronized
     fun finish() {
         if (finishedFlag) return
@@ -681,6 +854,7 @@ internal class TsSegmentWriter(
         val o = out ?: return
         if (segmentStartUs >= 0 && lastPtsUs > segmentStartUs) {
             durations += (lastPtsUs - segmentStartUs) / 1_000_000.0
+            segmentStartsUs += segmentStartUs
         }
         runCatching { o.close() }
         out = null
@@ -704,6 +878,7 @@ internal class TsSegmentWriter(
         if (segmentStartUs < 0) return
         if (ptsUs - segmentStartUs < SEGMENT_SECONDS_US) return
         durations += (ptsUs - segmentStartUs) / 1_000_000.0
+        segmentStartsUs += segmentStartUs
         runCatching { o.close() }
         out = null
         segmentIndex += 1
