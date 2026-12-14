@@ -395,7 +395,7 @@ class LanCastTranscoder(
         var lastSubPtsUs = -1L
         while (running.get()) {
             val needed = ex.getSampleSize()
-            if (needed > scratch.size) scratch = ByteArray(needed)
+            if (needed > scratch.size) scratch = ByteArray(needed.toInt())
             val size = ex.readSampleData(ByteBuffer.wrap(scratch), 0)
             if (size < 0) break
             val track = ex.sampleTrackIndex
@@ -1012,7 +1012,7 @@ private fun avccToAnnexB(data: ByteArray, sps: ByteArray?, pps: ByteArray?, inse
 }
 
 /** Atomic playlist snapshot from [TsSegmentWriter]. */
-internal data class PlaylistSnapshot(
+data class PlaylistSnapshot(
     val baseIndex: Int,
     val durations: List<Double>,
     val openDurationSec: Double,
