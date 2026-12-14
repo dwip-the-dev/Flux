@@ -363,7 +363,10 @@ class FluxLanServer(
 
     fun lanUrl(): String? {
         if (!running.get() || port <= 0) return null
-        val ip = lanIpv4() ?: return null
+        // Advertise the address the listener is actually bound to; after
+        // a failed rebind the current LAN address may differ, and a link
+        // the server cannot accept on is worse than the stale bound one.
+        val ip = boundIp ?: lanIpv4() ?: return null
         return "http://$ip:$port/?t=$token"
     }
 
@@ -490,7 +493,7 @@ class FluxLanServer(
                 if (transcoder != null) {
                     serveGeneratedMaster(out)
                 } else {
-                    servePlaylist(out, snap.url, isMaster = true, stateAtFetch = playlistState)
+                    servePlaylist(out, snap.url, isMaster = true, generationAtFetch = playlistGeneration)
                 }
             }
             path == "/hls/gen.m3u8" -> serveGeneratedMedia(out)
@@ -498,10 +501,11 @@ class FluxLanServer(
             path.startsWith("/hls/v") -> {
                 // "/hls/v/{idx}" (current) and legacy "/hls/v{idx}.m3u8".
                 val idx = path.removePrefix("/hls/v/").removePrefix("/hls/v").removeSuffix(".m3u8").toIntOrNull()
+                val generationAtRoute = playlistGeneration
                 val stateAtRoute = playlistState
                 val url = idx?.let { stateAtRoute.variantUrls.getOrNull(it) }
                 if (url == null) { writeText(out, 404, "text/plain", "Unknown variant"); return }
-                servePlaylist(out, url, isMaster = false, variantIndex = idx, stateAtFetch = stateAtRoute)
+                servePlaylist(out, url, isMaster = false, variantIndex = idx, generationAtFetch = generationAtRoute)
             }
             path.startsWith("/segkey/") -> {
                 // Top-level master session keys/init segments: own space,
@@ -797,15 +801,15 @@ class FluxLanServer(
         playlistUrl: String,
         isMaster: Boolean,
         variantIndex: Int = -1,
-        stateAtFetch: PlaylistState? = null,
+        generationAtFetch: Int? = null,
     ) {
-        // Generation BEFORE the stream snapshot: a switch landing
-        // between the two reads then fails the stale check at commit
-        // instead of publishing the old stream's URLs into the new
-        // state. Route-captured state (same read that resolved the
-        // variant URL) ties the commit even tighter via identity.
-        val generationAtFetch = playlistGeneration
-        val capturedState = stateAtFetch ?: playlistState
+        // Generation captured BEFORE the stream snapshot (route callers
+        // pass the generation from when they resolved the URL): a
+        // source switch landing after capture fails the stale check at
+        // commit instead of publishing old URLs into the new state,
+        // while concurrent same-generation fetches (audio+video
+        // renditions) still merge into the current snapshot at commit.
+        val fetchGeneration = generationAtFetch ?: playlistGeneration
         val snap = stream
         val fetched = fetchTextWithFinalUrl(playlistUrl, snap?.headers.orEmpty(), 1_000_000)
         if (fetched == null) {
@@ -838,8 +842,7 @@ class FluxLanServer(
         }
         var rewritten: String = ""
         synchronized(playlistLock) {
-            val stale = generationAtFetch != playlistGeneration ||
-                capturedState !== playlistState
+            val stale = fetchGeneration != playlistGeneration
             val offset = if (actualMaster && !isMaster && !stale) {
                 playlistState.variantUrls.size
             } else {
