@@ -264,6 +264,22 @@ class Prefs(context: Context) {
             prefs.edit().putString(KEY_APP_UPDATE_CHANNEL, normalized).apply()
         }
 
+    /** FluxStream (Play on PC) default audio routing: true = phone speaker. */
+    var lanCastAudioPhone: Boolean
+        get() = safeGetBoolean(KEY_LAN_CAST_AUDIO_PHONE, true)
+        set(value) = prefs.edit().putBoolean(KEY_LAN_CAST_AUDIO_PHONE, value).apply()
+
+    /** FluxStream handling for streams a PC browser cannot decode (see LanCastQualityMode). */
+    var lanCastQualityMode: String
+        get() = safeGetString(KEY_LAN_CAST_QUALITY_MODE, "compatible_only").orEmpty().trim().lowercase()
+            .takeIf { it == "auto_switch" || it == "try_anyway" } ?: "compatible_only"
+        set(value) {
+            val normalized = value.trim().lowercase()
+                .takeIf { it == "compatible_only" || it == "auto_switch" || it == "try_anyway" }
+                ?: "compatible_only"
+            prefs.edit().putString(KEY_LAN_CAST_QUALITY_MODE, normalized).apply()
+        }
+
     var appUpdateDismissedVersion: String
         get() = safeGetString(KEY_APP_UPDATE_DISMISSED_VERSION, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_APP_UPDATE_DISMISSED_VERSION, value.trim()).apply()
@@ -1224,6 +1240,8 @@ class Prefs(context: Context) {
         private const val KEY_SHUFFLE_SERIES = "shuffle_series_keys_v1"
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
+        private const val KEY_LAN_CAST_AUDIO_PHONE = "lan_cast_audio_phone_v1"
+        private const val KEY_LAN_CAST_QUALITY_MODE = "lan_cast_quality_mode_v1"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
         private const val KEY_APP_UPDATE_LAST_CHECK_AT = "app_update_last_check_at"
         private const val KEY_APP_UPDATE_LAST_CHECKED_VERSION = "app_update_last_checked_version"

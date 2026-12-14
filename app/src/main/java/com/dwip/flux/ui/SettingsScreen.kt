@@ -156,6 +156,7 @@ enum class SettingsDestination {
     DOWNLOADS,
     DEBRID,
     PLAYBACK,
+    FLUX_STREAM,
     SUBTITLES,
     MIRRORS,
 }
@@ -281,6 +282,10 @@ fun SettingsScreen(
     onResetUrls: () -> Unit,
     onAutoPlayChange: (Boolean) -> Unit,
     onEngineChange: (PlaybackEngineMode) -> Unit,
+    lanCastAudioPhone: Boolean = true,
+    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
+    onLanCastAudioPhoneChange: (Boolean) -> Unit = {},
+    onLanCastQualityModeChange: (LanCastQualityMode) -> Unit = {},
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
     onResetSubtitleStyle: () -> Unit,
     onPreferredSubtitleLanguageChange: (String) -> Unit = {},
@@ -339,6 +344,7 @@ fun SettingsScreen(
                 torBoxKey = torBoxKey,
                 allDebridKey = allDebridKey,
                 engineMode = engineMode,
+                lanCastQualityMode = lanCastQualityMode,
                 subtitleStyle = subtitleStyle,
                 downloadConfig = downloadConfig,
                 traktConnected = traktConnected,
@@ -524,6 +530,15 @@ fun SettingsScreen(
                 onAutoPlayChange = onAutoPlayChange,
                 onAutoPlayNextEpisodeChange = onAutoPlayNextEpisodeChange,
                 onEngineChange = onEngineChange,
+            )
+
+            SettingsDestination.FLUX_STREAM -> FluxStreamPanel(
+                audioToPhone = lanCastAudioPhone,
+                qualityMode = lanCastQualityMode,
+                backdrop = backdrop,
+                onBack = { activePanel = SettingsDestination.HUB },
+                onAudioPhoneChange = onLanCastAudioPhoneChange,
+                onQualityModeChange = onLanCastQualityModeChange,
             )
 
             SettingsDestination.SUBTITLES -> SubtitlesPanel(

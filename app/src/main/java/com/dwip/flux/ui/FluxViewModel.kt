@@ -16,6 +16,8 @@ import com.dwip.flux.data.CastMember
 import com.dwip.flux.data.CinemetaSource
 import com.dwip.flux.data.CollectionsAndShuffle
 import com.dwip.flux.data.EpisodeReleaseNotifier
+import com.dwip.flux.data.FluxLanServer
+import com.dwip.flux.data.LanStream
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.CloudStreamClient
@@ -3618,6 +3620,86 @@ class FluxViewModel : ViewModel() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Play on PC (LAN cast): phone-hosted server + PC browser stream page.
+    // The server instance itself is stateless UI-wise; lanCastUi mirrors its
+    // lifecycle for the player dialog. Playback sync itself lives in
+    // PlayerScreen (it owns the engine bindings), driven by LanSyncPolicy.
+    // -------------------------------------------------------------------------
+
+    val lanServer = FluxLanServer()
+
+    var lanCastUi by mutableStateOf(LanCastUiState())
+        private set
+
+    /** FluxStream defaults (Settings → FluxStream), persisted via Prefs. */
+    var lanCastAudioPhone by mutableStateOf(prefs.lanCastAudioPhone)
+
+    var lanCastQualityMode by mutableStateOf(LanCastQualityMode.fromStorage(prefs.lanCastQualityMode))
+
+    fun startLanCast(stream: LanStream) {
+        if (lanServer.isRunning) {
+            // Already serving (source/episode switched while PC connected):
+            // retarget only, keep port and token — but never onto a stream
+            // the PC page cannot play.
+            if (lanCastQualityMode != LanCastQualityMode.TRY_ANYWAY &&
+                !LanCastPolicy.isBrowserPlayable(stream.url, stream.isHls)
+            ) return
+            lanServer.updateStream(stream)
+            if (!lanCastUi.running) {
+                lanServer.lanUrl()?.let { url ->
+                    lanCastUi = LanCastUiState(
+                        running = true,
+                        url = url,
+                        pcConnected = false,
+                        audioToPhone = lanServer.audioToPhone,
+                    )
+                }
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                lanServer.audioToPhone = lanCastAudioPhone
+                val url = lanServer.start(stream) {
+                    viewModelScope.launch(Dispatchers.Main) {
+                        if (lanCastUi.running) lanCastUi = lanCastUi.copy(pcConnected = true)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    lanCastUi = LanCastUiState(
+                        running = true,
+                        url = url,
+                        pcConnected = false,
+                        audioToPhone = lanServer.audioToPhone,
+                        error = null,
+                    )
+                }
+            }.onFailure { err ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    lanCastUi = lanCastUi.copy(error = err.message ?: "Could not start LAN server")
+                }
+            }
+        }
+    }
+
+    fun stopLanCast() {
+        lanServer.stop()
+        lanCastUi = LanCastUiState(audioToPhone = lanServer.audioToPhone)
+    }
+
+    fun setLanAudioToPhone(toPhone: Boolean) {
+        prefs.lanCastAudioPhone = toPhone
+        lanCastAudioPhone = toPhone
+        lanServer.audioToPhone = toPhone
+        lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
+    }
+
+    fun updateLanCastQualityMode(mode: LanCastQualityMode) {
+        prefs.lanCastQualityMode = mode.storageValue
+        lanCastQualityMode = mode
+    }
+
     fun closePlayer() {
         playFromBeginningOnce = false
         subtitleFetchJob?.cancel()
@@ -3627,6 +3709,10 @@ class FluxViewModel : ViewModel() {
         bingePrefetchJob?.cancel()
         lastPrefetchRequestedKey = null
         playerSession = null
+        if (lanServer.isRunning) {
+            lanServer.stop()
+            lanCastUi = LanCastUiState(audioToPhone = lanServer.audioToPhone)
+        }
         TorrentStreamEngine.stop()
     }
 
