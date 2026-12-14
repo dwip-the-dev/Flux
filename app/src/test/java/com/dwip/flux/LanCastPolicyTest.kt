@@ -1,6 +1,7 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.SubtitleTextDecoder
+import com.dwip.flux.data.subtitleSampleToText
 import com.dwip.flux.data.TsSegmentWriter
 import com.dwip.flux.ui.HlsPlaylistRewriter
 import com.dwip.flux.ui.LanCastPolicy
@@ -230,5 +231,14 @@ class LanCastPolicyTest {
         assertTrue(SubtitleTextDecoder.decode(latin1).contains("Café über"))
         val utf8 = "1\n00:00:01,000 --> 00:00:02,000\nCafé\n".toByteArray(Charsets.UTF_8)
         assertTrue(SubtitleTextDecoder.decode(utf8).contains("Café"))
+    }
+
+    @Test
+    fun `embedded subtitle samples convert ASS dialogue to plain text`() {
+        val ass = "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Hello {\\i1}world{\\i0}\\Nnext line"
+        assertEquals("Hello world next line", subtitleSampleToText(ass.toByteArray(Charsets.UTF_8)))
+        val srtSample = "Plain cue text"
+        assertEquals("Plain cue text", subtitleSampleToText(srtSample.toByteArray(Charsets.UTF_8)))
+        assertEquals("", subtitleSampleToText(ByteArray(0)))
     }
 }

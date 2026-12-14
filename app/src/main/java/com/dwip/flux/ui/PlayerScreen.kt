@@ -1055,6 +1055,17 @@ fun PlayerScreen(
         }
     }
 
+    // Mirror subtitle styling to the PC page while casting.
+    LaunchedEffect(subtitleStyle, lanCastUi.running) {
+        if (lanCastUi.running) {
+            lanServer?.updateSubtitleStyle(
+                subtitleStyle.fontSizeSp,
+                subtitleStyle.backgroundOpacity,
+                subtitleStyle.textColorHex,
+            )
+        }
+    }
+
     // Phone-master mirror push: while casting, the phone timeline is the
     // source of truth and the PC page follows it (see the page's mirror
     // poll). Pushes position/pause at 2x/sec for /state consumers; the PC

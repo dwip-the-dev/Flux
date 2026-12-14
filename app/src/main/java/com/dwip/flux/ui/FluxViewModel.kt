@@ -3628,7 +3628,7 @@ class FluxViewModel : ViewModel() {
     // master and the PC page mirrors it via /state.
     // -------------------------------------------------------------------------
 
-    val lanServer = FluxLanServer(FluxApp.instance.cacheDir)
+    val lanServer = FluxLanServer(FluxApp.instance.cacheDir, prefs.lanCastToken)
 
     var lanCastUi by mutableStateOf(LanCastUiState())
         private set

@@ -55,11 +55,30 @@ data class LanStream(
  * the user opens); threads are daemons and client sockets are tracked so
  * [stop] tears everything down immediately.
  */
-class FluxLanServer(private val cacheDir: File) {
+class FluxLanServer(
+    private val cacheDir: File,
+    savedToken: String = "",
+) {
 
     /** Audio routing: true = sound plays on the phone speaker (PC muted). */
     @Volatile
     var audioToPhone: Boolean = true
+
+    // PC-page subtitle styling mirrored from the phone's subtitle settings.
+    @Volatile
+    private var subtitleFontSizeSpValue: Float = 20f
+
+    @Volatile
+    private var subtitleBgOpacityValue: Float = 0.55f
+
+    @Volatile
+    private var subtitleTextColorValue: Long = 0xFFFFFFFFL
+
+    fun updateSubtitleStyle(fontSizeSp: Float, backgroundOpacity: Float, textColorHex: Long) {
+        subtitleFontSizeSpValue = fontSizeSp
+        subtitleBgOpacityValue = backgroundOpacity
+        subtitleTextColorValue = textColorHex
+    }
 
     @Volatile
     private var stream: LanStream? = null
@@ -85,7 +104,7 @@ class FluxLanServer(private val cacheDir: File) {
     private var port: Int = -1
 
     @Volatile
-    private var token: String = ""
+    private var token: String = savedToken.ifBlank { randomToken() }
 
     @Volatile
     private var variantUrls: List<String> = emptyList()
@@ -144,7 +163,8 @@ class FluxLanServer(private val cacheDir: File) {
         segmentUrlsByVariant = emptyMap()
         subtitleCacheUrl = null
         subtitleCacheText = ""
-        token = randomToken()
+        // Token is stable across restarts (persisted by the caller) so the
+        // bookmarked PC link never changes between sessions.
         executor = newExecutor()
         var bound: ServerSocket? = null
         var lastError: Exception? = null
@@ -290,7 +310,15 @@ class FluxLanServer(private val cacheDir: File) {
                     pageStream,
                     audioToPhone,
                     streamSeq,
-                    subtitleOffsetMs = if (transcoding) snap.resumeMs else 0L,
+                    subtitleOffsetMs = if (transcoding) {
+                        transcoder?.timelineBaseMs()?.takeIf { it > 0L } ?: snap.resumeMs
+                    } else {
+                        0L
+                    },
+                    fontSizePx = (subtitleFontSizeSpValue * 1.3f).toInt().coerceIn(14, 44),
+                    bgAlpha = subtitleBgOpacityValue.coerceIn(0f, 1f),
+                    textColorCss = "#" + (subtitleTextColorValue and 0xFFFFFFL)
+                        .toString(16).uppercase().padStart(6, '0'),
                 )
                 writeText(out, 200, "text/html; charset=utf-8", html)
             }
@@ -526,10 +554,30 @@ class FluxLanServer(private val cacheDir: File) {
         writeText(out, 200, "application/vnd.apple.mpegurl", rewritten)
     }
 
+    private fun srtTimestamp(ptsUs: Long): String {
+        val totalMs = ptsUs.coerceAtLeast(0L) / 1000L
+        val hours = totalMs / 3_600_000L
+        val minutes = (totalMs % 3_600_000L) / 60_000L
+        val seconds = (totalMs % 60_000L) / 1000L
+        val millis = totalMs % 1000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
+
+    private fun cuesToSrt(cues: List<LanCue>): String =
+        cues.mapIndexed { i, cue ->
+            "${i + 1}\n${srtTimestamp(cue.startUs)} --> ${srtTimestamp(cue.endUs)}\n${cue.text}\n"
+        }.joinToString("\n")
+
     private fun serveSubtitle(out: OutputStream, snap: LanStream?) {
         val subUrl = snap?.subtitleUrl
         if (subUrl.isNullOrBlank()) {
-            writeText(out, 404, "text/plain", "No subtitle")
+            // Embedded text track extracted by the transcoder (MKV subs etc.).
+            val cues = transcoder?.extractedCuesSnapshot().orEmpty()
+            if (cues.isEmpty()) {
+                writeText(out, 404, "text/plain", "No subtitle")
+                return
+            }
+            writeText(out, 200, "text/plain; charset=utf-8", cuesToSrt(cues))
             return
         }
         if (subtitleCacheUrl == subUrl && subtitleCacheText.isNotEmpty()) {
