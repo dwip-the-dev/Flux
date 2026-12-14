@@ -241,8 +241,9 @@ __HLS_SCRIPT__
   function loadSubtitle(){
     var gen = ++subGen;
     fetch('/subtitle?t=' + token).then(function(r){
-      // Transient failures keep the cues already on screen.
-      if (!r.ok) return null;
+      // 404 means "no subtitle selected" — clear stale cues. Other
+      // failures are transient and keep what's on screen.
+      if (!r.ok) return r.status === 404 ? '' : null;
       return r.text();
     }).then(function(txt){
       if (txt === null || gen !== subGen) return;

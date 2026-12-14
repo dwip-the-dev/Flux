@@ -1154,7 +1154,9 @@ internal class TsSegmentWriter(
             if (audio.ptsUs < baseUs) continue
             if (needsTables(audio.ptsUs)) writeTables(audio.ptsUs)
             val payload = if (audio.isAac) adtsFrame(audio.data) else audio.data
-            writePes(AUDIO_PID, false, payload, audio.ptsUs)
+            // Same presentation shift as video (ptsDelayUs) so A/V sync
+            // is preserved in the generated timeline.
+            writePes(AUDIO_PID, false, payload, audio.ptsUs + ptsDelayUs)
             lastPtsUs = audio.ptsUs
         }
     }
@@ -1174,7 +1176,7 @@ internal class TsSegmentWriter(
         if (ptsUs < baseUs) return
         ensureStarted(ptsUs)
         if (needsTables(ptsUs)) writeTables(ptsUs)
-        writePes(AUDIO_PID, false, adtsFrame(rawFrame), ptsUs)
+        writePes(AUDIO_PID, false, adtsFrame(rawFrame), ptsUs + ptsDelayUs)
         lastPtsUs = ptsUs
     }
 
@@ -1188,7 +1190,7 @@ internal class TsSegmentWriter(
         if (ptsUs < baseUs) return
         ensureStarted(ptsUs)
         if (needsTables(ptsUs)) writeTables(ptsUs)
-        writePes(AUDIO_PID, false, data, ptsUs)
+        writePes(AUDIO_PID, false, data, ptsUs + ptsDelayUs)
         lastPtsUs = ptsUs
     }
 
