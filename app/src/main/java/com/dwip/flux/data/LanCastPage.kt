@@ -302,7 +302,9 @@ __HLS_SCRIPT__
             var wantS = String(st.subtitleLangHint).toLowerCase();
             for (var sj = 0; sj < h.subtitleTracks.length; sj++) {
               var slang = (h.subtitleTracks[sj].lang || '').toLowerCase();
-              if (slang && (slang === wantS || wantS.indexOf(slang) === 0)) { si = sj; break; }
+              var sname = (h.subtitleTracks[sj].name || '').toLowerCase();
+              if ((slang && (slang === wantS || wantS.indexOf(slang) === 0)) ||
+                  (sname && (sname === wantS || sname.indexOf(wantS) === 0 || wantS.indexOf(sname) === 0))) { si = sj; break; }
             }
           }
           if (h.subtitleTrack !== si) h.subtitleTrack = si;

@@ -1094,13 +1094,21 @@ fun PlayerScreen(
                     }
                 }
             }
+            // Mirror the phone's ACTUAL subtitle selection (external pick,
+            // selected embedded track, or explicit none) — not the global
+            // language preference, which would re-enable captions the
+            // user turned off or switch to a different language.
+            val selectedSubtitleHint = activeExternalSub?.lang?.takeIf { it.isNotBlank() }
+                ?: tracks.firstOrNull { !it.isAudio && it.selected }
+                    ?.let { it.langHint?.takeIf { h -> h.isNotBlank() } ?: it.label }
+                ?: ""
             server.updatePhoneState(
                 positionMs,
                 !playIntent,
                 durationMs,
                 if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
                 preferredAudioHint,
-                preferredSubtitleLanguage,
+                selectedSubtitleHint,
             )
             delay(500L)
         }
