@@ -1006,7 +1006,9 @@ object HlsPlaylistRewriter {
                     // up serves playlists where key bytes belong (or 404s).
                     val isSegment = trimmed.startsWith("#EXT-X-KEY") ||
                         trimmed.startsWith("#EXT-X-SESSION-KEY") ||
-                        trimmed.startsWith("#EXT-X-MAP")
+                        trimmed.startsWith("#EXT-X-MAP") ||
+                        trimmed.startsWith("#EXT-X-PART") ||
+                        trimmed.startsWith("#EXT-X-PRELOAD-HINT")
                     URI_ATTR.replace(line) { m ->
                         "URI=\"${segRef(resolve(m.groupValues[1]), isSegment)}\""
                     }

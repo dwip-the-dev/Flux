@@ -287,11 +287,11 @@ class FluxLanServer(
             this.stream = stream
             subtitleCache = null
             // Hint-only changes (subtitle/audio preference picked on the
-            // phone mid-cast) must not churn the playlist index spaces,
-            // reload the PC page, or restart the transcoder: the page
-            // already receives the hints via /state every 500ms and
-            // reloads subtitles on its own cadence. Only a core change
-            // (source/title/rendering mode) republishes everything.
+            // phone mid-cast) must not churn the playlist index spaces:
+            // the page already receives the hints via /state every 500ms
+            // and reloads subtitles on its own cadence. Only a core
+            // change (source/title/rendering mode) republishes everything
+            // (a transcode restart below additionally reloads the page).
             val coreChanged = old == null || old.url != stream.url ||
                 old.transcode != stream.transcode || old.isHls != stream.isHls ||
                 old.title != stream.title
@@ -306,11 +306,15 @@ class FluxLanServer(
             if (stream.transcode) {
                 // The transcoder picks its source audio track once from
                 // the hint: a mid-cast audio-language change needs a
-                // restart, but not a page reload (not a core change).
+                // restart. A restart resets the generated timeline
+                // (new directory, media sequence 0), so the PC page must
+                // reload onto it — bump the sequence without churning
+                // playlist index spaces (generated routes don't use them).
                 if (old == null || old.url != stream.url || old.transcode != stream.transcode ||
                     old.audioLangHint != stream.audioLangHint
                 ) {
                     startTranscoder(stream)
+                    if (!coreChanged) streamSeq += 1
                 }
             } else {
                 stopTranscoder()
