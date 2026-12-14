@@ -409,7 +409,13 @@ class FluxLanServer(private val cacheDir: File) {
             writeText(out, 404, "text/plain", "No transcode session")
             return
         }
-        val durations = tc.segmentDurations()
+        val durations = tc.segmentDurations().toMutableList()
+        // Include the still-open segment once it holds >=1s of media: with
+        // long-GOP sources the first rotation can be many seconds away, and
+        // listing the growing file (always packet-aligned) starts playback
+        // almost immediately instead of after the first full segment.
+        val openDur = tc.openSegmentDurationSec()
+        if (openDur >= 1.0) durations += openDur
         val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
         sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')

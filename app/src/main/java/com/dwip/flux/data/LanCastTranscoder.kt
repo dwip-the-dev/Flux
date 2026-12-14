@@ -42,6 +42,12 @@ class LanCastTranscoder(
     private var workerStartWallMs: Long = 0L
 
     @Volatile
+    private var lastSeenVideoPts: Long = -1L
+
+    @Volatile
+    private var lastAdvanceWallMs: Long = 0L
+
+    @Volatile
     private var writer: TsSegmentWriter? = null
 
     @Volatile
@@ -64,14 +70,22 @@ class LanCastTranscoder(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         workerStartWallMs = System.currentTimeMillis()
+        lastSeenVideoPts = -1L
+        lastAdvanceWallMs = workerStartWallMs
         segmentDir.mkdirs()
         thread = thread(name = "FluxLanTranscode", isDaemon = true) { runWorker() }
     }
 
     fun stop() {
         running.set(false)
-        runCatching { audioExtractor?.release() }
-        runCatching { extractor?.release() }
+        val exToRelease = extractor
+        val audioToRelease = audioExtractor
+        // Release off-thread: MediaExtractor.release() can block while a read
+        // is in flight on the worker; never stall the caller (UI) on it.
+        thread(name = "FluxLanTranscodeStop", isDaemon = true) {
+            runCatching { audioToRelease?.release() }
+            runCatching { exToRelease?.release() }
+        }
         runCatching { thread?.interrupt() }
     }
 
@@ -81,16 +95,32 @@ class LanCastTranscoder(
 
     fun segmentDurations(): List<Double> = writer?.segmentDurations() ?: emptyList()
 
+    fun openSegmentDurationSec(): Double = writer?.openSegmentDurationSec() ?: 0.0
+
     private fun fail(message: String) {
         failure = message
     }
 
-    /** No video sample at all after 90s: surface a stall instead of buffering forever on the PC. */
+    /**
+     * Stall watchdog: no video sample at all within 90s of start, or no
+     * forward video progress for 45s afterwards, surfaces a failure instead
+     * of buffering forever on the PC.
+     */
     private fun checkStalled(writer: TsSegmentWriter) {
         if (failure != null) return
-        if (writer.lastVideoPtsUs() >= 0) return
-        if (System.currentTimeMillis() - workerStartWallMs > 90_000L) {
-            fail("Transcode stalled: no video data from the source yet")
+        val pts = writer.lastVideoPtsUs()
+        val now = System.currentTimeMillis()
+        if (pts != lastSeenVideoPts) {
+            lastSeenVideoPts = pts
+            lastAdvanceWallMs = now
+            return
+        }
+        val limit = if (pts < 0) 90_000L else 45_000L
+        if (now - lastAdvanceWallMs > limit) {
+            fail(
+                if (pts < 0) "Transcode stalled: no video data from the source yet"
+                else "Transcode stalled mid-stream"
+            )
             running.set(false)
         }
     }
@@ -287,6 +317,7 @@ class LanCastTranscoder(
         // Decoded frames awaiting encoder input, in decode order. The drain
         // below pauses while this is full (backpressure) instead of dropping.
         val pendingFrames = ArrayDeque<Pair<ByteArray, Long>>()
+        var lastProgressWallMs = System.currentTimeMillis()
         val info = MediaCodec.BufferInfo()
 
         while (running.get()) {
@@ -341,7 +372,15 @@ class LanCastTranscoder(
                     encIn.put(frameBytes)
                     enc.queueInputBuffer(encInIdx, 0, frameBytes.size, head.second, 0)
                     pendingFrames.removeFirst()
+                    lastProgressWallMs = System.currentTimeMillis()
                 }
+            }
+
+            if (!decoderEos && inputEos && pendingFrames.isEmpty() &&
+                System.currentTimeMillis() - lastProgressWallMs > 10_000L
+            ) {
+                // Some decoders never flag output EOS; unblock encoder finish.
+                decoderEos = true
             }
 
             if (decoderEos && !encoderEosQueued && encoderReady && pendingFrames.isEmpty()) {
@@ -386,6 +425,7 @@ class LanCastTranscoder(
                                 copy
                             }
                             writer.writeVideoSample(payload, info.presentationTimeUs, isKey)
+                            lastProgressWallMs = System.currentTimeMillis()
                         }
                     }
                     enc.releaseOutputBuffer(encIdx, false)
@@ -582,6 +622,13 @@ internal class TsSegmentWriter(
 
     @Synchronized
     fun segmentDurations(): List<Double> = durations.toList()
+
+    /** Duration of the still-open segment so far (0 until it has >0s of media). */
+    @Synchronized
+    fun openSegmentDurationSec(): Double {
+        if (out == null || segmentStartUs < 0 || lastPtsUs <= segmentStartUs) return 0.0
+        return (lastPtsUs - segmentStartUs) / 1_000_000.0
+    }
 
     @Volatile
     private var lastVideoPtsUsValue = -1L
