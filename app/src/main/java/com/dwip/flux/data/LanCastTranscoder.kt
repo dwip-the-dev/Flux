@@ -42,6 +42,9 @@ class LanCastTranscoder(
     private var writer: TsSegmentWriter? = null
 
     @Volatile
+    private var videoDone = false
+
+    @Volatile
     private var extractor: MediaExtractor? = null
 
     @Volatile
@@ -135,7 +138,11 @@ class LanCastTranscoder(
                 remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w)
             } else {
                 if (audioCopyable) startAudioCopyThread(startUs, w, aMime)
-                transcodeLoop(ex, videoTrack, vFormat, w)
+                try {
+                    transcodeLoop(ex, videoTrack, vFormat, w)
+                } finally {
+                    videoDone = true
+                }
             }
             w.finish()
         } catch (e: Exception) {
@@ -214,12 +221,19 @@ class LanCastTranscoder(
                     if (size < 0) break
                     val pts = ex2.sampleTime
                     val data = scratch.copyOf(size)
+                    ex2.advance()
+                    // Interleave gate: never let copied audio run ahead of the
+                    // encoded video (segment rotation is video-driven, so
+                    // ungated audio lands in the wrong segments).
+                    while (running.get() && !videoDone && pts > writer.lastVideoPtsUs() + 500_000L) {
+                        Thread.sleep(10)
+                    }
+                    if (!running.get()) break
                     if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
                         writer.writeAudioSampleAac(data, pts)
                     } else {
                         writer.writeAudioSampleRaw(data, pts)
                     }
-                    ex2.advance()
                 }
             } catch (e: Exception) {
                 // Audio is best-effort in transcode mode (phone-audio routing
@@ -255,8 +269,10 @@ class LanCastTranscoder(
         var inputEos = false
         var decoderEos = false
         var encoderEosQueued = false
-        var pending: ByteArray? = null
-        var pendingPts = 0L
+        var encoderHeaders: ByteArray? = null
+        // Decoded frames awaiting encoder input, in decode order. The drain
+        // below pauses while this is full (backpressure) instead of dropping.
+        val pendingFrames = ArrayDeque<Pair<ByteArray, Long>>()
         val info = MediaCodec.BufferInfo()
 
         while (running.get()) {
@@ -275,45 +291,45 @@ class LanCastTranscoder(
                 }
             }
 
-            var decIdx = dec.dequeueOutputBuffer(info, 5_000)
-            while (decIdx >= 0) {
-                val flags = info.flags
-                if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
-                    val outBuf = dec.getOutputBuffer(decIdx)!!
-                    outBuf.position(info.offset)
-                    outBuf.limit(info.offset + info.size)
-                    val copy = ByteArray(info.size)
-                    outBuf.get(copy)
-                    if (pending == null) {
-                        pending = copy
-                        pendingPts = info.presentationTimeUs
+            if (pendingFrames.size < 8) {
+                var decIdx = dec.dequeueOutputBuffer(info, 5_000)
+                while (decIdx >= 0) {
+                    val flags = info.flags
+                    if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                        val outBuf = dec.getOutputBuffer(decIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val copy = ByteArray(info.size)
+                        outBuf.get(copy)
+                        pendingFrames.addLast(copy to info.presentationTimeUs)
                     }
+                    dec.releaseOutputBuffer(decIdx, false)
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderEos = true
+                    decIdx = dec.dequeueOutputBuffer(info, 0)
                 }
-                dec.releaseOutputBuffer(decIdx, false)
-                if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderEos = true
-                decIdx = dec.dequeueOutputBuffer(info, 0)
-            }
-            if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
-                configureEncoder(enc, dec.outputFormat, encCaps)
-                encoderReady = true
+                if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
+                    configureEncoder(enc, dec.outputFormat, encCaps)
+                    encoderReady = true
+                }
             }
 
-            val pend = pending
-            if (encoderReady && pend != null) {
+            val head = pendingFrames.firstOrNull()
+            if (encoderReady && head != null) {
                 val encInIdx = enc.dequeueInputBuffer(5_000)
                 if (encInIdx >= 0) {
                     val encIn = enc.getInputBuffer(encInIdx)!!
                     encIn.clear()
-                    if (pend.size > encIn.remaining()) {
+                    val frameBytes = head.first
+                    if (frameBytes.size > encIn.remaining()) {
                         throw IllegalStateException("encoder input buffer too small for a decoded frame")
                     }
-                    encIn.put(pend)
-                    enc.queueInputBuffer(encInIdx, 0, pend.size, pendingPts, 0)
-                    pending = null
+                    encIn.put(frameBytes)
+                    enc.queueInputBuffer(encInIdx, 0, frameBytes.size, head.second, 0)
+                    pendingFrames.removeFirst()
                 }
             }
 
-            if (decoderEos && !encoderEosQueued && encoderReady && pending == null) {
+            if (decoderEos && !encoderEosQueued && encoderReady && pendingFrames.isEmpty()) {
                 val encInIdx = enc.dequeueInputBuffer(5_000)
                 if (encInIdx >= 0) {
                     enc.queueInputBuffer(encInIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -323,19 +339,39 @@ class LanCastTranscoder(
 
             if (encoderReady) {
                 var encIdx = enc.dequeueOutputBuffer(info, 5_000)
+                if (encIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && encoderHeaders == null) {
+                    // Fallback header source: some encoders only expose
+                    // SPS/PPS via the output format's csd buffers.
+                    runCatching {
+                        val fmt = enc.outputFormat
+                        val sps = fmt.getByteBuffer("csd-0")?.let { bufferCopy(it) }
+                        val pps = fmt.getByteBuffer("csd-1")?.let { bufferCopy(it) }
+                        if (sps != null && pps != null) encoderHeaders = annexBHeaders(sps, pps)
+                    }
+                }
                 while (encIdx >= 0) {
                     val flags = info.flags
-                    if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                    if (info.size > 0) {
                         val outBuf = enc.getOutputBuffer(encIdx)!!
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
                         val copy = ByteArray(info.size)
                         outBuf.get(copy)
-                        writer.writeVideoSample(
-                            copy,
-                            info.presentationTimeUs,
-                            (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0,
-                        )
+                        if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            // SPS/PPS live here on most encoders; keep them and
+                            // prepend to every keyframe below (TS has no
+                            // separate parameter-set carriage like MP4).
+                            if (encoderHeaders == null) encoderHeaders = copy
+                        } else {
+                            val isKey = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            val headers = encoderHeaders
+                            val payload = if (isKey && headers != null && headers.isNotEmpty()) {
+                                headers + copy
+                            } else {
+                                copy
+                            }
+                            writer.writeVideoSample(payload, info.presentationTimeUs, isKey)
+                        }
                     }
                     enc.releaseOutputBuffer(encIdx, false)
                     if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
@@ -343,7 +379,7 @@ class LanCastTranscoder(
                 }
             }
 
-            if (!inputEos && pending != null) {
+            if (!inputEos && pendingFrames.isNotEmpty()) {
                 Thread.sleep(2)
             }
         }
@@ -411,6 +447,15 @@ class LanCastTranscoder(
         val out = ByteArray(dup.remaining())
         dup.get(out)
         return out
+    }
+
+    private fun annexBHeaders(sps: ByteArray, pps: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(8 + sps.size + pps.size)
+        out.write(byteArrayOf(0, 0, 0, 1))
+        out.write(sps)
+        out.write(byteArrayOf(0, 0, 0, 1))
+        out.write(pps)
+        return out.toByteArray()
     }
 }
 
@@ -485,6 +530,12 @@ internal class TsSegmentWriter(
     @Synchronized
     fun segmentDurations(): List<Double> = durations.toList()
 
+    @Volatile
+    private var lastVideoPtsUsValue = -1L
+
+    /** PTS of the most recent video sample written (audio gating reads this). */
+    fun lastVideoPtsUs(): Long = lastVideoPtsUsValue
+
     @Synchronized
     fun writeVideoSample(data: ByteArray, ptsUs: Long, isKeyFrame: Boolean) {
         ensureStarted(ptsUs)
@@ -492,6 +543,7 @@ internal class TsSegmentWriter(
         if (needsTables(ptsUs)) writeTables(ptsUs)
         writePes(VIDEO_PID, true, data, ptsUs)
         lastPtsUs = ptsUs
+        lastVideoPtsUsValue = ptsUs
     }
 
     @Synchronized

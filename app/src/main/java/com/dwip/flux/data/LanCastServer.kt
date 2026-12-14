@@ -106,6 +106,10 @@ class FluxLanServer(private val cacheDir: File) {
     @Volatile
     private var transcoder: LanCastTranscoder? = null
 
+    /** Source-timeline position the active transcode started at; PC beacons are normalized by it. */
+    @Volatile
+    private var transcodeBaseMs: Long = 0L
+
     private val running = AtomicBoolean(false)
     private val connectedFired = AtomicBoolean(false)
     private val clients: MutableSet<Socket> = Collections.synchronizedSet(mutableSetOf())
@@ -196,12 +200,14 @@ class FluxLanServer(private val cacheDir: File) {
         val dir = File(cacheDir, "lancast_${System.currentTimeMillis()}")
         val tc = LanCastTranscoder(forStream, dir)
         transcoder = tc
+        transcodeBaseMs = forStream.resumeMs.coerceAtLeast(0L)
         tc.start()
     }
 
     private fun stopTranscoder() {
         val tc = transcoder ?: return
         transcoder = null
+        transcodeBaseMs = 0L
         runCatching { tc.stop() }
         runCatching { tc.segmentDir.deleteRecursively() }
     }
@@ -274,8 +280,15 @@ class FluxLanServer(private val cacheDir: File) {
                     return
                 }
                 markConnected()
-                val pageStream = if (transcoder != null) snap.copy(isHls = true) else snap
-                val html = LanCastPage.html(token, pageStream, audioToPhone, streamSeq)
+                val transcoding = transcoder != null
+                val pageStream = if (transcoding) snap.copy(isHls = true, resumeMs = 0L) else snap
+                val html = LanCastPage.html(
+                    token,
+                    pageStream,
+                    audioToPhone,
+                    streamSeq,
+                    subtitleOffsetMs = if (transcoding) snap.resumeMs else 0L,
+                )
                 writeText(out, 200, "text/html; charset=utf-8", html)
             }
             path == "/stream" -> {
@@ -324,8 +337,11 @@ class FluxLanServer(private val cacheDir: File) {
             path == "/sync" && method == "POST" -> {
                 val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
                 if (json != null) {
+                    // Transcoded timelines start at the resume point; normalize
+                    // beacons back to the source timeline the phone syncs against.
+                    val baseOffset = if (transcoder != null) transcodeBaseMs else 0L
                     pcState = LanPcState(
-                        posMs = json.optLong("posMs", 0L).coerceAtLeast(0L),
+                        posMs = (json.optLong("posMs", 0L) + baseOffset).coerceAtLeast(0L),
                         paused = json.optBoolean("paused", true),
                         durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
                         updatedAtMs = SystemClock.elapsedRealtime(),
