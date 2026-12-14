@@ -91,6 +91,7 @@ __HLS_SCRIPT__
     if (seekDone) return;
     seekDone = true;
     if (startMs > 0) { try { v.currentTime = startMs / 1000; } catch (e) {} }
+    suppressUntil = Date.now() + 1200;
     var p = v.play();
     if (p && p.catch) { p.catch(function(){}); }
   }

@@ -158,6 +158,33 @@ class LanCastPolicyTest {
     }
 
     @Test
+    fun `session key URIs stay on the segment route in master playlists`() {
+        // #EXT-X-SESSION-KEY carries key BYTES, not a playlist: routing it
+        // through /hls/v would serve a rewritten playlist where hls.js
+        // expects key material and decryption fails. Variants/renditions
+        // keep the nested-playlist prefix; keys/init segments use /seg.
+        val master = """
+            #EXTM3U
+            #EXT-X-SESSION-KEY:METHOD=AES-128,URI="key.bin"
+            #EXT-X-STREAM-INF:BANDWIDTH=800000
+            video.m3u8
+        """.trimIndent()
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            master,
+            "https://cdn.test/hls/master.m3u8",
+            "tok",
+            uriPrefix = "/hls/v",
+            segmentPrefix = "/seg/0",
+        )
+        assertEquals(
+            listOf("https://cdn.test/hls/key.bin", "https://cdn.test/hls/video.m3u8"),
+            urls,
+        )
+        assertTrue(rewritten.contains("URI=\"/seg/0/0?t=tok\""))
+        assertTrue(rewritten.contains("/hls/v/1?t=tok"))
+    }
+
+    @Test
     fun `variant-scoped segment prefix is honored`() {
         // Per-variant prefixes keep segment indices unambiguous when the
         // player switches quality: variant 2's segments live under /seg/2/.

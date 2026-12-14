@@ -965,12 +965,13 @@ object HlsPlaylistRewriter {
         playlistUrl: String,
         token: String,
         uriPrefix: String = "/seg",
+        segmentPrefix: String = uriPrefix,
     ): Pair<String, List<String>> {
         val urls = mutableListOf<String>()
-        fun segRef(absoluteUrl: String): String {
+        fun segRef(absoluteUrl: String, prefix: String = uriPrefix): String {
             val idx = urls.size
             urls += absoluteUrl
-            return "$uriPrefix/$idx?t=$token"
+            return "$prefix/$idx?t=$token"
         }
         fun resolve(raw: String): String =
             runCatching { java.net.URI(playlistUrl).resolve(raw.trim()).toString() }
@@ -982,10 +983,24 @@ object HlsPlaylistRewriter {
                 trimmed.isEmpty() -> line
                 trimmed.startsWith("#") && line.contains("URI=\"") -> {
                     // Any tag carrying a URI (KEY/MAP/MEDIA renditions…):
-                    // rewrite it through the same indexed proxy route, so
-                    // separate audio/subtitle renditions resolve via the
-                    // nested-playlist route instead of 404ing on the server.
-                    URI_ATTR.replace(line) { m -> "URI=\"${segRef(resolve(m.groupValues[1]))}\"" }
+                    // rewrite it through the indexed proxy routes so separate
+                    // audio/subtitle renditions resolve via the nested-
+                    // playlist route instead of 404ing on the server. Key and
+                    // init-segment bytes must stay on the segment route —
+                    // routing them via the playlist route would serve a
+                    // rewritten playlist where key bytes are expected.
+                    val attrPrefix = if (
+                        trimmed.startsWith("#EXT-X-KEY") ||
+                        trimmed.startsWith("#EXT-X-SESSION-KEY") ||
+                        trimmed.startsWith("#EXT-X-MAP")
+                    ) {
+                        segmentPrefix
+                    } else {
+                        uriPrefix
+                    }
+                    URI_ATTR.replace(line) { m ->
+                        "URI=\"${segRef(resolve(m.groupValues[1]), attrPrefix)}\""
+                    }
                 }
                 trimmed.startsWith("#") -> line
                 else -> segRef(resolve(trimmed))
