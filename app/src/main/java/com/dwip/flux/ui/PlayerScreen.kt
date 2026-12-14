@@ -167,6 +167,7 @@ import com.dwip.flux.data.IntroSkipKind
 import com.dwip.flux.data.IntroSkipSegment
 import com.dwip.flux.data.LanStream
 import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.StreamOption
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.SongIdClient
 import com.dwip.flux.data.SubtitleEdgeStyle
@@ -248,6 +249,7 @@ fun PlayerScreen(
     onSaveProgress: (MediaItem, Long, Long, String?) -> Unit,
     // Play-on-PC LAN cast: phone-hosted server + PC browser stream page.
     lanCastUi: LanCastUiState = LanCastUiState(),
+    lanCastQualityMode: LanCastQualityMode = LanCastQualityMode.COMPATIBLE_ONLY,
     lanServer: FluxLanServer? = null,
     onStartLanCast: (LanStream) -> Unit = {},
     onStopLanCast: () -> Unit = {},
@@ -1016,14 +1018,18 @@ fun PlayerScreen(
     }
 
     // Play-on-PC: snapshot of what the LAN server should serve right now.
-    fun currentLanStream(): LanStream = LanStream(
-        url = currentOption.url,
-        headers = currentOption.headers,
-        isHls = currentOption.isHls,
+    fun currentLanStream(option: StreamOption = currentOption): LanStream = LanStream(
+        url = option.url,
+        headers = option.headers,
+        isHls = option.isHls,
         title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
             .joinToString(" · "),
         resumeMs = positionMs,
-        subtitleUrl = activeExternalSub?.url ?: currentOption.subtitles.firstOrNull()?.url,
+        subtitleUrl = if (option.url == currentOption.url) {
+            activeExternalSub?.url ?: option.subtitles.firstOrNull()?.url
+        } else {
+            option.subtitles.firstOrNull()?.url
+        },
     )
 
     // Retarget the LAN server when the stream changes under it (source
@@ -1031,9 +1037,13 @@ fun PlayerScreen(
     // running (stream update only, same port and token); the PC page
     // reloads itself when it sees the stream sequence change.
     LaunchedEffect(currentOption.url, lanCastUi.running) {
-        // Only retarget onto browser-playable streams: switching to MKV etc.
-        // mid-cast keeps the PC page on the previous playable stream.
-        if (lanCastUi.running && LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)) {
+        // Only retarget onto browser-playable streams (unless Try-anyway):
+        // switching to MKV etc. mid-cast keeps the PC page on the previous
+        // playable stream instead of reloading into an unplayable one.
+        if (lanCastUi.running &&
+            (lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
+                LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls))
+        ) {
             onStartLanCast(currentLanStream())
         }
     }
@@ -2964,6 +2974,12 @@ fun PlayerScreen(
 
         if (showLanCastDialog) {
             val playable = LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)
+            val compatibleIndex = session.options.indexOfFirst {
+                LanCastPolicy.isBrowserPlayable(it.url, it.isHls)
+            }
+            val canStart = playable ||
+                lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
+                (lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH && compatibleIndex >= 0)
             AlertDialog(
                 onDismissRequest = { showLanCastDialog = false },
                 title = { Text("Play on PC") },
@@ -2971,10 +2987,17 @@ fun PlayerScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!lanCastUi.running) {
                             Text(
-                                text = if (playable) {
-                                    "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
-                                } else {
-                                    "This stream format can't play in a PC browser yet. MP4, WebM and HLS streams are supported."
+                                text = when {
+                                    playable ->
+                                        "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
+                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH && compatibleIndex >= 0 ->
+                                        "This stream can't play in a PC browser. Starting will switch to a compatible source (${session.options[compatibleIndex].label}) instead."
+                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH ->
+                                        "No browser-playable source among the current options. Pick another source, or change the FluxStream quality option in Settings."
+                                    lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ->
+                                        "This format usually can't play in a PC browser (10-bit/MKV). Starting anyway — the PC page may stay black."
+                                    else ->
+                                        "This stream format can't play in a PC browser yet. MP4, WebM and HLS streams are supported. Tip: Settings → FluxStream can auto-switch to a compatible source."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -3027,9 +3050,17 @@ fun PlayerScreen(
                 confirmButton = {
                     if (!lanCastUi.running) {
                         TextButton(
-                            enabled = playable,
+                            enabled = canStart,
                             onClick = {
-                                onStartLanCast(currentLanStream())
+                                if (!playable &&
+                                    lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH &&
+                                    compatibleIndex >= 0
+                                ) {
+                                    onSwitchOption(compatibleIndex)
+                                    onStartLanCast(currentLanStream(session.options[compatibleIndex]))
+                                } else {
+                                    onStartLanCast(currentLanStream())
+                                }
                                 controlsInteractionTick++
                             },
                         ) { Text("Start server") }

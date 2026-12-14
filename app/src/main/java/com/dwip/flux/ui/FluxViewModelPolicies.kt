@@ -921,6 +921,30 @@ object LanCastPolicy {
     }
 }
 
+/**
+ * What Play-on-PC does when the current stream is one a PC browser cannot
+ * decode (10-bit HEVC, MKV, AVI…), set in Settings → FluxStream:
+ *  - [COMPATIBLE_ONLY]: block with an explanation (phone playback unaffected);
+ *  - [AUTO_SWITCH]: starting a cast switches to another source option the
+ *    browser can play, when one exists;
+ *  - [TRY_ANYWAY]: serve as-is (works for mislabelled containers browsers can
+ *    actually decode; true 10-bit/MKV stays black on the PC).
+ */
+enum class LanCastQualityMode(
+    val storageValue: String,
+    val label: String,
+    val hubBadge: String,
+) {
+    COMPATIBLE_ONLY("compatible_only", "Compatible only", "Compatible"),
+    AUTO_SWITCH("auto_switch", "Auto-switch", "Auto-switch"),
+    TRY_ANYWAY("try_anyway", "Try anyway", "Try anyway");
+
+    companion object {
+        fun fromStorage(value: String?): LanCastQualityMode =
+            entries.firstOrNull { it.storageValue == value } ?: COMPATIBLE_ONLY
+    }
+}
+
 /** One sync-loop decision for the phone-audio slave (PC page is master). */
 sealed interface LanSyncAction {
     data object None : LanSyncAction
