@@ -401,7 +401,8 @@ __HLS_SCRIPT__
   }
   v.addEventListener('play', function(){
     postControl('pcState', 0, true);
-    noteGesture();
+    // NOTE: no noteGesture() here — programmatic play() (autoplay,
+    // mirror) fires this too and must not unmute before a real gesture.
     if (Date.now() < expectPlayUntil) { expectPlayUntil = 0; return; }
     intentPaused = false;
     intentUntil = Date.now() + 2500;
