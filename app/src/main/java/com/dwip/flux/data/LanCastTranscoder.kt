@@ -1059,6 +1059,13 @@ internal class TsSegmentWriter(
     private var segmentIndex = 0
     private var baseUs: Long = initialBaseUs
     private val baseSeeded: Boolean = initialBaseUs >= 0L
+    // Presentation shift for B-frame reorder: DTS-from-sorted-PTS can
+    // exceed a frame's own PTS (decode 0,3,1,2 -> DTS 0,1,2,3 leaves
+    // B1 with PTS<DTS, which decoders drop). Shifting every PTS by the
+    // measured reorder delay restores PTS>=DTS; the reported timeline
+    // base shifts by the same amount so page sync math stays exact.
+    private var ptsDelayUs: Long = 0L
+    private var delayComputed: Boolean = false
     private var segmentStartUs = -1L
     private var segmentMaxPtsUs = -1L
     private var segmentSampleCount = 0
@@ -1117,13 +1124,22 @@ internal class TsSegmentWriter(
      * it exceeds the source's reorder depth.
      */
     private fun emitOldestLocked() {
+        if (!delayComputed) {
+            delayComputed = true
+            var delay = 0L
+            val sorted = pendingPtsSorted
+            reorderBuffer.forEachIndexed { i, pending ->
+                if (i < sorted.size) delay = maxOf(delay, pending.ptsUs - sorted[i])
+            }
+            ptsDelayUs = delay
+        }
         val sample = reorderBuffer.removeFirst()
         val dtsUs = pendingPtsSorted.removeAt(0)
         if (baseUs < 0) baseUs = dtsUs
         if (out == null) openSegmentLocked(baseUs)
         if (sample.isKey) maybeRotate(sample.ptsUs)
         if (needsTables(sample.ptsUs)) writeTables(sample.ptsUs)
-        writePes(VIDEO_PID, true, sample.data, sample.ptsUs, dtsUs)
+        writePes(VIDEO_PID, true, sample.data, sample.ptsUs + ptsDelayUs, dtsUs)
         segmentMaxPtsUs = maxOf(segmentMaxPtsUs, sample.ptsUs)
         segmentSampleCount += 1
         lastPtsUs = sample.ptsUs
@@ -1178,9 +1194,14 @@ internal class TsSegmentWriter(
 
     fun baseIndex(): Int = baseIndexValue
 
-    /** Source-timeline start (ms) of the generated timeline: first sample PTS. */
+    /**
+     * Source-timeline start (ms) of the generated timeline: first sample
+     * PTS minus the B-frame presentation shift (see ptsDelayUs), so
+     * phonePosMs - baseTimelineMs equals the player's presentation time.
+     */
     @Synchronized
-    fun baseTimelineMs(): Long = if (baseUs < 0) 0L else baseUs / 1000L
+    fun baseTimelineMs(): Long =
+        if (baseUs < 0) 0L else (baseUs - ptsDelayUs) / 1000L
 
     /**
      * Drops completed segments ending at or before [thresholdUs] (files
