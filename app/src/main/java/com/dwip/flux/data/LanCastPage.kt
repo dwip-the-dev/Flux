@@ -81,6 +81,7 @@ __HLS_SCRIPT__
   var subOffsetMs = __SUBOFFSET__;
   var suppressUntil = 0;
   var suppressNextSeek = false;
+  var mirrorPrimed = false;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
