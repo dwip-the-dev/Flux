@@ -162,7 +162,7 @@ dependencies {
     // Artwork tint extraction (androidx.palette Palette); not managed by the
     // compose BOM above, so pin the known-good 1.0.0 like the other
     // non-compose androidx pins in this block.
-    implementation("androidx.palette:palette-ktx:1.0.0")
+    implementation("androidx.palette:palette-ktx:1.1.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Intentional pins (transitives would otherwise silently upgrade these):
     // MoonGetter/Ktor were compiled against Okio 3.18.2 and Kotlin stdlib
