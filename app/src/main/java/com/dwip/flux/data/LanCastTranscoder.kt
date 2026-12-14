@@ -792,7 +792,7 @@ class LanCastTranscoder(
 }
 
 /** One extracted text-subtitle cue in source-timeline microseconds. */
-internal data class LanCue(
+data class LanCue(
     val startUs: Long,
     val endUs: Long,
     val text: String,
