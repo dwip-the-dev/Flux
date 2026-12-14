@@ -97,6 +97,17 @@ class FluxLanServer(
     @Volatile
     private var phoneSpeedValue: Float = 1f
 
+    /** Whether the PC page reports itself playing (heartbeat via /control pcState + /state polls). */
+    @Volatile
+    private var pcPlayingValue: Boolean = false
+
+    @Volatile
+    private var lastPcPollMs: Long = 0L
+
+    /** True only while the PC page is polling AND reports playing — drives the phone's black-screen mode. */
+    fun pcPlayingNow(): Boolean =
+        pcPlayingValue && SystemClock.elapsedRealtime() - lastPcPollMs < 3_000L
+
     @Volatile
     private var streamSeq: Int = 0
 
@@ -379,7 +390,11 @@ class FluxLanServer(
                 val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
                 if (json != null) {
                     val action = json.optString("action", "")
-                    if (action == "play" || action == "pause" || action == "seek") {
+                    if (action == "pcState") {
+                        pcPlayingValue = json.optBoolean("playing", false)
+                        lastPcPollMs = SystemClock.elapsedRealtime()
+                        markConnected()
+                    } else if (action == "play" || action == "pause" || action == "seek") {
                         pendingControlAction = action
                         pendingControlPosMs = json.optLong("posMs", -1L)
                         markConnected()
@@ -388,6 +403,7 @@ class FluxLanServer(
                 writeText(out, 200, "application/json", "{}")
             }
             path == "/state" -> {
+                lastPcPollMs = SystemClock.elapsedRealtime()
                 markConnected()
                 val json = JSONObject()
                     .put("audioToPhone", audioToPhone)
