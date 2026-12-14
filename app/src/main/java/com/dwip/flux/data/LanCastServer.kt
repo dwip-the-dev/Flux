@@ -587,9 +587,19 @@ class FluxLanServer(
             isMaster -> "/seg/0"
             else -> "/seg/$variantIndex"
         }
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(text, playlistUrl, token, uriPrefix)
+        val segmentPrefix = if (isMaster) "/seg/0" else "/seg/$variantIndex"
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            text,
+            playlistUrl,
+            token,
+            uriPrefix,
+            segmentPrefix,
+        )
         if (isMaster && actualMaster) {
             variantUrls = urls
+            // Session keys rewritten to /seg/0/{n} resolve against the same
+            // shared index space as the variants.
+            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
         } else if (isMaster) {
             segmentUrls = urls
             segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
