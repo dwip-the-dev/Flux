@@ -1091,6 +1091,8 @@ fun PlayerScreen(
                 !playIntent,
                 durationMs,
                 if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
+                preferredAudioHint,
+                preferredSubtitleLanguage,
             )
             delay(500L)
         }
