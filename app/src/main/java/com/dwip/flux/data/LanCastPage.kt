@@ -198,7 +198,7 @@ __HLS_SCRIPT__
 
   if ('__ISHLS__' === '1'){
     if (window.Hls && window.Hls.isSupported()){
-      var h = new Hls({ maxBufferLength: 60, maxMaxBufferLength: 120, capLevelToPlayerSize: false });
+      var h = new Hls({ maxBufferLength: 600, maxMaxBufferLength: 900, maxBufferSize: 1000000000, backBufferLength: 120, capLevelToPlayerSize: false });
       h.loadSource('/hls/master.m3u8?t=' + token);
       h.attachMedia(v);
       h.on(Hls.Events.ERROR, function(ev, data){ if (data && data.fatal){ var el=document.getElementById('am'); if (el) el.textContent='Playback failed — try another source'; } });
