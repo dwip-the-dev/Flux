@@ -1025,11 +1025,11 @@ fun PlayerScreen(
         title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
             .joinToString(" · "),
         resumeMs = positionMs,
-        subtitleUrl = if (option.url == currentOption.url) {
-            activeExternalSub?.url ?: option.subtitles.firstOrNull()?.url
-        } else {
-            option.subtitles.firstOrNull()?.url
-        },
+        // Only an actually-selected external subtitle may drive the PC
+        // overlay (and HLS rendition stripping server-side). Falling back
+        // to the first listed subtitle would show captions on the PC
+        // while the phone has subs off or an embedded track selected.
+        subtitleUrl = if (option.url == currentOption.url) activeExternalSub?.url else null,
         transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
         audioLangHint = preferredAudioHint,
     )
