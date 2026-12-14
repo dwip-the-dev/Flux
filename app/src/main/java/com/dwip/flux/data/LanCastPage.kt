@@ -79,6 +79,7 @@ __HLS_SCRIPT__
   var token = "__TOKEN__";
   var startMs = __STARTMS__;
   var subOffsetMs = __SUBOFFSET__;
+  var suppressUntil = 0;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -143,14 +144,15 @@ __HLS_SCRIPT__
     var baseRate = (typeof st.phoneSpeed === 'number' && isFinite(st.phoneSpeed) && st.phoneSpeed > 0) ? st.phoneSpeed : 1;
     var targetMs = Math.max(0, st.phonePosMs - subOffsetMs);
     if (st.phonePaused) {
-      if (!v.paused) v.pause();
+      if (!v.paused) { suppressUntil = Date.now() + 1200; v.pause(); }
       if (v.playbackRate !== baseRate) v.playbackRate = baseRate;
       return;
     }
-    if (v.paused) { var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
+    if (v.paused) { suppressUntil = Date.now() + 1200; var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
     if (!isFinite(v.duration)) return;
     var drift = v.currentTime * 1000 - targetMs;
     if (drift > 300 || drift < -300) {
+      suppressUntil = Date.now() + 1200;
       try { v.currentTime = targetMs / 1000; } catch (e) {}
       v.playbackRate = baseRate;
     } else if (drift > 40) {
@@ -161,6 +163,15 @@ __HLS_SCRIPT__
       v.playbackRate = baseRate;
     }
   }
+  // PC-side transport controls post back to the phone (bidirectional mirror);
+  // mirror-applied changes are suppressed above so they don't echo back.
+  function postControl(action, posMs){
+    var body = JSON.stringify({ action: action, posMs: posMs });
+    fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+  }
+  v.addEventListener('play', function(){ if (Date.now() > suppressUntil) postControl('play', 0); });
+  v.addEventListener('pause', function(){ if (Date.now() > suppressUntil) postControl('pause', 0); });
+  v.addEventListener('seeked', function(){ if (Date.now() > suppressUntil) postControl('seek', Math.round(v.currentTime * 1000) + subOffsetMs); });
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});
   }, 500);

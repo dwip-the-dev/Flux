@@ -1074,6 +1074,18 @@ fun PlayerScreen(
         val server = lanServer
         if (server == null || !lanCastUi.running) return@LaunchedEffect
         while (true) {
+            // PC-issued transport controls (bidirectional mirror).
+            server.consumeControl()?.let { (action, posMs) ->
+                when (action) {
+                    "play" -> applyPausedIntent(false)
+                    "pause" -> applyPausedIntent(true)
+                    "seek" -> if (posMs >= 0L) {
+                        positionMs = posMs
+                        lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
+                        seekToFn(posMs)
+                    }
+                }
+            }
             server.updatePhoneState(
                 positionMs,
                 !playIntent,

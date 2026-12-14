@@ -149,6 +149,21 @@ class FluxLanServer(
         phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
     }
 
+    @Volatile
+    private var pendingControlAction: String? = null
+
+    @Volatile
+    private var pendingControlPosMs: Long = -1L
+
+    /** Returns and clears the latest PC-issued control command, if any. */
+    fun consumeControl(): Pair<String, Long>? {
+        val action = pendingControlAction ?: return null
+        val pos = pendingControlPosMs
+        pendingControlAction = null
+        pendingControlPosMs = -1L
+        return action to pos
+    }
+
     fun transcodeFailure(): String? = transcoder?.failure
 
     /**
@@ -360,6 +375,18 @@ class FluxLanServer(
                 proxy(out, url, snap?.headers.orEmpty(), headers["range"])
             }
             path == "/subtitle" -> serveSubtitle(out, snap)
+            path == "/control" && method == "POST" -> {
+                val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+                if (json != null) {
+                    val action = json.optString("action", "")
+                    if (action == "play" || action == "pause" || action == "seek") {
+                        pendingControlAction = action
+                        pendingControlPosMs = json.optLong("posMs", -1L)
+                        markConnected()
+                    }
+                }
+                writeText(out, 200, "application/json", "{}")
+            }
             path == "/state" -> {
                 markConnected()
                 val json = JSONObject()

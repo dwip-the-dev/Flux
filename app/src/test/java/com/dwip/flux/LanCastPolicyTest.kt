@@ -125,6 +125,39 @@ class LanCastPolicyTest {
     }
 
     @Test
+    fun `master rendition URIs rewrite through the nested playlist route`() {
+        // Separate audio/subtitle renditions carry their playlist URI in an
+        // #EXT-X-MEDIA attribute (not a bare URI line). Leaving it untouched
+        // makes the browser request it from the phone server origin (404 ->
+        // black video / endless buffering), so it must route via /hls/v too.
+        val master = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",DEFAULT=YES,URI="audio_english.m3u8?cdn=e1"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subtitles_en.m3u8?cdn=e1"
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="audio"
+            video.m3u8
+        """.trimIndent()
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            master,
+            "https://cdn.test/hls/master.m3u8?cdn=e1",
+            "tok",
+            uriPrefix = "/hls/v",
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.test/hls/audio_english.m3u8?cdn=e1",
+                "https://cdn.test/hls/subtitles_en.m3u8?cdn=e1",
+                "https://cdn.test/hls/video.m3u8",
+            ),
+            urls,
+        )
+        assertTrue(rewritten.contains("URI=\"/hls/v/0?t=tok\""))
+        assertTrue(rewritten.contains("URI=\"/hls/v/1?t=tok\""))
+        assertTrue(rewritten.contains("/hls/v/2?t=tok"))
+        assertFalse(rewritten.contains("audio_english.m3u8?cdn=e1\""))
+    }
+
+    @Test
     fun `variant-scoped segment prefix is honored`() {
         // Per-variant prefixes keep segment indices unambiguous when the
         // player switches quality: variant 2's segments live under /seg/2/.

@@ -980,7 +980,11 @@ object HlsPlaylistRewriter {
             val trimmed = line.trim()
             when {
                 trimmed.isEmpty() -> line
-                trimmed.startsWith("#EXT-X-KEY") || trimmed.startsWith("#EXT-X-MAP") -> {
+                trimmed.startsWith("#") && line.contains("URI=\"") -> {
+                    // Any tag carrying a URI (KEY/MAP/MEDIA renditions…):
+                    // rewrite it through the same indexed proxy route, so
+                    // separate audio/subtitle renditions resolve via the
+                    // nested-playlist route instead of 404ing on the server.
                     URI_ATTR.replace(line) { m -> "URI=\"${segRef(resolve(m.groupValues[1]))}\"" }
                 }
                 trimmed.startsWith("#") -> line
