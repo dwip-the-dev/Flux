@@ -1021,7 +1021,7 @@ fun PlayerScreen(
     fun currentLanStream(option: StreamOption = currentOption): LanStream = LanStream(
         url = option.url,
         headers = option.headers,
-        isHls = option.isHls,
+        isHls = LanCastPolicy.looksHls(option.url, option.isHls),
         title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
             .joinToString(" · "),
         resumeMs = positionMs,
@@ -1030,7 +1030,8 @@ fun PlayerScreen(
         } else {
             option.subtitles.firstOrNull()?.url
         },
-        transcode = !LanCastPolicy.isBrowserPlayable(option.url, option.isHls),
+        transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
+        audioLangHint = preferredAudioHint,
     )
 
     // Retarget the LAN server when the stream changes under it (source

@@ -919,6 +919,27 @@ object LanCastPolicy {
         return path.endsWith(".mp4") || path.endsWith(".webm") ||
             path.endsWith(".mov") || path.endsWith(".m4v") || path.endsWith(".m3u8")
     }
+
+    /** True when the stream's URL is an HLS manifest (flagged or by extension). */
+    fun looksHls(url: String, isHls: Boolean): Boolean =
+        isHls || url.trim().substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8")
+
+    /** True when the PC browser cannot play this stream directly and the phone must transcode/remux it. */
+    fun needsTranscode(url: String, isHls: Boolean): Boolean = !isBrowserPlayable(url, isHls)
+
+    /**
+     * Index into [languages] of the audio track to use: first language match
+     * for [hint] (canonicalized like subtitle prefs, so "en" matches "eng"),
+     * else the first track, or -1 when there are no audio tracks.
+     */
+    fun pickAudioIndex(languages: List<String?>, hint: String?): Int {
+        if (languages.isEmpty()) return -1
+        if (!hint.isNullOrBlank()) {
+            val match = languages.indexOfFirst { SubtitleLanguagePreference.matches(it, hint) }
+            if (match >= 0) return match
+        }
+        return 0
+    }
 }
 
 // Play-on-PC has no quality-mode choice anymore: browser-playable streams
