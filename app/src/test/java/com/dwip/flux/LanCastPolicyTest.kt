@@ -80,11 +80,12 @@ class LanCastPolicyTest {
             #EXTINF:10.0,
             /rooted/seg2.ts
         """.trimIndent()
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, playlistUrls, urls) = HlsPlaylistRewriter.rewrite(
             playlistText = playlist,
             playlistUrl = "https://cdn.test/hls/media/index.m3u8?token=z",
             token = "tok123",
         )
+        assertEquals(emptyList<String>(), playlistUrls)
         assertEquals(
             listOf(
                 "https://cdn.test/hls/media/seg0.ts?x=1".replace("?x=1", ""),
@@ -110,11 +111,12 @@ class LanCastPolicyTest {
             #EXTINF:9.0,
             s0.ts
         """.trimIndent()
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, playlistUrls, urls) = HlsPlaylistRewriter.rewrite(
             playlist,
             "https://cdn.test/hls/media.m3u8",
             "tok123",
         )
+        assertEquals(emptyList<String>(), playlistUrls)
         assertEquals(3, urls.size)
         assertEquals("https://cdn.test/hls/key.bin", urls[0])
         assertEquals("https://cdn.test/hls/init.mp4", urls[1])
@@ -137,12 +139,14 @@ class LanCastPolicyTest {
             #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="audio"
             video.m3u8
         """.trimIndent()
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, urls, segmentUrls) = HlsPlaylistRewriter.rewrite(
             master,
             "https://cdn.test/hls/master.m3u8?cdn=e1",
             "tok",
             uriPrefix = "/hls/v",
+            bareLinesArePlaylists = true,
         )
+        assertEquals(emptyList<String>(), segmentUrls)
         assertEquals(
             listOf(
                 "https://cdn.test/hls/audio_english.m3u8?cdn=e1",
@@ -169,19 +173,20 @@ class LanCastPolicyTest {
             #EXT-X-STREAM-INF:BANDWIDTH=800000
             video.m3u8
         """.trimIndent()
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, playlistUrls, segmentUrls) = HlsPlaylistRewriter.rewrite(
             master,
             "https://cdn.test/hls/master.m3u8",
             "tok",
             uriPrefix = "/hls/v",
             segmentPrefix = "/seg/0",
+            bareLinesArePlaylists = true,
         )
-        assertEquals(
-            listOf("https://cdn.test/hls/key.bin", "https://cdn.test/hls/video.m3u8"),
-            urls,
-        )
+        // Keys and variant playlists live in separate index spaces, so a
+        // variant-0 fetch can never overwrite the session-key list.
+        assertEquals(listOf("https://cdn.test/hls/video.m3u8"), playlistUrls)
+        assertEquals(listOf("https://cdn.test/hls/key.bin"), segmentUrls)
         assertTrue(rewritten.contains("URI=\"/seg/0/0?t=tok\""))
-        assertTrue(rewritten.contains("/hls/v/1?t=tok"))
+        assertTrue(rewritten.contains("/hls/v/0?t=tok"))
     }
 
     @Test
@@ -189,12 +194,13 @@ class LanCastPolicyTest {
         // Per-variant prefixes keep segment indices unambiguous when the
         // player switches quality: variant 2's segments live under /seg/2/.
         val playlist = "#EXTM3U\n#EXTINF:9.0,\na.ts\n#EXTINF:9.0,\nb.ts\n"
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, playlistUrls, urls) = HlsPlaylistRewriter.rewrite(
             playlist,
             "https://cdn.test/v2.m3u8",
             "tok",
             uriPrefix = "/seg/2",
         )
+        assertEquals(emptyList<String>(), playlistUrls)
         assertEquals(listOf("https://cdn.test/a.ts", "https://cdn.test/b.ts"), urls)
         assertTrue(rewritten.contains("/seg/2/0?t=tok"))
         assertTrue(rewritten.contains("/seg/2/1?t=tok"))
@@ -214,12 +220,14 @@ class LanCastPolicyTest {
             #EXT-X-STREAM-INF:BANDWIDTH=2000000
             https://cdn.test/hls/high.m3u8?sig=1
         """.trimIndent()
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+        val (rewritten, urls, segmentUrls) = HlsPlaylistRewriter.rewrite(
             master,
             "https://cdn.test/hls/master.m3u8",
             "tok",
             uriPrefix = "/hls/v",
+            bareLinesArePlaylists = true,
         )
+        assertEquals(emptyList<String>(), segmentUrls)
         assertEquals(
             listOf("https://cdn.test/hls/low/index.m3u8", "https://cdn.test/hls/high.m3u8?sig=1"),
             urls,
@@ -260,6 +268,28 @@ class LanCastPolicyTest {
         assertTrue(java.io.File(dir, "seg_00000.ts").exists())
         assertTrue(java.io.File(dir, "seg_00001.ts").exists())
         assertTrue(writer.isFinished())
+    }
+
+    @Test
+    fun `ts writer handles B-frame decode order without losing duration`() {
+        val dir = java.nio.file.Files.createTempDirectory("tsw4").toFile()
+        val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
+        val frame = byteArrayOf(0, 0, 0, 1, 0x41, 7, 7)
+        // Decode order with B-frame reordering at 1fps: I0 P2 B1 P4 B3 …
+        val decodeOrderPts = listOf(0L, 2L, 1L, 4L, 3L, 6L, 5L, 8L, 7L, 10L, 9L, 12L, 11L)
+        decodeOrderPts.forEachIndexed { i, ptsSec ->
+            writer.writeVideoSample(frame, ptsSec * 1_000_000L, isKeyFrame = i == 0)
+        }
+        writer.finish()
+        assertEquals(listOf(12.0), writer.segmentDurations())
+        val bytes = java.io.File(dir, "seg_00000.ts").readBytes()
+        assertEquals(0, bytes.size % 188)
+        // Every packet in the segment must carry a valid sync byte.
+        var off = 0
+        while (off < bytes.size) {
+            assertEquals(0x47, bytes[off].toInt() and 0xFF)
+            off += 188
+        }
     }
 
     @Test

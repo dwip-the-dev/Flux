@@ -97,6 +97,8 @@ class FluxLanServer(
     @Volatile
     private var phoneSpeedValue: Float = 1f
 
+    private val phoneStateSeq = java.util.concurrent.atomic.AtomicInteger(0)
+
     @Volatile
     private var audioLangValue: String? = null
 
@@ -114,6 +116,10 @@ class FluxLanServer(
     fun pcPlayingNow(): Boolean =
         pcPlayingValue && SystemClock.elapsedRealtime() - lastPcPollMs < 3_000L
 
+    /** True while the PC page has connected and polled recently (freshness-checked, unlike the one-shot callback). */
+    fun pcConnectedNow(): Boolean =
+        connectedFired.get() && SystemClock.elapsedRealtime() - lastPcPollMs < 3_000L
+
     @Volatile
     private var streamSeq: Int = 0
 
@@ -126,21 +132,35 @@ class FluxLanServer(
     @Volatile
     private var token: String = savedToken.ifBlank { randomToken() }
 
-    @Volatile
-    private var variantUrls: List<String> = emptyList()
+    /**
+     * Immutable snapshot of every playlist index space, published as one
+     * assignment: concurrent variant fetches can never lose each other's
+     * entries or leave key URIs pointing into a variant's segment list,
+     * and stale fetches (started before a stream switch) are discarded
+     * via [playlistGeneration] instead of committing over the new stream.
+     * Master-level keys live in their own space (`/segkey/…`, per-slot
+     * `/segk/{slot}/…` for nested masters), never under a variant's
+     * segment prefix.
+     */
+    private data class PlaylistState(
+        val variantUrls: List<String> = emptyList(),
+        val segmentsByVariant: Map<Int, List<String>> = emptyMap(),
+        val masterKeyUrls: List<String> = emptyList(),
+        val masterKeyUrlsByVariant: Map<Int, List<String>> = emptyMap(),
+    )
 
     @Volatile
-    private var segmentUrls: List<String> = emptyList()
-
-    /** Per-variant segment lists so a quality switch mid-flight cannot serve another variant's segment bytes under this index. */
-    @Volatile
-    private var segmentUrlsByVariant: Map<Int, List<String>> = emptyMap()
+    private var playlistState = PlaylistState()
 
     @Volatile
-    private var subtitleCacheUrl: String? = null
+    private var playlistGeneration: Int = 0
 
+    private val playlistLock = Any()
+    private val lifecycleLock = Any()
+
+    /** Subtitle cache as one immutable (url, text) pair — never torn reads. */
     @Volatile
-    private var subtitleCacheText: String = ""
+    private var subtitleCache: Pair<String, String>? = null
 
     @Volatile
     private var onPcConnected: (() -> Unit)? = null
@@ -153,6 +173,7 @@ class FluxLanServer(
     private val running = AtomicBoolean(false)
     private val connectedFired = AtomicBoolean(false)
     private val clients: MutableSet<Socket> = Collections.synchronizedSet(mutableSetOf())
+    private val activeCalls: MutableSet<okhttp3.Call> = Collections.synchronizedSet(mutableSetOf())
 
     @Volatile
     private var executor = newExecutor()
@@ -171,6 +192,7 @@ class FluxLanServer(
         phonePausedValue = paused
         phoneDurationMsValue = durationMs.coerceAtLeast(0L)
         phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
+        phoneStateSeq.incrementAndGet()
         audioLangValue = audioLangHint
         subtitleLangValue = subtitleLangHint
     }
@@ -198,71 +220,109 @@ class FluxLanServer(
      * when no port/address is available. Must be called off the main thread.
      */
     fun start(stream: LanStream, onPcConnected: () -> Unit): String {
-        check(!running.get()) { "LAN server already running" }
-        this.stream = stream
-        this.onPcConnected = onPcConnected
-        connectedFired.set(false)
-        streamSeq = 0
-        variantUrls = emptyList()
-        segmentUrls = emptyList()
-        segmentUrlsByVariant = emptyMap()
-        subtitleCacheUrl = null
-        subtitleCacheText = ""
-        // Token is stable across restarts (persisted by the caller) so the
-        // bookmarked PC link never changes between sessions.
-        executor = newExecutor()
-        var bound: ServerSocket? = null
-        var lastError: Exception? = null
-        var chosenPort = -1
-        for (candidate in 8765..8775) {
+        // Serialized with stop()/updateStream(): concurrent starts can
+        // never double-bind and leak a listener, and a stop landing
+        // mid-bind cannot leave a half-started server behind.
+        synchronized(lifecycleLock) {
+            check(running.compareAndSet(false, true)) { "LAN server already running" }
             try {
-                bound = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(candidate))
+                this.stream = stream
+                this.onPcConnected = onPcConnected
+                connectedFired.set(false)
+                streamSeq = 0
+                synchronized(playlistLock) {
+                    playlistGeneration += 1
+                    playlistState = PlaylistState()
                 }
-                chosenPort = candidate
-                break
+                subtitleCache = null
+                // Token is stable across restarts (persisted by the caller) so the
+                // bookmarked PC link never changes between sessions.
+                executor = newExecutor()
+                val ip = lanIpv4() ?: throw IOException("no LAN address")
+                var bound: ServerSocket? = null
+                var lastError: Exception? = null
+                var chosenPort = -1
+                for (candidate in 8765..8775) {
+                    try {
+                        bound = ServerSocket().apply {
+                            reuseAddress = true
+                            // Bind only the advertised LAN interface, not
+                            // every routed interface (VPN/hotspot) on the
+                            // phone.
+                            bind(InetSocketAddress(ip, candidate))
+                        }
+                        chosenPort = candidate
+                        break
+                    } catch (e: Exception) {
+                        lastError = e
+                    }
+                }
+                val socket = bound
+                    ?: throw (lastError as? IOException ?: IOException("no free LAN port"))
+                serverSocket = socket
+                port = chosenPort
+                thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(socket) }
+                if (stream.transcode) startTranscoder(stream)
+                return "http://$ip:$chosenPort/?t=$token"
             } catch (e: Exception) {
-                lastError = e
+                running.set(false)
+                runCatching { serverSocket?.close() }
+                serverSocket = null
+                port = -1
+                throw e
             }
         }
-        val socket = bound ?: throw (lastError as? IOException ?: IOException("no free LAN port"))
-        val ip = lanIpv4()
-        if (ip == null) {
-            // Nothing is listening yet: close the bound socket and fail
-            // cleanly, so a retry starts from a clean state instead of
-            // finding a half-started server in updateStream-only mode.
-            runCatching { socket.close() }
-            throw IOException("no LAN address")
-        }
-        serverSocket = socket
-        port = chosenPort
-        running.set(true)
-        thread(name = "FluxLanAccept", isDaemon = true) { acceptLoop(socket) }
-        if (stream.transcode) startTranscoder(stream)
-        return "http://$ip:$chosenPort/?t=$token"
     }
 
     /** Points the server at a new stream (source/episode switch); the open PC page reloads itself via `/state`. */
     fun updateStream(stream: LanStream) {
-        this.stream = stream
-        streamSeq += 1
-        variantUrls = emptyList()
-        segmentUrls = emptyList()
-        segmentUrlsByVariant = emptyMap()
-        subtitleCacheUrl = null
-        subtitleCacheText = ""
-        if (stream.transcode) startTranscoder(stream) else stopTranscoder()
+        synchronized(lifecycleLock) {
+            val old = this.stream
+            if (old == stream) return
+            this.stream = stream
+            subtitleCache = null
+            // Hint-only changes (subtitle/audio preference picked on the
+            // phone mid-cast) must not churn the playlist index spaces,
+            // reload the PC page, or restart the transcoder: the page
+            // already receives the hints via /state every 500ms and
+            // reloads subtitles on its own cadence. Only a core change
+            // (source/title/rendering mode) republishes everything.
+            val coreChanged = old == null || old.url != stream.url ||
+                old.transcode != stream.transcode || old.isHls != stream.isHls ||
+                old.title != stream.title
+            if (coreChanged) {
+                streamSeq += 1
+                synchronized(playlistLock) {
+                    playlistGeneration += 1
+                    playlistState = PlaylistState()
+                }
+            }
+            if (!running.get()) return
+            if (stream.transcode) {
+                if (old == null || old.url != stream.url || old.transcode != stream.transcode) {
+                    startTranscoder(stream)
+                }
+            } else {
+                stopTranscoder()
+            }
+        }
     }
 
     fun stop() {
-        stopTranscoder()
-        running.set(false)
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        port = -1
-        synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
-        runCatching { executor.shutdownNow() }
+        synchronized(lifecycleLock) {
+            stopTranscoder()
+            running.set(false)
+            synchronized(playlistLock) {
+                playlistGeneration += 1
+                playlistState = PlaylistState()
+            }
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            port = -1
+            synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
+            synchronized(activeCalls) { activeCalls.toList() }.forEach { runCatching { it.cancel() } }
+            runCatching { executor.shutdownNow() }
+        }
     }
 
     private fun startTranscoder(forStream: LanStream) {
@@ -278,6 +338,12 @@ class FluxLanServer(
         transcoder = null
         runCatching { tc.stop() }
         runCatching { tc.segmentDir.deleteRecursively() }
+        // The worker may still rotate once before unwinding and recreate
+        // the directory; sweep again once it has actually stopped.
+        thread(name = "FluxLanCleanup", isDaemon = true) {
+            tc.awaitStopped(5_000L)
+            runCatching { tc.segmentDir.deleteRecursively() }
+        }
     }
 
     fun lanUrl(): String? {
@@ -289,11 +355,14 @@ class FluxLanServer(
     // ------------------------------------------------------------ HTTP core
 
     private fun acceptLoop(listen: ServerSocket) {
-        while (running.get()) {
+        // Bound to this exact socket generation: after a rapid
+        // stop->start the old loop must exit instead of spinning on its
+        // closed listener or stealing the new server's clients.
+        while (running.get() && serverSocket === listen) {
             val client = try {
                 listen.accept()
             } catch (e: Exception) {
-                if (!running.get()) break else continue
+                if (!running.get() || serverSocket !== listen) break else continue
             }
             clients.add(client)
             try {
@@ -311,7 +380,9 @@ class FluxLanServer(
                 socket.tcpNoDelay = true
                 socket.soTimeout = 30_000
                 val input = socket.getInputStream().buffered()
+                socket.soTimeout = 10_000
                 val head = readRequestHead(input) ?: return
+                socket.soTimeout = 30_000
                 val parts = head.first.split(" ").filter { it.isNotEmpty() }
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
@@ -384,19 +455,41 @@ class FluxLanServer(
             path.startsWith("/hls/v") -> {
                 // "/hls/v/{idx}" (current) and legacy "/hls/v{idx}.m3u8".
                 val idx = path.removePrefix("/hls/v/").removePrefix("/hls/v").removeSuffix(".m3u8").toIntOrNull()
-                val url = idx?.let { variantUrls.getOrNull(it) }
+                val url = idx?.let { playlistState.variantUrls.getOrNull(it) }
                 if (url == null) { writeText(out, 404, "text/plain", "Unknown variant"); return }
                 servePlaylist(out, url, isMaster = false, variantIndex = idx)
+            }
+            path.startsWith("/segkey/") -> {
+                // Top-level master session keys/init segments: own space,
+                // never variant 0's segments.
+                val idx = path.removePrefix("/segkey/").toIntOrNull()
+                val url = idx?.let { playlistState.masterKeyUrls.getOrNull(it) }
+                if (url == null) { writeText(out, 404, "text/plain", "Unknown key"); return }
+                proxy(out, url, snap?.headers.orEmpty(), headers["range"])
+            }
+            path.startsWith("/segk/") -> {
+                // Nested-master session keys, scoped by the variant slot
+                // whose fetch produced the master.
+                val parts = path.removePrefix("/segk/").split("/")
+                val list = if (parts.size == 2) {
+                    parts[0].toIntOrNull()?.let { playlistState.masterKeyUrlsByVariant[it] }
+                } else {
+                    null
+                }
+                val idx = parts.last().toIntOrNull()
+                val url = idx?.let { list?.getOrNull(it) }
+                if (url == null) { writeText(out, 404, "text/plain", "Unknown key"); return }
+                proxy(out, url, snap?.headers.orEmpty(), headers["range"])
             }
             path.startsWith("/seg/") -> {
                 val parts = path.removePrefix("/seg/").split("/")
                 val list = if (parts.size == 2) {
-                    parts[0].toIntOrNull()?.let { segmentUrlsByVariant[it] } ?: segmentUrls
+                    parts[0].toIntOrNull()?.let { playlistState.segmentsByVariant[it] }
                 } else {
-                    segmentUrls
+                    null
                 }
                 val idx = parts.last().toIntOrNull()
-                val url = idx?.let { list.getOrNull(it) }
+                val url = idx?.let { list?.getOrNull(it) }
                 if (url == null) { writeText(out, 404, "text/plain", "Unknown segment"); return }
                 proxy(out, url, snap?.headers.orEmpty(), headers["range"])
             }
@@ -428,6 +521,7 @@ class FluxLanServer(
                     .put("phonePaused", phonePausedValue)
                     .put("phoneDurationMs", phoneDurationMsValue)
                     .put("phoneSpeed", phoneSpeedValue.toDouble())
+                    .put("phoneStateSeq", phoneStateSeq.get())
                     .put("audioLangHint", audioLangValue ?: "")
                     .put("subtitleLangHint", subtitleLangValue ?: "")
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
@@ -443,6 +537,7 @@ class FluxLanServer(
     // ------------------------------------------------------------- upstream
 
     private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
+        var headersSent = false
         try {
             val builder = Request.Builder().url(url)
             val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
@@ -456,7 +551,13 @@ class FluxLanServer(
             // ranges and add latency for zero benefit on a LAN.
             builder.header("Accept-Encoding", "identity")
             range?.let { runCatching { builder.header("Range", it) } }
-            val response = Http.playerClient.newCall(builder.build()).execute()
+            val call = Http.playerClient.newCall(builder.build())
+            activeCalls.add(call)
+            val response = try {
+                call.execute()
+            } finally {
+                activeCalls.remove(call)
+            }
             response.use { resp ->
                 val bodyStream = resp.body?.byteStream()
                 if (bodyStream == null) {
@@ -472,6 +573,7 @@ class FluxLanServer(
                         contentRange = resp.header("Content-Range"),
                         acceptRanges = resp.header("Accept-Ranges"),
                     )
+                    headersSent = true
                     val buffer = ByteArray(256 * 1024)
                     while (true) {
                         val n = input.read(buffer)
@@ -482,7 +584,11 @@ class FluxLanServer(
                 }
             }
         } catch (e: Exception) {
-            runCatching { writeText(out, 502, "text/plain", "Upstream fetch failed") }
+            // Once upstream headers are relayed, a 502 status page would
+            // corrupt the media body; just truncate the connection.
+            if (!headersSent) {
+                runCatching { writeText(out, 502, "text/plain", "Upstream fetch failed") }
+            }
         }
     }
 
@@ -499,16 +605,18 @@ class FluxLanServer(
         }
         // Retention window: keep the last 20s behind the playhead on disk
         // (backward seeks stay playable) while everything generated ahead
-        // of the playhead remains listed as the forward buffer.
-        val playheadUs = (phonePosMsValue - tc.timelineBaseMs()).coerceAtLeast(0L) * 1000L
-        tc.pruneBeforeUs(playheadUs - 20_000_000L)
-        val seqBase = tc.segmentBaseIndex()
-        val durations = tc.segmentDurations().toMutableList()
+        // of the playhead remains listed as the forward buffer. Segment
+        // starts are absolute source PTS, so the threshold is absolute
+        // too — a relative threshold never prunes resumed streams.
+        val thresholdUs = phonePosMsValue.coerceAtLeast(0L) * 1000L - 20_000_000L
+        val snapshot = tc.generatedSnapshot(thresholdUs)
+        val seqBase = snapshot?.baseIndex ?: 0
+        val durations = snapshot?.durations?.toMutableList() ?: mutableListOf()
         // Include the still-open segment once it holds >=1s of media: with
         // long-GOP sources the first rotation can be many seconds away, and
         // listing the growing file (always packet-aligned) starts playback
         // almost immediately instead of after the first full segment.
-        val openDur = tc.openSegmentDurationSec()
+        val openDur = snapshot?.openDurationSec ?: 0.0
         if (openDur >= 1.0) durations += openDur
         val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
@@ -519,7 +627,7 @@ class FluxLanServer(
             sb.append("/genseg/seg_").append((seqBase + i).toString().padStart(5, '0'))
                 .append(".ts?t=").append(token).append('\n')
         }
-        if (tc.isFinished()) sb.append("#EXT-X-ENDLIST\n")
+        if (tc.isFinished() || tc.failure != null) sb.append("#EXT-X-ENDLIST\n")
         writeText(out, 200, "application/vnd.apple.mpegurl", sb.toString())
     }
 
@@ -538,45 +646,54 @@ class FluxLanServer(
     }
 
     private fun serveFileRange(out: OutputStream, file: File, rangeHeader: String?) {
-        val length = file.length()
-        var start = 0L
-        var end = length - 1
-        var code = 200
-        val range = rangeHeader?.trim()
-        if (!range.isNullOrEmpty() && range.startsWith("bytes=")) {
-            val spec = range.removePrefix("bytes=").substringBefore(',').trim()
-            val dash = spec.indexOf('-')
-            if (dash >= 0) {
-                val s = spec.substring(0, dash)
-                val e = spec.substring(dash + 1)
-                if (s.isEmpty() && e.isNotEmpty()) {
-                    val suffix = e.toLongOrNull() ?: 0L
-                    start = (length - suffix).coerceAtLeast(0L)
-                } else {
-                    start = s.toLongOrNull() ?: 0L
-                    if (e.isNotEmpty()) end = e.toLongOrNull() ?: end
-                }
-                if (start > end || start >= length) {
-                    writeHead(out, 416, "text/plain", null, "bytes */$length", null)
-                    return
-                }
-                code = 206
-            }
+        // Open before writing headers: pruning may delete the file between
+        // the exists() check and here, and promising a Content-Length for
+        // a file we cannot open corrupts the response.
+        val raf = try {
+            RandomAccessFile(file, "r")
+        } catch (e: Exception) {
+            writeText(out, 404, "text/plain", "Unknown segment")
+            return
         }
-        writeHead(
-            out,
-            code,
-            "video/mp2t",
-            (end - start + 1).toString(),
-            if (code == 206) "bytes $start-$end/$length" else null,
-            "bytes",
-        )
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(start)
+        raf.use {
+            val length = it.length()
+            var start = 0L
+            var end = length - 1
+            var code = 200
+            val range = rangeHeader?.trim()
+            if (!range.isNullOrEmpty() && range.startsWith("bytes=")) {
+                val spec = range.removePrefix("bytes=").substringBefore(',').trim()
+                val dash = spec.indexOf('-')
+                if (dash >= 0) {
+                    val s = spec.substring(0, dash)
+                    val e = spec.substring(dash + 1)
+                    if (s.isEmpty() && e.isNotEmpty()) {
+                        val suffix = e.toLongOrNull() ?: 0L
+                        start = (length - suffix).coerceAtLeast(0L)
+                    } else {
+                        start = s.toLongOrNull() ?: 0L
+                        if (e.isNotEmpty()) end = e.toLongOrNull() ?: end
+                    }
+                    if (start > end || start >= length) {
+                        writeHead(out, 416, "text/plain", null, "bytes */$length", null)
+                        return
+                    }
+                    code = 206
+                }
+            }
+            writeHead(
+                out,
+                code,
+                "video/mp2t",
+                (end - start + 1).toString(),
+                if (code == 206) "bytes $start-$end/$length" else null,
+                "bytes",
+            )
+            it.seek(start)
             var remaining = end - start + 1
             val buffer = ByteArray(256 * 1024)
             while (remaining > 0) {
-                val n = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                val n = it.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
                 if (n == -1) break
                 out.write(buffer, 0, n)
                 remaining -= n
@@ -621,45 +738,77 @@ class FluxLanServer(
         variantIndex: Int = -1,
     ) {
         val snap = stream
-        val text = fetchTextCapped(playlistUrl, snap?.headers.orEmpty(), 1_000_000)
-        if (text == null) {
+        val generationAtFetch = playlistGeneration
+        val fetched = fetchTextWithFinalUrl(playlistUrl, snap?.headers.orEmpty(), 1_000_000)
+        if (fetched == null) {
             writeText(out, 502, "text/plain", "Playlist fetch failed")
             return
         }
+        val text = fetched.first
+        // Relative URIs resolve against the URL OkHttp ended at after
+        // redirects, not the pre-redirect request URL.
+        val effectiveUrl = fetched.second.ifBlank { playlistUrl }
         // Detect the actual playlist kind: many "master" URLs are really
         // single-level media playlists. Masters reference nested media
         // playlists (route them via /hls/v so their segment lines are
         // rewritten too); media playlists reference segments, scoped under
         // their variant (0 when served directly as the master response).
+        // A variant fetch that returns another master is rewritten as a
+        // master too (its entries append to the variant index space,
+        // its keys get their own per-slot space).
         val actualMaster = text.contains("#EXT-X-STREAM-INF")
         val uriPrefix = when {
-            isMaster && actualMaster -> "/hls/v"
+            actualMaster -> "/hls/v"
             isMaster -> "/seg/0"
             else -> "/seg/$variantIndex"
         }
-        val segmentPrefix = if (isMaster) "/seg/0" else "/seg/$variantIndex"
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
-            text,
-            playlistUrl,
-            token,
-            uriPrefix,
-            segmentPrefix,
-        )
-        if (isMaster && actualMaster) {
-            variantUrls = urls
-            // Session keys rewritten to /seg/0/{n} resolve against the same
-            // shared index space as the variants.
-            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
-        } else if (isMaster) {
-            segmentUrls = urls
-            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
-        } else {
-            segmentUrls = urls
-            if (variantIndex >= 0) {
-                segmentUrlsByVariant = segmentUrlsByVariant + (variantIndex to urls)
+        val segmentPrefix = when {
+            actualMaster && isMaster -> "/segkey"
+            actualMaster -> "/segk/$variantIndex"
+            isMaster -> "/seg/0"
+            else -> "/seg/$variantIndex"
+        }
+        var rewritten: String = ""
+        synchronized(playlistLock) {
+            val stale = generationAtFetch != playlistGeneration
+            val offset = if (actualMaster && !isMaster && !stale) {
+                playlistState.variantUrls.size
+            } else {
+                0
+            }
+            val result = HlsPlaylistRewriter.rewrite(
+                text,
+                effectiveUrl,
+                token,
+                uriPrefix,
+                segmentPrefix,
+                bareLinesArePlaylists = actualMaster,
+                playlistIndexOffset = offset,
+            )
+            rewritten = result.text
+            if (!stale) {
+                val cur = playlistState
+                playlistState = when {
+                    actualMaster && isMaster -> cur.copy(
+                        variantUrls = result.playlistUrls,
+                        masterKeyUrls = result.segmentUrls,
+                    )
+                    actualMaster -> cur.copy(
+                        variantUrls = cur.variantUrls + result.playlistUrls,
+                        masterKeyUrlsByVariant =
+                            cur.masterKeyUrlsByVariant + (variantIndex to result.segmentUrls),
+                    )
+                    isMaster -> cur.copy(
+                        segmentsByVariant = cur.segmentsByVariant + (0 to result.segmentUrls),
+                    )
+                    else -> cur.copy(
+                        segmentsByVariant =
+                            cur.segmentsByVariant + (variantIndex to result.segmentUrls),
+                    )
+                }
             }
         }
-        val served = if (isMaster && actualMaster) filterMasterRenditions(rewritten, snap) else rewritten
+        val served = if (actualMaster) filterMasterRenditions(rewritten, snap) else rewritten
         writeText(out, 200, "application/vnd.apple.mpegurl", served)
     }
 
@@ -689,22 +838,31 @@ class FluxLanServer(
             writeText(out, 200, "text/plain; charset=utf-8", cuesToSrt(cues))
             return
         }
-        if (subtitleCacheUrl == subUrl && subtitleCacheText.isNotEmpty()) {
-            writeText(out, 200, "text/plain; charset=utf-8", subtitleCacheText)
+        val cached = subtitleCache
+        if (cached != null && cached.first == subUrl && cached.second.isNotEmpty()) {
+            writeText(out, 200, "text/plain; charset=utf-8", cached.second)
             return
         }
-        val text = fetchBytesCapped(subUrl, emptyMap(), 4_000_000)?.let { SubtitleTextDecoder.decode(it) }
+        val text = fetchBytesCapped(subUrl, snap?.headers.orEmpty(), 4_000_000)
+            ?.let { SubtitleTextDecoder.decode(it) }
         if (text.isNullOrBlank()) {
             writeText(out, 502, "text/plain", "Subtitle fetch failed")
             return
         }
-        subtitleCacheUrl = subUrl
-        subtitleCacheText = text
+        subtitleCache = subUrl to text
         writeText(out, 200, "text/plain; charset=utf-8", text)
     }
 
     /** Blocking upstream GET with a hard size cap; null on any failure. */
-    private fun fetchBytesCapped(url: String, headers: Map<String, String>, capBytes: Int): ByteArray? {
+    private fun fetchBytesCapped(url: String, headers: Map<String, String>, capBytes: Int): ByteArray? =
+        fetchBytesWithFinalUrl(url, headers, capBytes)?.first
+
+    /** Like [fetchBytesCapped] but also returns the post-redirect URL for relative resolution. */
+    private fun fetchBytesWithFinalUrl(
+        url: String,
+        headers: Map<String, String>,
+        capBytes: Int,
+    ): Pair<ByteArray, String>? {
         return try {
             val builder = Request.Builder().url(url)
             val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
@@ -714,30 +872,42 @@ class FluxLanServer(
                     runCatching { builder.addHeader(name, value) }
                 }
             }
-            Http.playerClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val input = resp.body?.byteStream() ?: return null
-                input.use { streamIn ->
-                    val acc = ByteArrayOutputStream()
-                    val buffer = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = streamIn.read(buffer)
-                        if (n == -1) break
-                        total += n
-                        if (total > capBytes) return null
-                        acc.write(buffer, 0, n)
+            val call = Http.playerClient.newCall(builder.build())
+            activeCalls.add(call)
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val finalUrl = resp.request.url.toString()
+                    val input = resp.body?.byteStream() ?: return null
+                    input.use { streamIn ->
+                        val acc = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = streamIn.read(buffer)
+                            if (n == -1) break
+                            total += n
+                            if (total > capBytes) return null
+                            acc.write(buffer, 0, n)
+                        }
+                        acc.toByteArray() to finalUrl
                     }
-                    acc.toByteArray()
                 }
+            } finally {
+                activeCalls.remove(call)
             }
         } catch (e: Exception) {
             null
         }
     }
 
-    private fun fetchTextCapped(url: String, headers: Map<String, String>, capBytes: Int): String? =
-        fetchBytesCapped(url, headers, capBytes)?.toString(Charsets.UTF_8)
+    private fun fetchTextWithFinalUrl(
+        url: String,
+        headers: Map<String, String>,
+        capBytes: Int,
+    ): Pair<String, String>? =
+        fetchBytesWithFinalUrl(url, headers, capBytes)
+            ?.let { (bytes, finalUrl) -> bytes.toString(Charsets.UTF_8) to finalUrl }
 
     // --------------------------------------------------------------- helpers
 
@@ -747,9 +917,19 @@ class FluxLanServer(
         }
     }
 
-    private fun newExecutor() = Executors.newFixedThreadPool(16) { r ->
-        Thread(r, "FluxLan").apply { isDaemon = true }
-    }
+    private fun newExecutor() = java.util.concurrent.ThreadPoolExecutor(
+        16,
+        16,
+        0L,
+        java.util.concurrent.TimeUnit.MILLISECONDS,
+        // Bounded queue: a burst of stalled clients gets fast rejections
+        // instead of pinning unbounded handler threads forever.
+        java.util.concurrent.ArrayBlockingQueue(64),
+        java.util.concurrent.ThreadFactory { r ->
+            Thread(r, "FluxLan").apply { isDaemon = true }
+        },
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+    )
 
     private fun randomToken(): String {
         val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
