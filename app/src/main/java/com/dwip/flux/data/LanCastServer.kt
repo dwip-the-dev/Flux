@@ -193,7 +193,7 @@ class FluxLanServer(private val cacheDir: File) {
 
     private fun startTranscoder(forStream: LanStream) {
         stopTranscoder()
-        val dir = File(cacheDir, "lancast_${SystemClock.currentTimeMillis()}")
+        val dir = File(cacheDir, "lancast_${System.currentTimeMillis()}")
         val tc = LanCastTranscoder(forStream, dir)
         transcoder = tc
         tc.start()

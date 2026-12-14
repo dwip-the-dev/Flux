@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -172,7 +173,8 @@ class LanCastTranscoder(
             if (size < 0) break
             val track = ex.sampleTrackIndex
             val pts = ex.sampleTime
-            val isKey = (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC_FRAME) != 0
+            // Bit 0 of sampleFlags is SAMPLE_FLAG_SYNC_FRAME.
+            val isKey = (ex.sampleFlags and 1) != 0
             val data = scratch.copyOf(size)
             if (track == videoTrack) {
                 writer.writeVideoSample(avccToAnnexB(data, sps, pps, isKey), pts, isKey)
