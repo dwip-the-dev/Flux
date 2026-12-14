@@ -495,6 +495,11 @@ private fun FluxRoot(
                                 onDockPip = vm::dockPlayerInPip,
                                 onRefreshSources = vm::refreshPlayerSources,
                                 onSaveProgress = vm::savePlaybackProgress,
+                                lanCastUi = vm.lanCastUi,
+                                lanServer = vm.lanServer,
+                                onStartLanCast = vm::startLanCast,
+                                onStopLanCast = vm::stopLanCast,
+                                onSetLanAudioToPhone = vm::setLanAudioToPhone,
                                 onBack = vm::closePlayer,
                             )
                         }

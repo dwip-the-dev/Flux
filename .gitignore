@@ -31,3 +31,6 @@ output-metadata.json
 # OS
 .DS_Store
 Thumbs.db
+
+# Agent planning docs (local only, never publish)
+docs/superpowers/

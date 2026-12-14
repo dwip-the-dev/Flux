@@ -1,0 +1,171 @@
+package com.dwip.flux.data
+
+/**
+ * The stream page served by [FluxLanServer] at `/`. Intentionally minimal:
+ * a video element (the PC display), a subtitle overlay fed by `/subtitle`,
+ * playback beacons to `/sync` (the phone uses them as the sync master when
+ * audio is routed to the phone speaker), and a `/state` poll that follows
+ * the audio-routing toggle and reloads when the phone switches streams.
+ *
+ * Values are injected by placeholder replacement (`__TOKEN__` etc.), never
+ * Kotlin string interpolation — the JS below deliberately contains no `$`
+ * characters, which keeps the raw template safe.
+ */
+internal object LanCastPage {
+
+    fun html(token: String, stream: LanStream, audioToPhone: Boolean, streamSeq: Int): String {
+        val hlsScript = if (stream.isHls) {
+            """<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>""" + "\n"
+        } else {
+            ""
+        }
+        val audioLabel = if (audioToPhone) "Sound: phone speaker" else "Sound: PC speaker"
+        return PAGE
+            .replace("__TOKEN__", token)
+            .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
+            .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
+            .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
+            .replace("__ISHLS__", if (stream.isHls) "1" else "0")
+            .replace("__STREAMSEQ__", streamSeq.toString())
+            .replace("__AUDIOLABEL__", audioLabel)
+            .replace("__HLS_SCRIPT__", hlsScript)
+    }
+
+    private fun escapeHtml(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
+    private const val PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ — Flux</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;color:#fff;font-family:system-ui,sans-serif;height:100%}
+  header{position:fixed;top:0;left:0;right:0;padding:10px 14px;display:flex;gap:12px;align-items:baseline;background:linear-gradient(#000c,transparent);z-index:3}
+  header h1{font-size:15px;margin:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  header span{font-size:12px;color:#9ad1ff;white-space:nowrap}
+  .wrap{position:relative;height:100%}
+  video{width:100%;height:100%;background:#000}
+  #subs{position:absolute;left:50%;transform:translateX(-50%);bottom:9%;max-width:88%;text-align:center;z-index:2;pointer-events:none}
+  #subs div{display:inline-block;background:rgba(0,0,0,.55);color:#fff;font-size:clamp(15px,2.4vw,26px);line-height:1.35;padding:4px 12px;border-radius:8px}
+</style>
+__HLS_SCRIPT__
+</head>
+<body>
+<header><h1>__TITLE__</h1><span id="am">__AUDIOLABEL__</span></header>
+<div class="wrap">
+  <video id="v" controls playsinline preload="auto"></video>
+  <div id="subs"></div>
+</div>
+<script>
+(function(){
+  var token = "__TOKEN__";
+  var startMs = __STARTMS__;
+  var mySeq = __STREAMSEQ__;
+  var v = document.getElementById('v');
+  var subs = document.getElementById('subs');
+  var cues = [];
+  var seekDone = false;
+  v.muted = ('__AUDIOPHONE__' === '1');
+
+  function seekStart(){
+    if (seekDone) return;
+    seekDone = true;
+    if (startMs > 0) { try { v.currentTime = startMs / 1000; } catch (e) {} }
+    syncNow();
+    var p = v.play();
+    if (p && p.catch) { p.catch(function(){}); }
+  }
+  function parseTime(s){
+    s = s.trim().replace(',', '.');
+    var parts = s.split(':');
+    if (parts.length === 2) return (+parts[0]) * 60 + (+parts[1]);
+    if (parts.length === 3) return (+parts[0]) * 3600 + (+parts[1]) * 60 + (+parts[2]);
+    return parseFloat(s) || 0;
+  }
+  function stripTags(s){ return s.replace(/<[^>]*>/g, ''); }
+  function parseCues(txt){
+    var out = [];
+    if (!txt) return out;
+    var blocks = txt.replace(/\r\n/g, '\n').split('\n\n');
+    for (var i = 0; i < blocks.length; i++){
+      var lines = blocks[i].split('\n');
+      var ti = -1;
+      for (var j = 0; j < lines.length; j++){
+        if (lines[j].indexOf('-->') >= 0) { ti = j; break; }
+      }
+      if (ti < 0) continue;
+      var seg = lines[ti].split('-->');
+      var st = parseTime(seg[0]);
+      var en = parseTime(seg[1].trim().split(' ')[0]);
+      var cleaned = [];
+      for (var k = ti + 1; k < lines.length; k++){ cleaned.push(stripTags(lines[k])); }
+      var text = cleaned.join('<br>');
+      if (text) out.push({ s: st, e: en, t: text });
+    }
+    return out;
+  }
+  function loadSubtitle(){
+    fetch('/subtitle?t=' + token).then(function(r){ return r.ok ? r.text() : ''; })
+      .then(function(txt){ cues = parseCues(txt); }).catch(function(){});
+  }
+  setInterval(function(){
+    var t = v.currentTime;
+    var cur = '';
+    for (var i = 0; i < cues.length; i++){
+      if (t >= cues[i].s && t <= cues[i].e) { cur = '<div>' + cues[i].t + '</div>'; break; }
+    }
+    if (subs.innerHTML !== cur) subs.innerHTML = cur;
+  }, 200);
+
+  var lastSync = 0;
+  function syncNow(){
+    var now = Date.now();
+    if (now - lastSync < 300) return;
+    lastSync = now;
+    var body = JSON.stringify({
+      posMs: Math.round(v.currentTime * 1000),
+      paused: v.paused,
+      durationMs: isFinite(v.duration) ? Math.round(v.duration * 1000) : 0
+    });
+    fetch('/sync?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+  }
+  v.addEventListener('play', syncNow);
+  v.addEventListener('pause', syncNow);
+  v.addEventListener('seeked', syncNow);
+  setInterval(syncNow, 500);
+
+  setInterval(function(){
+    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(function(st){
+      if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
+      v.muted = !!st.audioToPhone;
+      var el = document.getElementById('am');
+      if (el) el.textContent = st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker';
+    }).catch(function(){});
+  }, 2000);
+
+  if ('__ISHLS__' === '1'){
+    if (window.Hls && window.Hls.isSupported()){
+      var h = new Hls();
+      h.loadSource('/hls/master.m3u8?t=' + token);
+      h.attachMedia(v);
+      h.on(Hls.Events.MANIFEST_PARSED, seekStart);
+    } else {
+      v.src = '/hls/master.m3u8?t=' + token;
+      v.addEventListener('loadedmetadata', seekStart);
+    }
+  } else {
+    v.src = '/stream?t=' + token;
+    v.addEventListener('loadedmetadata', seekStart);
+  }
+  loadSubtitle();
+})();
+</script>
+</body>
+</html>
+"""
+}
