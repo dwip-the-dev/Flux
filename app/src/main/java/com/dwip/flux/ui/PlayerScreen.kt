@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.BrightnessLow
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Forward10
@@ -96,12 +97,14 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -157,10 +160,12 @@ import com.dwip.flux.R
 import com.dwip.flux.data.AutoSubSyncEngine
 import com.dwip.flux.data.ExternalPlayerIntents
 import com.dwip.flux.data.FileLink
+import com.dwip.flux.data.FluxLanServer
 import com.dwip.flux.data.Http
 import com.dwip.flux.data.IdentifiedSong
 import com.dwip.flux.data.IntroSkipKind
 import com.dwip.flux.data.IntroSkipSegment
+import com.dwip.flux.data.LanStream
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.PlaybackEngineMode
 import com.dwip.flux.data.SongIdClient
@@ -241,6 +246,12 @@ fun PlayerScreen(
     onDockPip: (Long) -> Unit = {},
     onRefreshSources: () -> Unit = {},
     onSaveProgress: (MediaItem, Long, Long, String?) -> Unit,
+    // Play-on-PC LAN cast: phone-hosted server + PC browser stream page.
+    lanCastUi: LanCastUiState = LanCastUiState(),
+    lanServer: FluxLanServer? = null,
+    onStartLanCast: (LanStream) -> Unit = {},
+    onStopLanCast: () -> Unit = {},
+    onSetLanAudioToPhone: (Boolean) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
@@ -309,6 +320,7 @@ fun PlayerScreen(
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
+    var showLanCastDialog by remember { mutableStateOf(false) }
     var showChapters by remember { mutableStateOf(false) }
     var showStreamInfo by remember { mutableStateOf(false) }
     var showSleepTimerPicker by remember { mutableStateOf(false) }
@@ -338,7 +350,7 @@ fun PlayerScreen(
     // press only unlocks; a second back press (now unlocked, handler disabled)
     // exits the player via MainActivity's handler.
     BackHandler(
-        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showSleepTimerPicker || showTrackPicker || showServerPicker,
+        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showSleepTimerPicker || showTrackPicker || showServerPicker || showLanCastDialog,
     ) {
         when {
             controlsLocked -> {
@@ -351,6 +363,7 @@ fun PlayerScreen(
             showChapters -> showChapters = false
             showSleepTimerPicker -> showSleepTimerPicker = false
             showTrackPicker -> showTrackPicker = false
+            showLanCastDialog -> showLanCastDialog = false
             else -> showServerPicker = false
         }
     }
@@ -1002,6 +1015,81 @@ fun PlayerScreen(
         if (match != null && !match.selected) selectTrackFn(match, true)
     }
 
+    // Play-on-PC: snapshot of what the LAN server should serve right now.
+    fun currentLanStream(): LanStream = LanStream(
+        url = currentOption.url,
+        headers = currentOption.headers,
+        isHls = currentOption.isHls,
+        title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
+            .joinToString(" · "),
+        resumeMs = positionMs,
+        subtitleUrl = activeExternalSub?.url ?: currentOption.subtitles.firstOrNull()?.url,
+    )
+
+    // Retarget the LAN server when the stream changes under it (source
+    // switch / failover / next episode). startLanCast is idempotent while
+    // running (stream update only, same port and token); the PC page
+    // reloads itself when it sees the stream sequence change.
+    LaunchedEffect(currentOption.url, lanCastUi.running) {
+        // Only retarget onto browser-playable streams: switching to MKV etc.
+        // mid-cast keeps the PC page on the previous playable stream.
+        if (lanCastUi.running && LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)) {
+            onStartLanCast(currentLanStream())
+        }
+    }
+
+    // Phone-audio sync slave: the PC page is master (its beacons land in
+    // lanServer.pcSnapshot()). Drives the existing engine bindings; stale
+    // beacons (>3s, e.g. page closed) never touch the engine, and any
+    // rate nudge is restored to the user's base speed on the way out.
+    LaunchedEffect(lanCastUi.running, lanCastUi.audioToPhone) {
+        val server = lanServer
+        if (server == null || !lanCastUi.running || !lanCastUi.audioToPhone) return@LaunchedEffect
+        var lastRate = 1f
+        var syncPausedByUs = false
+        try {
+            while (true) {
+                val pc = server.pcSnapshot()
+                if (!isScrubbing && SystemClock.elapsedRealtime() - pc.updatedAtMs < 3_000L) {
+                    when (val action = LanSyncPolicy.decide(pc.posMs, pc.paused, positionMs, playIntent)) {
+                        LanSyncAction.None -> Unit
+                        LanSyncAction.PausePhone -> {
+                            applyPausedIntent(true)
+                            syncPausedByUs = true
+                        }
+                        LanSyncAction.PlayPhone -> {
+                            // Only auto-resume a pause WE imposed; a manual
+                            // phone pause while the PC plays stays paused.
+                            if (syncPausedByUs) {
+                                applyPausedIntent(false)
+                                syncPausedByUs = false
+                            }
+                        }
+                        is LanSyncAction.SeekPhone -> {
+                            positionMs = action.positionMs
+                            lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
+                            seekToFn(action.positionMs)
+                            // Keep lastRate tracking the rate actually applied
+                            // to the engine: resetting it to 1f here without
+                            // resetting the engine would skip the restore call
+                            // on the next in-deadband beacon.
+                        }
+                        is LanSyncAction.AdjustSpeed -> {
+                            val targetRate = if (action.rate == 1f) speed else action.rate
+                            if (kotlin.math.abs(targetRate - lastRate) > 0.005f) {
+                                setSpeedFn(targetRate)
+                                lastRate = targetRate
+                            }
+                        }
+                    }
+                }
+                delay(500L)
+            }
+        } finally {
+            if (lastRate != 1f) setSpeedFn(speed)
+        }
+    }
+
     LaunchedEffect(landscape) {
         activity?.requestedOrientation = if (landscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1334,7 +1422,7 @@ fun PlayerScreen(
         // tap-to-show-controls still owns taps), not a modal the user opened.
         val latestGesturesBlocked by rememberUpdatedState(
             showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
-                showSleepTimerPicker || showStillWatching || playerError != null,
+                showSleepTimerPicker || showStillWatching || showLanCastDialog || playerError != null,
         )
         var dragZone by remember { mutableStateOf(GestureZonePolicy.Zone.NONE) }
         Box(
@@ -2064,6 +2152,18 @@ fun PlayerScreen(
                         size = 40.dp,
                     ) {
                         Icon(Icons.Rounded.Dns, contentDescription = "Servers", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+
+                    LiquidGlassOrb(
+                        onClick = {
+                            showLanCastDialog = true
+                            controlsInteractionTick++
+                        },
+                        backdrop = glassBackdrop,
+                        size = 40.dp,
+                        active = lanCastUi.running,
+                    ) {
+                        Icon(Icons.Rounded.Cast, contentDescription = "Play on PC", tint = Color.White, modifier = Modifier.size(19.dp))
                     }
 
                     LiquidGlassOrb(
@@ -2859,6 +2959,94 @@ fun PlayerScreen(
                     controlsInteractionTick++
                 },
                 onDismiss = { showSleepTimerPicker = false },
+            )
+        }
+
+        if (showLanCastDialog) {
+            val playable = LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)
+            AlertDialog(
+                onDismissRequest = { showLanCastDialog = false },
+                title = { Text("Play on PC") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (!lanCastUi.running) {
+                            Text(
+                                text = if (playable) {
+                                    "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
+                                } else {
+                                    "This stream format can't play in a PC browser yet. MP4, WebM and HLS streams are supported."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        } else {
+                            Text(
+                                text = if (lanCastUi.pcConnected) {
+                                    "PC connected — the stream page is open there."
+                                } else {
+                                    "Server running. Open the link on your PC browser."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            lanCastUi.url?.let { link ->
+                                Text(link, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9AD1FF))
+                                TextButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Flux PC link", link))
+                                        controlsInteractionTick++
+                                    },
+                                ) { Text("Copy link") }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("Audio:", style = MaterialTheme.typography.labelLarge)
+                                TextButton(onClick = { onSetLanAudioToPhone(true) }) {
+                                    Text(if (lanCastUi.audioToPhone) "Phone ✓" else "Phone")
+                                }
+                                TextButton(onClick = { onSetLanAudioToPhone(false) }) {
+                                    Text(if (!lanCastUi.audioToPhone) "PC ✓" else "PC")
+                                }
+                            }
+                            Text(
+                                text = if (lanCastUi.audioToPhone) {
+                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on."
+                                } else {
+                                    "Sound plays on the PC."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.72f),
+                            )
+                        }
+                        lanCastUi.error?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                        }
+                    }
+                },
+                confirmButton = {
+                    if (!lanCastUi.running) {
+                        TextButton(
+                            enabled = playable,
+                            onClick = {
+                                onStartLanCast(currentLanStream())
+                                controlsInteractionTick++
+                            },
+                        ) { Text("Start server") }
+                    } else {
+                        TextButton(onClick = { showLanCastDialog = false }) { Text("Done") }
+                    }
+                },
+                dismissButton = {
+                    if (lanCastUi.running) {
+                        TextButton(
+                            onClick = {
+                                onStopLanCast()
+                                controlsInteractionTick++
+                            },
+                        ) { Text("Stop server") }
+                    }
+                },
             )
         }
 
