@@ -282,7 +282,11 @@ internal fun SettingsHubPanel(
                     icon = Icons.Rounded.Cast,
                     iconTint = Color(0xFF93C5FD),
                     title = "FluxStream",
-                    subtitle = "Play on PC over local WiFi · phone-speaker audio",
+                    subtitle = if (lanCastAudioPhone) {
+                        "Play on PC over local WiFi · phone-speaker audio"
+                    } else {
+                        "Play on PC over local WiFi · PC-speaker audio"
+                    },
                     badge = if (lanCastAudioPhone) "Phone audio" else "PC audio",
                     onClick = { onOpen(SettingsDestination.FLUX_STREAM) },
                 )

@@ -1038,8 +1038,16 @@ fun PlayerScreen(
     // switch / failover / next episode). startLanCast is idempotent while
     // running (stream update only, same port and token); the PC page
     // reloads itself when it sees the stream sequence change.
-    LaunchedEffect(currentOption.url, lanCastUi.running) {
+    LaunchedEffect(
+        currentOption.url,
+        lanCastUi.running,
+        activeExternalSub?.url,
+        preferredAudioHint,
+        preferredSubtitleLanguage,
+    ) {
         // Always retarget: unsupported streams are transcoded by the server.
+        // Subtitle/audio picks mid-cast re-key this too (hint-only server
+        // updates are cheap: no page reload, no transcoder restart).
         if (lanCastUi.running) {
             onStartLanCast(currentLanStream())
         }
@@ -3036,9 +3044,9 @@ fun PlayerScreen(
                             }
                             Text(
                                 text = if (lanCastUi.audioToPhone) {
-                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on."
+                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on. (This session only.)"
                                 } else {
-                                    "Sound plays on the PC."
+                                    "Sound plays on the PC. (This session only.)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.72f),
