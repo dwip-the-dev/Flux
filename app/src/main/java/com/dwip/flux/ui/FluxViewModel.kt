@@ -3695,7 +3695,7 @@ class FluxViewModel : ViewModel() {
         lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
     }
 
-    fun setLanCastQualityMode(mode: LanCastQualityMode) {
+    fun updateLanCastQualityMode(mode: LanCastQualityMode) {
         prefs.lanCastQualityMode = mode.storageValue
         lanCastQualityMode = mode
     }
