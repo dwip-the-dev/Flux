@@ -1,0 +1,183 @@
+package com.dwip.flux
+
+import com.dwip.flux.data.SubtitleTextDecoder
+import com.dwip.flux.ui.HlsPlaylistRewriter
+import com.dwip.flux.ui.LanCastPolicy
+import com.dwip.flux.ui.LanSyncAction
+import com.dwip.flux.ui.LanSyncPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Guards the Play-on-PC (LAN cast) pure decisions:
+ *  - which streams a PC browser can play at all (v1: MP4/WebM/HLS only);
+ *  - the phone-audio sync loop's actions (PC page is master);
+ *  - HLS playlist rewriting for the phone-hosted proxy (relative segment
+ *    and key URIs resolved against the playlist URL, indexed locally).
+ */
+class LanCastPolicyTest {
+
+    @Test
+    fun `browser-playable matrix`() {
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.mp4", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.MP4?token=abc", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.webm#t=10", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.mov", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.m4v", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/master.m3u8", isHls = false))
+        assertTrue(LanCastPolicy.isBrowserPlayable("https://cdn.test/stream", isHls = true))
+        assertFalse(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.mkv", isHls = false))
+        assertFalse(LanCastPolicy.isBrowserPlayable("https://cdn.test/movie.avi?next=.mp4", isHls = false))
+        assertFalse(LanCastPolicy.isBrowserPlayable("http://127.0.0.1:12345/stream.mkv", isHls = false))
+        assertFalse(LanCastPolicy.isBrowserPlayable("", isHls = false))
+    }
+
+    @Test
+    fun `pc pause dominates, pc play resumes a slave-paused phone`() {
+        assertEquals(
+            LanSyncAction.PausePhone,
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = true, phonePosMs = 60_100, phonePaused = false),
+        )
+        assertEquals(
+            LanSyncAction.None,
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = true, phonePosMs = 60_100, phonePaused = true),
+        )
+        assertEquals(
+            LanSyncAction.PlayPhone,
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_100, phonePaused = true),
+        )
+    }
+
+    @Test
+    fun `large drift seeks, small drift nudges rate in the correcting direction`() {
+        assertEquals(
+            LanSyncAction.SeekPhone(60_000),
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_400, phonePaused = false),
+        )
+        assertEquals(
+            LanSyncAction.SeekPhone(60_000),
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 59_600, phonePaused = false),
+        )
+        val ahead = LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_100, phonePaused = false) as LanSyncAction.AdjustSpeed
+        assertTrue("phone ahead must slow down, was ${ahead.rate}", ahead.rate < 1f && ahead.rate > 0.98f)
+        val behind = LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 59_900, phonePaused = false) as LanSyncAction.AdjustSpeed
+        assertTrue("phone behind must speed up, was ${behind.rate}", behind.rate > 1f && behind.rate < 1.02f)
+        assertEquals(
+            LanSyncAction.AdjustSpeed(1f),
+            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_020, phonePaused = false),
+        )
+    }
+
+    @Test
+    fun `playlist rewrite indexes segments and resolves relatives`() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXT-X-MEDIA-SEQUENCE:0
+            #EXTINF:10.0,
+            seg0.ts
+            #EXTINF:10.0,
+            https://other.test/abs/seg1.ts?x=1
+            #EXTINF:10.0,
+            /rooted/seg2.ts
+        """.trimIndent()
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            playlistText = playlist,
+            playlistUrl = "https://cdn.test/hls/media/index.m3u8?token=z",
+            token = "tok123",
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.test/hls/media/seg0.ts?x=1".replace("?x=1", ""),
+                "https://other.test/abs/seg1.ts?x=1",
+                "https://cdn.test/rooted/seg2.ts",
+            ),
+            urls,
+        )
+        val lines = rewritten.lines()
+        assertTrue(lines.contains("/seg/0?t=tok123"))
+        assertTrue(lines.contains("/seg/1?t=tok123"))
+        assertTrue(lines.contains("/seg/2?t=tok123"))
+        assertTrue(lines.contains("#EXT-X-TARGETDURATION:10"))
+        assertFalse(rewritten.contains("seg0.ts\n"))
+    }
+
+    @Test
+    fun `playlist rewrite covers key and map URIs`() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x1234
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:9.0,
+            s0.ts
+        """.trimIndent()
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            playlist,
+            "https://cdn.test/hls/media.m3u8",
+            "tok123",
+        )
+        assertEquals(3, urls.size)
+        assertEquals("https://cdn.test/hls/key.bin", urls[0])
+        assertEquals("https://cdn.test/hls/init.mp4", urls[1])
+        assertEquals("https://cdn.test/hls/s0.ts", urls[2])
+        assertTrue(rewritten.contains("URI=\"/seg/0?t=tok123\""))
+        assertTrue(rewritten.contains("URI=\"/seg/1?t=tok123\""))
+        assertTrue(rewritten.contains("/seg/2?t=tok123"))
+    }
+
+    @Test
+    fun `variant-scoped segment prefix is honored`() {
+        // Per-variant prefixes keep segment indices unambiguous when the
+        // player switches quality: variant 2's segments live under /seg/2/.
+        val playlist = "#EXTM3U\n#EXTINF:9.0,\na.ts\n#EXTINF:9.0,\nb.ts\n"
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            playlist,
+            "https://cdn.test/v2.m3u8",
+            "tok",
+            uriPrefix = "/seg/2",
+        )
+        assertEquals(listOf("https://cdn.test/a.ts", "https://cdn.test/b.ts"), urls)
+        assertTrue(rewritten.contains("/seg/2/0?t=tok"))
+        assertTrue(rewritten.contains("/seg/2/1?t=tok"))
+    }
+
+    @Test
+    fun `master playlist variants rewrite to nested playlist refs, not segments`() {
+        // A master playlist's URI lines are media playlists: they must go
+        // through the nested /hls/v route so their own segment lines are
+        // rewritten before serving (proxying a variant playlist as-is
+        // leaves its segment URLs pointing at the origin, unreachable
+        // from the PC through the phone server).
+        val master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+            low/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000
+            https://cdn.test/hls/high.m3u8?sig=1
+        """.trimIndent()
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            master,
+            "https://cdn.test/hls/master.m3u8",
+            "tok",
+            uriPrefix = "/hls/v",
+        )
+        assertEquals(
+            listOf("https://cdn.test/hls/low/index.m3u8", "https://cdn.test/hls/high.m3u8?sig=1"),
+            urls,
+        )
+        assertTrue(rewritten.contains("/hls/v/0?t=tok"))
+        assertTrue(rewritten.contains("/hls/v/1?t=tok"))
+        assertFalse(rewritten.contains("low/index.m3u8"))
+    }
+
+    @Test
+    fun `subtitle decoder falls back to windows-1252 for latin1 bytes`() {
+        val latin1 = "1\n00:00:01,000 --> 00:00:02,000\nCafé über\n"
+            .toByteArray(java.nio.charset.Charset.forName("windows-1252"))
+        assertTrue(SubtitleTextDecoder.decode(latin1).contains("Café über"))
+        val utf8 = "1\n00:00:01,000 --> 00:00:02,000\nCafé\n".toByteArray(Charsets.UTF_8)
+        assertTrue(SubtitleTextDecoder.decode(utf8).contains("Café"))
+    }
+}
