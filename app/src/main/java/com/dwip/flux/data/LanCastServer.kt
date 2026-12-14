@@ -34,6 +34,8 @@ data class LanStream(
     val subtitleUrl: String? = null,
     /** True when the phone must transcode/remux this stream for the PC browser (10-bit/MKV/etc.). */
     val transcode: Boolean = false,
+    /** Preferred audio language (from the player's audio hint) for track selection. */
+    val audioLangHint: String? = null,
 )
 
 /** Latest playback beacon from the PC page (`POST /sync`). */
@@ -503,13 +505,23 @@ class FluxLanServer(private val cacheDir: File) {
             writeText(out, 502, "text/plain", "Playlist fetch failed")
             return
         }
-        // Master playlists reference nested media playlists — those must go
-        // through the /hls/v route so THEIR segment lines get rewritten too;
-        // media playlists reference segments under their variant scope.
-        val uriPrefix = if (isMaster) "/hls/v" else "/seg/$variantIndex"
+        // Detect the actual playlist kind: many "master" URLs are really
+        // single-level media playlists. Masters reference nested media
+        // playlists (route them via /hls/v so their segment lines are
+        // rewritten too); media playlists reference segments, scoped under
+        // their variant (0 when served directly as the master response).
+        val actualMaster = text.contains("#EXT-X-STREAM-INF")
+        val uriPrefix = when {
+            isMaster && actualMaster -> "/hls/v"
+            isMaster -> "/seg/0"
+            else -> "/seg/$variantIndex"
+        }
         val (rewritten, urls) = HlsPlaylistRewriter.rewrite(text, playlistUrl, token, uriPrefix)
-        if (isMaster) {
+        if (isMaster && actualMaster) {
             variantUrls = urls
+        } else if (isMaster) {
+            segmentUrls = urls
+            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
         } else {
             segmentUrls = urls
             if (variantIndex >= 0) {

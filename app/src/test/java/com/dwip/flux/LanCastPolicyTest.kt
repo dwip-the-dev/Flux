@@ -36,6 +36,39 @@ class LanCastPolicyTest {
     }
 
     @Test
+    fun `needsTranscode covers torrent loopback and direct files`() {
+        // Torrent-served MP4 plays directly in the browser via proxy...
+        assertFalse(LanCastPolicy.needsTranscode("http://127.0.0.1:54321/abc/file.mp4", isHls = false))
+        // ...torrent MKV (and every other non-browser container) transcodes.
+        assertTrue(LanCastPolicy.needsTranscode("http://127.0.0.1:54321/abc/file.mkv", isHls = false))
+        assertTrue(LanCastPolicy.needsTranscode("https://cdn.test/movie.avi", isHls = false))
+        assertTrue(LanCastPolicy.needsTranscode("https://cdn.test/movie.hevc.mkv?token=x", isHls = false))
+        assertFalse(LanCastPolicy.needsTranscode("https://cdn.test/movie.mp4?token=x", isHls = false))
+        assertFalse(LanCastPolicy.needsTranscode("https://cdn.test/anything", isHls = true))
+    }
+
+    @Test
+    fun `looksHls honors the flag and the manifest extension`() {
+        assertTrue(LanCastPolicy.looksHls("https://cdn.test/live", isHls = true))
+        assertTrue(LanCastPolicy.looksHls("https://cdn.test/master.m3u8?sig=1", isHls = false))
+        assertFalse(LanCastPolicy.looksHls("https://cdn.test/movie.mp4", isHls = false))
+        assertFalse(LanCastPolicy.looksHls("https://cdn.test/movie.mkv", isHls = false))
+    }
+
+    @Test
+    fun `pickAudioIndex matches canonical language, else first`() {
+        val langs = listOf("es", "eng", "hin")
+        assertEquals(1, LanCastPolicy.pickAudioIndex(langs, "en"))
+        assertEquals(1, LanCastPolicy.pickAudioIndex(langs, "English"))
+        assertEquals(2, LanCastPolicy.pickAudioIndex(langs, "hi"))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, "fr"))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, null))
+        assertEquals(0, LanCastPolicy.pickAudioIndex(langs, ""))
+        assertEquals(-1, LanCastPolicy.pickAudioIndex(emptyList(), "en"))
+        assertEquals(1, LanCastPolicy.pickAudioIndex(listOf(null, "en"), "en"))
+    }
+
+    @Test
     fun `pc pause dominates, pc play resumes a slave-paused phone`() {
         assertEquals(
             LanSyncAction.PausePhone,

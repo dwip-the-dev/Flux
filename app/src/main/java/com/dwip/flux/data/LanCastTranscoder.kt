@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import com.dwip.flux.ui.LanCastPolicy
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -131,12 +132,24 @@ class LanCastTranscoder(
             extractor = ex
             ex.setDataSource(stream.url, stream.headers)
             var videoTrack = -1
-            var audioTrack = -1
+            val audioTracks = mutableListOf<Pair<Int, String?>>()
             for (i in 0 until ex.trackCount) {
-                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                val fmt = ex.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                 if (videoTrack < 0 && mime.startsWith("video/")) videoTrack = i
-                if (audioTrack < 0 && mime.startsWith("audio/")) audioTrack = i
+                if (mime.startsWith("audio/")) {
+                    val lang = if (fmt.containsKey(MediaFormat.KEY_LANGUAGE)) {
+                        fmt.getString(MediaFormat.KEY_LANGUAGE)
+                    } else {
+                        null
+                    }
+                    audioTracks += i to lang
+                }
             }
+            val audioTrack = LanCastPolicy.pickAudioIndex(
+                audioTracks.map { it.second },
+                stream.audioLangHint,
+            ).takeIf { it >= 0 }?.let { audioTracks[it].first } ?: -1
             if (videoTrack < 0) {
                 fail("no video track")
                 return
@@ -181,7 +194,7 @@ class LanCastTranscoder(
                 ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w)
             } else {
-                if (audioCopyable) startAudioCopyThread(startUs, w, aMime)
+                if (audioCopyable) startAudioCopyThread(startUs, w, aMime, audioTrack)
                 try {
                     transcodeLoop(ex, videoTrack, vFormat, w)
                 } finally {
@@ -243,21 +256,20 @@ class LanCastTranscoder(
 
     // ---------------------------------------------------------- transcode path
 
-    private fun startAudioCopyThread(startUs: Long, writer: TsSegmentWriter, aMime: String?) {
+    private fun startAudioCopyThread(
+        startUs: Long,
+        writer: TsSegmentWriter,
+        aMime: String?,
+        audioTrackIndex: Int,
+    ) {
         thread(name = "FluxLanTranscodeAudio", isDaemon = true) {
             try {
                 val ex2 = MediaExtractor()
                 audioExtractor = ex2
                 ex2.setDataSource(stream.url, stream.headers)
-                var audioTrack = -1
-                for (i in 0 until ex2.trackCount) {
-                    val mime = ex2.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
-                    if (mime == aMime) {
-                        audioTrack = i
-                        break
-                    }
-                }
-                if (audioTrack < 0) return@thread
+                // Same file, same track indices as the main extractor pass.
+                if (audioTrackIndex < 0 || audioTrackIndex >= ex2.trackCount) return@thread
+                val audioTrack = audioTrackIndex
                 ex2.selectTrack(audioTrack)
                 ex2.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 val scratch = ByteArray(1024 * 1024)
