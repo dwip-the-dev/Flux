@@ -771,12 +771,12 @@ class FluxLanServer(
                     // keeps referencing a deleted group and can fail.
                     var out = line
                     if (stripAudio) {
-                        out = out.replace(Regex(":AUDIO=\"[^\"]*\",\""), ":")
+                        out = out.replace(Regex(":AUDIO=\"[^\"]*\","), ":")
                             .replace(Regex(",AUDIO=\"[^\"]*\""), "")
                             .replace(Regex(":AUDIO=\"[^\"]*\""), ":")
                     }
                     if (stripSubs) {
-                        out = out.replace(Regex(":SUBTITLES=\"[^\"]*\",\""), ":")
+                        out = out.replace(Regex(":SUBTITLES=\"[^\"]*\","), ":")
                             .replace(Regex(",SUBTITLES=\"[^\"]*\""), "")
                             .replace(Regex(":SUBTITLES=\"[^\"]*\""), ":")
                     }
