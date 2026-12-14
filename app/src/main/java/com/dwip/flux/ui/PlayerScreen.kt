@@ -1030,6 +1030,8 @@ fun PlayerScreen(
         } else {
             option.subtitles.firstOrNull()?.url
         },
+        transcode = lanCastQualityMode == LanCastQualityMode.TRANSCODE &&
+            !LanCastPolicy.isBrowserPlayable(option.url, option.isHls),
     )
 
     // Retarget the LAN server when the stream changes under it (source
@@ -1042,6 +1044,7 @@ fun PlayerScreen(
         // playable stream instead of reloading into an unplayable one.
         if (lanCastUi.running &&
             (lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
+                lanCastQualityMode == LanCastQualityMode.TRANSCODE ||
                 LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls))
         ) {
             onStartLanCast(currentLanStream())
@@ -2979,6 +2982,7 @@ fun PlayerScreen(
             }
             val canStart = playable ||
                 lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ||
+                lanCastQualityMode == LanCastQualityMode.TRANSCODE ||
                 (lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH && compatibleIndex >= 0)
             AlertDialog(
                 onDismissRequest = { showLanCastDialog = false },
@@ -2994,6 +2998,8 @@ fun PlayerScreen(
                                         "This stream can't play in a PC browser. Starting will switch to a compatible source (${session.options[compatibleIndex].label}) instead."
                                     lanCastQualityMode == LanCastQualityMode.AUTO_SWITCH ->
                                         "No browser-playable source among the current options. Pick another source, or change the FluxStream quality option in Settings."
+                                    lanCastQualityMode == LanCastQualityMode.TRANSCODE ->
+                                        "This stream (10-bit/MKV) will be transcoded on your phone to a format the PC browser can play. It uses battery and may take a few seconds to start."
                                     lanCastQualityMode == LanCastQualityMode.TRY_ANYWAY ->
                                         "This format usually can't play in a PC browser (10-bit/MKV). Starting anyway — the PC page may stay black."
                                     else ->

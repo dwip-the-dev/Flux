@@ -3627,7 +3627,7 @@ class FluxViewModel : ViewModel() {
     // PlayerScreen (it owns the engine bindings), driven by LanSyncPolicy.
     // -------------------------------------------------------------------------
 
-    val lanServer = FluxLanServer()
+    val lanServer = FluxLanServer(FluxApp.instance.cacheDir)
 
     var lanCastUi by mutableStateOf(LanCastUiState())
         private set
@@ -3643,6 +3643,7 @@ class FluxViewModel : ViewModel() {
             // retarget only, keep port and token — but never onto a stream
             // the PC page cannot play.
             if (lanCastQualityMode != LanCastQualityMode.TRY_ANYWAY &&
+                lanCastQualityMode != LanCastQualityMode.TRANSCODE &&
                 !LanCastPolicy.isBrowserPlayable(stream.url, stream.isHls)
             ) return
             lanServer.updateStream(stream)
