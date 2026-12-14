@@ -97,6 +97,12 @@ class FluxLanServer(
     @Volatile
     private var phoneSpeedValue: Float = 1f
 
+    @Volatile
+    private var audioLangValue: String? = null
+
+    @Volatile
+    private var subtitleLangValue: String? = null
+
     /** Whether the PC page reports itself playing (heartbeat via /control pcState + /state polls). */
     @Volatile
     private var pcPlayingValue: Boolean = false
@@ -153,11 +159,20 @@ class FluxLanServer(
 
     val isRunning: Boolean get() = running.get()
 
-    fun updatePhoneState(posMs: Long, paused: Boolean, durationMs: Long, speed: Float) {
+    fun updatePhoneState(
+        posMs: Long,
+        paused: Boolean,
+        durationMs: Long,
+        speed: Float,
+        audioLangHint: String? = null,
+        subtitleLangHint: String? = null,
+    ) {
         phonePosMsValue = posMs.coerceAtLeast(0L)
         phonePausedValue = paused
         phoneDurationMsValue = durationMs.coerceAtLeast(0L)
         phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
+        audioLangValue = audioLangHint
+        subtitleLangValue = subtitleLangHint
     }
 
     @Volatile
@@ -413,6 +428,8 @@ class FluxLanServer(
                     .put("phonePaused", phonePausedValue)
                     .put("phoneDurationMs", phoneDurationMsValue)
                     .put("phoneSpeed", phoneSpeedValue.toDouble())
+                    .put("audioLangHint", audioLangValue ?: "")
+                    .put("subtitleLangHint", subtitleLangValue ?: "")
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")
@@ -428,8 +445,12 @@ class FluxLanServer(
     private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
         try {
             val builder = Request.Builder().url(url)
+            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
+            builder.header("User-Agent", ua)
             for ((name, value) in headers) {
-                runCatching { builder.addHeader(name, value) }
+                if (!name.equals("User-Agent", ignoreCase = true)) {
+                    runCatching { builder.addHeader(name, value) }
+                }
             }
             // Media must never be gzip-transformed: it would corrupt byte
             // ranges and add latency for zero benefit on a LAN.
@@ -564,6 +585,35 @@ class FluxLanServer(
         }
     }
 
+    /**
+     * Drops renditions the PC page does not need: separate audio when sound
+     * is routed to the phone (the phone engine plays that rendition itself;
+     * relaying it too doubles segment traffic and invites A/V drift), and
+     * subtitle renditions when our own overlay already has cues (external
+     * track or transcoder-extracted). Variant indices are unaffected (the
+     * rewrite already assigned them); AUDIO pointers are removed with the
+     * audio renditions so variants become standalone.
+     */
+    private fun filterMasterRenditions(masterText: String, snap: LanStream?): String {
+        val stripAudio = audioToPhone
+        val stripSubs = snap?.subtitleUrl != null || transcoder != null
+        if (!stripAudio && !stripSubs) return masterText
+        return masterText.lineSequence()
+            .filter { line ->
+                val t = line.trim()
+                !(stripAudio && t.startsWith("#EXT-X-MEDIA:") && t.contains("TYPE=AUDIO")) &&
+                    !(stripSubs && t.startsWith("#EXT-X-MEDIA:") && t.contains("TYPE=SUBTITLES"))
+            }
+            .map { line ->
+                if (stripAudio && line.trim().startsWith("#EXT-X-STREAM-INF")) {
+                    Regex(",AUDIO=\"[^\"]*\"").replace(line, "")
+                } else {
+                    line
+                }
+            }
+            .joinToString("\n")
+    }
+
     private fun servePlaylist(
         out: OutputStream,
         playlistUrl: String,
@@ -609,7 +659,8 @@ class FluxLanServer(
                 segmentUrlsByVariant = segmentUrlsByVariant + (variantIndex to urls)
             }
         }
-        writeText(out, 200, "application/vnd.apple.mpegurl", rewritten)
+        val served = if (isMaster && actualMaster) filterMasterRenditions(rewritten, snap) else rewritten
+        writeText(out, 200, "application/vnd.apple.mpegurl", served)
     }
 
     private fun srtTimestamp(ptsUs: Long): String {
@@ -656,8 +707,12 @@ class FluxLanServer(
     private fun fetchBytesCapped(url: String, headers: Map<String, String>, capBytes: Int): ByteArray? {
         return try {
             val builder = Request.Builder().url(url)
+            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
+            builder.header("User-Agent", ua)
             for ((name, value) in headers) {
-                runCatching { builder.addHeader(name, value) }
+                if (!name.equals("User-Agent", ignoreCase = true)) {
+                    runCatching { builder.addHeader(name, value) }
+                }
             }
             Http.playerClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
