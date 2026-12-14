@@ -97,6 +97,17 @@ class FluxLanServer(
     @Volatile
     private var phoneSpeedValue: Float = 1f
 
+    /** Whether the PC page reports itself playing (heartbeat via /control pcState + /state polls). */
+    @Volatile
+    private var pcPlayingValue: Boolean = false
+
+    @Volatile
+    private var lastPcPollMs: Long = 0L
+
+    /** True only while the PC page is polling AND reports playing — drives the phone's black-screen mode. */
+    fun pcPlayingNow(): Boolean =
+        pcPlayingValue && SystemClock.elapsedRealtime() - lastPcPollMs < 3_000L
+
     @Volatile
     private var streamSeq: Int = 0
 
@@ -147,6 +158,21 @@ class FluxLanServer(
         phonePausedValue = paused
         phoneDurationMsValue = durationMs.coerceAtLeast(0L)
         phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
+    }
+
+    @Volatile
+    private var pendingControlAction: String? = null
+
+    @Volatile
+    private var pendingControlPosMs: Long = -1L
+
+    /** Returns and clears the latest PC-issued control command, if any. */
+    fun consumeControl(): Pair<String, Long>? {
+        val action = pendingControlAction ?: return null
+        val pos = pendingControlPosMs
+        pendingControlAction = null
+        pendingControlPosMs = -1L
+        return action to pos
     }
 
     fun transcodeFailure(): String? = transcoder?.failure
@@ -360,7 +386,24 @@ class FluxLanServer(
                 proxy(out, url, snap?.headers.orEmpty(), headers["range"])
             }
             path == "/subtitle" -> serveSubtitle(out, snap)
+            path == "/control" && method == "POST" -> {
+                val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+                if (json != null) {
+                    val action = json.optString("action", "")
+                    if (action == "pcState") {
+                        pcPlayingValue = json.optBoolean("playing", false)
+                        lastPcPollMs = SystemClock.elapsedRealtime()
+                        markConnected()
+                    } else if (action == "play" || action == "pause" || action == "seek") {
+                        pendingControlAction = action
+                        pendingControlPosMs = json.optLong("posMs", -1L)
+                        markConnected()
+                    }
+                }
+                writeText(out, 200, "application/json", "{}")
+            }
             path == "/state" -> {
+                lastPcPollMs = SystemClock.elapsedRealtime()
                 markConnected()
                 val json = JSONObject()
                     .put("audioToPhone", audioToPhone)
@@ -544,9 +587,19 @@ class FluxLanServer(
             isMaster -> "/seg/0"
             else -> "/seg/$variantIndex"
         }
-        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(text, playlistUrl, token, uriPrefix)
+        val segmentPrefix = if (isMaster) "/seg/0" else "/seg/$variantIndex"
+        val (rewritten, urls) = HlsPlaylistRewriter.rewrite(
+            text,
+            playlistUrl,
+            token,
+            uriPrefix,
+            segmentPrefix,
+        )
         if (isMaster && actualMaster) {
             variantUrls = urls
+            // Session keys rewritten to /seg/0/{n} resolve against the same
+            // shared index space as the variants.
+            segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)
         } else if (isMaster) {
             segmentUrls = urls
             segmentUrlsByVariant = segmentUrlsByVariant + (0 to urls)

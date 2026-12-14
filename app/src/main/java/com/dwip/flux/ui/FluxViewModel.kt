@@ -3670,6 +3670,17 @@ class FluxViewModel : ViewModel() {
                         audioToPhone = lanServer.audioToPhone,
                         error = null,
                     )
+                    // Mirror PC playing state into UI state (drives the
+                    // phone's black-screen mode); ends when the cast stops.
+                    viewModelScope.launch {
+                        while (lanCastUi.running) {
+                            val playing = lanServer.pcPlayingNow()
+                            if (playing != lanCastUi.pcPlaying) {
+                                lanCastUi = lanCastUi.copy(pcPlaying = playing)
+                            }
+                            delay(1_000L)
+                        }
+                    }
                 }
             }.onFailure { err ->
                 viewModelScope.launch(Dispatchers.Main) {
