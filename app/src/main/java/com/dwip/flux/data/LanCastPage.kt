@@ -204,9 +204,12 @@ __HLS_SCRIPT__
     for (var i = 0; i < lines.length; i++){
       var line = lines[i].trim();
       if (line.toLowerCase().indexOf('dialogue:') !== 0) continue;
-      var fields = line.substring(9).split(',', 10);
+      // JS split(limit) truncates and discards the rest; ASS dialogue
+      // text may itself contain commas, so split fully and re-join
+      // everything from field 9 onward as the cue text.
+      var fields = line.substring(9).split(',');
       if (fields.length < 10) continue;
-      var text = fields[9].replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\n/gi, '\n');
+      var text = fields.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\n/gi, '\n');
       var cleaned = cueTextLines(text);
       if (cleaned.length) out.push({ s: parseTime(fields[1]), e: parseTime(fields[2]), t: cleaned });
     }
