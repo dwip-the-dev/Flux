@@ -29,7 +29,13 @@ internal object LanCastPage {
             ""
         }
         val audioLabel = if (audioToPhone) "Sound: phone speaker" else "Sound: PC speaker"
+        // Expand __HLS_SCRIPT__ FIRST, before any stream-influenced value
+        // (title/token/audio hint) is inserted: String.replace rescans
+        // the whole document, so a hint literally containing
+        // "__HLS_SCRIPT__" would otherwise re-expand into a raw script
+        // tag inside the JS string and terminate the inline script.
         return PAGE
+            .replace("__HLS_SCRIPT__", hlsScript)
             .replace("__TOKEN__", token)
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
@@ -55,7 +61,6 @@ internal object LanCastPage {
                     .replace("\u2028", "\\u2028")
                     .replace("\u2029", "\\u2029"),
             )
-            .replace("__HLS_SCRIPT__", hlsScript)
     }
 
     private fun escapeHtml(text: String): String = text
