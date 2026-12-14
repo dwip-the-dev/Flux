@@ -747,8 +747,8 @@ class FluxLanServer(
      * relaying it too doubles segment traffic and invites A/V drift), and
      * subtitle renditions when our own overlay already has cues (external
      * track or transcoder-extracted). Variant indices are unaffected (the
-     * rewrite already assigned them); AUDIO pointers are removed with the
-     * audio renditions so variants become standalone.
+     * rewrite already assigned them); AUDIO/SUBTITLES pointers are
+     * removed with their renditions so variants become standalone.
      */
     private fun filterMasterRenditions(masterText: String, snap: LanStream?): String {
         val stripAudio = audioToPhone
@@ -761,16 +761,26 @@ class FluxLanServer(
                     !(stripSubs && t.startsWith("#EXT-X-MEDIA:") && t.contains("TYPE=SUBTITLES"))
             }
             .map { line ->
-                if (stripAudio && line.trim().startsWith("#EXT-X-STREAM-INF")) {
-                    // Attribute order is not fixed: AUDIO may be first
-                    // (after the colon), middle, or last. Remove it in
-                    // every position or the variant keeps referencing a
-                    // deleted audio group and fails to play.
-                    line.replace(Regex(":AUDIO=\"[^\"]*\",\""), ":")
-                        .replace(Regex(",AUDIO=\"[^\"]*\""), "")
-                        .replace(Regex(":AUDIO=\"[^\"]*\""), ":")
-                } else {
+                if (!line.trim().startsWith("#EXT-X-STREAM-INF")) {
                     line
+                } else {
+                    // Attribute order is not fixed: the group attribute
+                    // may be first (after the colon), middle, or last.
+                    // Remove AUDIO/SUBTITLES in every position when their
+                    // renditions were stripped above, or the variant
+                    // keeps referencing a deleted group and can fail.
+                    var out = line
+                    if (stripAudio) {
+                        out = out.replace(Regex(":AUDIO=\"[^\"]*\",\""), ":")
+                            .replace(Regex(",AUDIO=\"[^\"]*\""), "")
+                            .replace(Regex(":AUDIO=\"[^\"]*\""), ":")
+                    }
+                    if (stripSubs) {
+                        out = out.replace(Regex(":SUBTITLES=\"[^\"]*\",\""), ":")
+                            .replace(Regex(",SUBTITLES=\"[^\"]*\""), "")
+                            .replace(Regex(":SUBTITLES=\"[^\"]*\""), ":")
+                    }
+                    out
                 }
             }
             .joinToString("\n")
