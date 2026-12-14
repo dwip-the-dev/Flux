@@ -16,6 +16,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.kashif_e.backdrop.Backdrop
 
 /**
