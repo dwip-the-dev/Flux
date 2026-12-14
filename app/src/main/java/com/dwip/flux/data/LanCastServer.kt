@@ -451,7 +451,7 @@ class FluxLanServer(
                         contentRange = resp.header("Content-Range"),
                         acceptRanges = resp.header("Accept-Ranges"),
                     )
-                    val buffer = ByteArray(64 * 1024)
+                    val buffer = ByteArray(256 * 1024)
                     while (true) {
                         val n = input.read(buffer)
                         if (n == -1) break
@@ -553,7 +553,7 @@ class FluxLanServer(
         RandomAccessFile(file, "r").use { raf ->
             raf.seek(start)
             var remaining = end - start + 1
-            val buffer = ByteArray(64 * 1024)
+            val buffer = ByteArray(256 * 1024)
             while (remaining > 0) {
                 val n = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
                 if (n == -1) break

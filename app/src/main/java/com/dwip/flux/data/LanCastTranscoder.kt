@@ -544,6 +544,11 @@ class LanCastTranscoder(
         dec.start()
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder = enc
+        val srcBitrate = if (vFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
+            vFormat.getInteger(MediaFormat.KEY_BIT_RATE)
+        } else {
+            0
+        }
         val encCaps = runCatching {
             enc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }.getOrNull()
@@ -592,7 +597,7 @@ class LanCastTranscoder(
                     decIdx = dec.dequeueOutputBuffer(info, 0)
                 }
                 if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
-                    configureEncoder(enc, dec.outputFormat, encCaps)
+                    configureEncoder(enc, dec.outputFormat, encCaps, srcBitrate)
                     encoderReady = true
                 }
             }
@@ -680,7 +685,7 @@ class LanCastTranscoder(
     }
 
     /**
-     * Decoder for [vFormat], requesting a scaled-down output (max 1280 wide)
+     * Decoder for [vFormat], requesting a scaled-down output (max 1920 wide)
      * for oversized sources so byte-buffer transcoding stays
      * realtime-capable on phone hardware. Falls back to the source format
      * when the scaled configure is rejected; the encoder then follows the
@@ -689,12 +694,12 @@ class LanCastTranscoder(
     private fun createDecoderFor(vFormat: MediaFormat, decMime: String): MediaCodec {
         val srcW = if (vFormat.containsKey(MediaFormat.KEY_WIDTH)) vFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
         val srcH = if (vFormat.containsKey(MediaFormat.KEY_HEIGHT)) vFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
-        if (srcW > 1280 && srcH > 0) {
-            val scaledH = ((srcH * 1280 / srcW) / 2 * 2).coerceAtLeast(2)
+        if (srcW > 1920 && srcH > 0) {
+            val scaledH = ((srcH * 1920 / srcW) / 2 * 2).coerceAtLeast(2)
             val scaledDec = runCatching {
                 val scaled = MediaFormat()
                 scaled.setString(MediaFormat.KEY_MIME, decMime)
-                scaled.setInteger(MediaFormat.KEY_WIDTH, 1280)
+                scaled.setInteger(MediaFormat.KEY_WIDTH, 1920)
                 scaled.setInteger(MediaFormat.KEY_HEIGHT, scaledH)
                 for (key in listOf("csd-0", "csd-1")) {
                     if (vFormat.containsKey(key)) {
@@ -721,6 +726,7 @@ class LanCastTranscoder(
         enc: MediaCodec,
         decOutFormat: MediaFormat,
         caps: MediaCodecInfo.CodecCapabilities?,
+        srcBitrate: Int = 0,
     ) {
         val w = decOutFmtInt(decOutFormat, MediaFormat.KEY_WIDTH)
         val h = decOutFmtInt(decOutFormat, MediaFormat.KEY_HEIGHT)
@@ -740,7 +746,12 @@ class LanCastTranscoder(
         }
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, chosen)
-            setInteger(MediaFormat.KEY_BIT_RATE, if (h > 900) 4_000_000 else 2_500_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, when {
+                srcBitrate > 0 -> srcBitrate.coerceIn(6_000_000, 30_000_000)
+                h > 1000 -> 20_000_000
+                h > 700 -> 14_000_000
+                else -> 10_000_000
+            })
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             if (decOutFormat.containsKey("stride")) {
