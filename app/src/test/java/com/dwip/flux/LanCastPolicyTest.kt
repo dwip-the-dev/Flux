@@ -202,6 +202,21 @@ class LanCastPolicyTest {
     }
 
     @Test
+    fun `ts writer rotates segments on keyframes after six seconds`() {
+        val dir = java.nio.file.Files.createTempDirectory("tsw2").toFile()
+        val writer = TsSegmentWriter(dir, hasAudio = false, audioStreamType = 0)
+        val frame = byteArrayOf(0, 0, 0, 1, 0x65, 9, 9)
+        writer.writeVideoSample(frame, 0L, isKeyFrame = true)
+        writer.writeVideoSample(frame, 7_000_000L, isKeyFrame = true)
+        writer.writeVideoSample(frame, 8_000_000L, isKeyFrame = false)
+        writer.finish()
+        assertEquals(listOf(7.0, 1.0), writer.segmentDurations())
+        assertTrue(java.io.File(dir, "seg_00000.ts").exists())
+        assertTrue(java.io.File(dir, "seg_00001.ts").exists())
+        assertTrue(writer.isFinished())
+    }
+
+    @Test
     fun `subtitle decoder falls back to windows-1252 for latin1 bytes`() {
         val latin1 = "1\n00:00:01,000 --> 00:00:02,000\nCafé über\n"
             .toByteArray(java.nio.charset.Charset.forName("windows-1252"))
