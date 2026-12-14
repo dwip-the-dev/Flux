@@ -1,0 +1,778 @@
+package com.dwip.flux.data
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/**
+ * Phone-side transcode/remux worker for Play-on-PC streams a PC browser
+ * cannot decode directly (MKV, HEVC/10-bit, AVI…).
+ *
+ * Strategy per source video codec:
+ *  - **H.264 source → remux**: samples are stream-copied (AVCC→Annex-B for
+ *    video, ADTS framing for AAC) into MPEG-TS segments. Lossless and fast;
+ *    most MKV catalogue files take this path.
+ *  - **Anything else → transcode**: MediaCodec byte-buffer decode → H.264
+ *    encode at source resolution (bitrate scaled by height, 6s keyframes),
+ *    AAC/MP3 audio copied on a side extractor when possible.
+ *
+ * Output is 6-second MPEG-TS segment files in [segmentDir]; the LAN server
+ * lists finished segments in a generated HLS media playlist (hls.js
+ * transmuxes TS in the browser). Runs on daemon threads; [stop] releases
+ * extractors/codecs from any thread (reads then fail and unwind quietly).
+ */
+class LanCastTranscoder(
+    private val stream: LanStream,
+    val segmentDir: File,
+) {
+    private val running = AtomicBoolean(false)
+
+    @Volatile
+    var failure: String? = null
+        private set
+
+    @Volatile
+    private var writer: TsSegmentWriter? = null
+
+    @Volatile
+    private var videoDone = false
+
+    @Volatile
+    private var extractor: MediaExtractor? = null
+
+    @Volatile
+    private var audioExtractor: MediaExtractor? = null
+
+    @Volatile
+    private var decoder: MediaCodec? = null
+
+    @Volatile
+    private var encoder: MediaCodec? = null
+
+    private var thread: Thread? = null
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        segmentDir.mkdirs()
+        thread = thread(name = "FluxLanTranscode", isDaemon = true) { runWorker() }
+    }
+
+    fun stop() {
+        running.set(false)
+        runCatching { audioExtractor?.release() }
+        runCatching { extractor?.release() }
+        runCatching { thread?.interrupt() }
+    }
+
+    fun isRunning(): Boolean = running.get()
+
+    fun isFinished(): Boolean = writer?.isFinished() == true
+
+    fun segmentDurations(): List<Double> = writer?.segmentDurations() ?: emptyList()
+
+    private fun fail(message: String) {
+        failure = message
+    }
+
+    private fun runWorker() {
+        try {
+            val ex = MediaExtractor()
+            extractor = ex
+            ex.setDataSource(stream.url, stream.headers)
+            var videoTrack = -1
+            var audioTrack = -1
+            for (i in 0 until ex.trackCount) {
+                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                if (videoTrack < 0 && mime.startsWith("video/")) videoTrack = i
+                if (audioTrack < 0 && mime.startsWith("audio/")) audioTrack = i
+            }
+            if (videoTrack < 0) {
+                fail("no video track")
+                return
+            }
+            val vFormat = ex.getTrackFormat(videoTrack)
+            val vMime = vFormat.getString(MediaFormat.KEY_MIME) ?: run {
+                fail("bad video format")
+                return
+            }
+            val aFormat = if (audioTrack >= 0) ex.getTrackFormat(audioTrack) else null
+            val aMime = aFormat?.getString(MediaFormat.KEY_MIME)
+            val audioCopyable = aMime == MediaFormat.MIMETYPE_AUDIO_AAC ||
+                aMime == MediaFormat.MIMETYPE_AUDIO_MPEG
+            val audioRate = aFormat?.takeIf { it.containsKey(MediaFormat.KEY_SAMPLE_RATE) }
+                ?.getInteger(MediaFormat.KEY_SAMPLE_RATE) ?: 44100
+            val audioChannels = aFormat?.takeIf { it.containsKey(MediaFormat.KEY_CHANNEL_COUNT) }
+                ?.getInteger(MediaFormat.KEY_CHANNEL_COUNT) ?: 2
+            val aacProfileField = run {
+                val p = aFormat?.takeIf { it.containsKey(MediaFormat.KEY_PROFILE) }
+                    ?.getInteger(MediaFormat.KEY_PROFILE) ?: 2
+                // MediaFormat AAC profile is the AAC object type (LC=2) and
+                // ADTS carries objectType-1, clamped to the 2-bit field.
+                (p - 1).coerceIn(0, 3)
+            }
+            val w = TsSegmentWriter(
+                segmentDir = segmentDir,
+                hasAudio = audioCopyable,
+                audioStreamType = when (aMime) {
+                    MediaFormat.MIMETYPE_AUDIO_AAC -> 0x0F
+                    MediaFormat.MIMETYPE_AUDIO_MPEG -> 0x03
+                    else -> 0
+                },
+                aacSampleRateIndex = sampleRateIndex(audioRate),
+                aacChannels = audioChannels,
+                aacProfile = aacProfileField,
+            )
+            writer = w
+            val startUs = stream.resumeMs.coerceAtLeast(0L) * 1000L
+            if (vMime == MediaFormat.MIMETYPE_VIDEO_AVC) {
+                ex.selectTrack(videoTrack)
+                if (audioCopyable && audioTrack >= 0) ex.selectTrack(audioTrack)
+                ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                remuxLoop(ex, vFormat, videoTrack, if (audioCopyable) audioTrack else -1, aMime, w)
+            } else {
+                if (audioCopyable) startAudioCopyThread(startUs, w, aMime)
+                try {
+                    transcodeLoop(ex, videoTrack, vFormat, w)
+                } finally {
+                    videoDone = true
+                }
+            }
+            w.finish()
+        } catch (e: Exception) {
+            if (running.get()) {
+                fail(e.message ?: e.javaClass.simpleName)
+            }
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            decoder = null
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            encoder = null
+            runCatching { extractor?.release() }
+            extractor = null
+            running.set(false)
+        }
+    }
+
+    // ------------------------------------------------------------- remux path
+
+    private fun remuxLoop(
+        ex: MediaExtractor,
+        vFormat: MediaFormat,
+        videoTrack: Int,
+        audioTrack: Int,
+        aMime: String?,
+        writer: TsSegmentWriter,
+    ) {
+        val sps = vFormat.getByteBuffer("csd-0")?.let { bufferCopy(it) }
+        val pps = vFormat.getByteBuffer("csd-1")?.let { bufferCopy(it) }
+        val scratch = ByteArray(4 * 1024 * 1024)
+        while (running.get()) {
+            val size = ex.readSampleData(ByteBuffer.wrap(scratch), 0)
+            if (size < 0) break
+            val track = ex.sampleTrackIndex
+            val pts = ex.sampleTime
+            // Bit 0 of sampleFlags is SAMPLE_FLAG_SYNC_FRAME.
+            val isKey = (ex.sampleFlags and 1) != 0
+            val data = scratch.copyOf(size)
+            if (track == videoTrack) {
+                writer.writeVideoSample(avccToAnnexB(data, sps, pps, isKey), pts, isKey)
+            } else if (track == audioTrack) {
+                if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                    writer.writeAudioSampleAac(data, pts)
+                } else {
+                    writer.writeAudioSampleRaw(data, pts)
+                }
+            }
+            ex.advance()
+        }
+    }
+
+    // ---------------------------------------------------------- transcode path
+
+    private fun startAudioCopyThread(startUs: Long, writer: TsSegmentWriter, aMime: String?) {
+        thread(name = "FluxLanTranscodeAudio", isDaemon = true) {
+            try {
+                val ex2 = MediaExtractor()
+                audioExtractor = ex2
+                ex2.setDataSource(stream.url, stream.headers)
+                var audioTrack = -1
+                for (i in 0 until ex2.trackCount) {
+                    val mime = ex2.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime == aMime) {
+                        audioTrack = i
+                        break
+                    }
+                }
+                if (audioTrack < 0) return@thread
+                ex2.selectTrack(audioTrack)
+                ex2.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val scratch = ByteArray(1024 * 1024)
+                while (running.get()) {
+                    val size = ex2.readSampleData(ByteBuffer.wrap(scratch), 0)
+                    if (size < 0) break
+                    val pts = ex2.sampleTime
+                    val data = scratch.copyOf(size)
+                    ex2.advance()
+                    // Interleave gate: never let copied audio run ahead of the
+                    // encoded video (segment rotation is video-driven, so
+                    // ungated audio lands in the wrong segments).
+                    while (running.get() && !videoDone && pts > writer.lastVideoPtsUs() + 500_000L) {
+                        Thread.sleep(10)
+                    }
+                    if (!running.get()) break
+                    if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                        writer.writeAudioSampleAac(data, pts)
+                    } else {
+                        writer.writeAudioSampleRaw(data, pts)
+                    }
+                }
+            } catch (e: Exception) {
+                // Audio is best-effort in transcode mode (phone-audio routing
+                // carries sound in that case); video continues regardless.
+            } finally {
+                runCatching { audioExtractor?.release() }
+            }
+        }
+    }
+
+    private fun transcodeLoop(
+        ex: MediaExtractor,
+        videoTrack: Int,
+        vFormat: MediaFormat,
+        writer: TsSegmentWriter,
+    ) {
+        ex.selectTrack(videoTrack)
+        val startUs = stream.resumeMs.coerceAtLeast(0L) * 1000L
+        ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        val decMime = vFormat.getString(MediaFormat.KEY_MIME)
+            ?: throw IllegalStateException("bad video mime")
+        val dec = MediaCodec.createDecoderByType(decMime)
+        decoder = dec
+        dec.configure(vFormat, null, null, 0)
+        dec.start()
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder = enc
+        val encCaps = runCatching {
+            enc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }.getOrNull()
+
+        var encoderReady = false
+        var inputEos = false
+        var decoderEos = false
+        var encoderEosQueued = false
+        var encoderHeaders: ByteArray? = null
+        // Decoded frames awaiting encoder input, in decode order. The drain
+        // below pauses while this is full (backpressure) instead of dropping.
+        val pendingFrames = ArrayDeque<Pair<ByteArray, Long>>()
+        val info = MediaCodec.BufferInfo()
+
+        while (running.get()) {
+            if (!inputEos) {
+                val inIdx = dec.dequeueInputBuffer(5_000)
+                if (inIdx >= 0) {
+                    val inBuf = dec.getInputBuffer(inIdx)!!
+                    val size = ex.readSampleData(inBuf, 0)
+                    if (size < 0) {
+                        dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputEos = true
+                    } else {
+                        dec.queueInputBuffer(inIdx, 0, size, ex.sampleTime, 0)
+                        ex.advance()
+                    }
+                }
+            }
+
+            if (pendingFrames.size < 8) {
+                var decIdx = dec.dequeueOutputBuffer(info, 5_000)
+                while (decIdx >= 0) {
+                    val flags = info.flags
+                    if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                        val outBuf = dec.getOutputBuffer(decIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val copy = ByteArray(info.size)
+                        outBuf.get(copy)
+                        pendingFrames.addLast(copy to info.presentationTimeUs)
+                    }
+                    dec.releaseOutputBuffer(decIdx, false)
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderEos = true
+                    decIdx = dec.dequeueOutputBuffer(info, 0)
+                }
+                if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
+                    configureEncoder(enc, dec.outputFormat, encCaps)
+                    encoderReady = true
+                }
+            }
+
+            val head = pendingFrames.firstOrNull()
+            if (encoderReady && head != null) {
+                val encInIdx = enc.dequeueInputBuffer(5_000)
+                if (encInIdx >= 0) {
+                    val encIn = enc.getInputBuffer(encInIdx)!!
+                    encIn.clear()
+                    val frameBytes = head.first
+                    if (frameBytes.size > encIn.remaining()) {
+                        throw IllegalStateException("encoder input buffer too small for a decoded frame")
+                    }
+                    encIn.put(frameBytes)
+                    enc.queueInputBuffer(encInIdx, 0, frameBytes.size, head.second, 0)
+                    pendingFrames.removeFirst()
+                }
+            }
+
+            if (decoderEos && !encoderEosQueued && encoderReady && pendingFrames.isEmpty()) {
+                val encInIdx = enc.dequeueInputBuffer(5_000)
+                if (encInIdx >= 0) {
+                    enc.queueInputBuffer(encInIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    encoderEosQueued = true
+                }
+            }
+
+            if (encoderReady) {
+                var encIdx = enc.dequeueOutputBuffer(info, 5_000)
+                if (encIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && encoderHeaders == null) {
+                    // Fallback header source: some encoders only expose
+                    // SPS/PPS via the output format's csd buffers.
+                    runCatching {
+                        val fmt = enc.outputFormat
+                        val sps = fmt.getByteBuffer("csd-0")?.let { bufferCopy(it) }
+                        val pps = fmt.getByteBuffer("csd-1")?.let { bufferCopy(it) }
+                        if (sps != null && pps != null) encoderHeaders = annexBHeaders(sps, pps)
+                    }
+                }
+                while (encIdx >= 0) {
+                    val flags = info.flags
+                    if (info.size > 0) {
+                        val outBuf = enc.getOutputBuffer(encIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val copy = ByteArray(info.size)
+                        outBuf.get(copy)
+                        if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            // SPS/PPS live here on most encoders; keep them and
+                            // prepend to every keyframe below (TS has no
+                            // separate parameter-set carriage like MP4).
+                            if (encoderHeaders == null) encoderHeaders = copy
+                        } else {
+                            val isKey = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            val headers = encoderHeaders
+                            val payload = if (isKey && headers != null && headers.isNotEmpty()) {
+                                headers + copy
+                            } else {
+                                copy
+                            }
+                            writer.writeVideoSample(payload, info.presentationTimeUs, isKey)
+                        }
+                    }
+                    enc.releaseOutputBuffer(encIdx, false)
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                    encIdx = enc.dequeueOutputBuffer(info, 0)
+                }
+            }
+
+            if (!inputEos && pendingFrames.isNotEmpty()) {
+                Thread.sleep(2)
+            }
+        }
+    }
+
+    private fun configureEncoder(
+        enc: MediaCodec,
+        decOutFormat: MediaFormat,
+        caps: MediaCodecInfo.CodecCapabilities?,
+    ) {
+        val w = decOutFmtInt(decOutFormat, MediaFormat.KEY_WIDTH)
+        val h = decOutFmtInt(decOutFormat, MediaFormat.KEY_HEIGHT)
+        val decColor = if (decOutFormat.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+            decOutFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+        } else {
+            -1
+        }
+        val supported: List<Int> = caps?.colorFormats?.toList() ?: emptyList()
+        val chosen = when {
+            decColor >= 0 && supported.contains(decColor) -> decColor
+            supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+            else -> throw IllegalStateException("no shared YUV format (decoder=$decColor, encoder=$supported)")
+        }
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, chosen)
+            setInteger(MediaFormat.KEY_BIT_RATE, if (h > 900) 4_000_000 else 2_500_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 6)
+            if (decOutFormat.containsKey("stride")) {
+                setInteger("stride", decOutFormat.getInteger("stride"))
+            }
+            if (decOutFormat.containsKey("slice-height")) {
+                setInteger("slice-height", decOutFormat.getInteger("slice-height"))
+            }
+        }
+        enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        enc.start()
+    }
+
+    private fun decOutFmtInt(format: MediaFormat, key: String): Int =
+        if (format.containsKey(key)) format.getInteger(key) else 0
+
+    private fun sampleRateIndex(rate: Int): Int = when (rate) {
+        96000 -> 0
+        88200 -> 1
+        64000 -> 2
+        48000 -> 3
+        44100 -> 4
+        32000 -> 5
+        24000 -> 6
+        22050 -> 7
+        16000 -> 8
+        12000 -> 9
+        11025 -> 10
+        8000 -> 11
+        7350 -> 12
+        else -> 4
+    }
+
+    private fun bufferCopy(buffer: ByteBuffer): ByteArray {
+        val dup = buffer.duplicate()
+        val out = ByteArray(dup.remaining())
+        dup.get(out)
+        return out
+    }
+
+    private fun annexBHeaders(sps: ByteArray, pps: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(8 + sps.size + pps.size)
+        out.write(byteArrayOf(0, 0, 0, 1))
+        out.write(sps)
+        out.write(byteArrayOf(0, 0, 0, 1))
+        out.write(pps)
+        return out.toByteArray()
+    }
+}
+
+/** Converts AVCC (length-prefixed) H.264 samples to Annex-B for TS carriage. */
+private fun avccToAnnexB(data: ByteArray, sps: ByteArray?, pps: ByteArray?, insertHeaders: Boolean): ByteArray {
+    val out = java.io.ByteArrayOutputStream(data.size + 64)
+    fun startCode() {
+        out.write(0)
+        out.write(0)
+        out.write(0)
+        out.write(1)
+    }
+    if (insertHeaders && sps != null && pps != null) {
+        startCode()
+        out.write(sps)
+        startCode()
+        out.write(pps)
+    }
+    var offset = 0
+    while (offset + 4 <= data.size) {
+        val len = ((data[offset].toInt() and 0xFF) shl 24) or
+            ((data[offset + 1].toInt() and 0xFF) shl 16) or
+            ((data[offset + 2].toInt() and 0xFF) shl 8) or
+            (data[offset + 3].toInt() and 0xFF)
+        offset += 4
+        if (len <= 0 || offset + len > data.size) break
+        startCode()
+        out.write(data, offset, len)
+        offset += len
+    }
+    return out.toByteArray()
+}
+
+/**
+ * Minimal MPEG-TS segment writer: PAT/PMT, PES with PTS+DTS, PCR on video,
+ * 188-byte packetization with stuffing, ~6s segment rotation on video
+ * keyframes. Audio frames arrive already framed (ADTS-wrapped AAC or raw
+ * MP3) from the caller.
+ */
+internal class TsSegmentWriter(
+    private val segmentDir: File,
+    private val hasAudio: Boolean,
+    private val audioStreamType: Int,
+    private val aacSampleRateIndex: Int = 4,
+    private val aacChannels: Int = 2,
+    private val aacProfile: Int = 1,
+) {
+    private companion object {
+        const val VIDEO_PID = 0x101
+        const val AUDIO_PID = 0x102
+        const val PMT_PID = 0x100
+        const val SEGMENT_SECONDS_US = 6_000_000L
+    }
+
+    private var out: FileOutputStream? = null
+    private var segmentIndex = 0
+    private var baseUs = -1L
+    private var segmentStartUs = -1L
+    private var lastPtsUs = -1L
+    private var lastTablesUs = -1L
+    private var videoCc = 0
+    private var audioCc = 0
+    private var patCc = 0
+    private var pmtCc = 0
+    private val durations = mutableListOf<Double>()
+
+    @Volatile
+    private var finishedFlag = false
+
+    fun isFinished(): Boolean = finishedFlag
+
+    @Synchronized
+    fun segmentDurations(): List<Double> = durations.toList()
+
+    @Volatile
+    private var lastVideoPtsUsValue = -1L
+
+    /** PTS of the most recent video sample written (audio gating reads this). */
+    fun lastVideoPtsUs(): Long = lastVideoPtsUsValue
+
+    @Synchronized
+    fun writeVideoSample(data: ByteArray, ptsUs: Long, isKeyFrame: Boolean) {
+        ensureStarted(ptsUs)
+        if (isKeyFrame) maybeRotate(ptsUs)
+        if (needsTables(ptsUs)) writeTables(ptsUs)
+        writePes(VIDEO_PID, true, data, ptsUs)
+        lastPtsUs = ptsUs
+        lastVideoPtsUsValue = ptsUs
+    }
+
+    @Synchronized
+    fun writeAudioSampleAac(rawFrame: ByteArray, ptsUs: Long) {
+        ensureStarted(ptsUs)
+        if (needsTables(ptsUs)) writeTables(ptsUs)
+        writePes(AUDIO_PID, false, adtsFrame(rawFrame), ptsUs)
+        lastPtsUs = ptsUs
+    }
+
+    @Synchronized
+    fun writeAudioSampleRaw(data: ByteArray, ptsUs: Long) {
+        ensureStarted(ptsUs)
+        if (needsTables(ptsUs)) writeTables(ptsUs)
+        writePes(AUDIO_PID, false, data, ptsUs)
+        lastPtsUs = ptsUs
+    }
+
+    @Synchronized
+    fun finish() {
+        if (finishedFlag) return
+        finishedFlag = true
+        val o = out ?: return
+        if (segmentStartUs >= 0 && lastPtsUs > segmentStartUs) {
+            durations += (lastPtsUs - segmentStartUs) / 1_000_000.0
+        }
+        runCatching { o.close() }
+        out = null
+    }
+
+    private fun ensureStarted(ptsUs: Long) {
+        if (baseUs < 0) baseUs = ptsUs
+        if (out == null) openSegmentLocked(ptsUs)
+    }
+
+    private fun openSegmentLocked(ptsUs: Long) {
+        segmentDir.mkdirs()
+        val file = File(segmentDir, "seg_${segmentIndex.toString().padStart(5, '0')}.ts")
+        out = FileOutputStream(file)
+        segmentStartUs = ptsUs
+        lastTablesUs = -1L
+    }
+
+    private fun maybeRotate(ptsUs: Long) {
+        val o = out ?: return
+        if (segmentStartUs < 0) return
+        if (ptsUs - segmentStartUs < SEGMENT_SECONDS_US) return
+        durations += (ptsUs - segmentStartUs) / 1_000_000.0
+        runCatching { o.close() }
+        out = null
+        segmentIndex += 1
+        openSegmentLocked(ptsUs)
+    }
+
+    private fun needsTables(ptsUs: Long): Boolean =
+        lastTablesUs < 0 || ptsUs - lastTablesUs >= 1_000_000L
+
+    private fun writeTables(ptsUs: Long) {
+        writePsiPacket(0, patSection)
+        writePsiPacket(PMT_PID, pmtSection)
+        lastTablesUs = ptsUs
+    }
+
+    private val patSection: ByteArray by lazy {
+        val body = mutableListOf<Byte>(
+            0x00, 0xB0.toByte(), 0x0D, 0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
+            0x00, 0x01, 0xE1.toByte(), (PMT_PID and 0xFF).toByte(),
+        )
+        withCrc(body.toByteArray())
+    }
+
+    private val pmtSection: ByteArray by lazy {
+        val streamCount = if (hasAudio) 2 else 1
+        val sectionLength = 9 + 5 * streamCount + 4
+        val body = mutableListOf<Byte>(
+            0x02, (0xB0 or (sectionLength shr 8)).toByte(), (sectionLength and 0xFF).toByte(),
+            0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
+            (0xE0 or ((VIDEO_PID shr 8) and 0x1F)).toByte(), (VIDEO_PID and 0xFF).toByte(),
+            0xF0.toByte(), 0x00,
+            0x1B, (0xE0 or ((VIDEO_PID shr 8) and 0x1F)).toByte(), (VIDEO_PID and 0xFF).toByte(),
+            0xF0.toByte(), 0x00,
+        )
+        if (hasAudio) {
+            body += listOf<Byte>(
+                audioStreamType.toByte(),
+                (0xE0 or ((AUDIO_PID shr 8) and 0x1F)).toByte(),
+                (AUDIO_PID and 0xFF).toByte(),
+                0xF0.toByte(), 0x00,
+            )
+        }
+        withCrc(body.toByteArray())
+    }
+
+    private fun withCrc(sectionWithoutCrc: ByteArray): ByteArray {
+        val crc = crc32Mpeg(sectionWithoutCrc, 0, sectionWithoutCrc.size)
+        return sectionWithoutCrc + byteArrayOf(
+            (crc shr 24).toByte(), (crc shr 16).toByte(), (crc shr 8).toByte(), crc.toByte(),
+        )
+    }
+
+    private fun crc32Mpeg(data: ByteArray, offset: Int, length: Int): Int {
+        var crc = 0xFFFFFFFF.toInt()
+        for (i in offset until offset + length) {
+            crc = crc xor ((data[i].toInt() and 0xFF) shl 24)
+            repeat(8) {
+                crc = if (crc and Int.MIN_VALUE != 0) (crc shl 1) xor 0x04C11DB7 else crc shl 1
+            }
+        }
+        return crc
+    }
+
+    private fun writePsiPacket(pid: Int, section: ByteArray) {
+        val payload = ByteArray(1 + section.size)
+        payload[0] = 0x00
+        section.copyInto(payload, 1)
+        packetize(pid, payload, pts90 = 0L, withPcr = false)
+    }
+
+    private fun writePes(pid: Int, isVideo: Boolean, payload: ByteArray, ptsUs: Long) {
+        val pts90 = (((ptsUs - baseUs).coerceAtLeast(0L)) * 9 / 100)
+        val headerData = ByteArrayOutputStream(14 + payload.size)
+        headerData.write(0)
+        headerData.write(0)
+        headerData.write(1)
+        headerData.write(if (isVideo) 0xE0 else 0xC0)
+        val pesLength = if (isVideo) 0 else (3 + 10 + payload.size).coerceAtMost(0xFFFF)
+        headerData.write((pesLength shr 8) and 0xFF)
+        headerData.write(pesLength and 0xFF)
+        headerData.write(0x80)
+        headerData.write(0xC0)
+        headerData.write(10)
+        headerData.write(encodePts(0x3, pts90))
+        headerData.write(encodePts(0x1, pts90))
+        headerData.write(payload)
+        packetize(pid, headerData.toByteArray(), pts90, withPcr = isVideo)
+    }
+
+    private fun encodePts(prefix: Int, pts: Long): ByteArray = byteArrayOf(
+        (((prefix and 0xF) shl 4) or ((((pts shr 30) and 0x7).toInt()) shl 1) or 1).toByte(),
+        ((pts shr 22) and 0xFF).toByte(),
+        ((((pts shr 15) and 0x7F).toInt() shl 1) or 1).toByte(),
+        ((pts shr 7) and 0xFF).toByte(),
+        (((pts and 0x7F).toInt() shl 1) or 1).toByte(),
+    )
+
+    private fun encodePcr(pts90: Long): ByteArray = byteArrayOf(
+        ((pts90 shr 25) and 0xFF).toByte(),
+        ((pts90 shr 17) and 0xFF).toByte(),
+        ((pts90 shr 9) and 0xFF).toByte(),
+        ((pts90 shr 1) and 0xFF).toByte(),
+        ((((pts90 and 0x1).toInt()) shl 7) or 0x7E).toByte(),
+        0,
+    )
+
+    private fun nextCc(pid: Int): Int {
+        val value = when (pid) {
+            VIDEO_PID -> videoCc
+            AUDIO_PID -> audioCc
+            PMT_PID -> pmtCc
+            else -> patCc
+        }
+        val next = (value + 1) and 0x0F
+        when (pid) {
+            VIDEO_PID -> videoCc = next
+            AUDIO_PID -> audioCc = next
+            PMT_PID -> pmtCc = next
+            else -> patCc = next
+        }
+        return value
+    }
+
+    private fun packetize(pid: Int, payload: ByteArray, pts90: Long, withPcr: Boolean) {
+        val streamOut = out ?: return
+        var offset = 0
+        var first = true
+        while (offset < payload.size) {
+            val remaining = payload.size - offset
+            val pcr = if (first && withPcr) encodePcr(pts90) else null
+            var adaptationControl: Int
+            var adaptationLength = 0
+            var payloadCap: Int
+            if (pcr != null) {
+                adaptationControl = 3
+                adaptationLength = 7
+                payloadCap = 176
+            } else if (remaining > 184) {
+                adaptationControl = 1
+                payloadCap = 184
+            } else {
+                adaptationControl = 3
+                adaptationLength = 183 - remaining
+                payloadCap = remaining
+            }
+            val packet = ByteArray(188)
+            packet[0] = 0x47
+            packet[1] = (((if (first) 0x40 else 0x00) or ((pid shr 8) and 0x1F))).toByte()
+            packet[2] = (pid and 0xFF).toByte()
+            packet[3] = (((adaptationControl shl 4) or nextCc(pid))).toByte()
+            var pos = 4
+            if (adaptationControl == 3) {
+                packet[pos] = adaptationLength.toByte()
+                pos += 1
+                if (pcr != null) {
+                    pcr.copyInto(packet, pos)
+                    pos += 6
+                }
+                pos = 4 + 1 + adaptationLength
+            }
+            val n = minOf(payloadCap, remaining)
+            System.arraycopy(payload, offset, packet, pos, n)
+            streamOut.write(packet)
+            offset += n
+            first = false
+        }
+        streamOut.flush()
+    }
+
+    private fun adtsFrame(raw: ByteArray): ByteArray {
+        val frameLength = 7 + raw.size
+        val header = byteArrayOf(
+            0xFF.toByte(),
+            0xF1.toByte(),
+            (((aacProfile and 0x3) shl 6) or ((aacSampleRateIndex and 0xF) shl 2) or
+                ((aacChannels shr 2) and 0x1)).toByte(),
+            ((((aacChannels and 0x3) shl 6)) or ((frameLength shr 11) and 0x3)).toByte(),
+            ((frameLength shr 3) and 0xFF).toByte(),
+            ((((frameLength and 0x7) shl 5)) or 0x1F).toByte(),
+            0xFC.toByte(),
+        )
+        return header + raw
+    }
+}

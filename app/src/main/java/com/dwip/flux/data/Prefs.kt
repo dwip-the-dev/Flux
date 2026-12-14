@@ -272,10 +272,10 @@ class Prefs(context: Context) {
     /** FluxStream handling for streams a PC browser cannot decode (see LanCastQualityMode). */
     var lanCastQualityMode: String
         get() = safeGetString(KEY_LAN_CAST_QUALITY_MODE, "compatible_only").orEmpty().trim().lowercase()
-            .takeIf { it == "auto_switch" || it == "try_anyway" } ?: "compatible_only"
+            .takeIf { it == "auto_switch" || it == "transcode" || it == "try_anyway" } ?: "compatible_only"
         set(value) {
             val normalized = value.trim().lowercase()
-                .takeIf { it == "compatible_only" || it == "auto_switch" || it == "try_anyway" }
+                .takeIf { it == "compatible_only" || it == "auto_switch" || it == "transcode" || it == "try_anyway" }
                 ?: "compatible_only"
             prefs.edit().putString(KEY_LAN_CAST_QUALITY_MODE, normalized).apply()
         }

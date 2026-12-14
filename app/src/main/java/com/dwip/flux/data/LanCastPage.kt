@@ -13,7 +13,13 @@ package com.dwip.flux.data
  */
 internal object LanCastPage {
 
-    fun html(token: String, stream: LanStream, audioToPhone: Boolean, streamSeq: Int): String {
+    fun html(
+        token: String,
+        stream: LanStream,
+        audioToPhone: Boolean,
+        streamSeq: Int,
+        subtitleOffsetMs: Long = 0L,
+    ): String {
         val hlsScript = if (stream.isHls) {
             """<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>""" + "\n"
         } else {
@@ -24,6 +30,7 @@ internal object LanCastPage {
             .replace("__TOKEN__", token)
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
+            .replace("__SUBOFFSET__", subtitleOffsetMs.coerceAtLeast(0L).toString())
             .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
             .replace("__ISHLS__", if (stream.isHls) "1" else "0")
             .replace("__STREAMSEQ__", streamSeq.toString())
@@ -65,6 +72,7 @@ __HLS_SCRIPT__
 (function(){
   var token = "__TOKEN__";
   var startMs = __STARTMS__;
+  var subOffsetMs = __SUBOFFSET__;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -114,7 +122,7 @@ __HLS_SCRIPT__
       .then(function(txt){ cues = parseCues(txt); }).catch(function(){});
   }
   setInterval(function(){
-    var t = v.currentTime;
+    var t = v.currentTime + subOffsetMs / 1000;
     var cur = '';
     for (var i = 0; i < cues.length; i++){
       if (t >= cues[i].s && t <= cues[i].e) { cur = '<div>' + cues[i].t + '</div>'; break; }
@@ -144,7 +152,7 @@ __HLS_SCRIPT__
       if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
       v.muted = !!st.audioToPhone;
       var el = document.getElementById('am');
-      if (el) el.textContent = st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker';
+      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker');
     }).catch(function(){});
   }, 2000);
 
