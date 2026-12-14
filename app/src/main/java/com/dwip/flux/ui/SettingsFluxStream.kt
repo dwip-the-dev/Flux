@@ -113,6 +113,8 @@ internal fun FluxStreamPanel(
                                 "Play on PC is blocked with a message for 10-bit/MKV streams. Phone playback is unaffected."
                             LanCastQualityMode.AUTO_SWITCH ->
                                 "Starting a cast on an unsupported stream switches the phone to another source the browser can play, when one exists."
+                            LanCastQualityMode.TRANSCODE ->
+                                "FluxStream transcodes the stream on this phone (H.264) so the PC browser can play it. Uses battery; startup can take a few seconds."
                             LanCastQualityMode.TRY_ANYWAY ->
                                 "Serves the stream as-is. Works for mislabelled files browsers can actually decode; true 10-bit/MKV will stay black on the PC."
                         },
