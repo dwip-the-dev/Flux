@@ -38,22 +38,15 @@ data class LanStream(
     val audioLangHint: String? = null,
 )
 
-/** Latest playback beacon from the PC page (`POST /sync`). */
-data class LanPcState(
-    val posMs: Long = 0L,
-    val paused: Boolean = true,
-    val durationMs: Long = 0L,
-    val updatedAtMs: Long = 0L,
-)
+
 
 /**
  * Phone-hosted LAN server for Play-on-PC: serves a minimal stream page at
  * `/`, range-proxies the current direct media at `/stream`, rewrites and
  * proxies HLS playlists/segments (under `/hls/` and `/seg/`), serves
- * subtitle text at `/subtitle`, and accepts playback beacons at
- * `POST /sync` so the phone
- * can route audio to its own speaker in sync with the PC video (see
- * `LanSyncPolicy`, driven from PlayerScreen).
+ * subtitle text at `/subtitle`, and publishes the phone playback state at
+ * `/state` so the PC page mirrors the phone timeline (phone is master;
+ * the page applies seek/rate corrections itself).
  *
  * Raw sockets on purpose: no new dependency, full control over Range
  * passthrough (browser `<video>` seeking depends on 206 relaying), and
@@ -62,17 +55,44 @@ data class LanPcState(
  * the user opens); threads are daemons and client sockets are tracked so
  * [stop] tears everything down immediately.
  */
-class FluxLanServer(private val cacheDir: File) {
+class FluxLanServer(
+    private val cacheDir: File,
+    savedToken: String = "",
+) {
 
     /** Audio routing: true = sound plays on the phone speaker (PC muted). */
     @Volatile
     var audioToPhone: Boolean = true
 
+    // PC-page subtitle styling mirrored from the phone's subtitle settings.
+    @Volatile
+    private var subtitleFontSizeSpValue: Float = 20f
+
+    @Volatile
+    private var subtitleBgOpacityValue: Float = 0.55f
+
+    @Volatile
+    private var subtitleTextColorValue: Long = 0xFFFFFFFFL
+
+    fun updateSubtitleStyle(fontSizeSp: Float, backgroundOpacity: Float, textColorHex: Long) {
+        subtitleFontSizeSpValue = fontSizeSp
+        subtitleBgOpacityValue = backgroundOpacity
+        subtitleTextColorValue = textColorHex
+    }
+
     @Volatile
     private var stream: LanStream? = null
 
+    // Phone-master mirror state, pushed by PlayerScreen at 2x/sec; the PC
+    // page polls /state and follows this timeline (seek/rate corrections).
     @Volatile
-    private var pcState = LanPcState()
+    private var phonePosMsValue: Long = 0L
+
+    @Volatile
+    private var phonePausedValue: Boolean = true
+
+    @Volatile
+    private var phoneDurationMsValue: Long = 0L
 
     @Volatile
     private var streamSeq: Int = 0
@@ -84,7 +104,7 @@ class FluxLanServer(private val cacheDir: File) {
     private var port: Int = -1
 
     @Volatile
-    private var token: String = ""
+    private var token: String = savedToken.ifBlank { randomToken() }
 
     @Volatile
     private var variantUrls: List<String> = emptyList()
@@ -108,9 +128,7 @@ class FluxLanServer(private val cacheDir: File) {
     @Volatile
     private var transcoder: LanCastTranscoder? = null
 
-    /** Source-timeline position the active transcode started at; PC beacons are normalized by it. */
-    @Volatile
-    private var transcodeBaseMs: Long = 0L
+
 
     private val running = AtomicBoolean(false)
     private val connectedFired = AtomicBoolean(false)
@@ -121,7 +139,11 @@ class FluxLanServer(private val cacheDir: File) {
 
     val isRunning: Boolean get() = running.get()
 
-    fun pcSnapshot(): LanPcState = pcState
+    fun updatePhoneState(posMs: Long, paused: Boolean, durationMs: Long) {
+        phonePosMsValue = posMs.coerceAtLeast(0L)
+        phonePausedValue = paused
+        phoneDurationMsValue = durationMs.coerceAtLeast(0L)
+    }
 
     fun transcodeFailure(): String? = transcoder?.failure
 
@@ -135,14 +157,14 @@ class FluxLanServer(private val cacheDir: File) {
         this.stream = stream
         this.onPcConnected = onPcConnected
         connectedFired.set(false)
-        pcState = LanPcState()
         streamSeq = 0
         variantUrls = emptyList()
         segmentUrls = emptyList()
         segmentUrlsByVariant = emptyMap()
         subtitleCacheUrl = null
         subtitleCacheText = ""
-        token = randomToken()
+        // Token is stable across restarts (persisted by the caller) so the
+        // bookmarked PC link never changes between sessions.
         executor = newExecutor()
         var bound: ServerSocket? = null
         var lastError: Exception? = null
@@ -185,7 +207,6 @@ class FluxLanServer(private val cacheDir: File) {
         segmentUrlsByVariant = emptyMap()
         subtitleCacheUrl = null
         subtitleCacheText = ""
-        pcState = LanPcState(posMs = stream.resumeMs.coerceAtLeast(0L), paused = true, updatedAtMs = 0L)
         if (stream.transcode) startTranscoder(stream) else stopTranscoder()
     }
 
@@ -204,14 +225,12 @@ class FluxLanServer(private val cacheDir: File) {
         val dir = File(cacheDir, "lancast_${System.currentTimeMillis()}")
         val tc = LanCastTranscoder(forStream, dir)
         transcoder = tc
-        transcodeBaseMs = forStream.resumeMs.coerceAtLeast(0L)
         tc.start()
     }
 
     private fun stopTranscoder() {
         val tc = transcoder ?: return
         transcoder = null
-        transcodeBaseMs = 0L
         runCatching { tc.stop() }
         runCatching { tc.segmentDir.deleteRecursively() }
     }
@@ -291,7 +310,15 @@ class FluxLanServer(private val cacheDir: File) {
                     pageStream,
                     audioToPhone,
                     streamSeq,
-                    subtitleOffsetMs = if (transcoding) snap.resumeMs else 0L,
+                    subtitleOffsetMs = if (transcoding) {
+                        transcoder?.timelineBaseMs()?.takeIf { it > 0L } ?: snap.resumeMs
+                    } else {
+                        0L
+                    },
+                    fontSizePx = (subtitleFontSizeSpValue * 1.3f).toInt().coerceIn(14, 44),
+                    bgAlpha = subtitleBgOpacityValue.coerceIn(0f, 1f),
+                    textColorCss = "#" + (subtitleTextColorValue and 0xFFFFFFL)
+                        .toString(16).uppercase().padStart(6, '0'),
                 )
                 writeText(out, 200, "text/html; charset=utf-8", html)
             }
@@ -330,29 +357,19 @@ class FluxLanServer(private val cacheDir: File) {
             }
             path == "/subtitle" -> serveSubtitle(out, snap)
             path == "/state" -> {
+                markConnected()
                 val json = JSONObject()
                     .put("audioToPhone", audioToPhone)
                     .put("streamSeq", streamSeq)
                     .put("title", snap?.title.orEmpty())
+                    .put("phonePosMs", phonePosMsValue)
+                    .put("phonePaused", phonePausedValue)
+                    .put("phoneDurationMs", phoneDurationMsValue)
+                    .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")
+                    .put("transcodeAudioNote", transcoder?.audioNote ?: "")
                 writeText(out, 200, "application/json", json.toString())
-            }
-            path == "/sync" && method == "POST" -> {
-                val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
-                if (json != null) {
-                    // Transcoded timelines start at the resume point; normalize
-                    // beacons back to the source timeline the phone syncs against.
-                    val baseOffset = if (transcoder != null) transcodeBaseMs else 0L
-                    pcState = LanPcState(
-                        posMs = (json.optLong("posMs", 0L) + baseOffset).coerceAtLeast(0L),
-                        paused = json.optBoolean("paused", true),
-                        durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
-                        updatedAtMs = SystemClock.elapsedRealtime(),
-                    )
-                    markConnected()
-                }
-                writeText(out, 200, "application/json", "{}")
             }
             else -> writeText(out, 404, "text/plain", "Not found")
         }
@@ -414,7 +431,7 @@ class FluxLanServer(private val cacheDir: File) {
         // Retention window: keep the last 20s behind the playhead on disk
         // (backward seeks stay playable) while everything generated ahead
         // of the playhead remains listed as the forward buffer.
-        val playheadUs = (pcState.posMs - transcodeBaseMs).coerceAtLeast(0L) * 1000L
+        val playheadUs = (phonePosMsValue - tc.timelineBaseMs()).coerceAtLeast(0L) * 1000L
         tc.pruneBeforeUs(playheadUs - 20_000_000L)
         val seqBase = tc.segmentBaseIndex()
         val durations = tc.segmentDurations().toMutableList()
@@ -537,10 +554,30 @@ class FluxLanServer(private val cacheDir: File) {
         writeText(out, 200, "application/vnd.apple.mpegurl", rewritten)
     }
 
+    private fun srtTimestamp(ptsUs: Long): String {
+        val totalMs = ptsUs.coerceAtLeast(0L) / 1000L
+        val hours = totalMs / 3_600_000L
+        val minutes = (totalMs % 3_600_000L) / 60_000L
+        val seconds = (totalMs % 60_000L) / 1000L
+        val millis = totalMs % 1000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
+
+    private fun cuesToSrt(cues: List<LanCue>): String =
+        cues.mapIndexed { i, cue ->
+            "${i + 1}\n${srtTimestamp(cue.startUs)} --> ${srtTimestamp(cue.endUs)}\n${cue.text}\n"
+        }.joinToString("\n")
+
     private fun serveSubtitle(out: OutputStream, snap: LanStream?) {
         val subUrl = snap?.subtitleUrl
         if (subUrl.isNullOrBlank()) {
-            writeText(out, 404, "text/plain", "No subtitle")
+            // Embedded text track extracted by the transcoder (MKV subs etc.).
+            val cues = transcoder?.extractedCuesSnapshot().orEmpty()
+            if (cues.isEmpty()) {
+                writeText(out, 404, "text/plain", "No subtitle")
+                return
+            }
+            writeText(out, 200, "text/plain; charset=utf-8", cuesToSrt(cues))
             return
         }
         if (subtitleCacheUrl == subUrl && subtitleCacheText.isNotEmpty()) {

@@ -1,11 +1,10 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.SubtitleTextDecoder
+import com.dwip.flux.data.subtitleSampleToText
 import com.dwip.flux.data.TsSegmentWriter
 import com.dwip.flux.ui.HlsPlaylistRewriter
 import com.dwip.flux.ui.LanCastPolicy
-import com.dwip.flux.ui.LanSyncAction
-import com.dwip.flux.ui.LanSyncPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -66,42 +65,6 @@ class LanCastPolicyTest {
         assertEquals(0, LanCastPolicy.pickAudioIndex(langs, ""))
         assertEquals(-1, LanCastPolicy.pickAudioIndex(emptyList(), "en"))
         assertEquals(1, LanCastPolicy.pickAudioIndex(listOf(null, "en"), "en"))
-    }
-
-    @Test
-    fun `pc pause dominates, pc play resumes a slave-paused phone`() {
-        assertEquals(
-            LanSyncAction.PausePhone,
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = true, phonePosMs = 60_100, phonePaused = false),
-        )
-        assertEquals(
-            LanSyncAction.None,
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = true, phonePosMs = 60_100, phonePaused = true),
-        )
-        assertEquals(
-            LanSyncAction.PlayPhone,
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_100, phonePaused = true),
-        )
-    }
-
-    @Test
-    fun `large drift seeks, small drift nudges rate in the correcting direction`() {
-        assertEquals(
-            LanSyncAction.SeekPhone(60_000),
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_400, phonePaused = false),
-        )
-        assertEquals(
-            LanSyncAction.SeekPhone(60_000),
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 59_600, phonePaused = false),
-        )
-        val ahead = LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_100, phonePaused = false) as LanSyncAction.AdjustSpeed
-        assertTrue("phone ahead must slow down, was ${ahead.rate}", ahead.rate < 1f && ahead.rate > 0.98f)
-        val behind = LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 59_900, phonePaused = false) as LanSyncAction.AdjustSpeed
-        assertTrue("phone behind must speed up, was ${behind.rate}", behind.rate > 1f && behind.rate < 1.02f)
-        assertEquals(
-            LanSyncAction.AdjustSpeed(1f),
-            LanSyncPolicy.decide(pcPosMs = 60_000, pcPaused = false, phonePosMs = 60_020, phonePaused = false),
-        )
     }
 
     @Test
@@ -268,5 +231,14 @@ class LanCastPolicyTest {
         assertTrue(SubtitleTextDecoder.decode(latin1).contains("Café über"))
         val utf8 = "1\n00:00:01,000 --> 00:00:02,000\nCafé\n".toByteArray(Charsets.UTF_8)
         assertTrue(SubtitleTextDecoder.decode(utf8).contains("Café"))
+    }
+
+    @Test
+    fun `embedded subtitle samples convert ASS dialogue to plain text`() {
+        val ass = "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Hello {\\i1}world{\\i0}\\Nnext line"
+        assertEquals("Hello world next line", subtitleSampleToText(ass.toByteArray(Charsets.UTF_8)))
+        val srtSample = "Plain cue text"
+        assertEquals("Plain cue text", subtitleSampleToText(srtSample.toByteArray(Charsets.UTF_8)))
+        assertEquals("", subtitleSampleToText(ByteArray(0)))
     }
 }
