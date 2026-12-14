@@ -44,6 +44,7 @@ internal object LanCastPage {
             .replace("__SUBBG__", String.format(java.util.Locale.US, "%.2f", bgAlpha.coerceIn(0f, 1f)))
             .replace("__SUBCOLOR__", textColorCss)
             .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
+            .replace("__SUBOVERLAY__", if (stream.subtitleUrl != null) "1" else "0")
             .replace("__ISHLS__", if (stream.isHls) "1" else "0")
             .replace("__STREAMSEQ__", streamSeq.toString())
             .replace("__AUDIOLABEL__", audioLabel)
@@ -136,6 +137,8 @@ __HLS_SCRIPT__
   var lastAudioToPhone = ('__AUDIOPHONE__' === '1');
   var loadedAudioToPhone = lastAudioToPhone;
   var routingReloadDone = false;
+  var loadedSubtitleOverlay = ('__SUBOVERLAY__' === '1');
+  var subtitleReloadDone = false;
   var userGestured = false;
   v.muted = true;
 
@@ -291,6 +294,17 @@ __HLS_SCRIPT__
     if (!routingReloadDone && loadedAudioToPhone && st.audioToPhone === false &&
         '__ISHLS__' === '1') {
       routingReloadDone = true;
+      location.reload();
+      return;
+    }
+    // Same for subtitles: loaded in external-overlay mode, the server
+    // stripped embedded subtitle renditions from the fetched master.
+    // Switching the phone to an embedded track (overlay off) needs a
+    // fresh master to select from. (Transcoded pages serve extracted
+    // cues via the overlay either way, so they don't reload.)
+    if (!subtitleReloadDone && loadedSubtitleOverlay && st.subtitleOverlay === false &&
+        !st.transcoding && '__ISHLS__' === '1') {
+      subtitleReloadDone = true;
       location.reload();
       return;
     }
