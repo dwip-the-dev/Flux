@@ -490,7 +490,7 @@ class FluxLanServer(
                 if (transcoder != null) {
                     serveGeneratedMaster(out)
                 } else {
-                    servePlaylist(out, snap.url, isMaster = true)
+                    servePlaylist(out, snap.url, isMaster = true, stateAtFetch = playlistState)
                 }
             }
             path == "/hls/gen.m3u8" -> serveGeneratedMedia(out)
@@ -498,9 +498,10 @@ class FluxLanServer(
             path.startsWith("/hls/v") -> {
                 // "/hls/v/{idx}" (current) and legacy "/hls/v{idx}.m3u8".
                 val idx = path.removePrefix("/hls/v/").removePrefix("/hls/v").removeSuffix(".m3u8").toIntOrNull()
-                val url = idx?.let { playlistState.variantUrls.getOrNull(it) }
+                val stateAtRoute = playlistState
+                val url = idx?.let { stateAtRoute.variantUrls.getOrNull(it) }
                 if (url == null) { writeText(out, 404, "text/plain", "Unknown variant"); return }
-                servePlaylist(out, url, isMaster = false, variantIndex = idx)
+                servePlaylist(out, url, isMaster = false, variantIndex = idx, stateAtFetch = stateAtRoute)
             }
             path.startsWith("/segkey/") -> {
                 // Top-level master session keys/init segments: own space,
@@ -795,9 +796,16 @@ class FluxLanServer(
         playlistUrl: String,
         isMaster: Boolean,
         variantIndex: Int = -1,
+        stateAtFetch: PlaylistState? = null,
     ) {
-        val snap = stream
+        // Generation BEFORE the stream snapshot: a switch landing
+        // between the two reads then fails the stale check at commit
+        // instead of publishing the old stream's URLs into the new
+        // state. Route-captured state (same read that resolved the
+        // variant URL) ties the commit even tighter via identity.
         val generationAtFetch = playlistGeneration
+        val capturedState = stateAtFetch ?: playlistState
+        val snap = stream
         val fetched = fetchTextWithFinalUrl(playlistUrl, snap?.headers.orEmpty(), 1_000_000)
         if (fetched == null) {
             writeText(out, 502, "text/plain", "Playlist fetch failed")
@@ -829,7 +837,8 @@ class FluxLanServer(
         }
         var rewritten: String = ""
         synchronized(playlistLock) {
-            val stale = generationAtFetch != playlistGeneration
+            val stale = generationAtFetch != playlistGeneration ||
+                capturedState !== playlistState
             val offset = if (actualMaster && !isMaster && !stale) {
                 playlistState.variantUrls.size
             } else {
