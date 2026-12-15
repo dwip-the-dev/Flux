@@ -3666,13 +3666,16 @@ class FluxViewModel : ViewModel() {
                 val playing = lanServer.pcPlayingNow()
                 val connected = lanServer.pcConnectedNow()
                 val url = lanServer.lanUrl()
+                val manualSync = lanServer.manualSyncMs()
                 if (playing != lanCastUi.pcPlaying ||
                     connected != lanCastUi.pcConnected ||
+                    manualSync != lanCastUi.manualSyncMs ||
                     (url != null && url != lanCastUi.url)
                 ) {
                     lanCastUi = lanCastUi.copy(
                         pcPlaying = playing,
                         pcConnected = connected,
+                        manualSyncMs = manualSync,
                         url = url ?: lanCastUi.url,
                     )
                 }
