@@ -1126,7 +1126,10 @@ fun PlayerScreen(
             // its sound run ahead and stranding the video seconds behind.
             // Resumes when the page reports healthy again (or disconnects).
             val pcBuffering = server.audioToPhone && server.pcBufferingNow() && !isBuffering
-            if (pcBuffering && !pcBufferHold && playIntent) {
+            if (pcBuffering && playIntent) {
+                // Latched: re-assert the pause even if a Play command
+                // (browser or phone) arrived during the hold — the
+                // picture is still buffering, so sound must wait.
                 pcBufferHold = true
                 applyPausedIntent(true)
             } else if (!pcBuffering && pcBufferHold) {
