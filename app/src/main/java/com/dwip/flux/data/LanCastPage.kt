@@ -124,6 +124,7 @@ __HLS_SCRIPT__
   var lastPhoneSpeed = 1;
   var lastPhonePaused = true;
   var lastStateSeq = -1;
+  var lastManualMs = 0;
   var lastStateOkWall = Date.now();
   var pcBufferingLatched = false;
   var mySeq = __STREAMSEQ__;
@@ -340,12 +341,23 @@ __HLS_SCRIPT__
       ? Math.max(0, Math.min(st.audioDelayMs, 10000)) : 0;
     var manualMs = (typeof st.manualSyncMs === 'number' && isFinite(st.manualSyncMs))
       ? Math.max(-3000, Math.min(st.manualSyncMs, 3000)) : 0;
+    var manualChanged = manualMs !== lastManualMs;
+    var manualShiftMs = manualMs - lastManualMs;
+    lastManualMs = manualMs;
     var targetMs = Math.max(0, predictedMs - subOffsetMs + manualMs);
+    var wasPrimed = mirrorPrimed;
     if (!mirrorPrimed) {
       // First state after (re)load: jump straight to the phone's live
       // position instead of playing from the stale start snapshot and
       // seeking later (which discards the freshly built buffer).
       mirrorPrimed = true;
+      armSeekSuppress(targetMs);
+      try { v.currentTime = targetMs / 1000; } catch (e) {}
+    } else if (manualChanged && Math.abs(manualShiftMs) >= 200 && v.readyState >= 2 && !v.seeking) {
+      // Manual sync trim: jump straight to the shifted target so the
+      // adjustment is visible immediately (the shift stays within the
+      // buffered window for typical trims), instead of crawling there
+      // at the catch-up rate cap.
       armSeekSuppress(targetMs);
       try { v.currentTime = targetMs / 1000; } catch (e) {}
     }
