@@ -1025,11 +1025,11 @@ fun PlayerScreen(
         title = listOfNotNull(session.item.title, session.episodeLabel?.takeIf { it.isNotBlank() })
             .joinToString(" · "),
         resumeMs = positionMs,
-        subtitleUrl = if (option.url == currentOption.url) {
-            activeExternalSub?.url ?: option.subtitles.firstOrNull()?.url
-        } else {
-            option.subtitles.firstOrNull()?.url
-        },
+        // Only an actually-selected external subtitle may drive the PC
+        // overlay (and HLS rendition stripping server-side). Falling back
+        // to the first listed subtitle would show captions on the PC
+        // while the phone has subs off or an embedded track selected.
+        subtitleUrl = if (option.url == currentOption.url) activeExternalSub?.url else null,
         transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
         audioLangHint = preferredAudioHint,
     )
@@ -1038,8 +1038,16 @@ fun PlayerScreen(
     // switch / failover / next episode). startLanCast is idempotent while
     // running (stream update only, same port and token); the PC page
     // reloads itself when it sees the stream sequence change.
-    LaunchedEffect(currentOption.url, lanCastUi.running) {
+    LaunchedEffect(
+        currentOption.url,
+        lanCastUi.running,
+        activeExternalSub?.url,
+        preferredAudioHint,
+        preferredSubtitleLanguage,
+    ) {
         // Always retarget: unsupported streams are transcoded by the server.
+        // Subtitle/audio picks mid-cast re-key this too (hint-only server
+        // updates are cheap: no page reload, no transcoder restart).
         if (lanCastUi.running) {
             onStartLanCast(currentLanStream())
         }
@@ -1086,11 +1094,21 @@ fun PlayerScreen(
                     }
                 }
             }
+            // Mirror the phone's ACTUAL subtitle selection (external pick,
+            // selected embedded track, or explicit none) — not the global
+            // language preference, which would re-enable captions the
+            // user turned off or switch to a different language.
+            val selectedSubtitleHint = activeExternalSub?.lang?.takeIf { it.isNotBlank() }
+                ?: tracks.firstOrNull { !it.isAudio && it.selected }
+                    ?.let { it.langHint?.takeIf { h -> h.isNotBlank() } ?: it.label }
+                ?: ""
             server.updatePhoneState(
                 positionMs,
                 !playIntent,
                 durationMs,
                 if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
+                preferredAudioHint,
+                selectedSubtitleHint,
             )
             delay(500L)
         }
@@ -3034,9 +3052,9 @@ fun PlayerScreen(
                             }
                             Text(
                                 text = if (lanCastUi.audioToPhone) {
-                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on."
+                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on. (This session only.)"
                                 } else {
-                                    "Sound plays on the PC."
+                                    "Sound plays on the PC. (This session only.)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.72f),
