@@ -95,7 +95,7 @@ class FluxThemeTokensTest {
         assertEquals((-0.1).sp, titleSmall.letterSpacing)
 
         val labelMedium = FluxTypography.labelMedium
-        assertEquals(11.5.sp, labelMedium.fontSize)
+        assertEquals(12.5.sp, labelMedium.fontSize)
         assertEquals(FontWeight.SemiBold, labelMedium.fontWeight)
         assertEquals(0.15.sp, labelMedium.letterSpacing)
 
@@ -115,7 +115,7 @@ class FluxThemeTokensTest {
         assertEquals(13.5.sp, FluxTypography.bodyMedium.fontSize)
         assertEquals(20.sp, FluxTypography.bodyMedium.lineHeight)
         assertEquals(13.sp, FluxTypography.labelLarge.fontSize)
-        assertEquals(10.5.sp, FluxTypography.labelSmall.fontSize)
+        assertEquals(11.5.sp, FluxTypography.labelSmall.fontSize)
         assertEquals(0.2.sp, FluxTypography.labelSmall.letterSpacing)
     }
 
