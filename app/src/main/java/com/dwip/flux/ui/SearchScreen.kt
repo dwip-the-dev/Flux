@@ -27,7 +27,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.History
@@ -48,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,7 +94,7 @@ fun SearchScreen(
     val context = LocalContext.current
     val store = remember(context) { SearchHistoryStore(context) }
     var history by remember { mutableStateOf(store.history()) }
-    val gridState = rememberLazyGridState()
+    val gridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
     var searchListOptions by remember { mutableStateOf(ListOptions()) }
     var listOptionsSheetOpen by remember { mutableStateOf(false) }
     // Default options keep addon order; the sheet re-sorts/filters client-side.
@@ -307,7 +308,15 @@ fun SearchScreen(
                                 subtitle = item.year?.takeIf { it.isNotBlank() },
                                 historyIcon = false,
                             ) {
-                                submitSuggestion(item.title)
+                                // Catalog suggestions carry a real MediaItem and
+                                // onItemClick is already wired to openDetail, so
+                                // tapping a title opens it directly instead of
+                                // re-searching its title text.
+                                dismissedSuggestionsFor = item.title.trim()
+                                keyboard?.hide()
+                                store.record(item.title)
+                                history = store.history()
+                                onItemClick(item)
                             }
                         }
                     }
@@ -466,17 +475,32 @@ fun SearchScreen(
 
             visibleItems.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = when {
-                            state.items.isNotEmpty() -> "No titles match the selected list filter."
-                            state.query.isBlank() -> "No results in ${state.mode.label}"
-                            else -> "No results for \"${state.query}\" in ${state.mode.label}"
-                        },
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = palette.textMuted,
-                        textAlign = TextAlign.Center,
+                    Column(
                         modifier = Modifier.padding(horizontal = 24.dp),
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = when {
+                                state.items.isNotEmpty() -> "No titles match the selected list filter."
+                                state.query.isBlank() -> "No results in ${state.mode.label}"
+                                else -> "No results for \"${state.query}\" in ${state.mode.label}"
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (state.query.isNotBlank()) {
+                            // onQueryChange("") is the in-file clear path (same
+                            // as the search field's trailing clear icon).
+                            LiquidGlassChip(
+                                label = "Clear search",
+                                selected = false,
+                                onClick = { onQueryChange("") },
+                                backdrop = backdrop,
+                            )
+                        }
+                    }
                 }
             }
 

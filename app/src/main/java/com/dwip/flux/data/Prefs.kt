@@ -281,6 +281,11 @@ class Prefs(context: Context) {
         get() = safeGetBoolean(KEY_LAN_CAST_AUDIO_PHONE, true)
         set(value) = prefs.edit().putBoolean(KEY_LAN_CAST_AUDIO_PHONE, value).apply()
 
+    /** Start the browser-cast server automatically when playback starts. */
+    var lanCastAutoOnPlay: Boolean
+        get() = safeGetBoolean(KEY_LAN_CAST_AUTO_ON_PLAY, true)
+        set(value) = prefs.edit().putBoolean(KEY_LAN_CAST_AUTO_ON_PLAY, value).apply()
+
     /**
      * Persistent Play-on-PC link token: generated once and reused across
      * server restarts so the bookmarked PC link never changes. The getter
@@ -1265,6 +1270,7 @@ class Prefs(context: Context) {
         private const val KEY_APP_UPDATE_ENABLED = "app_update_enabled"
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_LAN_CAST_AUDIO_PHONE = "lan_cast_audio_phone_v1"
+        private const val KEY_LAN_CAST_AUTO_ON_PLAY = "lan_cast_auto_on_play_v1"
         private const val KEY_LAN_CAST_TOKEN = "lan_cast_token_v1"
         private const val KEY_DEFAULT_LANGUAGE = "default_language_v1"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"

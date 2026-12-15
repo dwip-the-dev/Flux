@@ -24,6 +24,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,7 +44,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -64,7 +64,9 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -95,6 +97,7 @@ import com.kashif_e.backdrop.Backdrop
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.absoluteValue
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -121,7 +124,9 @@ fun HomeScreen(
     ambientTint: ArtworkTintRoles? = null,
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
+    // Saveable across config change / process recreation (tab switches in
+    // MainActivity dispose this composition, so plain remember lost scroll).
+    val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     // Static gradient hoisted: HomeScreen recomposes on every VM state batch
     // (watched sets, rows), and a fresh Brush per recomposition is pure waste.
     val topGradientBrush = remember {
@@ -208,7 +213,8 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(0.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    if (state.heroItems.isNotEmpty()) {
+                    // Hero is ALL-filter only; other filters open straight on rows.
+                    if (state.heroItems.isNotEmpty() && state.filter == HomeFilter.ALL) {
                         item(key = "hero") {
                             GlassHeroSection(
                                 items = state.heroItems,
@@ -358,6 +364,12 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
+            // No pull-to-refresh in the app yet; refresh orb is the explicit affordance.
+            LiquidGlassOrb(onClick = onRefresh, backdrop = ambientBackdrop) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+
             LiquidGlassOrb(onClick = onOpenSearch, backdrop = ambientBackdrop) {
                 Icon(Icons.Rounded.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(20.dp))
             }
@@ -377,7 +389,14 @@ private fun GlassHeroSection(
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val pagerState = rememberPagerState(pageCount = { items.size })
+    // Saveable hero page: seeds rememberPagerState on first composition and
+    // is kept in sync from the settled-page effect below.
+    var savedHeroPage by rememberSaveable { mutableIntStateOf(0) }
+    val pagerState = rememberPagerState(
+        initialPage = savedHeroPage.coerceIn(0, (items.size - 1).coerceAtLeast(0)),
+        pageCount = { items.size },
+    )
+    val heroScope = rememberCoroutineScope()
     // One scrim brush shared by every pager page: building it per page
     // composition allocated a 7-stop gradient for each composed page.
     val heroScrimBrush = remember(palette.background) { HeroScrimBrush(palette.background) }
@@ -390,6 +409,7 @@ private fun GlassHeroSection(
     // hero was still showing the outgoing one.
     LaunchedEffect(pagerState, items) {
         snapshotFlow { pagerState.settledPage }.collect { settled ->
+            savedHeroPage = settled
             val current = items.getOrNull(settled)
             onHeroArtworkChanged(current?.backdrop ?: current?.poster)
         }
@@ -650,6 +670,30 @@ private fun GlassHeroSection(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+
+                    // Visible actions (tap anywhere already opened Details, but
+                    // that was undiscoverable). Play mirrors the hero long-press
+                    // (manual stream selection); Details mirrors the tap.
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LiquidGlassChip(
+                            label = "Play",
+                            selected = true,
+                            onClick = {
+                                if (page == pagerState.currentPage) onLongPressItem(item)
+                            },
+                        )
+                        LiquidGlassChip(
+                            label = "Details",
+                            selected = false,
+                            onClick = {
+                                if (page == pagerState.currentPage) onOpenItem(item)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -680,7 +724,10 @@ private fun GlassHeroSection(
                             .height(6.dp)
                             .width(w)
                             .clip(CircleShape)
-                            .background(c),
+                            .background(c)
+                            .clickable(onClickLabel = "Go to hero ${i + 1}") {
+                                heroScope.launch { pagerState.animateScrollToPage(i) }
+                            },
                     )
                 }
             }

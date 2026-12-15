@@ -284,6 +284,12 @@ fun SettingsScreen(
     onEngineChange: (PlaybackEngineMode) -> Unit,
     lanCastAudioPhone: Boolean = true,
     onLanCastAudioPhoneChange: (Boolean) -> Unit = {},
+    lanCastServerRunning: Boolean = false,
+    lanCastServerUrl: String? = null,
+    lanCastAutoOnPlay: Boolean = false,
+    onLanCastStartServer: () -> Unit = {},
+    onLanCastStopServer: () -> Unit = {},
+    onLanCastAutoOnPlayChange: (Boolean) -> Unit = {},
     defaultLanguage: String = "",
     onDefaultLanguageChange: (String) -> Unit = {},
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
@@ -343,6 +349,7 @@ fun SettingsScreen(
                 realDebridKey = realDebridKey,
                 torBoxKey = torBoxKey,
                 allDebridKey = allDebridKey,
+                premiumizeKey = premiumizeKey,
                 engineMode = engineMode,
                 lanCastAudioPhone = lanCastAudioPhone,
                 subtitleStyle = subtitleStyle,
@@ -534,11 +541,15 @@ fun SettingsScreen(
 
             SettingsDestination.FLUX_STREAM -> FluxStreamPanel(
                 audioToPhone = lanCastAudioPhone,
-                defaultLanguage = defaultLanguage,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onAudioPhoneChange = onLanCastAudioPhoneChange,
-                onDefaultLanguageChange = onDefaultLanguageChange,
+                serverRunning = lanCastServerRunning,
+                serverUrl = lanCastServerUrl,
+                onStartServer = onLanCastStartServer,
+                onStopServer = onLanCastStopServer,
+                autoCastOnPlay = lanCastAutoOnPlay,
+                onAutoCastOnPlayChange = onLanCastAutoOnPlayChange,
             )
 
             SettingsDestination.SUBTITLES -> SubtitlesPanel(
@@ -550,6 +561,8 @@ fun SettingsScreen(
                 onUpdate = onUpdateSubtitleStyle,
                 onReset = onResetSubtitleStyle,
                 onPreferredLanguageChange = onPreferredSubtitleLanguageChange,
+                defaultLanguage = defaultLanguage,
+                onDefaultLanguageChange = onDefaultLanguageChange,
                 onSaveSubdlApiKey = onSaveSubdlApiKey,
             )
 

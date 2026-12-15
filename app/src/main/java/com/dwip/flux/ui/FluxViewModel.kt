@@ -17,6 +17,7 @@ import com.dwip.flux.data.CinemetaSource
 import com.dwip.flux.data.CollectionsAndShuffle
 import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.FluxLanServer
+import com.dwip.flux.data.HubUpdater
 import com.dwip.flux.data.LanStream
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
@@ -838,6 +839,17 @@ class FluxViewModel : ViewModel() {
         // (and DetailScreen composition) on the first stream-sheet open.
         viewModelScope.launch(Dispatchers.Default) {
             runCatching { DeviceCapabilities.current }
+        }
+        // Browser-hub auto-update: every launch, check the repo's
+        // fluxStream/ manifest; if the hub UI changed, swap the files in
+        // and restart the cast server (when running) so it's served now.
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { HubUpdater.checkAndUpdate(FluxApp.instance.cacheDir) }
+                .onSuccess { updated ->
+                    if (updated) {
+                        withContext(Dispatchers.Main) { restartLanCastForHubUpdate() }
+                    }
+                }
         }
         val startupProfileGeneration = profileGeneration
         viewModelScope.launch {
@@ -3644,8 +3656,59 @@ class FluxViewModel : ViewModel() {
     /** FluxStream defaults (Settings → FluxStream), persisted via Prefs. */
     var lanCastAudioPhone by mutableStateOf(prefs.lanCastAudioPhone)
 
+    /** Auto-start the browser server when playback starts (Settings → Play in Browser). */
+    var lanCastAutoOnPlay by mutableStateOf(prefs.lanCastAutoOnPlay)
+        private set
+
+    fun setLanCastAutoOnPlay(value: Boolean) {
+        prefs.lanCastAutoOnPlay = value
+        lanCastAutoOnPlay = value
+    }
+
+    /** Latest "Request this show" from the browser hub, awaiting user action. */
+    var lanCastRequest by mutableStateOf<com.dwip.flux.data.LanCastShowRequest?>(null)
+        private set
+
+    fun dismissLanCastRequest() {
+        lanCastRequest = null
+    }
+
+    /** Opens the requested title's detail page in the app (user then plays it there). */
+    fun openLanCastRequest() {
+        val request = lanCastRequest ?: return
+        lanCastRequest = null
+        val kind = if (request.type.equals("series", true)) MediaKind.SERIES else MediaKind.MOVIE
+        openDetail(
+            MediaItem(
+                id = request.id,
+                title = request.title,
+                poster = null,
+                source = SourceId.CINEMETA,
+                year = request.year,
+                kind = kind,
+                imdbId = request.id.takeIf { it.startsWith("tt") },
+            ),
+        )
+    }
+
+    /** Starts the standalone browser hub (no stream yet; playback retargets onto it). */
+    fun startLanCastServerOnly() {
+        startLanCast(LanStream(url = "", title = ""))
+    }
+
     private var lanStartJob: Job? = null
     private var lanPollJob: Job? = null
+
+    @Volatile
+    private var lanCastLastStream: LanStream? = null
+
+    /** Restarts a running cast server onto the same stream (token/port preserved by the server). */
+    fun restartLanCastForHubUpdate() {
+        if (!lanServer.isRunning) return
+        val stream = lanCastLastStream ?: LanStream(url = "")
+        stopLanCast()
+        startLanCast(stream)
+    }
 
     @Volatile
     private var lanCastGeneration: Int = 0
@@ -3662,6 +3725,9 @@ class FluxViewModel : ViewModel() {
         lanPollJob?.cancel()
         lanPollJob = viewModelScope.launch {
             while (lanCastUi.running) {
+                lanServer.consumeShowRequest()?.let { request ->
+                    lanCastRequest = request
+                }
                 lanServer.refreshBindingIfNeeded()
                 val playing = lanServer.pcPlayingNow()
                 val connected = lanServer.pcConnectedNow()
@@ -3685,6 +3751,7 @@ class FluxViewModel : ViewModel() {
     }
 
     fun startLanCast(stream: LanStream) {
+        lanCastLastStream = stream
         if (lanStartJob?.isActive == true) return
         if (lanServer.isRunning) {
             // Already serving (source/episode switched while PC connected):
@@ -5718,6 +5785,20 @@ class FluxViewModel : ViewModel() {
             trimmed.startsWith("${TraktClient.REDIRECT_URI}#", ignoreCase = true)
         if (!isTraktCallback) return false
 
+        // State first: an unauthenticated callback must never clear a
+        // legitimate in-progress sign-in (state/verifier are only wiped
+        // when the callback state matches, or after a successful match).
+        val expectedState = pendingTraktOAuthState
+            ?: prefs.traktOAuthState.takeIf { it.isNotBlank() }
+        val callbackState = TraktClient.parseRedirectState(uri)
+        val stateMatches = !expectedState.isNullOrBlank() && callbackState == expectedState
+        if (!stateMatches) {
+            if (!expectedState.isNullOrBlank()) {
+                traktStatusMessage = "Trakt sign-in failed: invalid authorization state. Please try again."
+            }
+            return true
+        }
+
         val error = TraktClient.parseRedirectError(uri)
         if (!error.isNullOrBlank()) {
             pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
@@ -5730,21 +5811,6 @@ class FluxViewModel : ViewModel() {
             pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
             traktSyncBusy = false
             traktStatusMessage = "Trakt sign-in failed: no authorization code returned."
-            return true
-        }
-        val expectedState = pendingTraktOAuthState
-            ?: prefs.traktOAuthState.takeIf { it.isNotBlank() }
-        val callbackState = TraktClient.parseRedirectState(uri)
-        // Fail closed: without a pending sign-in (no expected state) an
-        // unsolicited deep link must never trigger a code exchange.
-        if (expectedState.isNullOrBlank() || callbackState != expectedState) {
-            pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
-            traktSyncBusy = false
-            traktStatusMessage = if (expectedState.isNullOrBlank()) {
-                "Trakt sign-in failed: no sign-in is in progress. Please start sign-in from Settings."
-            } else {
-                "Trakt sign-in failed: invalid authorization state. Please try again."
-            }
             return true
         }
 

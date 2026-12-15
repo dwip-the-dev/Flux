@@ -22,7 +22,7 @@ data class NuvioPluginConfig(
     val scriptUrl: String,
     val description: String = "",
     val supportedTypes: List<String> = listOf("movie", "tv"),
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val logo: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -40,7 +40,9 @@ data class NuvioPluginConfig(
     companion object {
         fun fromJson(o: JSONObject): NuvioPluginConfig? {
             val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
-            val scriptUrl = o.optString("scriptUrl").takeIf { it.startsWith("http") } ?: return null
+            val scriptUrl = httpUrlTextOrNull(o.optString("scriptUrl"))
+                ?.let(::upgradePublicHttpScheme) ?: return null
+            val repoUrl = httpUrlTextOrNull(o.optString("repoUrl"))?.let(::upgradePublicHttpScheme) ?: scriptUrl
             val typesArr = o.optJSONArray("supportedTypes")
             val types = if (typesArr != null) {
                 (0 until typesArr.length()).mapNotNull { typesArr.optString(it).takeIf { t -> t.isNotBlank() } }
@@ -51,12 +53,14 @@ data class NuvioPluginConfig(
                 id = id,
                 name = o.optString("name", id),
                 repoName = o.optString("repoName", "Nuvio Repo"),
-                repoUrl = o.optString("repoUrl", scriptUrl),
+                repoUrl = repoUrl,
                 scriptUrl = scriptUrl,
                 description = o.optString("description", ""),
                 supportedTypes = types,
-                enabled = o.optBoolean("enabled", true),
-                logo = o.optString("logo").takeIf { it.startsWith("http") },
+                // Missing flag defaults disabled; an explicitly stored
+                // user choice (re-)enabled in settings is preserved.
+                enabled = o.optBoolean("enabled", false),
+                logo = httpUrlTextOrNull(o.optString("logo"))?.let(::upgradePublicHttpScheme),
             )
         }
 
@@ -79,6 +83,20 @@ object NuvioPluginClient {
     private const val MAX_SCRIPT_BYTES = 4_000_000L
     private const val MAX_MANIFEST_PLUGINS = 1_000
     private const val MAX_RAW_STREAMS_CHARS = 4_000_000
+
+    // SHA-256 hex of the canonical (public-http-upgraded) script URL, used
+    // for cache filenames instead of the collision-prone String hash code.
+    private fun scriptCacheKey(scriptUrl: String): String =
+        FluxDbPolicy.streamCacheKey(upgradePublicHttpScheme(scriptUrl.trim()))
+
+    private fun canonicalScriptUrl(scriptUrl: String): String? =
+        httpUrlTextOrNull(scriptUrl)?.let(::upgradePublicHttpScheme)
+
+    private fun renameReplacing(tmp: File, target: File): Boolean {
+        if (tmp.renameTo(target)) return true
+        target.delete()
+        return tmp.renameTo(target)
+    }
 
     // Bounded LRU: previously an unbounded ConcurrentHashMap retained every
     // script ever fetched (each up to Http's 8MB body cap) for the process
@@ -104,8 +122,12 @@ object NuvioPluginClient {
     fun clearCacheFor(plugins: List<NuvioPluginConfig>) {
         for (p in plugins) {
             cacheRemove(p.scriptUrl)
-            val safeName = p.scriptUrl.hashCode().toString() + ".js"
-            cacheDir?.let { File(it, safeName).delete() }
+            canonicalScriptUrl(p.scriptUrl)?.let { cacheRemove(it) }
+            val safeName = scriptCacheKey(p.scriptUrl) + ".js"
+            cacheDir?.let {
+                File(it, safeName).delete()
+                File(it, "$safeName.tmp").delete()
+            }
         }
     }
 
@@ -113,7 +135,8 @@ object NuvioPluginClient {
         rawJson: String,
         manifestUrl: String,
     ): Pair<String, List<NuvioPluginConfig>> {
-        val baseHttp = manifestUrl.toHttpUrlOrNull()
+        val canonicalManifestUrl = httpUrlTextOrNull(manifestUrl)?.let(::upgradePublicHttpScheme) ?: manifestUrl
+        val baseHttp = canonicalManifestUrl.toHttpUrlOrNull()
         val trimmed = rawJson.trim()
         val repoName: String
         val arr: JSONArray
@@ -130,7 +153,6 @@ object NuvioPluginClient {
         }
 
         val plugins = mutableListOf<NuvioPluginConfig>()
-        var enabledCount = 0
         for (i in 0 until minOf(arr.length(), MAX_MANIFEST_PLUGINS)) {
             val item = arr.optJSONObject(i) ?: continue
             val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
@@ -139,28 +161,28 @@ object NuvioPluginClient {
                 .ifBlank { item.optString("src") }
                 .takeIf { it.isNotBlank() }
                 ?: continue
-            val scriptUrl = if (filename.startsWith("http", true)) {
-                filename
+            val absoluteScriptUrl = httpUrlTextOrNull(filename)
+            val scriptUrl = if (absoluteScriptUrl != null) {
+                upgradePublicHttpScheme(absoluteScriptUrl)
             } else {
-                baseHttp?.resolve(filename)?.toString() ?: continue
+                baseHttp?.resolve(filename.trim())?.toString()?.let(::upgradePublicHttpScheme) ?: continue
             }
             val supportedTypes = item.optJSONArray("supportedTypes")?.let { tArr ->
                 (0 until tArr.length()).mapNotNull { tArr.optString(it).takeIf { s -> s.isNotBlank() } }
             }?.ifEmpty { listOf("movie", "tv") } ?: listOf("movie", "tv")
 
-            val defaultEnabled = item.optBoolean("enabled", true) && enabledCount < 6
-            if (defaultEnabled) enabledCount++
-
             plugins += NuvioPluginConfig(
                 id = "${baseHttp?.host.orEmpty()}:$id",
                 name = item.optString("name").ifBlank { id },
                 repoName = repoName,
-                repoUrl = manifestUrl,
+                repoUrl = canonicalManifestUrl,
                 scriptUrl = scriptUrl,
                 description = item.optString("description", ""),
                 supportedTypes = supportedTypes,
-                enabled = defaultEnabled,
-                logo = item.optString("logo").takeIf { it.startsWith("http") },
+                // No auto-enable (manifest flag and first-N default removed):
+                // the user enables each plugin in settings.
+                enabled = false,
+                logo = httpUrlTextOrNull(item.optString("logo"))?.let(::upgradePublicHttpScheme),
             )
         }
         return repoName to plugins
@@ -169,23 +191,30 @@ object NuvioPluginClient {
     // Disk reads/writes run on IO here: callers invoke this from scopes that
     // may be on Main, and reading/writing multi-MB scripts there freezes UI.
     private suspend fun loadScript(plugin: NuvioPluginConfig): String? = withContext(Dispatchers.IO) {
-        cacheGet(plugin.scriptUrl)?.let { return@withContext it }
-        val safeName = plugin.scriptUrl.hashCode().toString() + ".js"
+        val scriptUrl = canonicalScriptUrl(plugin.scriptUrl) ?: return@withContext null
+        cacheGet(scriptUrl)?.let { return@withContext it }
+        val safeName = scriptCacheKey(scriptUrl) + ".js"
         val cachedFile = cacheDir?.let { File(it, safeName) }
         if (cachedFile != null && cachedFile.exists() &&
             cachedFile.length() in 51..MAX_SCRIPT_BYTES
         ) {
             val disk = runCatching { cachedFile.readText() }.getOrNull()
             if (!disk.isNullOrBlank() && disk.length <= MAX_SCRIPT_CHARS) {
-                cachePut(plugin.scriptUrl, disk)
+                cachePut(scriptUrl, disk)
                 return@withContext disk
             }
         }
-        val res = runCatching { Http.get(plugin.scriptUrl) }.getOrNull() ?: return@withContext null
+        val res = runCatching { Http.get(scriptUrl) }.getOrNull() ?: return@withContext null
         if (res.code in 200..299 && res.body.isNotBlank() && res.body.length <= MAX_SCRIPT_CHARS) {
-            cachePut(plugin.scriptUrl, res.body)
+            cachePut(scriptUrl, res.body)
             cachedFile?.parentFile?.mkdirs()
-            runCatching { cachedFile?.writeText(res.body) }
+            runCatching {
+                cachedFile?.let { target ->
+                    val tmp = File(target.parentFile, target.name + ".tmp")
+                    tmp.writeText(res.body)
+                    if (!renameReplacing(tmp, target)) tmp.delete()
+                }
+            }
             return@withContext res.body
         }
         return@withContext null

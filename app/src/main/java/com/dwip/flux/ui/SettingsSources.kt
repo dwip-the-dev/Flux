@@ -174,6 +174,7 @@ internal fun SourcesSection(
     var siteNameText by rememberSaveable { mutableStateOf("") }
     var siteBaseUrlText by rememberSaveable { mutableStateOf("") }
     var siteUrlError by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmRemoveSiteBase by remember { mutableStateOf<String?>(null) }
     // Stream-filter drafts, seeded from the persisted rules; saved explicitly.
     var includeText by remember(streamIncludeText) { mutableStateOf(streamIncludeText) }
     var excludeText by remember(streamExcludeText) { mutableStateOf(streamExcludeText) }
@@ -488,8 +489,30 @@ internal fun SourcesSection(
                         Text(siteName, style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
                         Text(siteBase, style = MaterialTheme.typography.labelSmall, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(onClick = { onRemoveGenericSite(siteBase) }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove site", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                    if (confirmRemoveSiteBase == siteBase) {
+                        Text(
+                            text = "Tap again to confirm",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFF6B81),
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (confirmRemoveSiteBase == siteBase) {
+                                confirmRemoveSiteBase = null
+                                onRemoveGenericSite(siteBase)
+                            } else {
+                                confirmRemoveSiteBase = siteBase
+                            }
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = if (confirmRemoveSiteBase == siteBase) "Tap again to confirm remove site" else "Remove site",
+                            tint = palette.textMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

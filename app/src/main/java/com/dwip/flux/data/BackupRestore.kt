@@ -87,6 +87,10 @@ object BackupRestore {
         "cloudstream_plugins_v1" to "pluginUrl",
     )
 
+    // Code-plugin lists (unlike Stremio addons): restored entries are
+    // always rewritten enabled=false; the user re-enables per plugin.
+    private val PLUGIN_KEYS = setOf("nuvio_plugins_v1", "cloudstream_plugins_v1")
+
     /** Persisted download queue key (see DownloadTask's JSON shape). */
     private const val DOWNLOADS_KEY = "downloads_v1"
 
@@ -398,10 +402,7 @@ object BackupRestore {
         return key.none { it.isISOControl() }
     }
 
-    private fun isHttpUrl(value: String): Boolean {
-        val v = value.trim()
-        return v.startsWith("http://", ignoreCase = true) || v.startsWith("https://", ignoreCase = true)
-    }
+    private fun isHttpUrl(value: String): Boolean = httpUrlTextOrNull(value) != null
 
     /**
      * Restored-value gate for the entry types a hostile backup would abuse;
@@ -410,10 +411,13 @@ object BackupRestore {
      *
      * - Plain URL keys ([HTTP_URL_KEYS]): blank (unset) or http(s):// only.
      * - [DL_TREE_URI_KEY]: blank or content:// only.
-     * - Embedded addon/plugin lists: elements whose URL field is not
-     *   http(s):// are dropped (the element objects are otherwise preserved
-     *   verbatim). A value that does not parse as a JSON array is kept as-is:
-     *   the typed getters reject it just as they would today.
+     * - Embedded addon/plugin lists: elements whose URL field is not a
+     *   strict http(s):// URL are dropped; a kept public http:// URL is
+     *   upgraded to https:// (loopback/private-LAN http kept). Code-plugin
+     *   elements (nuvio_plugins_v1 / cloudstream_plugins_v1) are additionally
+     *   rewritten enabled=false so a restored backup cannot auto-enable
+     *   downloaded code. A value that does not parse as a JSON array is kept
+     *   as-is: the typed getters reject it just as they would today.
      * - The download queue: in-flight tasks (QUEUED/DOWNLOADING) are forced
      *   to PAUSED (a restored task must never auto-fetch from a
      *   backup-supplied URL on the next service start), and a `localUri` that is neither
@@ -432,19 +436,41 @@ object BackupRestore {
                 val v = value.trim()
                 if (v.isEmpty() || v.startsWith("content://", ignoreCase = true)) v else null
             }
-            key in EMBEDDED_URL_FIELD_BY_KEY -> filterEmbeddedUrls(value, EMBEDDED_URL_FIELD_BY_KEY.getValue(key)) ?: value
+            key in EMBEDDED_URL_FIELD_BY_KEY -> filterEmbeddedUrls(
+                value,
+                EMBEDDED_URL_FIELD_BY_KEY.getValue(key),
+                disablePlugins = key in PLUGIN_KEYS,
+            ) ?: value
             key == DOWNLOADS_KEY -> sanitizeRestoredDownloads(value) ?: value
             else -> value
         }
     }
 
-    /** Drops array elements whose [field] is not an http(s):// URL; null when [json] is not a JSON array. */
-    private fun filterEmbeddedUrls(json: String, field: String): String? = runCatching {
+    /**
+     * Drops array elements whose [field] is not a strict http(s):// URL and
+     * upgrades a kept public http:// URL to https://; null when [json] is
+     * not a JSON array. When [disablePlugins], also forces enabled=false
+     * and upgrades repo/icon URLs on each kept element.
+     */
+    private fun filterEmbeddedUrls(json: String, field: String, disablePlugins: Boolean = false): String? = runCatching {
         val arr = JSONArray(json)
         val out = JSONArray()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            if (isHttpUrl(obj.optString(field))) out.put(obj)
+            val cleanedUrl = httpUrlTextOrNull(obj.optString(field))?.let(::upgradePublicHttpScheme) ?: continue
+            obj.put(field, cleanedUrl)
+            if (disablePlugins) {
+                obj.put("enabled", false)
+                httpUrlTextOrNull(obj.optString("repoUrl"))?.let {
+                    obj.put("repoUrl", upgradePublicHttpScheme(it))
+                }
+                for (iconField in listOf("iconUrl", "logo")) {
+                    httpUrlTextOrNull(obj.optString(iconField))?.let {
+                        obj.put(iconField, upgradePublicHttpScheme(it))
+                    }
+                }
+            }
+            out.put(obj)
         }
         out.toString()
     }.getOrNull()

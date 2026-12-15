@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -151,7 +152,15 @@ fun LibraryScreen(
 ) {
     val palette = LocalFluxPalette.current
     val context = LocalContext.current
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Two-tap inline confirms for the destructive Clear chips: first tap
+    // arms ("Tap again to confirm"), second tap executes. Reset on tab change.
+    var pendingClearWatchlist by remember { mutableStateOf(false) }
+    var pendingClearHistory by remember { mutableStateOf(false) }
+    LaunchedEffect(tab) {
+        pendingClearWatchlist = false
+        pendingClearHistory = false
+    }
     var watchlistOptions by remember { mutableStateOf(ListOptions()) }
     var listOptionsSheetOpen by remember { mutableStateOf(false) }
     var historyActionEntry by remember { mutableStateOf<HistoryEntry?>(null) }
@@ -237,17 +246,31 @@ fun LibraryScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     LiquidGlassChip(
-                        label = "Clear",
-                        selected = false,
-                        onClick = onClearWatchlist,
+                        label = if (pendingClearWatchlist) "Tap again to confirm" else "Clear",
+                        selected = pendingClearWatchlist,
+                        onClick = {
+                            if (pendingClearWatchlist) {
+                                pendingClearWatchlist = false
+                                onClearWatchlist()
+                            } else {
+                                pendingClearWatchlist = true
+                            }
+                        },
                         backdrop = backdrop,
                     )
                 }
                 tab == 3 && history.isNotEmpty() -> {
                     LiquidGlassChip(
-                        label = "Clear",
-                        selected = false,
-                        onClick = onClearHistory,
+                        label = if (pendingClearHistory) "Tap again to confirm" else "Clear",
+                        selected = pendingClearHistory,
+                        onClick = {
+                            if (pendingClearHistory) {
+                                pendingClearHistory = false
+                                onClearHistory()
+                            } else {
+                                pendingClearHistory = true
+                            }
+                        },
                         backdrop = backdrop,
                     )
                 }
@@ -628,6 +651,7 @@ fun LibraryScreen(
                                     formatLocalTorrentDate(entry.addedAtMs).takeIf { it.isNotBlank() },
                                 ).joinToString(" · ")
                             }
+                            var confirmLocalDelete by remember(entry.infoHash) { mutableStateOf(false) }
                             LiquidGlassCard(
                                 backdrop = backdrop,
                                 cornerRadius = 18.dp,
@@ -679,8 +703,20 @@ fun LibraryScreen(
                                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Play torrent", tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onRemoveLocalTorrent(entry.infoHash) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove local torrent", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                    if (confirmLocalDelete) {
+                                        LiquidGlassChip(
+                                            label = "Tap again to confirm",
+                                            selected = true,
+                                            onClick = {
+                                                confirmLocalDelete = false
+                                                onRemoveLocalTorrent(entry.infoHash)
+                                            },
+                                            backdrop = backdrop,
+                                        )
+                                    } else {
+                                        LiquidGlassOrb(onClick = { confirmLocalDelete = true }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove local torrent", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                 }
                             }
@@ -733,6 +769,7 @@ fun LibraryScreen(
                             val downloadMeta = remember(dl.quality, dl.sourceLabel) {
                                 listOfNotNull(dl.quality, dl.sourceLabel.takeIf { it.isNotBlank() }).joinToString(" · ")
                             }
+                            var confirmDownloadDelete by remember(dl.id) { mutableStateOf(false) }
                             val rowInteraction = remember { MutableInteractionSource() }
                             LiquidGlassCard(
                                 backdrop = backdrop,
@@ -870,8 +907,20 @@ fun LibraryScreen(
                                         }
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onRemoveDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                    if (confirmDownloadDelete) {
+                                        LiquidGlassChip(
+                                            label = "Tap again to confirm",
+                                            selected = true,
+                                            onClick = {
+                                                confirmDownloadDelete = false
+                                                onRemoveDownload(dl.id)
+                                            },
+                                            backdrop = backdrop,
+                                        )
+                                    } else {
+                                        LiquidGlassOrb(onClick = { confirmDownloadDelete = true }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete file", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                 }
                             }
@@ -940,6 +989,7 @@ fun LibraryScreen(
                                 }
                             }
                             items(keyedDebridCloud, key = { it.first }, contentType = { "debrid_row" }) { (_, cf) ->
+                                var confirmCloudDelete by remember(cf.id) { mutableStateOf(false) }
                                 LiquidGlassCard(
                                     backdrop = backdrop,
                                     cornerRadius = 18.dp,
@@ -995,8 +1045,20 @@ fun LibraryScreen(
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Stream", tint = Color.White, modifier = Modifier.size(19.dp))
                                         }
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        LiquidGlassOrb(onClick = { onDeleteDebridFile(cf) }, backdrop = backdrop, size = 38.dp, lightweight = true) {
-                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete from cloud", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                        if (confirmCloudDelete) {
+                                            LiquidGlassChip(
+                                                label = "Tap again to confirm",
+                                                selected = true,
+                                                onClick = {
+                                                    confirmCloudDelete = false
+                                                    onDeleteDebridFile(cf)
+                                                },
+                                                backdrop = backdrop,
+                                            )
+                                        } else {
+                                            LiquidGlassOrb(onClick = { confirmCloudDelete = true }, backdrop = backdrop, size = 38.dp, lightweight = true) {
+                                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete from cloud", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                            }
                                         }
                                     }
                                 }

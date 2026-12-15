@@ -202,6 +202,9 @@ fun DetailScreen(
         }
     }
     val detail = state.detail
+    // While the full detail is still loading (only the summary item is
+    // known), Play and the action orbs must not fire against partial state.
+    val actionsDisabled = state.loading && detail == null
     val logoFailedState = remember(item.id, item.logo) { mutableStateOf(false) }
     var logoFailed by logoFailedState
     // Coil keys its painter (and reload) on the error callback instance, so a
@@ -431,8 +434,9 @@ fun DetailScreen(
                         onLongClick = { onPlayPrimary(ctaEpisode, true) },
                         backdrop = cardAmbientBackdrop,
                         primaryWhite = true,
+                        enabled = !actionsDisabled,
                         height = 54.dp,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().alpha(if (actionsDisabled) 0.45f else 1f),
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
                         Text(primaryLabel, color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -461,6 +465,7 @@ fun DetailScreen(
                             onClick = onDownloadClick,
                             backdrop = cardAmbientBackdrop,
                             size = 50.dp,
+                            enabled = !actionsDisabled,
                         ) {
                             Icon(Icons.Rounded.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(21.dp))
                         }
@@ -469,6 +474,7 @@ fun DetailScreen(
                             onClick = onOpenStreams,
                             backdrop = cardAmbientBackdrop,
                             size = 50.dp,
+                            enabled = !actionsDisabled,
                         ) {
                             Icon(Icons.Rounded.Tune, contentDescription = "Streams", tint = Color.White, modifier = Modifier.size(21.dp))
                         }
@@ -479,6 +485,7 @@ fun DetailScreen(
                                 backdrop = cardAmbientBackdrop,
                                 size = 50.dp,
                                 active = true,
+                                enabled = !actionsDisabled,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Visibility,
@@ -492,6 +499,7 @@ fun DetailScreen(
                                 onClick = { onToggleWatched(item) },
                                 backdrop = cardAmbientBackdrop,
                                 size = 50.dp,
+                                enabled = !actionsDisabled,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Visibility,
@@ -507,6 +515,7 @@ fun DetailScreen(
                             backdrop = cardAmbientBackdrop,
                             size = 50.dp,
                             active = inWatchlist,
+                            enabled = !actionsDisabled,
                         ) {
                             Icon(
                                 imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
@@ -522,6 +531,7 @@ fun DetailScreen(
                                 backdrop = cardAmbientBackdrop,
                                 size = 50.dp,
                                 active = isSubscribed,
+                                enabled = !actionsDisabled,
                             ) {
                                 Icon(
                                     imageVector = if (isSubscribed) Icons.Rounded.Notifications else Icons.Rounded.NotificationsNone,

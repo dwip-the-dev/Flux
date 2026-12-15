@@ -87,6 +87,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -169,6 +170,20 @@ internal fun PluginsPanel(
 ) {
     val palette = LocalFluxPalette.current
     var repoUrlText by remember { mutableStateOf("") }
+    // URL submitted for install; only cleared once the install state
+    // reports success, so a failed install keeps the text for retry/edit.
+    var pendingInstallUrl by remember { mutableStateOf<String?>(null) }
+    var confirmRemoveCsRepoUrl by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(addonInstallState.busy, addonInstallState.message, addonInstallState.isError) {
+        val pending = pendingInstallUrl ?: return@LaunchedEffect
+        if (!addonInstallState.busy) {
+            if (!addonInstallState.isError && addonInstallState.message != null && repoUrlText == pending) {
+                repoUrlText = ""
+            }
+            pendingInstallUrl = null
+        }
+    }
+    val canInstallRepo = repoUrlText.isNotBlank() && !addonInstallState.busy
     val groupedRepos = remember(nuvioPlugins) {
         nuvioPlugins.groupBy { it.repoUrl }.entries.toList()
     }
@@ -292,10 +307,15 @@ internal fun PluginsPanel(
                         onValueChange = { repoUrlText = it },
                         backdrop = backdrop,
                         placeholder = "Plugin manifest URL",
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                        ),
                         onSubmit = {
                             if (repoUrlText.isNotBlank() && !addonInstallState.busy) {
+                                pendingInstallUrl = repoUrlText
                                 onInstallRepo(repoUrlText)
-                                repoUrlText = ""
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -303,24 +323,25 @@ internal fun PluginsPanel(
                     LiquidGlassButton(
                         onClick = {
                             if (repoUrlText.isNotBlank() && !addonInstallState.busy) {
+                                pendingInstallUrl = repoUrlText
                                 onInstallRepo(repoUrlText)
-                                repoUrlText = ""
                             }
                         },
                         backdrop = backdrop,
-                        primaryWhite = repoUrlText.isNotBlank(),
+                        primaryWhite = canInstallRepo,
+                        enabled = canInstallRepo,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (addonInstallState.busy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = if (repoUrlText.isNotBlank()) Color.Black else Color.White,
+                                color = if (canInstallRepo) Color.Black else Color.White,
                             )
                         }
                         Text(
                             text = "Install Plugin Repository",
-                            color = if (repoUrlText.isNotBlank()) Color.Black else Color.White.copy(alpha = 0.72f),
+                            color = if (canInstallRepo) Color.Black else Color.White.copy(alpha = 0.72f),
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -399,8 +420,28 @@ internal fun PluginsPanel(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                IconButton(onClick = { onRemoveCloudStreamRepo(repoUrl) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = Color(0xFFFF6B81))
+                                if (confirmRemoveCsRepoUrl == repoUrl) {
+                                    Text(
+                                        text = "Tap again to confirm",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFF6B81),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (confirmRemoveCsRepoUrl == repoUrl) {
+                                            confirmRemoveCsRepoUrl = null
+                                            onRemoveCloudStreamRepo(repoUrl)
+                                        } else {
+                                            confirmRemoveCsRepoUrl = repoUrl
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.DeleteOutline,
+                                        contentDescription = if (confirmRemoveCsRepoUrl == repoUrl) "Tap again to confirm remove" else "Remove",
+                                        tint = Color(0xFFFF6B81),
+                                    )
                                 }
                             }
                             plugins.forEach { cs ->

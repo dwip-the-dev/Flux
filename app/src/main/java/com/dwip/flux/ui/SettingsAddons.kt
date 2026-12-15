@@ -87,6 +87,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -163,6 +164,20 @@ internal fun AddonsPanel(
 ) {
     val palette = LocalFluxPalette.current
     var addonUrlText by remember { mutableStateOf("") }
+    // URL submitted for install; only cleared once the install state
+    // reports success, so a failed install keeps the text for retry/edit.
+    var pendingInstallUrl by remember { mutableStateOf<String?>(null) }
+    var confirmResetAddons by remember { mutableStateOf(false) }
+    LaunchedEffect(addonInstallState.busy, addonInstallState.message, addonInstallState.isError) {
+        val pending = pendingInstallUrl ?: return@LaunchedEffect
+        if (!addonInstallState.busy) {
+            if (!addonInstallState.isError && addonInstallState.message != null && addonUrlText == pending) {
+                addonUrlText = ""
+            }
+            pendingInstallUrl = null
+        }
+    }
+    val canInstallAddon = addonUrlText.isNotBlank() && !addonInstallState.busy
     val activeCount = remember(addons) { addons.count { it.enabled } }
     val catalogCount = remember(addons) { addons.sumOf { it.catalogs.size } }
     val quickStremio = remember(addons) {
@@ -187,9 +202,16 @@ internal fun AddonsPanel(
                 onBack = onBack,
                 trailing = {
                     LiquidGlassChip(
-                        label = "Defaults",
-                        selected = false,
-                        onClick = onResetAddons,
+                        label = if (confirmResetAddons) "Tap again to confirm reset" else "Reset to defaults",
+                        selected = confirmResetAddons,
+                        onClick = {
+                            if (confirmResetAddons) {
+                                confirmResetAddons = false
+                                onResetAddons()
+                            } else {
+                                confirmResetAddons = true
+                            }
+                        },
                         backdrop = backdrop,
                     )
                 },
@@ -230,10 +252,15 @@ internal fun AddonsPanel(
                         onValueChange = { addonUrlText = it },
                         backdrop = backdrop,
                         placeholder = "Addon URL (manifest.json or stremio://)",
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                        ),
                         onSubmit = {
                             if (addonUrlText.isNotBlank() && !addonInstallState.busy) {
+                                pendingInstallUrl = addonUrlText
                                 onInstallAddon(addonUrlText)
-                                addonUrlText = ""
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -241,24 +268,25 @@ internal fun AddonsPanel(
                     LiquidGlassButton(
                         onClick = {
                             if (addonUrlText.isNotBlank() && !addonInstallState.busy) {
+                                pendingInstallUrl = addonUrlText
                                 onInstallAddon(addonUrlText)
-                                addonUrlText = ""
                             }
                         },
                         backdrop = backdrop,
-                        primaryWhite = addonUrlText.isNotBlank(),
+                        primaryWhite = canInstallAddon,
+                        enabled = canInstallAddon,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (addonInstallState.busy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = if (addonUrlText.isNotBlank()) Color.Black else Color.White,
+                                color = if (canInstallAddon) Color.Black else Color.White,
                             )
                         }
                         Text(
                             text = "Install Addon",
-                            color = if (addonUrlText.isNotBlank()) Color.Black else Color.White.copy(alpha = 0.72f),
+                            color = if (canInstallAddon) Color.Black else Color.White.copy(alpha = 0.72f),
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -331,6 +359,7 @@ internal fun InstalledAddonCard(
     onRemove: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
+    var confirmRemove by remember(addon.id) { mutableStateOf(false) }
     val resourcesList = remember(addon) {
         buildList {
             if (addon.catalogs.isNotEmpty()) add("catalog")
@@ -425,8 +454,25 @@ internal fun InstalledAddonCard(
                 }
                 if (!addon.builtIn) {
                     Spacer(modifier = Modifier.width(6.dp))
-                    IconButton(onClick = onRemove, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFF6B81), modifier = Modifier.size(18.dp))
+                    if (confirmRemove) {
+                        Text(
+                            text = "Tap again to confirm",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFF6B81),
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (confirmRemove) onRemove() else confirmRemove = true
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = if (confirmRemove) "Tap again to confirm delete" else "Delete",
+                            tint = Color(0xFFFF6B81),
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

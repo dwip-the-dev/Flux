@@ -1,0 +1,379 @@
+/* Flux browser hub — served by the phone. Token bootstraps from the
+   embedded value (when opened via the paired link) into localStorage. */
+var EMBEDDED_TOKEN = "__TOKEN__";
+var token = localStorage.getItem('flux_token') || '';
+if (EMBEDDED_TOKEN) {
+  token = EMBEDDED_TOKEN;
+  localStorage.setItem('flux_token', token);
+  if (location.search.indexOf('t=') >= 0) {
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+}
+var requested = {};
+try { requested = JSON.parse(localStorage.getItem('flux_requested') || '{}'); } catch (e) { requested = {}; }
+var pendingAfterPair = null;
+var homeData = null;
+var ICON = {
+  star: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7L12 17.3 5.8 20.9l1.6-7L2 9.2l7.1-.6z"/></svg>',
+  check: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.2l-3.5-3.5L4 14.2l5 5 11-11-1.4-1.4z"/></svg>',
+  back: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg>'
+};
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function authed(path) {
+  if (!token) return path;
+  return path + (path.indexOf('?') >= 0 ? '&' : '?') + 't=' + encodeURIComponent(token);
+}
+function api(path, opts) {
+  return fetch(authed(path), opts).then(function (r) {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  });
+}
+function fmtTime(ms) {
+  if (!isFinite(ms) || ms < 0) ms = 0;
+  var s = Math.round(ms / 1000);
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return h > 0 ? h + ':' + p2(m) + ':' + p2(sec) : m + ':' + p2(sec);
+}
+function metaLine(item) {
+  var parts = [];
+  if (item.year) parts.push(esc(item.year));
+  if (item.rating) parts.push(ICON.star + ' ' + esc(item.rating));
+  return parts.join(' · ');
+}
+function saveRequested() { localStorage.setItem('flux_requested', JSON.stringify(requested)); }
+
+/* ---------------- pairing ---------------- */
+function openPair(after) {
+  pendingAfterPair = after || null;
+  $('pairModal').hidden = false;
+  $('pairError').textContent = '';
+  setTimeout(function () { $('pairInput').focus(); }, 50);
+}
+function closePair() { $('pairModal').hidden = true; pendingAfterPair = null; }
+function refreshPairButton() { $('pairBtn').hidden = !!token; }
+function requirePair(after) {
+  if (token) { after(); return true; }
+  openPair(after);
+  return false;
+}
+$('pairBtn').addEventListener('click', function () { openPair(null); });
+$('pairCancel').addEventListener('click', closePair);
+$('pairModal').addEventListener('click', function (e) { if (e.target === $('pairModal')) closePair(); });
+function submitPair() {
+  var v = $('pairInput').value.trim();
+  if (!v) { $('pairError').textContent = 'Enter the link code from the phone.'; return; }
+  token = v;
+  localStorage.setItem('flux_token', v);
+  refreshPairButton();
+  var after = pendingAfterPair;
+  closePair();
+  if (after) after();
+}
+$('pairConnect').addEventListener('click', submitPair);
+$('pairInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') submitPair(); });
+
+/* ---------------- request ---------------- */
+function doRequest(item, episodeLabel, btn) {
+  requirePair(function () {
+    var body = { id: item.id, type: item.type || 'movie', title: item.title || '', year: item.year || null, episodeLabel: episodeLabel || null };
+    fetch(authed('/api/request'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function () {
+        var key = item.id + '|' + (episodeLabel || '');
+        requested[key] = true; saveRequested();
+        if (btn) { btn.innerHTML = ICON.check + ' Requested'; btn.disabled = true; btn.classList.add('requested'); }
+        // Temporary status: back to the normal Request button after 5s.
+        setTimeout(function () {
+          delete requested[key]; saveRequested();
+          if (btn) {
+            btn.innerHTML = (btn.classList.contains('ep-request') ? 'Request' : 'Request this show');
+            btn.disabled = false;
+            btn.classList.remove('requested');
+          }
+        }, 5000);
+      })
+      .catch(function () { if (btn) btn.textContent = 'Try again'; });
+  });
+}
+function requestButton(item, episodeLabel, label) {
+  var key = item.id + '|' + (episodeLabel || '');
+  var done = !!requested[key];
+  return '<button class="btn-glass ep-request' + (done ? ' requested' : '') + '" data-request-id="' + esc(item.id) + '" data-request-type="' + esc(item.type || 'movie') + '" data-request-title="' + esc(item.title || '') + '" data-request-year="' + esc(item.year || '') + '" data-episode="' + esc(episodeLabel || '') + '"' + (done ? ' disabled' : '') + '>' + (done ? ICON.check + ' Requested' : esc(label || 'Request')) + '</button>';
+}
+document.addEventListener('click', function (e) {
+  var b = e.target && e.target.closest ? e.target.closest('[data-request-id]') : null;
+  if (!b) return;
+  doRequest({ id: b.getAttribute('data-request-id'), type: b.getAttribute('data-request-type'), title: b.getAttribute('data-request-title'), year: b.getAttribute('data-request-year') }, b.getAttribute('data-episode') || null, b);
+});
+
+/* ---------------- home ---------------- */
+function cardHtml(item) {
+  var art = item.backdrop || item.poster || '';
+  var meta = metaLine(item);
+  return '<button class="card" tabindex="0" data-open="' + esc(item.type || 'movie') + '/' + esc(item.id) + '" aria-label="' + esc(item.title) + '">' +
+    (art ? '<img loading="lazy" src="' + esc(art) + '" alt="" onerror="thisremove()">' : '') +
+    '<span class="card-grad"></span>' +
+    (item.rating ? '<span class="card-badge">' + ICON.star + ' ' + esc(item.rating) + '</span>' : '') +
+    '<span class="card-info"><span class="card-title">' + esc(item.title) + '</span>' +
+    (meta ? '<span class="card-meta">' + meta + '</span>' : '') + '</span></button>';
+}
+function thisremove() { /* image failed: gradient background remains */ }
+window.thisremove = thisremove;
+
+var heroItems = [];
+var heroIdx = 0;
+var heroHover = false;
+function setHeroItem(idx) {
+  if (!heroItems.length) return;
+  heroIdx = ((idx % heroItems.length) + heroItems.length) % heroItems.length;
+  var item = heroItems[heroIdx];
+  var img = $('heroImg');
+  img.style.opacity = '0';
+  setTimeout(function () {
+    img.src = item.backdrop || item.poster || '';
+    img.style.opacity = '1';
+  }, 260);
+  $('heroKicker').textContent = (item.type === 'series' ? 'Series' : 'Film') + (item.year ? ' · ' + item.year : '');
+  var logoEl = $('heroLogo');
+  var titleEl = $('heroTitle');
+  if (item.logo && logoEl) {
+    logoEl.style.display = 'block';
+    titleEl.style.display = 'none';
+    logoEl.src = item.logo;
+    logoEl.alt = item.title || '';
+    logoEl.onerror = function () { logoEl.style.display = 'none'; titleEl.style.display = 'block'; };
+  } else {
+    if (logoEl) logoEl.style.display = 'none';
+    titleEl.style.display = 'block';
+    titleEl.textContent = item.title || '';
+  }
+  $('heroOverview').textContent = item.overview || '';
+  var meta = '';
+  if (item.rating) meta += '<span>' + ICON.star + ' ' + esc(item.rating) + '</span>';
+  (item.genres || []).slice(0, 4).forEach(function (g) { meta += '<span>' + esc(g) + '</span>'; });
+  $('heroMeta').innerHTML = meta;
+  $('heroPlay').onclick = function () { location.hash = '#/title/' + (item.type || 'movie') + '/' + item.id; };
+  var rb = $('heroRequest');
+  var key = item.id + '|';
+  rb.innerHTML = requested[key] ? (ICON.check + ' Requested') : 'Request this show';
+  rb.classList.toggle('requested', !!requested[key]);
+  rb.disabled = !!requested[key];
+  rb.onclick = function () { doRequest(item, null, rb); };
+  var dots = $('heroDots');
+  if (dots) {
+    var all = dots.querySelectorAll('button');
+    for (var i = 0; i < all.length; i++) all[i].classList.toggle('active', i === heroIdx);
+  }
+}
+setInterval(function () {
+  if (heroHover || document.hidden || !$('homeView').offsetParent || heroItems.length < 2) return;
+  if (location.hash && location.hash !== '#/') return;
+  setHeroItem(heroIdx + 1);
+}, 6000);
+document.addEventListener('DOMContentLoaded', function () {
+  var hero = $('hero');
+  if (!hero) return;
+  hero.addEventListener('mouseenter', function () { heroHover = true; });
+  hero.addEventListener('mouseleave', function () { heroHover = false; });
+  hero.addEventListener('focusin', function () { heroHover = true; });
+  hero.addEventListener('focusout', function () { heroHover = false; });
+});
+
+function renderHome(data) {
+  homeData = data;
+  var rows = (data && data.rows) || [];
+  heroItems = [];
+  var seen = {};
+  rows.forEach(function (row) {
+    (row.items || []).forEach(function (it) {
+      if (it.backdrop && !seen[it.id] && heroItems.length < 8) { seen[it.id] = true; heroItems.push(it); }
+    });
+  });
+  if (!heroItems.length && rows.length && rows[0].items && rows[0].items.length) heroItems = [rows[0].items[0]];
+  var hero = $('hero');
+  hero.hidden = !heroItems.length;
+  var dots = $('heroDots');
+  if (dots) {
+    dots.innerHTML = '';
+    heroItems.forEach(function (it, i) {
+      var b = document.createElement('button');
+      b.setAttribute('aria-label', 'Featured ' + (i + 1) + ': ' + (it.title || ''));
+      b.addEventListener('click', function () { setHeroItem(i); });
+      dots.appendChild(b);
+    });
+  }
+  if (heroItems.length) setHeroItem(0);
+  var html = '';
+  rows.forEach(function (row) {
+    if (!row.items || !row.items.length) return;
+    html += '<section class="row"><h2 class="section-title">' + esc(row.title) + '</h2><div class="row-scroll">';
+    row.items.forEach(function (it) { html += cardHtml(it); });
+    html += '</div></section>';
+  });
+  $('rows').innerHTML = html;
+  $('homeStatus').textContent = html ? '' : 'No catalogue loaded — check the phone is online and try again.';
+}
+function loadHome() {
+  $('homeStatus').textContent = 'Loading…';
+  api('/api/home').then(renderHome).catch(function () { $('homeStatus').textContent = 'Could not load the catalogue.'; });
+}
+
+/* ---------------- streaming now ---------------- */
+function pollNow() {
+  fetch('/api/now').then(function (r) { return r.json(); }).then(function (st) {
+    var sec = $('nowSection');
+    if (!st || !st.playing) { sec.hidden = true; $('navNow').hidden = true; return; }
+    sec.hidden = false; $('navNow').hidden = false;
+    var art = st.backdrop || st.poster || '';
+    $('nowImg').src = art;
+    $('nowImg').style.display = art ? 'block' : 'none';
+    $('nowTitle').textContent = st.title || 'Now playing';
+    var remain = (st.durationMs > 0) ? (st.durationMs - st.positionMs) : 0;
+    $('nowSub').textContent = fmtTime(st.positionMs) + ' of ' + fmtTime(st.durationMs) + (remain > 0 ? ' · ' + fmtTime(remain) + ' left' : '');
+    $('nowBar').style.width = Math.round((st.progress || 0) * 100) + '%';
+  }).catch(function () { /* hub stays usable offline */ });
+}
+function goWatch() {
+  requirePair(function () { location.href = authed('/watch'); });
+}
+$('nowCard').addEventListener('click', goWatch);
+$('navNow').addEventListener('click', goWatch);
+setInterval(pollNow, 5000);
+
+/* ---------------- details ---------------- */
+function showView(which) {
+  $('homeView').hidden = which !== 'home';
+  $('detailsView').hidden = which !== 'details';
+  $('searchView').hidden = which !== 'search';
+  if (which === 'home') { $('navHome').classList.add('active'); } else { $('navHome').classList.remove('active'); }
+}
+function episodeRowHtml(item, ep) {
+  var label = 'S' + ep.season + ' E' + ep.episode;
+  var thumb = ep.thumbnail ? '<img loading="lazy" src="' + esc(ep.thumbnail) + '" alt="" onerror="this.style.display=\'none\'">' : '';
+  return '<div class="ep-row">' + thumb +
+    '<div class="ep-num">' + ep.episode + '</div>' +
+    '<div class="ep-info"><div class="ep-title">' + esc(ep.title) + '</div>' +
+    (ep.overview ? '<div class="ep-overview">' + esc(ep.overview) + '</div>' : '') +
+    '<div class="ep-overview">' + esc(label) + (ep.released ? ' · ' + esc(ep.released) : '') + '</div></div>' +
+    requestButton(item, label, 'Request') + '</div>';
+}
+function renderDetails(d) {
+  var item = { id: d.id, type: d.type, title: d.title, year: d.year };
+  var meta = '';
+  if (d.year) meta += '<span>' + esc(d.year) + '</span>';
+  if (d.runtime) meta += '<span>' + esc(d.runtime) + '</span>';
+  if (d.rating) meta += '<span>' + ICON.star + ' ' + esc(d.rating) + '</span>';
+  if (d.ageRating) meta += '<span class="badge">' + esc(d.ageRating) + '</span>';
+  var genres = (d.genres || []).map(function (g) { return '<span class="genre-chip">' + esc(g) + '</span>'; }).join('');
+  var cast = (d.cast || []).slice(0, 24).map(function (c) {
+    var photo = c.photo ? '<img loading="lazy" src="' + esc(c.photo) + '" alt="">' : '<div class="cast-initials">' + esc((c.name || '?').charAt(0)) + '</div>';
+    return '<div class="cast-chip">' + photo + '<div class="cast-name">' + esc(c.name) + '</div>' + (c.role ? '<div class="cast-role">' + esc(c.role) + '</div>' : '') + '</div>';
+  }).join('');
+  var crew = [];
+  if ((d.directors || []).length) crew.push('Director: ' + d.directors.join(', '));
+  if ((d.writers || []).length) crew.push('Writers: ' + d.writers.join(', '));
+
+  var epsBySeason = {};
+  (d.episodes || []).forEach(function (ep) { (epsBySeason[ep.season] = epsBySeason[ep.season] || []).push(ep); });
+  var seasons = Object.keys(epsBySeason).map(function (s) { return parseInt(s, 10); }).sort(function (a, b) { return a - b; });
+  var epsHtml = '';
+  if (seasons.length) {
+    var selSeason = seasons[0];
+    var pills = seasons.map(function (s) {
+      return '<button class="season-pill' + (s === selSeason ? ' active' : '') + '" data-season="' + s + '">Season ' + s + '</button>';
+    }).join('');
+    var list = epsBySeason[selSeason].map(function (ep) { return episodeRowHtml(item, ep); }).join('');
+    epsHtml = '<h3>Episodes</h3><div class="season-select" id="seasonPills">' + pills + '</div><div id="episodeList">' + list + '</div>';
+  }
+
+  var key = d.id + '|';
+  var reqDone = !!requested[key];
+  $('detailsView').innerHTML =
+    '<button class="backbtn" id="backBtn" aria-label="Back">' + ICON.back + '</button>' +
+    '<section class="details-hero">' +
+      (d.backdrop ? '<img class="bg" src="' + esc(d.backdrop) + '" alt="">' : '') +
+      '<div class="scrim"></div>' +
+      '<div class="details-inner">' +
+        (d.poster ? '<img class="details-poster" src="' + esc(d.poster) + '" alt="">' : '') +
+        '<div class="details-head">' + (d.logo
+          ? '<img class="details-logo" src="' + esc(d.logo) + '" alt="' + esc(d.title) + '" onerror="this.style.display=\'none\'"><h1 hidden>' + esc(d.title) + '</h1>'
+          : '<h1>' + esc(d.title) + '</h1>') +
+        '<div class="meta-line">' + meta + '</div>' +
+        (genres ? '<div class="genres">' + genres + '</div>' : '') +
+        (d.overview ? '<p class="overview">' + esc(d.overview) + '</p>' : '') +
+        '<button id="detailsRequest" class="btn-primary' + (reqDone ? '' : '') + '"' + (reqDone ? ' disabled' : '') + '>' + (reqDone ? (ICON.check + ' Requested') : 'Request this show') + '</button>' +
+        '</div></div></section>' +
+    '<section class="details-body">' +
+      (cast ? '<h3>Cast</h3><div class="cast-row">' + cast + '</div>' : '') +
+      (crew.length ? '<h3>Crew</h3><p class="overview">' + esc(crew.join(' · ')) + '</p>' : '') +
+      epsHtml +
+    '</section>';
+  showView('details');
+  window.scrollTo(0, 0);
+  var bb = $('backBtn');
+  if (bb) bb.addEventListener('click', function () { history.back(); });
+  var dr = $('detailsRequest');
+  if (dr) dr.addEventListener('click', function () { doRequest(item, null, dr); });
+  var pillsEl = $('seasonPills');
+  if (pillsEl) {
+    pillsEl.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('[data-season]') : null;
+      if (!b) return;
+      var s = parseInt(b.getAttribute('data-season'), 10);
+      var listEl = $('episodeList');
+      if (listEl) listEl.innerHTML = (epsBySeason[s] || []).map(function (ep) { return episodeRowHtml(item, ep); }).join('');
+      var all = pillsEl.querySelectorAll('.season-pill');
+      for (var i = 0; i < all.length; i++) all[i].classList.toggle('active', parseInt(all[i].getAttribute('data-season'), 10) === s);
+    });
+  }
+}
+function loadDetails(type, id) {
+  $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Loading…</div>';
+  showView('details');
+  api('/api/title?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(type))
+    .then(renderDetails)
+    .catch(function () { $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this title.</div>'; });
+}
+
+/* ---------------- search ---------------- */
+function doSearch(q) {
+  if (!q.trim()) { showView('home'); return; }
+  showView('search');
+  $('searchTitle').textContent = 'Results for “' + q + '”';
+  $('searchStatus').textContent = 'Searching…';
+  $('searchGrid').innerHTML = '';
+  api('/api/search?q=' + encodeURIComponent(q)).then(function (data) {
+    var items = (data && data.items) || [];
+    $('searchGrid').innerHTML = items.map(function (it) { return cardHtml(it); }).join('');
+    $('searchStatus').textContent = items.length ? '' : 'No results found.';
+  }).catch(function () { $('searchStatus').textContent = 'Search failed.'; });
+}
+$('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { location.hash = '#/search/' + encodeURIComponent($('searchInput').value.trim()); } });
+
+/* ---------------- routing ---------------- */
+function route() {
+  var h = location.hash || '';
+  var m = h.match(/^#\/title\/([^\/]+)\/(.+)$/);
+  if (m) { loadDetails(decodeURIComponent(m[1]), decodeURIComponent(m[2])); return; }
+  m = h.match(/^#\/search\/(.*)$/);
+  if (m) { doSearch(decodeURIComponent(m[1])); return; }
+  showView('home');
+}
+document.addEventListener('click', function (e) {
+  var c = e.target && e.target.closest ? e.target.closest('[data-open]') : null;
+  if (c) { location.hash = '#/title/' + c.getAttribute('data-open'); }
+});
+$('logoBtn').addEventListener('click', function () { location.hash = '#/'; showView('home'); });
+$('navHome').addEventListener('click', function () { location.hash = '#/'; showView('home'); });
+window.addEventListener('hashchange', route);
+
+refreshPairButton();
+route();
+pollNow();
+if (!homeData) loadHome();

@@ -283,15 +283,17 @@ object Http {
         .retryOnConnectionFailure(true)
         .build()
 
-    // Media path (ExoPlayer/downloads/updater): auto-follow incl. https->http
-    // is deliberate for CDN compatibility. OkHttp strips Authorization on
-    // cross-connection redirects and jar cookies stay domain-scoped (Secure
-    // cookies withheld on http); other caller headers are forwarded across
-    // redirects as browsers/media players do. No call timeout: streaming.
+    // Media path (ExoPlayer/downloads/updater): auto-follow redirects for
+    // CDN compatibility, but NEVER https->http downgrades (followSslRedirects
+    // off): a redirect must not strip TLS from a credentialed media URL.
+    // OkHttp strips Authorization on cross-connection redirects and jar
+    // cookies stay domain-scoped (Secure cookies withheld on http); other
+    // caller headers are forwarded across redirects as browsers/media
+    // players do. No call timeout: streaming.
     val playerClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)

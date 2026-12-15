@@ -1,31 +1,52 @@
 package com.dwip.flux.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.dwip.flux.ui.glass.LiquidGlassChip
+import com.dwip.flux.ui.glass.LiquidGlassToggle
 import com.kashif_e.backdrop.Backdrop
+import kotlinx.coroutines.delay
 
 /**
  * FluxStream (play in a browser on another device) settings. There is
  * deliberately no quality-mode choice anymore: browser-playable streams
  * are served as-is and everything else (10-bit HEVC, MKV, torrents…) is
- * transcoded on the phone automatically. Persisted defaults here are
- * audio routing and the preferred language.
+ * transcoded on the phone automatically. The browser server can be
+ * started/stopped here (playback retargets onto it later); the persisted
+ * defaults here are audio routing and auto-start on play. The global
+ * default language lives in Subtitles (its preferred tab), above the
+ * subtitle-track preference there.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -34,10 +55,22 @@ internal fun FluxStreamPanel(
     backdrop: Backdrop,
     onBack: () -> Unit,
     onAudioPhoneChange: (Boolean) -> Unit,
-    defaultLanguage: String = "",
-    onDefaultLanguageChange: (String) -> Unit = {},
+    serverRunning: Boolean = false,
+    serverUrl: String? = null,
+    onStartServer: () -> Unit = {},
+    onStopServer: () -> Unit = {},
+    autoCastOnPlay: Boolean = false,
+    onAutoCastOnPlayChange: (Boolean) -> Unit = {},
 ) {
     val palette = LocalFluxPalette.current
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2_000)
+            copied = false
+        }
+    }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -55,11 +88,101 @@ internal fun FluxStreamPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("Browser server", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    if (serverRunning) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (serverUrl != null) "Running — " else "Running",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.accent,
+                            )
+                            serverUrl?.let { link ->
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(link, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9AD1FF))
+                                }
+                            }
+                        }
+                        serverUrl?.let { link ->
+                            Text(
+                                text = "Open this address in a browser on the same WiFi. Play anything here and it appears under Streaming now on the hub.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                            LiquidGlassButton(
+                                onClick = {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("Flux browser link", link))
+                                    copied = true
+                                },
+                                backdrop = backdrop,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (copied) "Copied" else "Copy link",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        LiquidGlassButton(
+                            onClick = onStopServer,
+                            backdrop = backdrop,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Stop server", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Text(
+                            text = "Not running",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textMuted,
+                        )
+                        LiquidGlassButton(
+                            onClick = onStartServer,
+                            backdrop = backdrop,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Start server", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    SettingsHairline()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-start when playing", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Text(
+                                "When playback starts in the player, start the browser server automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        LiquidGlassToggle(
+                            checked = autoCastOnPlay,
+                            onCheckedChange = onAutoCastOnPlayChange,
+                            backdrop = backdrop,
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Text("Audio routing", style = MaterialTheme.typography.titleMedium, color = Color.White)
                     Text(
-                        text = "Where the sound plays when browser playback starts. You can still flip it per session in the player dialog.",
+                        text = "Applies when browser playback starts: where the sound plays. You can still flip it per session in the player dialog.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textMuted,
                     )
@@ -86,56 +209,11 @@ internal fun FluxStreamPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Text("Default language", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                    Text(
-                        text = "Kept top priority for both audio and subtitles — on this phone and in the browser — instead of a stream's own default language.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textMuted,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LiquidGlassChip(
-                            label = "Auto",
-                            selected = defaultLanguage.isBlank(),
-                            onClick = { onDefaultLanguageChange("") },
-                            backdrop = backdrop,
-                        )
-                        listOf(
-                            "en" to "English", "es" to "Spanish", "hi" to "Hindi",
-                            "fr" to "French", "de" to "German", "pt" to "Portuguese",
-                            "ja" to "Japanese", "ko" to "Korean", "ta" to "Tamil",
-                            "te" to "Telugu", "ml" to "Malayalam", "bn" to "Bengali",
-                            "mr" to "Marathi", "pa" to "Punjabi", "ur" to "Urdu",
-                            "ar" to "Arabic", "it" to "Italian", "ru" to "Russian",
-                            "zh" to "Chinese", "tr" to "Turkish",
-                        ).forEach { (code, name) ->
-                            LiquidGlassChip(
-                                label = name,
-                                selected = SubtitleLanguagePreference.canonical(code) ==
-                                    SubtitleLanguagePreference.canonical(defaultLanguage),
-                                onClick = { onDefaultLanguageChange(code) },
-                                backdrop = backdrop,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        item {
-            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text("How it works", style = MaterialTheme.typography.titleMedium, color = Color.White)
                     Text(
-                        text = "In the player, tap the Cast button and Start server. Open the link in a browser on any device on the same WiFi (laptop, tablet, TV browser…) to watch there. Streams the browser can't play directly (10-bit, MKV, torrents) are transcoded on this phone automatically.",
+                        text = "Start the server here (or leave Auto-start on), then open the address in a browser on any device on the same WiFi (laptop, tablet, TV browser…). Browse the hub there, tap Request on any title, and play it here — it appears under Streaming now on the hub. Streams the browser can't play directly (10-bit, MKV, torrents) are transcoded on this phone automatically.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textMuted,
                     )

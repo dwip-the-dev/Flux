@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.StatFs
 import android.provider.DocumentsContract
 import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
@@ -162,6 +163,11 @@ class DownloadService : Service() {
     private suspend fun runDownload(initial: DownloadTask) {
         val prefs = FluxApp.instance.prefs
         val cfg = prefs.downloadConfig
+        // 0 = unlimited (DownloadConfig.maxSizeGb <= 0); enforced against the
+        // advertised length below and again on every chunk in the copy loop.
+        val maxDownloadBytes = downloadSizeLimitBytes(cfg.maxSizeGb)
+        val sizeLimitError = "Download exceeds maximum file size limit " +
+            "(${Util.formatBytes(maxDownloadBytes) ?: "${cfg.maxSizeGb} GB"})."
         if (cfg.wifiOnly && !isWifiConnected(this)) {
             updateTask(initial.id) {
                 it.copy(status = DownloadStatus.PAUSED, errorMessage = "Waiting for Wi-Fi", speedBps = 0L)
@@ -223,6 +229,11 @@ class DownloadService : Service() {
 
             val reqBuilder = Request.Builder().url(downloadUrl).header("User-Agent", Http.UA)
             initial.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            // Identity (after per-task headers, so it wins): OkHttp's default
+            // transparent gzip would make Content-Length/Content-Range byte
+            // counts describe the compressed stream, not the file being
+            // written — resume offsets, totals and the size cap need raw bytes.
+            reqBuilder.header("Accept-Encoding", "identity")
             if (existingBytes > 0L) reqBuilder.header("Range", "bytes=$existingBytes-")
 
             // Decide append vs restart from the actual response BEFORE opening the target:
@@ -284,10 +295,6 @@ class DownloadService : Service() {
                 val resumeAccepted = resp.code == 206 && existingBytes > 0L &&
                     (rangeStart == null || rangeStart == existingBytes)
                 val effectiveExisting = if (resumeAccepted) existingBytes else 0L
-                val targetPair = openTargetOutput(this, cfg.downloadTreeUri, initial.localUri, safeName, append = resumeAccepted)
-                    ?: throw IllegalStateException("Could not open download folder. Re-select directory in Settings.")
-                val (targetUri, outputStream) = targetPair
-                updateTask(initial.id) { it.copy(localUri = targetUri, bytesDownloaded = effectiveExisting) }
 
                 val bodyLen = body.contentLength()
                 // A 206 may be only a slice of the file (Content-Range total
@@ -300,6 +307,31 @@ class DownloadService : Service() {
                 }
                 val total = totalForDownload(resumeAccepted, existingBytes, bodyLen, contentRangeTotal)
 
+                // Size/free-space prechecks BEFORE opening (or truncating) the
+                // target: both fail the task without creating a doomed partial.
+                // An unknown total (chunked, no Content-Range) skips both here;
+                // the copy-loop cap below still bounds what actually lands on disk.
+                if (exceedsDownloadSizeLimit(total, maxDownloadBytes)) {
+                    throw IllegalStateException(sizeLimitError)
+                }
+                val neededBytes = if (total > 0L) (total - effectiveExisting).coerceAtLeast(0L) else 0L
+                val destParent = downloadDestinationParent(this, cfg.downloadTreeUri, initial.localUri, append = resumeAccepted)
+                if (destParent != null && neededBytes > 0L) {
+                    val availableBytes = statFsAvailableBytes(destParent)
+                    if (!hasEnoughFreeSpace(availableBytes, neededBytes)) {
+                        throw IllegalStateException(
+                            "Not enough free space for this download " +
+                                "(${Util.formatBytes(neededBytes).orEmpty()} needed, " +
+                                "${Util.formatBytes(availableBytes).orEmpty()} available).",
+                        )
+                    }
+                }
+
+                val targetPair = openTargetOutput(this, cfg.downloadTreeUri, initial.localUri, safeName, append = resumeAccepted)
+                    ?: throw IllegalStateException("Could not open download folder. Re-select directory in Settings.")
+                val (targetUri, outputStream) = targetPair
+                updateTask(initial.id) { it.copy(localUri = targetUri, bytesDownloaded = effectiveExisting) }
+
                 var written = effectiveExisting
                 var lastTickMs = System.currentTimeMillis()
                 var bytesSinceTick = 0L
@@ -309,6 +341,7 @@ class DownloadService : Service() {
                 // (resume recomputes the offset from disk, not from prefs).
                 var lastPersistMs = lastTickMs
                 var lastNotifiedPct = -1
+                var sizeLimitExceeded = false
 
                 outputStream.use { out ->
                     body.byteStream().use { input ->
@@ -317,6 +350,14 @@ class DownloadService : Service() {
                             currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
                             if (n == -1) break
+                            // Mid-stream cap (unknown/lying advertised lengths):
+                            // stop before the chunk that would cross the limit
+                            // is written; the partial is deleted after the
+                            // streams close below.
+                            if (exceedsDownloadSizeLimit(written + n, maxDownloadBytes)) {
+                                sizeLimitExceeded = true
+                                break
+                            }
                             out.write(buf, 0, n)
                             written += n
                             bytesSinceTick += n
@@ -353,6 +394,14 @@ class DownloadService : Service() {
                         }
                         out.flush()
                     }
+                }
+
+                if (sizeLimitExceeded) {
+                    // Streams are closed by the use{} blocks above, so the
+                    // partial (plain file or SAF document) can be removed now;
+                    // the throw lands in the FAILED handler with this message.
+                    deleteLocalOutput(this, targetUri)
+                    throw IllegalStateException(sizeLimitError)
                 }
 
                 // A clean EOF short of the advertised length (dropped connection, or
@@ -610,6 +659,56 @@ class DownloadService : Service() {
         /** True when a known total was not met exactly at EOF (short or over-long). */
         internal fun isDownloadIncomplete(written: Long, total: Long): Boolean =
             total > 0L && written != total
+
+        /**
+         * Byte cap from [DownloadConfig.maxSizeGb]: non-positive means
+         * unlimited (the Settings slider's "Unlimited" state, matching the
+         * `> 0f` gates in the stream/download UI).
+         */
+        internal fun downloadSizeLimitBytes(maxSizeGb: Float): Long =
+            if (maxSizeGb > 0f) {
+                (maxSizeGb.toDouble() * 1024.0 * 1024.0 * 1024.0).toLong()
+            } else {
+                0L
+            }
+
+        /** True when a known byte count exceeds the cap; a zero cap is unlimited. */
+        internal fun exceedsDownloadSizeLimit(totalBytes: Long, maxBytes: Long): Boolean =
+            maxBytes > 0L && totalBytes > maxBytes
+
+        /** Unknown free space (<= 0) never false-rejects a download. */
+        internal fun hasEnoughFreeSpace(availableBytes: Long, neededBytes: Long): Boolean =
+            availableBytes <= 0L || neededBytes <= availableBytes
+
+        private fun statFsAvailableBytes(dir: File): Long {
+            var existing: File? = dir
+            while (existing != null && !existing.exists()) existing = existing.parentFile
+            val target = existing ?: return 0L
+            return runCatching { StatFs(target.absolutePath).availableBytes }
+                .getOrElse { runCatching { target.usableSpace }.getOrDefault(0L) }
+        }
+
+        /**
+         * Filesystem parent the next [openTargetOutput] file:// write will
+         * land in, mirroring its fallthrough (confined existing file, else
+         * the default app-external Flux dir). Null for SAF content://
+         * destinations, which have no local path to StatFs.
+         */
+        private fun downloadDestinationParent(
+            context: Context,
+            treeUriStr: String,
+            existingLocalUri: String?,
+            append: Boolean,
+        ): File? {
+            if (!existingLocalUri.isNullOrBlank()) {
+                if (existingLocalUri.startsWith("content://")) return null
+                confinedLocalFile(context, existingLocalUri)?.let { return it.parentFile }
+                if (append) return null
+            }
+            if (treeUriStr.startsWith("content://")) return null
+            val extDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
+            return File(extDir, "Flux")
+        }
 
         internal fun buildSafeFilename(title: String, quality: String?, url: String): String {
             // Extension from the URL PATH only: CDN query tokens/fragments often

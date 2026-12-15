@@ -74,6 +74,8 @@ import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -158,10 +160,13 @@ internal fun SubtitlesPanel(
     onUpdate: (SubtitleStyleConfig) -> Unit,
     onReset: () -> Unit,
     onPreferredLanguageChange: (String) -> Unit = {},
+    defaultLanguage: String = "",
+    onDefaultLanguageChange: (String) -> Unit = {},
     onSaveSubdlApiKey: (String) -> Unit = {},
 ) {
     var subdlText by remember(subdlApiKey) { mutableStateOf(subdlApiKey) }
     var subdlSaved by remember { mutableStateOf(false) }
+    var subdlVisible by remember { mutableStateOf(false) }
     val palette = LocalFluxPalette.current
     val swatches = listOf(
         "White" to 0xFFFFFFFFL,
@@ -189,6 +194,17 @@ internal fun SubtitlesPanel(
         preferredSubtitleLanguages.none { SubtitleLanguagePreference.canonical(it.first) == currentLanguageCode }
     ) {
         preferredSubtitleLanguages + (currentLanguageCode to currentLanguageCode.uppercase())
+    } else {
+        preferredSubtitleLanguages
+    }
+    // Global Default language reuses the SAME list above (no second list);
+    // a stored code outside it still gets its own chip, mirroring Preferred.
+    val currentDefaultLanguageCode = SubtitleLanguagePreference.canonical(defaultLanguage)
+    val defaultLanguageOptions = if (
+        currentDefaultLanguageCode.isNotBlank() &&
+        preferredSubtitleLanguages.none { SubtitleLanguagePreference.canonical(it.first) == currentDefaultLanguageCode }
+    ) {
+        preferredSubtitleLanguages + (currentDefaultLanguageCode to currentDefaultLanguageCode.uppercase())
     } else {
         preferredSubtitleLanguages
     }
@@ -274,9 +290,40 @@ internal fun SubtitlesPanel(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Default language", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(
+                            "Global default: sets the top-priority language for both audio and embedded subtitles in playback " +
+                                "and browser casting, instead of a stream's own default language. This is separate from the " +
+                                "subtitle-track preference below (Preferred Language), which only orders subtitle tracks.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LiquidGlassChip(
+                                label = "Auto",
+                                selected = defaultLanguage.isBlank(),
+                                onClick = { onDefaultLanguageChange("") },
+                                backdrop = backdrop,
+                            )
+                            defaultLanguageOptions.forEach { (code, name) ->
+                                LiquidGlassChip(
+                                    label = name,
+                                    selected = SubtitleLanguagePreference.canonical(code) ==
+                                        SubtitleLanguagePreference.canonical(defaultLanguage),
+                                    onClick = { onDefaultLanguageChange(code) },
+                                    backdrop = backdrop,
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsHairline()
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Preferred Language", style = MaterialTheme.typography.titleMedium, color = Color.White)
                         Text(
-                            "Subtitles in this language are ordered first when picking a track.",
+                            "Applies to subtitle tracks only: subtitles in this language are ordered first when picking a track. " +
+                                "The global Default language above also guides audio track choice and browser casting.",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textMuted,
                         )
@@ -313,6 +360,16 @@ internal fun SubtitlesPanel(
                                     focusedTextColor = Color.White,
                                     unfocusedTextColor = Color.White,
                                 ),
+                                visualTransformation = if (subdlVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { subdlVisible = !subdlVisible }) {
+                                        Icon(
+                                            imageVector = if (subdlVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = if (subdlVisible) "Hide Subdl API key" else "Show Subdl API key",
+                                            tint = palette.textMuted,
+                                        )
+                                    }
+                                },
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(onClick = {

@@ -2,7 +2,13 @@ package com.dwip.flux.data
 
 import android.os.SystemClock
 import com.dwip.flux.ui.HlsPlaylistRewriter
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -15,6 +21,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
@@ -36,24 +44,45 @@ data class LanStream(
     val transcode: Boolean = false,
     /** Preferred audio language (from the player's audio hint) for track selection. */
     val audioLangHint: String? = null,
+    /** Artwork of the playing title (proxied by /api/now for the hub "Streaming now" card). */
+    val poster: String? = null,
+    val backdrop: String? = null,
+)
+
+/**
+ * A "Request this show/movie" submission from the browser hub page
+ * (`POST /api/request`): the phone-side integrator polls with
+ * [FluxLanServer.consumeShowRequest] and starts playback/resolution for
+ * this title (series requests may target one episode via [episodeLabel],
+ * e.g. "S2 E5"). [year] is the display-year string from the catalogue,
+ * kept verbatim (or null when unknown).
+ */
+data class LanCastShowRequest(
+    val id: String,
+    val type: String,
+    val title: String,
+    val year: String? = null,
+    val episodeLabel: String? = null,
 )
 
 
 
 /**
- * Phone-hosted LAN server for Play-on-PC: serves a minimal stream page at
- * `/`, range-proxies the current direct media at `/stream`, rewrites and
- * proxies HLS playlists/segments (under `/hls/` and `/seg/`), serves
- * subtitle text at `/subtitle`, and publishes the phone playback state at
- * `/state` so the PC page mirrors the phone timeline (phone is master;
- * the page applies seek/rate corrections itself).
+ * Phone-hosted LAN server for Play-on-PC: serves the browse hub page at
+ * `/` (public catalogue APIs under `/api/…` + image proxy at `/img`), the
+ * minimal stream page at `/watch`, range-proxies the current direct media
+ * at `/stream`, rewrites and proxies HLS playlists/segments (under
+ * `/hls/` and `/seg/`), serves subtitle text at `/subtitle`, and publishes
+ * the phone playback state at `/state` so the PC page mirrors the phone
+ * timeline (phone is master; the page applies seek/rate corrections itself).
  *
  * Raw sockets on purpose: no new dependency, full control over Range
  * passthrough (browser `<video>` seeking depends on 206 relaying), and
  * `Connection: close` framing keeps every response trivially correct.
- * Every route requires the per-start token (`?t=…`, embedded in the link
- * the user opens); threads are daemons and client sockets are tracked so
- * [stop] tears everything down immediately.
+ * Streaming/control routes require the per-start token (`?t=…`, embedded
+ * in the link the user opens); the public hub/browse routes listed in
+ * [isPublicHubPath] do not. Threads are daemons and client sockets are
+ * tracked so [stop] tears everything down immediately.
  */
 class FluxLanServer(
     private val cacheDir: File,
@@ -219,6 +248,17 @@ class FluxLanServer(
     private val clients: MutableSet<Socket> = Collections.synchronizedSet(mutableSetOf())
     private val activeCalls: MutableSet<okhttp3.Call> = Collections.synchronizedSet(mutableSetOf())
 
+    // Upstream fetches follow redirects manually (see
+    // executeFollowingRedirects): derived from the media client so the
+    // cookie jar/timeouts match, with auto-follow off so the
+    // public->non-public, https-downgrade, and credential-forwarding
+    // policy is applied to every hop instead of OkHttp's defaults.
+    private val noFollowClient: OkHttpClient = Http.playerClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+    private val upstreamRedirectCodes = intArrayOf(301, 302, 303, 307, 308)
+
     @Volatile
     private var executor = newExecutor()
 
@@ -247,6 +287,36 @@ class FluxLanServer(
 
     @Volatile
     private var pendingControlPosMs: Long = -1L
+
+    // Hub "Request this show/movie" submissions (POST /api/request): a new
+    // request overwrites any unconsumed one; the phone-side integrator
+    // polls consumeShowRequest() (e.g. from the ViewModel) to act on it.
+    @Volatile
+    private var pendingShowRequest: LanCastShowRequest? = null
+
+    /** The latest unconsumed hub show request, without clearing it. */
+    fun peekShowRequest(): LanCastShowRequest? = pendingShowRequest
+
+    /** Returns and clears the latest hub show request, if any. */
+    fun consumeShowRequest(): LanCastShowRequest? {
+        val request = pendingShowRequest
+        pendingShowRequest = null
+        return request
+    }
+
+    // /api/home catalogue cache: the four Cinemeta lists are fetched at
+    // most once per TTL window (double-checked under homeCacheLock so a
+    // burst of hub loads coalesces onto a single fetch round).
+    @Volatile
+    private var homeCacheJson: String? = null
+
+    @Volatile
+    private var homeCacheAtMs: Long = 0L
+
+    private val homeCacheLock = Any()
+
+    private val hubTtIdRegex = Regex("^tt\\d{7,8}$")
+    private val hubTmdbIdRegex = Regex("^tmdb:\\d+$")
 
     /** Returns and clears the latest PC-issued control command, if any. */
     fun consumeControl(): Pair<String, Long>? {
@@ -473,15 +543,40 @@ class FluxLanServer(
                 socket.tcpNoDelay = true
                 socket.soTimeout = 30_000
                 val input = socket.getInputStream().buffered()
+                // Absolute (monotonic) deadline across head + body reads:
+                // per-read socket timeouts alone let a slow-loris client
+                // trickle bytes indefinitely, each read resetting its own
+                // timeout. ~10s total for the request to arrive.
+                val deadlineNs = System.nanoTime() + 10_000_000_000L
                 socket.soTimeout = 10_000
-                val head = readRequestHead(input) ?: return
-                socket.soTimeout = 30_000
+                val head = readRequestHead(input, deadlineNs) ?: return
                 val parts = head.first.split(" ").filter { it.isNotEmpty() }
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
                 val target = parts[1]
                 val headers = head.second
-                val body = readBody(input, headers["content-length"]?.toIntOrNull() ?: 0)
+                // Authenticate from the request line BEFORE consuming the
+                // body: a token mismatch on a non-public route gets an
+                // immediate 403 without reading (or waiting for) a
+                // potentially stalled body. Public hub/browse paths (see
+                // isPublicHubPath) skip the check; route() re-checks the
+                // token as a backstop.
+                val requestPath = target.substringBefore('?')
+                if (!isPublicHubPath(requestPath) &&
+                    parseQuery(target.substringAfter('?', ""))["t"] != token
+                ) {
+                    writeText(socket.getOutputStream(), 403, "text/plain", "Forbidden")
+                    return
+                }
+                // Bound the body read by the time actually remaining.
+                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L)
+                    .coerceIn(1L, 10_000L)
+                socket.soTimeout = remainingMs.toInt()
+                val body = readBody(
+                    input,
+                    headers["content-length"]?.toIntOrNull() ?: 0,
+                    deadlineNs,
+                ) ?: return
                 route(socket.getOutputStream(), method, target, headers, body)
             }
         } catch (e: Exception) {
@@ -500,13 +595,41 @@ class FluxLanServer(
     ) {
         val path = target.substringBefore('?')
         val query = parseQuery(target.substringAfter('?', ""))
-        if (query["t"] != token) {
+        val authed = query["t"] == token
+        if (!authed && !isPublicHubPath(path)) {
             writeText(out, 403, "text/plain", "Forbidden")
             return
         }
         val snap = stream
         when {
             path == "/" || path == "/index.html" -> {
+                // Browse hub: public, and it works before any stream is
+                // selected. Only an authenticated caller gets the token
+                // embedded (the page stores it and strips ?t= from the URL).
+                // A downloaded auto-update (cacheDir/fluxStream/index.html,
+                // see HubUpdater) replaces the bundled page when present.
+                val effectiveToken = if (authed) token else ""
+                val updatedIndex = File(cacheDir, "fluxStream/index.html")
+                val html = if (updatedIndex.isFile && updatedIndex.length() in 1..2_000_000L) {
+                    runCatching {
+                        updatedIndex.readText(Charsets.UTF_8)
+                            .replace("__TOKEN__", escapeHubToken(effectiveToken))
+                    }.getOrDefault(LanCastHubPage.html(effectiveToken))
+                } else {
+                    LanCastHubPage.html(effectiveToken)
+                }
+                writeText(out, 200, "text/html; charset=utf-8", html, cacheControl = "no-cache")
+            }
+            path.startsWith("/fluxStream/") -> {
+                serveFluxStreamFile(out, path.removePrefix("/fluxStream/"), if (authed) token else "")
+            }
+            path == "/api/home" -> serveHome(out)
+            path == "/api/title" -> serveTitle(out, query)
+            path == "/api/search" -> serveSearch(out, query)
+            path == "/api/now" -> serveNow(out, snap)
+            path == "/img" -> serveImage(out, query)
+            path == "/api/request" && method == "POST" -> serveShowRequest(out, body)
+            path == "/watch" -> {
                 if (snap == null) {
                     writeText(out, 404, "text/plain", "No stream selected")
                     return
@@ -652,30 +775,517 @@ class FluxLanServer(
         }
     }
 
+    // ------------------------------------------------------------ hub APIs
+
+    /**
+     * Paths reachable without the token: the hub page itself plus its
+     * read-only catalogue/search/now APIs and the artwork proxy. Every
+     * other route (stream page, media, HLS, subtitles, control, state,
+     * and POST /api/request) requires `?t=` == token.
+     */
+    private fun isPublicHubPath(path: String): Boolean = path == "/" ||
+        path == "/index.html" ||
+        path == "/api/home" ||
+        path == "/api/title" ||
+        path == "/api/search" ||
+        path == "/api/now" ||
+        path == "/img" ||
+        path.startsWith("/fluxStream/")
+
+    /** Percent-decoded query value (parseQuery keeps raw pairs; the hub encodes q/u/id). */
+    private fun decodedQuery(query: Map<String, String>, key: String): String {
+        val raw = query[key] ?: return ""
+        return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    }
+
+    private fun isValidHubMediaId(id: String): Boolean =
+        hubTtIdRegex.matches(id) || hubTmdbIdRegex.matches(id)
+
+    private fun hubTypeOf(item: MediaItem): String = when (item.kind) {
+        MediaKind.SERIES -> "series"
+        MediaKind.MOVIE -> "movie"
+        MediaKind.UNKNOWN -> {
+            val raw = item.rawType?.trim()?.lowercase()
+            if (raw == "series" || raw == "tv" || raw == "anime") "series" else "movie"
+        }
+    }
+
+    /** Rewrites a remote artwork URL to the local proxy, or null when absent. */
+    private fun imageProxyUrl(url: String?): String? {
+        val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return "/img?u=" + URLEncoder.encode(trimmed, "UTF-8")
+    }
+
+    private fun putNullableString(json: JSONObject, key: String, value: String?) {
+        json.put(key, value ?: JSONObject.NULL)
+    }
+
+    /** Hub item shape shared by /api/home rows and /api/search results. */
+    private fun hubItemJson(item: MediaItem): JSONObject {
+        val genres = JSONArray()
+        item.genres.forEach { genres.put(it) }
+        return JSONObject()
+            .put("id", item.id)
+            .put("type", hubTypeOf(item))
+            .put("title", item.title)
+            .apply {
+                putNullableString(this, "year", item.year)
+                putNullableString(this, "rating", item.rating)
+                putNullableString(this, "poster", imageProxyUrl(item.poster))
+                putNullableString(this, "backdrop", imageProxyUrl(item.backdrop))
+                putNullableString(this, "logo", imageProxyUrl(item.logo))
+                putNullableString(this, "overview", item.overview)
+                put("genres", genres)
+            }
+    }
+
+    private fun writeJsonError(out: OutputStream, code: Int, message: String) {
+        writeText(out, code, "application/json", JSONObject().put("error", message).toString())
+    }
+
+    /**
+     * GET /api/home: the four Cinemeta lists as hub rows, cached for five
+     * minutes (double-checked under [homeCacheLock]). Each list degrades
+     * to empty on failure; items are capped at 30 per row and artwork is
+     * rewritten through /img (poster stays null when a title has none -
+     * the hub renders a gradient placeholder).
+     */
+    private fun serveHome(out: OutputStream) {
+        val fresh = homeCacheJson
+        if (fresh != null &&
+            SystemClock.elapsedRealtime() - homeCacheAtMs < 5 * 60 * 1000L
+        ) {
+            writeText(out, 200, "application/json", fresh)
+            return
+        }
+        var jsonToServe: String? = null
+        synchronized(homeCacheLock) {
+            val cached = homeCacheJson
+            if (cached != null &&
+                SystemClock.elapsedRealtime() - homeCacheAtMs < 5 * 60 * 1000L
+            ) {
+                jsonToServe = cached
+            } else {
+                val built = buildHomeJson()
+                homeCacheJson = built
+                homeCacheAtMs = SystemClock.elapsedRealtime()
+                jsonToServe = built
+            }
+        }
+        writeText(out, 200, "application/json", jsonToServe ?: """{"rows":[]}""")
+    }
+
+    private fun buildHomeJson(): String {
+        // Handler threads block anyway and CinemetaSource hops to IO
+        // internally; fetch the four lists concurrently so a slow
+        // catalogue does not serialise the hub's first paint.
+        val rowsData: List<Pair<String, List<MediaItem>>> = runBlocking {
+            val trendingMovies = async {
+                runCatching { CinemetaSource.trendingMovies() }.getOrDefault(emptyList())
+            }
+            val trendingSeries = async {
+                runCatching { CinemetaSource.trendingSeries() }.getOrDefault(emptyList())
+            }
+            val topRatedMovies = async {
+                runCatching { CinemetaSource.topRatedMovies() }.getOrDefault(emptyList())
+            }
+            val topRatedSeries = async {
+                runCatching { CinemetaSource.topRatedSeries() }.getOrDefault(emptyList())
+            }
+            listOf(
+                "Trending Movies" to trendingMovies.await(),
+                "Trending Series" to trendingSeries.await(),
+                "Top Rated Movies" to topRatedMovies.await(),
+                "Top Rated Series" to topRatedSeries.await(),
+            )
+        }
+        val rows = JSONArray()
+        for ((title, items) in rowsData) {
+            val arr = JSONArray()
+            items.take(30).forEach { arr.put(hubItemJson(it)) }
+            rows.put(JSONObject().put("title", title).put("items", arr))
+        }
+        return JSONObject().put("rows", rows).toString()
+    }
+
+    /**
+     * GET /api/title?id=&type=movie|series: full detail for one title.
+     * Only tt\d{7,8} / tmdb:\d+ ids are accepted (400 otherwise); the
+     * detail lookup uses a bare probe item and CinemetaSource fills in
+     * everything else.
+     */
+    private fun serveTitle(out: OutputStream, query: Map<String, String>) {
+        val id = decodedQuery(query, "id").trim()
+        val type = decodedQuery(query, "type").trim().lowercase()
+        if (!isValidHubMediaId(id)) {
+            writeJsonError(out, 400, "invalid id")
+            return
+        }
+        if (type != "movie" && type != "series") {
+            writeJsonError(out, 400, "invalid type")
+            return
+        }
+        val probe = MediaItem(
+            id = id,
+            title = "",
+            poster = null,
+            source = SourceId.CINEMETA,
+            kind = if (type == "series") MediaKind.SERIES else MediaKind.MOVIE,
+            imdbId = id.takeIf { it.startsWith("tt") },
+        )
+        val detail = runCatching { runBlocking { CinemetaSource.detail(probe) } }.getOrNull()
+        if (detail == null) {
+            writeJsonError(out, 502, "detail fetch failed")
+            return
+        }
+        val item = detail.item
+        val genres = JSONArray()
+        item.genres.forEach { genres.put(it) }
+        val cast = JSONArray()
+        val members = detail.castMembers.ifEmpty { detail.cast.map { CastMember(name = it) } }
+        for (member in members) {
+            cast.put(JSONObject()
+                .put("name", member.name)
+                .apply {
+                    putNullableString(this, "role", member.role)
+                    putNullableString(this, "photo", imageProxyUrl(member.photo))
+                })
+        }
+        val directors = JSONArray()
+        detail.directors.forEach { directors.put(it) }
+        val writers = JSONArray()
+        detail.writers.forEach { writers.put(it) }
+        val episodes = JSONArray()
+        for (episode in detail.episodes) {
+            episodes.put(JSONObject()
+                .put("season", episode.season)
+                .put("episode", episode.episode)
+                .put("title", episode.title)
+                .apply {
+                    putNullableString(this, "overview", episode.overview)
+                    putNullableString(this, "thumbnail", imageProxyUrl(episode.thumbnail))
+                    putNullableString(this, "released", episode.released)
+                })
+        }
+        val json = JSONObject()
+            .put("id", item.id.ifBlank { id })
+            .put("type", hubTypeOf(item))
+            .put("title", item.title)
+            .put("genres", genres)
+            .put("cast", cast)
+            .put("directors", directors)
+            .put("writers", writers)
+            .put("episodes", episodes)
+            .apply {
+                putNullableString(this, "year", item.year)
+                putNullableString(this, "rating", item.rating)
+                putNullableString(this, "runtime", detail.runtime ?: item.runtime)
+                putNullableString(this, "ageRating", detail.ageRating)
+                putNullableString(this, "overview", detail.synopsis ?: item.overview)
+                putNullableString(this, "backdrop", imageProxyUrl(detail.backdrop ?: item.backdrop))
+                putNullableString(this, "poster", imageProxyUrl(item.poster))
+                putNullableString(this, "logo", imageProxyUrl(item.logo))
+            }
+        writeText(out, 200, "application/json", json.toString())
+    }
+
+    /** GET /api/search?q=: Cinemeta search capped at 40 items (blank q -> empty). */
+    private fun serveSearch(out: OutputStream, query: Map<String, String>) {
+        val q = decodedQuery(query, "q").trim()
+        if (q.isEmpty()) {
+            writeText(out, 200, "application/json", JSONObject().put("items", JSONArray()).toString())
+            return
+        }
+        val items = runCatching { runBlocking { CinemetaSource.search(q) } }
+            .getOrDefault(emptyList())
+        val arr = JSONArray()
+        items.take(40).forEach { arr.put(hubItemJson(it)) }
+        writeText(out, 200, "application/json", JSONObject().put("items", arr).toString())
+    }
+
+    /**
+     * GET /api/now: what the phone is playing right now (hub "Streaming
+     * now" card). playing = a stream is selected and the phone has
+     * started (position > 0) or is not paused. Artwork fields are null
+     * today - LanStream carries no poster/backdrop; the hub falls back
+     * to a gradient card and will use them if they are ever populated.
+     */
+    private fun serveNow(out: OutputStream, snap: LanStream?) {
+        val posMs = phonePosMsValue
+        val durationMs = phoneDurationMsValue
+        val playing = snap != null && (posMs > 0L || !phonePausedValue)
+        val progress = if (durationMs > 0L) {
+            (posMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val json = JSONObject()
+            .put("playing", playing)
+            .put("title", snap?.title.orEmpty())
+            .put("progress", progress)
+            .put("positionMs", posMs)
+            .put("durationMs", durationMs)
+            .apply {
+                putNullableString(this, "backdrop", imageProxyUrl(snap?.backdrop))
+                putNullableString(this, "poster", imageProxyUrl(snap?.poster))
+            }
+        writeText(out, 200, "application/json", json.toString())
+    }
+
+    /**
+     * GET /img?u=: artwork proxy. Only public http(s) hosts are fetched
+     * (non-public literal hosts - loopback/RFC1918/link-local/metadata -
+     * are refused up front, and executeFollowingRedirects applies the
+     * same block plus the https-downgrade ban to every redirect hop).
+     * Bodies are capped at 5 MB and served publicly cacheable for a day.
+     */
+    private fun serveImage(out: OutputStream, query: Map<String, String>) {
+        val rawUrl = decodedQuery(query, "u").trim()
+        val targetUrl = rawUrl.toHttpUrlOrNull()
+        if (targetUrl == null || (targetUrl.scheme != "http" && targetUrl.scheme != "https")) {
+            writeJsonError(out, 400, "invalid url")
+            return
+        }
+        if (Http.isNonPublicHost(targetUrl.host)) {
+            writeJsonError(out, 403, "forbidden host")
+            return
+        }
+        var imageBytes: ByteArray? = null
+        var imageContentType = "image/jpeg"
+        try {
+            val (response, call) = executeFollowingRedirects(targetUrl, emptyMap())
+            try {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        val upstreamType = resp.header("Content-Type")
+                            ?.substringBefore(';')?.trim()?.lowercase()
+                        imageContentType = upstreamType?.takeIf { it.startsWith("image/") }
+                            ?: "image/jpeg"
+                        val input = resp.body?.byteStream()
+                        if (input != null) {
+                            input.use { streamIn ->
+                                val acc = ByteArrayOutputStream()
+                                val buffer = ByteArray(8192)
+                                var total = 0
+                                var overCap = false
+                                while (true) {
+                                    val n = streamIn.read(buffer)
+                                    if (n == -1) break
+                                    total += n
+                                    if (total > 5_000_000) {
+                                        overCap = true
+                                        break
+                                    }
+                                    acc.write(buffer, 0, n)
+                                }
+                                if (!overCap) imageBytes = acc.toByteArray()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                activeCalls.remove(call)
+            }
+        } catch (e: Exception) {
+            imageBytes = null
+        }
+        val bytes = imageBytes
+        if (bytes == null) {
+            writeText(out, 502, "text/plain", "Image fetch failed")
+            return
+        }
+        writeHead(
+            out,
+            code = 200,
+            contentType = imageContentType,
+            contentLength = bytes.size.toString(),
+            contentRange = null,
+            acceptRanges = null,
+            cacheControl = "public, max-age=86400",
+        )
+        out.write(bytes)
+        out.flush()
+    }
+
+    /**
+     * POST /api/request (authenticated): stores the hub's "Request this
+     * show" submission for the phone-side integrator to consume via
+     * [consumeShowRequest]. Validates the id pattern and field lengths;
+     * a new request overwrites any unconsumed one.
+     */
+    private fun serveShowRequest(out: OutputStream, body: ByteArray) {
+        val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+        if (json == null) {
+            writeJsonError(out, 400, "invalid json")
+            return
+        }
+        val id = json.optString("id").trim()
+        val type = json.optString("type").trim().lowercase()
+        val title = json.optString("title").trim()
+        val year = if (json.has("year") && !json.isNull("year")) {
+            json.optString("year").trim().takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
+        val episodeLabel = if (json.has("episodeLabel") && !json.isNull("episodeLabel")) {
+            json.optString("episodeLabel").trim().takeIf { it.isNotBlank() && it != "null" }
+        } else {
+            null
+        }
+        if (!isValidHubMediaId(id) || (type != "movie" && type != "series") ||
+            title.isEmpty() || title.length > 200 ||
+            (episodeLabel?.length ?: 0) > 200 || (year?.length ?: 0) > 32
+        ) {
+            writeJsonError(out, 400, "invalid request")
+            return
+        }
+        pendingShowRequest = LanCastShowRequest(
+            id = id,
+            type = type,
+            title = title,
+            year = year,
+            episodeLabel = episodeLabel,
+        )
+        writeText(out, 200, "application/json", JSONObject().put("ok", true).toString())
+    }
+
     // ------------------------------------------------------------- upstream
 
-    private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
-        var headersSent = false
-        try {
-            val builder = Request.Builder().url(url)
-            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
+    /**
+     * True when [targetHost] is the current stream URL's host, a subdomain
+     * of it, or its parent domain. Sibling subdomains do NOT count: they
+     * share a registrable domain but are a different origin, and stream
+     * credentials (Cookie/Authorization/…) must not leak to them.
+     */
+    private fun hostMatchesStreamHost(targetHost: String): Boolean {
+        val streamHost = stream?.url?.let {
+            runCatching { it.toHttpUrlOrNull() }.getOrNull()?.host
+        } ?: return false
+        val target = targetHost.lowercase().removeSuffix(".")
+        val expected = streamHost.lowercase().removeSuffix(".")
+        if (target.isEmpty() || expected.isEmpty()) return false
+        if (target == expected) return true
+        if (Http.isIpLiteral(target) || Http.isIpLiteral(expected)) return false
+        return target.endsWith(".$expected") || expected.endsWith(".$target")
+    }
+
+    /** Reduces any Referer header to its origin; drops an unparseable one. */
+    private fun reduceRefererToOrigin(headers: Map<String, String>): Map<String, String> {
+        val key = headers.keys.firstOrNull { it.equals("Referer", ignoreCase = true) }
+            ?: return headers
+        val parsed = headers[key]?.let { runCatching { it.toHttpUrlOrNull() }.getOrNull() }
+        val out = headers.toMutableMap()
+        if (parsed != null) out[key] = Http.originOf(parsed) else out.remove(key)
+        return out
+    }
+
+    /**
+     * Headers for the FIRST upstream request. Stream headers carry the
+     * credentials the extractor got for the stream host itself, so on any
+     * other host (CDN segment/key/subtitle/playlist hosts) sensitive
+     * headers are stripped up front and Referer is reduced to its origin.
+     * Uses [Http.isSensitiveHeader] (Authorization/Cookie/*token*/*secret*/
+     * *api-key* style names) rather than a local copy.
+     */
+    private fun initialUpstreamHeaders(
+        headers: Map<String, String>,
+        target: HttpUrl,
+    ): Map<String, String> {
+        if (hostMatchesStreamHost(target.host)) return headers
+        return reduceRefererToOrigin(headers.filterKeys { !Http.isSensitiveHeader(it) })
+    }
+
+    /**
+     * Executes a GET on [noFollowClient], following redirects manually
+     * (max 10 hops). Per hop:
+     *  - https→http downgrades abort the fetch;
+     *  - a public origin redirecting to a non-public literal host
+     *    (loopback/RFC1918/link-local/ULA/metadata — see
+     *    [Http.isPublicToNonPublicRedirect]) aborts the fetch;
+     *  - cross-origin hops permanently drop sensitive headers and reduce
+     *    Referer to its origin. Same-origin hops keep headers as-is.
+     *
+     * On success the final call stays registered in [activeCalls] (the
+     * caller removes it once the body is consumed/closed, preserving the
+     * stop()-cancels-stalled-body behaviour). Intermediate hop calls are
+     * unregistered here; any failure unregisters its call before throwing.
+     */
+    private fun executeFollowingRedirects(
+        startUrl: HttpUrl,
+        headers: Map<String, String>,
+    ): Pair<okhttp3.Response, okhttp3.Call> {
+        var currentUrl = startUrl
+        var carried: Map<String, String> = headers
+        val maxHops = 10
+        for (hop in 0..maxHops) {
+            val builder = Request.Builder().url(currentUrl)
+            val ua = carried.entries
+                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?: Http.UA
             builder.header("User-Agent", ua)
-            for ((name, value) in headers) {
+            for ((name, value) in carried) {
                 if (!name.equals("User-Agent", ignoreCase = true)) {
                     runCatching { builder.addHeader(name, value) }
                 }
             }
+            val call = noFollowClient.newCall(builder.build())
+            activeCalls.add(call)
+            val response = try {
+                call.execute()
+            } catch (e: Exception) {
+                activeCalls.remove(call)
+                throw e
+            }
+            val location = response.header("Location")
+            if (response.code !in upstreamRedirectCodes || location.isNullOrBlank()) {
+                return response to call
+            }
+            val nextUrl = currentUrl.resolve(location)
+            if (nextUrl == null || hop == maxHops) {
+                response.close()
+                activeCalls.remove(call)
+                throw IOException("upstream redirect rejected")
+            }
+            if ((currentUrl.scheme == "https" && nextUrl.scheme == "http") ||
+                Http.isPublicToNonPublicRedirect(currentUrl, nextUrl)
+            ) {
+                response.close()
+                activeCalls.remove(call)
+                throw IOException("upstream redirect blocked")
+            }
+            if (!Http.sameOrigin(currentUrl, nextUrl)) {
+                carried = reduceRefererToOrigin(
+                    carried.filterKeys { !Http.isSensitiveHeader(it) },
+                )
+            }
+            response.close()
+            activeCalls.remove(call)
+            currentUrl = nextUrl
+        }
+        throw IOException("upstream redirect rejected")
+    }
+
+    private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
+        var headersSent = false
+        try {
+            val targetUrl = url.toHttpUrlOrNull() ?: throw IOException("bad upstream url")
+            val carried = initialUpstreamHeaders(headers, targetUrl).toMutableMap()
             // Media must never be gzip-transformed: it would corrupt byte
             // ranges and add latency for zero benefit on a LAN.
-            builder.header("Accept-Encoding", "identity")
-            range?.let { runCatching { builder.header("Range", it) } }
-            val call = Http.playerClient.newCall(builder.build())
-            activeCalls.add(call)
+            carried.keys.filter { it.equals("Accept-Encoding", ignoreCase = true) }
+                .toList().forEach { carried.remove(it) }
+            carried["Accept-Encoding"] = "identity"
+            range?.let {
+                carried.keys.filter { it.equals("Range", ignoreCase = true) }
+                    .toList().forEach { name -> carried.remove(name) }
+                carried["Range"] = it
+            }
             // Stay registered until the body has fully streamed (not just
             // until headers arrive): stop() cancels activeCalls, which is
             // the only way to abort a body read stalled on a trickling
             // upstream after the LAN socket is closed.
-            val response = call.execute()
+            // executeFollowingRedirects registers the final call itself.
+            val (response, upstreamCall) = executeFollowingRedirects(targetUrl, carried)
             try {
             response.use { resp ->
                 val bodyStream = resp.body?.byteStream()
@@ -703,7 +1313,7 @@ class FluxLanServer(
                 }
             }
             } finally {
-                activeCalls.remove(call)
+                activeCalls.remove(upstreamCall)
             }
         } catch (e: Exception) {
             // Once upstream headers are relayed, a 502 status page would
@@ -1009,18 +1619,11 @@ class FluxLanServer(
         capBytes: Int,
     ): Pair<ByteArray, String>? {
         return try {
-            val builder = Request.Builder().url(url)
-            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: Http.UA
-            builder.header("User-Agent", ua)
-            for ((name, value) in headers) {
-                if (!name.equals("User-Agent", ignoreCase = true)) {
-                    runCatching { builder.addHeader(name, value) }
-                }
-            }
-            val call = Http.playerClient.newCall(builder.build())
-            activeCalls.add(call)
+            val targetUrl = url.toHttpUrlOrNull() ?: return null
+            val carried = initialUpstreamHeaders(headers, targetUrl)
+            val (response, call) = executeFollowingRedirects(targetUrl, carried)
             try {
-                call.execute().use { resp ->
+                response.use { resp ->
                     if (!resp.isSuccessful) return null
                     val finalUrl = resp.request.url.toString()
                     val input = resp.body?.byteStream() ?: return null
@@ -1082,17 +1685,57 @@ class FluxLanServer(
         return (1..10).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
     }
 
+    // Bind allowlist: only ever advertise/bind a private LAN address.
+    // VPN/tunnel/cellular interfaces (tun/ppp/rmnet/wg*) and public
+    // addresses are excluded so the listener can never end up exposed
+    // on a routed or metered interface just because it enumerated first.
+    private fun isExcludedBindInterface(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("tun") || n.startsWith("ppp") ||
+            n.startsWith("rmnet") || n.startsWith("wg")
+    }
+
+    private fun isPreferredBindInterface(name: String): Boolean {
+        if (isExcludedBindInterface(name)) return false
+        val n = name.lowercase()
+        return n.startsWith("wlan") || n.startsWith("eth")
+    }
+
+    /** Preferred interfaces plus AP-like ones (soft-AP / hotspot naming). */
+    private fun isFallbackBindInterface(name: String): Boolean {
+        if (isExcludedBindInterface(name)) return false
+        val n = name.lowercase()
+        return n.startsWith("wlan") || n.startsWith("eth") ||
+            n.startsWith("ap") || n.startsWith("swlan")
+    }
+
+    /** RFC1918 (10/8, 172.16/12, 192.168/16) or link-local (169.254/16) only. */
+    private fun isLanBindableIpv4(address: Inet4Address): Boolean {
+        val b = address.address
+        if (b.size != 4) return false
+        val a = b[0].toInt() and 0xFF
+        val second = b[1].toInt() and 0xFF
+        return a == 10 ||
+            (a == 172 && second in 16..31) ||
+            (a == 192 && second == 168) ||
+            (a == 169 && second == 254)
+    }
+
     private fun lanIpv4(): String? = runCatching {
         val ifaces = NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-        val preferred = ifaces
-            .filter { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+            .filter { it.isUp && !it.isLoopback && !isExcludedBindInterface(it.name) }
+        fun firstLan(candidates: List<NetworkInterface>) = candidates
             .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-        val any = ifaces
-            .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-        (preferred ?: any)?.hostAddress
+            .firstOrNull {
+                it is Inet4Address && !it.isLoopbackAddress && isLanBindableIpv4(it)
+            }
+        // Preferred wlan/eth tier first (unchanged), then the wider
+        // AP-like fallback — both restricted to LAN addresses above.
+        // No match in either tier fails closed (null): callers must not
+        // fall back to an arbitrary interface's public address.
+        val preferred = firstLan(ifaces.filter { isPreferredBindInterface(it.name) })
+        val fallback = firstLan(ifaces.filter { isFallbackBindInterface(it.name) })
+        (preferred ?: fallback)?.hostAddress
     }.getOrNull()
 
     private fun parseQuery(query: String): Map<String, String> {
@@ -1112,12 +1755,16 @@ class FluxLanServer(
      * Line-based parsing cannot lose sync on header values that merely
      * contain CR bytes, unlike a terminator-scan over raw bytes.
      */
-    private fun readRequestHead(input: InputStream): Pair<String, Map<String, String>>? {
+    private fun readRequestHead(
+        input: InputStream,
+        deadlineNs: Long,
+    ): Pair<String, Map<String, String>>? {
         val headers = mutableMapOf<String, String>()
         var requestLine: String? = null
         var total = 0
         while (true) {
-            val lineBytes = readLineBytes(input, 8192) ?: break
+            if (deadlineNs - System.nanoTime() <= 0L) return null
+            val lineBytes = readLineBytes(input, 8192, deadlineNs) ?: break
             total += lineBytes.size
             if (total > 16_384) break
             val line = lineBytes.toString(Charsets.ISO_8859_1).trimEnd('\r')
@@ -1132,14 +1779,18 @@ class FluxLanServer(
                 }
             }
         }
+        // A deadline expiry mid-head (often via the readLineBytes break
+        // above) must not be mistaken for a complete head.
+        if (deadlineNs - System.nanoTime() <= 0L) return null
         val first = requestLine ?: return null
         return first to headers
     }
 
     /** Reads one LF-terminated line (returned without the LF), capped. */
-    private fun readLineBytes(input: InputStream, cap: Int): ByteArray? {
+    private fun readLineBytes(input: InputStream, cap: Int, deadlineNs: Long): ByteArray? {
         val acc = ByteArrayOutputStream()
         while (true) {
+            if (deadlineNs - System.nanoTime() <= 0L) return null
             val b = input.read()
             if (b == -1) return if (acc.size() > 0) acc.toByteArray() else null
             if (b == 10) break
@@ -1149,12 +1800,14 @@ class FluxLanServer(
         return acc.toByteArray()
     }
 
-    private fun readBody(input: InputStream, contentLength: Int): ByteArray {
+    /** Null when the absolute deadline expires before the body arrives. */
+    private fun readBody(input: InputStream, contentLength: Int, deadlineNs: Long): ByteArray? {
         if (contentLength <= 0) return ByteArray(0)
         val capped = minOf(contentLength, 64 * 1024)
         val buffer = ByteArray(capped)
         var read = 0
         while (read < capped) {
+            if (deadlineNs - System.nanoTime() <= 0L) return null
             val n = input.read(buffer, read, capped - read)
             if (n == -1) break
             read += n
@@ -1162,11 +1815,76 @@ class FluxLanServer(
         return if (read == capped) buffer else buffer.copyOf(read)
     }
 
-    private fun writeText(out: OutputStream, code: Int, contentType: String, body: String) {
+    private fun writeText(
+        out: OutputStream,
+        code: Int,
+        contentType: String,
+        body: String,
+        cacheControl: String = "no-store",
+    ) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        writeHead(out, code, contentType, bytes.size.toString(), null, null)
+        writeHead(out, code, contentType, bytes.size.toString(), null, null, cacheControl = cacheControl)
         out.write(bytes)
         out.flush()
+    }
+
+    /** Minimal JS-string escaping for the hub token placeholder (same rules as LanCastHubPage). */
+    private fun escapeHubToken(text: String): String = buildString(text.length) {
+        for (c in text) {
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '<' -> append("\\u003c")
+                '>' -> append("\\u003e")
+                '\u2028' -> append("\\u2028")
+                '\u2029' -> append("\\u2029")
+                else -> if (c.code < 0x20) {
+                    append("\\u")
+                    append(c.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(c)
+                }
+            }
+        }
+    }
+
+    /**
+     * Serves auto-updatable hub assets from cacheDir/fluxStream/ (written by
+     * HubUpdater). Only simple filenames, no traversal; index/app/style fall
+     * back to 404 here because the bundled single-file hub needs none of them.
+     */
+    private fun serveFluxStreamFile(out: OutputStream, name: String, effectiveToken: String) {
+        if (!Regex("^[A-Za-z0-9._-]+$").matches(name) || name.contains("..")) {
+            writeText(out, 404, "text/plain", "Not found")
+            return
+        }
+        val file = File(cacheDir, "fluxStream/$name")
+        if (!file.isFile || file.length() !in 1..2_000_000L) {
+            // Bundled fallback for the entry page only.
+            if (name == "index.html") {
+                writeText(out, 200, "text/html; charset=utf-8", LanCastHubPage.html(effectiveToken), cacheControl = "no-cache")
+            } else {
+                writeText(out, 404, "text/plain", "Not found")
+            }
+            return
+        }
+        val contentType = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "html" -> "text/html; charset=utf-8"
+            "css" -> "text/css; charset=utf-8"
+            "js" -> "application/javascript; charset=utf-8"
+            "json" -> "application/json; charset=utf-8"
+            else -> "application/octet-stream"
+        }
+        val text = runCatching { file.readText(Charsets.UTF_8) }.getOrElse {
+            writeText(out, 404, "text/plain", "Not found")
+            return
+        }
+        val served = if (name.endsWith(".html") || name.endsWith(".js")) {
+            text.replace("__TOKEN__", escapeHubToken(effectiveToken))
+        } else {
+            text
+        }
+        writeText(out, 200, contentType, served, cacheControl = "public, max-age=3600")
     }
 
     private fun writeHead(
@@ -1176,10 +1894,12 @@ class FluxLanServer(
         contentLength: String?,
         contentRange: String?,
         acceptRanges: String?,
+        cacheControl: String = "no-store",
     ) {
         val reason = when (code) {
             200 -> "OK"
             206 -> "Partial Content"
+            400 -> "Bad Request"
             403 -> "Forbidden"
             404 -> "Not Found"
             416 -> "Range Not Satisfiable"
@@ -1192,7 +1912,9 @@ class FluxLanServer(
         contentLength?.let { sb.append("Content-Length: ").append(it).append("\r\n") }
         contentRange?.let { sb.append("Content-Range: ").append(it).append("\r\n") }
         acceptRanges?.let { sb.append("Accept-Ranges: ").append(it).append("\r\n") }
-        sb.append("Cache-Control: no-store\r\n")
+        sb.append("Cache-Control: ").append(cacheControl).append("\r\n")
+        sb.append("X-Content-Type-Options: nosniff\r\n")
+        sb.append("Referrer-Policy: no-referrer\r\n")
         sb.append("Connection: close\r\n")
         sb.append("\r\n")
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))

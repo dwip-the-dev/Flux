@@ -148,22 +148,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Auth-status color heuristic (V9/UB3 leftover fix): the VM exposes only
- * `String?` messages (no isError flag), so a message is styled as an error
- * when it contains fail/error/invalid/expired/rejected (case-insensitive)
- * and as success (green) otherwise. "rejected" additionally covers the
- * Debrid VM's "$label key rejected (HTTP …)" wording. Trade-off: guidance /
- * progress copy ("Paste … first.", "Checking …", "Disconnected …") also
- * renders green until the VM exposes a typed status.
+ * Auth-status color heuristic: the VM exposes only `String?` messages (no
+ * isError flag), so a message is styled as an error when it contains
+ * fail/error/invalid/expired/rejected (case-insensitive; "rejected" covers
+ * the Debrid VM's "$label key rejected (HTTP …)" wording), as success
+ * (green) only when it looks like a success (synced/saved/signed in/key OK/
+ * up to date/…), and muted otherwise. Guidance/progress copy ("Paste …
+ * first.", "Checking …", "Disconnected …") therefore renders in the muted
+ * text color instead of green-by-default. "Disconnected …" is forced muted
+ * before the success check so it can never match a success keyword.
  */
-internal fun authStatusColor(message: String): Color =
-    if (listOf("fail", "error", "invalid", "expired", "rejected")
-            .any { message.contains(it, ignoreCase = true) }
-    ) {
-        Color(0xFFFF7A7A)
-    } else {
-        Color(0xFF6EE7B7)
+@Composable
+internal fun authStatusColor(message: String): Color {
+    val palette = LocalFluxPalette.current
+    val lower = message.lowercase()
+    return when {
+        listOf("fail", "error", "invalid", "expired", "rejected")
+            .any { lower.contains(it) } -> Color(0xFFFF7A7A)
+        lower.contains("disconnect") -> palette.textMuted
+        listOf("success", "succeeded", "synced", "saved", "signed in", "key ok", "up to date", "✓")
+            .any { lower.contains(it) } -> palette.success
+        else -> palette.textMuted
     }
+}
 
 @Composable
 internal fun SettingsSubHeader(
