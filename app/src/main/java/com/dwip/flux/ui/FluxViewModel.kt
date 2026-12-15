@@ -5089,7 +5089,7 @@ class FluxViewModel : ViewModel() {
      * instead of a stream's manifest default. Blank = auto (clears only
      * the global default; per-type hints are left untouched).
      */
-    fun setDefaultLanguage(language: String) {
+    fun updateDefaultLanguage(language: String) {
         val clean = SubtitleLanguagePreference.canonical(language)
         prefs.defaultLanguage = clean
         defaultLanguage = clean
