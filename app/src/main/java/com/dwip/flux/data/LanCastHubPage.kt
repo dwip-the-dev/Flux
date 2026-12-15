@@ -772,3 +772,4 @@ internal object LanCastHubPage {
 </body>
 </html>
 """
+}

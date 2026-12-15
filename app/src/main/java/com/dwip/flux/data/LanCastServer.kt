@@ -1184,8 +1184,8 @@ class FluxLanServer(
      * credentials the extractor got for the stream host itself, so on any
      * other host (CDN segment/key/subtitle/playlist hosts) sensitive
      * headers are stripped up front and Referer is reduced to its origin.
-     * Uses [Http.isSensitiveHeader] (Authorization/Cookie/*token*/*secret*/
-     * *api-key* style names) rather than a local copy.
+     * Uses [Http.isSensitiveHeader] (Authorization/Cookie and
+     * token/secret/api-key style names) rather than a local copy.
      */
     private fun initialUpstreamHeaders(
         headers: Map<String, String>,
