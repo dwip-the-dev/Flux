@@ -1,5 +1,6 @@
 package com.dwip.flux.ui
 
+import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -12,8 +13,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -98,21 +101,21 @@ internal val FluxTypography = Typography(
     bodyMedium = TextStyle(fontSize = 13.5.sp, lineHeight = 20.sp),
     bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
     labelLarge = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    labelMedium = TextStyle(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.15.sp),
-    labelSmall = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
+    labelMedium = TextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.15.sp),
+    labelSmall = TextStyle(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
 )
 
 /**
  * Extra text styles with no Material3 [Typography] slot, exposed separately
  * for call sites to adopt directly. [labelTimer] mirrors labelMedium's
- * 11.5sp SemiBold metrics (so player-timer sites can swap it in with no
+ * 12.5sp SemiBold metrics (so player-timer sites can swap it in with no
  * size/weight jump) and adds tabular numbers + zero tracking so mm:ss
  * readouts don't jitter as digits change width.
  */
 object FluxTextStyles {
     /** Tabular-nums label for player timers / counters. */
     val labelTimer = TextStyle(
-        fontSize = 11.5.sp,
+        fontSize = 12.5.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.sp,
         fontFeatureSettings = "tnum",
@@ -175,6 +178,32 @@ object FluxMotion {
     /** Press scale spring — preserves Components' card-press 0.65/480. */
     val pressSpec: FiniteAnimationSpec<Float> =
         spring<Float>(dampingRatio = 0.65f, stiffness = 480f)
+
+    /**
+     * True when the system animator duration scale is 0 (developer-options /
+     * accessibility "remove animations"): press/scale motion should fall back
+     * to alpha-only with the scale target fixed at 1f. Read once per context
+     * (remembered), so toggling the setting while the app is alive takes
+     * effect on activity recreation — matching platform behaviour elsewhere.
+     * The [pageSpec]/[pressSpec] vals above stay context-free (existing call
+     * sites outside ui/glass consume them directly); consumers with their own
+     * scale reads gate those reads on this instead.
+     */
+    @Composable
+    fun rememberReducedMotion(): Boolean {
+        val context = LocalContext.current
+        return remember(context) {
+            try {
+                Settings.Global.getFloat(
+                    context.contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                ) == 0f
+            } catch (e: Settings.SettingNotFoundException) {
+                false
+            }
+        }
+    }
 }
 
 @Composable

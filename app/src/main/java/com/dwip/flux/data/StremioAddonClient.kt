@@ -280,6 +280,13 @@ object StremioAddonClient {
         if (trimmed.isBlank()) return null
 
         val lower = trimmed.lowercase()
+        // OAuth callback hosts are never install links (simkl-auth /
+        // anilist-auth OS callbacks must not become staged installs).
+        if (lower.startsWith("flux://trakt-auth") || lower.startsWith("flux://simkl-auth") ||
+            lower.startsWith("flux://anilist-auth")
+        ) {
+            return null
+        }
         if (lower.startsWith("stremio://") || lower.startsWith("nuvio://") || lower.startsWith("flux://")) {
             val queryIdx = trimmed.indexOf('?')
             if (queryIdx >= 0) {

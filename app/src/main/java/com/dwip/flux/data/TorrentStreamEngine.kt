@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import android.os.StatFs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -130,6 +131,44 @@ object TorrentStreamEngine {
         }
     }
 
+    /**
+     * Canonical confinement for a torrent-supplied relative path: rejects
+     * blank/NUL/backslash/absolute paths and any empty, "." or ".."
+     * component, then requires the canonical file to sit strictly under
+     * the canonical [torrentDir]. Canonicalization also resolves symlinked
+     * ancestors that already exist, so a planted symlink cannot redirect
+     * libtorrent storage outside the per-stream directory.
+     */
+    internal fun confinedTorrentFile(torrentDir: File, relPath: String?): File? {
+        if (relPath.isNullOrBlank() || relPath.contains('\u0000') || relPath.contains('\\')) return null
+        if (relPath.startsWith('/') || File(relPath).isAbsolute) return null
+        if (relPath.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
+        val root = runCatching { torrentDir.canonicalFile }.getOrNull() ?: return null
+        val candidate = runCatching { File(root, relPath).canonicalFile }.getOrNull() ?: return null
+        val prefix = if (root.path.endsWith(File.separator)) root.path else root.path + File.separator
+        return if (candidate.path.startsWith(prefix)) candidate else null
+    }
+
+    /** Canonical strictly-under check for an existing selected file (see [confinedTorrentFile]). */
+    internal fun isFileConfinedUnder(file: File, root: File): Boolean {
+        val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: return false
+        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val prefix = if (canonicalRoot.path.endsWith(File.separator)) canonicalRoot.path else canonicalRoot.path + File.separator
+        return canonicalFile.path.startsWith(prefix)
+    }
+
+    private fun statFsAvailableBytes(dir: File): Long {
+        var existing: File? = dir
+        while (existing != null && !existing.exists()) existing = existing.parentFile
+        val target = existing ?: return 0L
+        return runCatching { StatFs(target.absolutePath).availableBytes }
+            .getOrElse { runCatching { target.usableSpace }.getOrDefault(0L) }
+    }
+
+    /** Unknown free space (0/unreadable) never false-rejects; otherwise the selected file plus a 100 MB reserve must fit. */
+    internal fun hasEnoughFreeSpaceForTorrent(availableBytes: Long, fileSize: Long): Boolean =
+        availableBytes <= 0L || fileSize <= availableBytes - (100L * 1024 * 1024)
+
     private fun signalPiecesChanged() {
         pieceLock.lock()
         try {
@@ -165,6 +204,7 @@ object TorrentStreamEngine {
     private data class ActiveStream(
         val handle: TorrentHandle,
         val file: File,
+        val torrentDir: File,
         val fileSize: Long,
         val fileOffset: Long,
         val pieceLen: Int,
@@ -365,6 +405,16 @@ object TorrentStreamEngine {
         }
 
         val storage = info.files()
+        // Sanity cap before materializing the file list: a crafted metadata
+        // blob could otherwise force a huge allocation (and a huge
+        // priorities array) for a torrent this app only ever plays one file from.
+        if (storage.numFiles() > 2000) {
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure(
+                "Torrent contains too many files.",
+                listOf("p2p · too many files"),
+            )
+        }
         val filesList = (0 until storage.numFiles()).map { idx ->
             storage.filePath(idx) to storage.fileSize(idx)
         }
@@ -378,6 +428,17 @@ object TorrentStreamEngine {
                 listOf("p2p · empty torrent"),
             )
         }
+        // Confinement is checked for EVERY file, not just the selected one:
+        // libtorrent storage would otherwise happily write a crafted
+        // "../shared_prefs/..." (or absolute/symlink-escaping) entry outside
+        // torrentDir once download() attaches the torrent.
+        if (filesList.any { confinedTorrentFile(torrentDir, it.first) == null }) {
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure(
+                "Torrent contains an unsafe file path.",
+                listOf("p2p · unsafe file path"),
+            )
+        }
         val selectedIdx = TorrentHttpRange.pickBestVideoFile(filesList, desiredFileIdx)
         val selectedPath = storage.filePath(selectedIdx)
         val fileSize = storage.fileSize(selectedIdx)
@@ -385,6 +446,20 @@ object TorrentStreamEngine {
         val pieceLen = info.pieceLength().coerceAtLeast(1)
         val firstPiece = storage.pieceIndexAtFile(selectedIdx).coerceIn(0, (info.numPieces() - 1).coerceAtLeast(0))
         val lastPiece = storage.lastPieceIndexAtFile(selectedIdx).coerceIn(firstPiece, (info.numPieces() - 1).coerceAtLeast(firstPiece))
+
+        // Free-space gate before download(): only the selected file is
+        // fetched (others are IGNORE below), but libtorrent allocates its
+        // full size on disk, so require that plus a 100 MB reserve up front
+        // instead of failing mid-stream on ENOSPC.
+        val availableBytes = statFsAvailableBytes(torrentDir)
+        if (!hasEnoughFreeSpaceForTorrent(availableBytes, fileSize)) {
+            cleanupOwned(token, null, torrentDir, null)
+            return@withContext ResolveResult.Failure(
+                "Not enough free space for this torrent (needs ${Util.formatBytes(fileSize).orEmpty()} plus 100 MB reserve, " +
+                    "${Util.formatBytes(availableBytes).orEmpty()} available). Free up space and try again.",
+                listOf("p2p · insufficient free space"),
+            )
+        }
 
         val priorities = Array(storage.numFiles()) { idx ->
             if (idx == selectedIdx) Priority.DEFAULT else Priority.IGNORE
@@ -445,10 +520,21 @@ object TorrentStreamEngine {
             cleanupOwned(token, handle, torrentDir, null)
             throw CancellationException("Torrent stream cancelled.")
         }
+        // Re-validate confinement immediately before publishing: download()
+        // has run since the pre-download check, so a symlink swapped in
+        // under torrentDir in the meantime must still not be served.
+        if (confinedTorrentFile(torrentDir, selectedPath) == null) {
+            cleanupOwned(token, handle, torrentDir, null)
+            return@withContext ResolveResult.Failure(
+                "Torrent contains an unsafe file path.",
+                listOf("p2p · unsafe file path"),
+            )
+        }
         val streamToken = java.util.UUID.randomUUID().toString()
         activeStream = ActiveStream(
             handle = handle,
             file = videoFile,
+            torrentDir = torrentDir,
             fileSize = fileSize,
             fileOffset = fileOffset,
             pieceLen = pieceLen,
@@ -823,6 +909,10 @@ object TorrentStreamEngine {
             waitCreate++
         }
         if (!file.exists()) return
+        // Final confinement re-check on the existing file right before the
+        // open: canonicalization resolves symlinked ancestors, so a file
+        // swapped in after publishing cannot be served from outside torrentDir.
+        if (!isFileConfinedUnder(file, stream.torrentDir)) return
 
         RandomAccessFile(file, "r").use { raf ->
             while (cursor <= end && activeStream === stream && handle.isValid) {

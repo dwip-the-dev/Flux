@@ -377,6 +377,7 @@ internal fun InstalledRepoCard(
 ) {
     val palette = LocalFluxPalette.current
     var expanded by rememberSaveable(repoUrl) { mutableStateOf(false) }
+    var confirmRemove by remember(repoUrl) { mutableStateOf(false) }
 
     LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
         Column(
@@ -401,8 +402,25 @@ internal fun InstalledRepoCard(
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh repo", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
                 }
                 Spacer(modifier = Modifier.width(4.dp))
-                IconButton(onClick = onRemove, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete repo", tint = Color(0xFFFF6B81), modifier = Modifier.size(18.dp))
+                if (confirmRemove) {
+                    Text(
+                        text = "Tap again to confirm",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFF6B81),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        if (confirmRemove) onRemove() else confirmRemove = true
+                    },
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = if (confirmRemove) "Tap again to confirm delete repo" else "Delete repo",
+                        tint = Color(0xFFFF6B81),
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
 

@@ -1,7 +1,8 @@
 package com.dwip.flux.data
 
 /**
- * The stream page served by [FluxLanServer] at `/`. Intentionally minimal:
+ * The stream page served by [FluxLanServer] at `/watch` (the browse hub
+ * lives at `/`). Intentionally minimal:
  * a video element (the PC display), a subtitle overlay fed by `/subtitle`,
  * playback beacons to `/sync` (the phone uses them as the sync master when
  * audio is routed to the phone speaker), and a `/state` poll that follows
@@ -50,17 +51,10 @@ internal object LanCastPage {
             .replace("__AUDIOLABEL__", audioLabel)
             .replace(
                 "__AUDIOLANG__",
-                // Script-context escaping: backslash/quote for the JS
-                // string, plus < (and line separators) so an attacker-
-                // controlled track label can never close the inline
-                // <script> element and inject code into the PC page.
-                (stream.audioLangHint ?: "")
-                    .replace("\\", "\\\\")
-                    .replace("\"", "\\\"")
-                    .replace("<", "\\u003c")
-                    .replace(">", "\\u003e")
-                    .replace("\u2028", "\\u2028")
-                    .replace("\u2029", "\\u2029"),
+                // Script-context escaping (see escapeJsString): an
+                // attacker-controlled track label can never close the
+                // inline <script> element or the JS string it sits in.
+                escapeJsString(stream.audioLangHint ?: ""),
             )
     }
 
@@ -69,6 +63,33 @@ internal object LanCastPage {
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
+
+    /**
+     * Escapes a value for a double-quoted JS string literal inside an
+     * inline `<script>` block: backslash/quote for the string itself,
+     * `<`/`>` and the U+2028/U+2029 line separators so the value can
+     * never close the script element, and every C0 control character
+     * (including `\n` and `\r`, which would otherwise terminate the
+     * string literal) as a `\u00XX` escape.
+     */
+    private fun escapeJsString(text: String): String = buildString(text.length) {
+        for (c in text) {
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '<' -> append("\\u003c")
+                '>' -> append("\\u003e")
+                '\u2028' -> append("\\u2028")
+                '\u2029' -> append("\\u2029")
+                else -> if (c.code < 0x20) {
+                    append("\\u")
+                    append(c.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(c)
+                }
+            }
+        }
+    }
 
     private const val PAGE = """<!DOCTYPE html>
 <html lang="en">

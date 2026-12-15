@@ -581,7 +581,7 @@ data class CloudStreamPluginConfig(
     val tvTypes: List<String> = listOf("Movie", "TvSeries"),
     val iconUrl: String? = null,
     val version: Int = 1,
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -600,7 +600,10 @@ data class CloudStreamPluginConfig(
     companion object {
         fun fromJson(o: JSONObject): CloudStreamPluginConfig? {
             val id = o.optString("id").takeIf { it.isNotBlank() } ?: return null
-            val url = o.optString("pluginUrl").takeIf { it.startsWith("http") } ?: return null
+            // Strict http(s) + public-host https upgrade at persistence
+            // time too (the download sink re-checks regardless).
+            val url = httpUrlTextOrNull(o.optString("pluginUrl"))
+                ?.let { upgradePublicHttpScheme(it) } ?: return null
             val typesArr = o.optJSONArray("tvTypes")
             val types = if (typesArr != null) {
                 (0 until typesArr.length()).mapNotNull { typesArr.optString(it).takeIf { s -> s.isNotBlank() } }
@@ -609,14 +612,15 @@ data class CloudStreamPluginConfig(
                 id = id,
                 name = o.optString("name", id),
                 repoName = o.optString("repoName", "CloudStream Repo"),
-                repoUrl = o.optString("repoUrl", url),
+                repoUrl = httpUrlTextOrNull(o.optString("repoUrl"))?.let { upgradePublicHttpScheme(it) } ?: url,
                 pluginUrl = url,
                 internalName = o.optString("internalName", ""),
                 language = o.optString("language", "en"),
                 tvTypes = types,
-                iconUrl = o.optString("iconUrl").takeIf { it.startsWith("http") },
+                iconUrl = httpUrlTextOrNull(o.optString("iconUrl"))?.let { upgradePublicHttpScheme(it) },
                 version = o.optInt("version", 1),
-                enabled = o.optBoolean("enabled", true),
+                // Preserve an explicitly stored user enable; default off.
+                enabled = if (o.has("enabled")) o.optBoolean("enabled", false) else false,
             )
         }
 

@@ -290,6 +290,19 @@ object NuvioPluginEngine {
             }
     }
 
+    // Literal-host SSRF guard for plugin (JS-supplied) fetches: no DNS, so a
+    // public hostname that merely resolves to a private address is out of
+    // scope, but loopback / RFC1918 / link-local (incl. the cloud metadata
+    // address) / ULA / "localhost" literals — plus host-less or unparseable
+    // URLs, which Http.request would reject anyway — are refused before any
+    // network call. Http.isNonPublicHost also folds inet_aton short forms
+    // (127.1, 2130706433, 0x7f000001); Http.request additionally blocks
+    // public-to-non-public redirects. Public https hosts are unaffected.
+    private fun isBlockedPluginFetchUrl(url: String): Boolean {
+        val host = hostOfAddonUrl(url.trim())?.substringBefore('%') ?: return true
+        return Http.isNonPublicHost(host) || isLocalOrPrivateAddonHost(host)
+    }
+
     private suspend fun runBoundedFetch(
         url: String,
         method: String,
@@ -303,6 +316,9 @@ object NuvioPluginEngine {
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)
         val remainingMs = EVAL_TIMEOUT_MS - elapsedMs
         if (fetchNo > MAX_FETCHES_PER_EXECUTION || remainingMs <= 0L) {
+            return Http.ApiResponse(0, url, "")
+        }
+        if (isBlockedPluginFetchUrl(url)) {
             return Http.ApiResponse(0, url, "")
         }
         if (!fetchSemaphore.tryAcquire()) {

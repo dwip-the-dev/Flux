@@ -74,6 +74,8 @@ import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -169,6 +171,11 @@ internal fun DebridPanel(
     var adText by remember(allDebridKey) { mutableStateOf(allDebridKey) }
     var pmText by remember(premiumizeKey) { mutableStateOf(premiumizeKey) }
     var savedMsg by remember { mutableStateOf(false) }
+    var clearedMsg by remember { mutableStateOf(false) }
+    var rdVisible by remember { mutableStateOf(false) }
+    var tbVisible by remember { mutableStateOf(false) }
+    var adVisible by remember { mutableStateOf(false) }
+    var pmVisible by remember { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
@@ -203,7 +210,7 @@ internal fun DebridPanel(
                     )
                     OutlinedTextField(
                         value = tsText,
-                        onValueChange = { tsText = it; savedMsg = false },
+                        onValueChange = { tsText = it; savedMsg = false; clearedMsg = false },
                         label = { Text("TorrServe URL") },
                         placeholder = { Text("http://127.0.0.1:8090") },
                         singleLine = true,
@@ -213,11 +220,21 @@ internal fun DebridPanel(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = rdText,
-                            onValueChange = { rdText = it; savedMsg = false },
+                            onValueChange = { rdText = it; savedMsg = false; clearedMsg = false },
                             label = { Text("Real-Debrid API Token") },
                             placeholder = { Text("Bearer token") },
                             singleLine = true,
                             colors = fieldColors,
+                            visualTransformation = if (rdVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { rdVisible = !rdVisible }) {
+                                    Icon(
+                                        imageVector = if (rdVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (rdVisible) "Hide Real-Debrid token" else "Show Real-Debrid token",
+                                        tint = palette.textMuted,
+                                    )
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { onVerifyServiceKey("realdebrid", rdText) }, enabled = !debridVerifyBusy) {
@@ -227,11 +244,21 @@ internal fun DebridPanel(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = tbText,
-                            onValueChange = { tbText = it; savedMsg = false },
+                            onValueChange = { tbText = it; savedMsg = false; clearedMsg = false },
                             label = { Text("TorBox API Key") },
                             placeholder = { Text("Optional API key") },
                             singleLine = true,
                             colors = fieldColors,
+                            visualTransformation = if (tbVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { tbVisible = !tbVisible }) {
+                                    Icon(
+                                        imageVector = if (tbVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (tbVisible) "Hide TorBox API key" else "Show TorBox API key",
+                                        tint = palette.textMuted,
+                                    )
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { onVerifyServiceKey("torbox", tbText) }, enabled = !debridVerifyBusy) {
@@ -241,11 +268,21 @@ internal fun DebridPanel(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = adText,
-                            onValueChange = { adText = it; savedMsg = false },
+                            onValueChange = { adText = it; savedMsg = false; clearedMsg = false },
                             label = { Text("AllDebrid API Key") },
                             placeholder = { Text("Optional API key") },
                             singleLine = true,
                             colors = fieldColors,
+                            visualTransformation = if (adVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { adVisible = !adVisible }) {
+                                    Icon(
+                                        imageVector = if (adVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (adVisible) "Hide AllDebrid API key" else "Show AllDebrid API key",
+                                        tint = palette.textMuted,
+                                    )
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { onVerifyServiceKey("alldebrid", adText) }, enabled = !debridVerifyBusy) {
@@ -254,11 +291,21 @@ internal fun DebridPanel(
                     }
                     OutlinedTextField(
                         value = pmText,
-                        onValueChange = { pmText = it; savedMsg = false },
+                        onValueChange = { pmText = it; savedMsg = false; clearedMsg = false },
                         label = { Text("Premiumize API Key") },
                         placeholder = { Text("Optional API key") },
                         singleLine = true,
                         colors = fieldColors,
+                        visualTransformation = if (pmVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { pmVisible = !pmVisible }) {
+                                Icon(
+                                    imageVector = if (pmVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (pmVisible) "Hide Premiumize API key" else "Show Premiumize API key",
+                                    tint = palette.textMuted,
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     debridVerifyMessage?.let { msg ->
@@ -267,12 +314,20 @@ internal fun DebridPanel(
                     if (savedMsg) {
                         Text("Saved Debrid & TorrServe settings.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF6EE7B7))
                     }
+                    if (clearedMsg) {
+                        Text(
+                            "Cleared all Debrid & TorrServe settings, including the Premiumize key.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiquidGlassButton(
                             onClick = {
                                 onSave(tsText, rdText, tbText, adText)
                                 onSavePremiumizeKey(pmText)
                                 savedMsg = true
+                                clearedMsg = false
                             },
                             backdrop = backdrop,
                             primaryWhite = true,
@@ -286,8 +341,11 @@ internal fun DebridPanel(
                                 rdText = ""
                                 tbText = ""
                                 adText = ""
+                                pmText = ""
                                 onSave("", "", "", "")
-                                savedMsg = true
+                                onSavePremiumizeKey("")
+                                savedMsg = false
+                                clearedMsg = true
                             },
                             backdrop = backdrop,
                         ) {

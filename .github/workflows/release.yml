@@ -55,7 +55,7 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
-          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          # No TRAKT_CLIENT_SECRET: secrets must not ship inside the APK (PKCE flow).
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Publish GitHub release

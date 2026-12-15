@@ -7,6 +7,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.MutatorMutex
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -110,6 +112,48 @@ class InteractiveHighlight(
     private var pressProgressJob: Job? = null
     private var positionJob: Job? = null
 
+    // Shared with the clickable(s) that use this highlight (LiquidGlassButton/
+    // Orb/Chip pass it as their interactionSource): focus/press interactions
+    // emitted on it are collected in init below, so this highlight mirrors
+    // the press glow for keyboard/DPad focus too — the clickables pass
+    // indication = null, so without this focus would be invisible. Callers
+    // may ALSO collectIsFocusedAsState() on this source to draw their own
+    // focus border (Orb/Chip/Button do); this class only drives alpha/scale
+    // via [focusProgress]/[effectiveProgress].
+    val interactionSource = MutableInteractionSource()
+
+    private val focusProgressAnimation = Animatable(0f, 0.001f)
+    private var focusProgressJob: Job? = null
+
+    val focusProgress: Float get() = focusProgressAnimation.value
+
+    /** Press progress, or focus lifted to 65% of press — read by scale/alpha consumers. */
+    val effectiveProgress: Float
+        get() {
+            val focused = focusProgressAnimation.value * 0.65f
+            val pressed = pressProgressAnimation.value
+            return if (focused > pressed) focused else pressed
+        }
+
+    fun setFocused(focused: Boolean) {
+        focusProgressJob?.cancel()
+        focusProgressJob = animationScope.launch {
+            focusProgressAnimation.animateTo(if (focused) 1f else 0f, pressProgressSpec)
+        }
+    }
+
+    init {
+        animationScope.launch {
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is FocusInteraction.Focus -> setFocused(true)
+                    is FocusInteraction.Unfocus -> setFocused(false)
+                    else -> Unit
+                }
+            }
+        }
+    }
+
     private fun animatePressProgressTo(target: Float) {
         pressProgressJob?.cancel()
         pressProgressJob = animationScope.launch { pressProgressAnimation.animateTo(target, pressProgressSpec) }
@@ -128,7 +172,11 @@ class InteractiveHighlight(
     val offset: Offset get() = positionAnimation.value - startPosition
 
     val modifier: Modifier = Modifier.drawWithContent {
-        val progress = pressProgressAnimation.value
+        // Effective progress: a focused (but not pressed) control glows at
+        // 65% strength, mirroring the press highlight for keyboard focus.
+        val focused = focusProgressAnimation.value * 0.65f
+        val pressed = pressProgressAnimation.value
+        val progress = if (focused > pressed) focused else pressed
         if (progress > 0f) {
             drawRect(Color.White.copy(alpha = 0.22f * progress), blendMode = BlendMode.Plus)
         }
@@ -187,6 +235,11 @@ class DampedDragAnimation(
     // nullable Unit on a non-null function type — an illegal null default, and
     // lambdas ending in a Job launch then fail the (non-coercible) Unit? return.
     val onDragCancelled: (DampedDragAnimation.() -> Unit)? = null,
+    // True when the system animator duration scale is 0 (see
+    // FluxMotion.rememberReducedMotion): press() then keeps scale at
+    // [initialScale] (scale-to-1 fallback), leaving value/velocity motion — and
+    // alpha/highlight fades driven off pressProgress — as the only feedback.
+    val reducedMotion: Boolean = false,
 ) {
     private val valueSpec = spring<Float>(1f, 1000f, visibilityThreshold)
     private val velocitySpec = spring<Float>(0.5f, 300f, visibilityThreshold * 10f)
@@ -264,9 +317,10 @@ class DampedDragAnimation(
         velocityTracker.resetTracking()
         pressJob?.cancel()
         pressJob = animationScope.launch {
+            val targetScale = if (reducedMotion) initialScale else pressedScale
             launch { pressProgressAnimation.animateTo(1f, pressProgressSpec) }
-            launch { scaleXAnimation.animateTo(pressedScale, scaleXSpec) }
-            launch { scaleYAnimation.animateTo(pressedScale, scaleYSpec) }
+            launch { scaleXAnimation.animateTo(targetScale, scaleXSpec) }
+            launch { scaleYAnimation.animateTo(targetScale, scaleYSpec) }
         }
     }
 

@@ -179,10 +179,16 @@ private fun FluxRoot(
             vm.refreshHeroTint(heroArtworkUrl)
         }
 
+        // Deep links arriving while a PIN-locked profile is locked are
+        // deferred (not dispatched, not dropped): an attacker link must
+        // never reach the install/OAuth handlers before authentication.
+        var deferredDeepLink by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(incomingDeepLink) {
             val link = incomingDeepLink
             if (!link.isNullOrBlank()) {
-                if (!vm.handleTraktRedirectIfPresent(link)) {
+                if (vm.lockedProfileKey != null) {
+                    deferredDeepLink = link
+                } else if (!vm.handleTraktRedirectIfPresent(link)) {
                     vm.handleInstallDeepLink(link)
                 }
             }
@@ -190,6 +196,17 @@ private fun FluxRoot(
             // no-op blank on every recreation and never clear the retained Intent.
             if (link != null) {
                 onDeepLinkConsumed()
+            }
+        }
+        LaunchedEffect(vm.lockedProfileKey) {
+            if (vm.lockedProfileKey == null) {
+                val link = deferredDeepLink
+                if (!link.isNullOrBlank()) {
+                    deferredDeepLink = null
+                    if (!vm.handleTraktRedirectIfPresent(link)) {
+                        vm.handleInstallDeepLink(link)
+                    }
+                }
             }
         }
 
@@ -298,7 +315,7 @@ private fun FluxRoot(
         // written but never read, so the ~1.5s overlay replayed on every
         // cold start). rememberSaveable still survives rotation; process
         // death mid-intro replays it once.
-        var showIntro by rememberSaveable { mutableStateOf(true) }
+        var showIntro by rememberSaveable { mutableStateOf(!vm.introAlreadySeen) }
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
         // PIN gate — the intro block sits after the PIN gate in this Box,
@@ -501,6 +518,7 @@ private fun FluxRoot(
                                 onStartLanCast = vm::startLanCast,
                                 onStopLanCast = vm::stopLanCast,
                                 onSetLanAudioToPhone = vm::setLanAudioSession,
+                                autoCastOnPlay = vm.lanCastAutoOnPlay,
                                 onLanManualSyncAdjust = vm::adjustLanManualSync,
                                 onBack = vm::closePlayer,
                             )
@@ -512,6 +530,14 @@ private fun FluxRoot(
                             state = personState,
                             watchedIds = vm.watchedIds,
                             backdrop = ambientBackdrop,
+                            onRetry = {
+                                vm.openPersonDetail(
+                                    com.dwip.flux.data.CastMember(
+                                        name = personState.queryName,
+                                        photo = personState.fallbackPhoto,
+                                    ),
+                                )
+                            },
                             onBack = vm::closePersonDetail,
                             onOpenItem = { item ->
                                 vm.closePersonDetail()
@@ -846,6 +872,12 @@ private fun FluxRoot(
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
+                                            lanCastServerRunning = vm.lanCastUi.running,
+                                            lanCastServerUrl = vm.lanCastUi.url,
+                                            lanCastAutoOnPlay = vm.lanCastAutoOnPlay,
+                                            onLanCastStartServer = vm::startLanCastServerOnly,
+                                            onLanCastStopServer = vm::stopLanCast,
+                                            onLanCastAutoOnPlayChange = vm::setLanCastAutoOnPlay,
                                             onDefaultLanguageChange = vm::updateDefaultLanguage,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
@@ -1016,6 +1048,65 @@ private fun FluxRoot(
                     pinProtectedProfileIds = vm.pinProtectedProfileIds,
                 )
             }
+            // Browser-hub show request: "Request this show" from the web
+            // page lands here; Open jumps to the title so it can be played
+            // (playback then mirrors to the browser automatically).
+            // Auto-dismisses after 5s back to the normal UI.
+            LaunchedEffect(vm.lanCastRequest) {
+                if (vm.lanCastRequest != null) {
+                    delay(5_000L)
+                    vm.dismissLanCastRequest()
+                }
+            }
+            vm.lanCastRequest?.let { request ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(top = 10.dp, start = 16.dp, end = 16.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    LiquidGlassCard(
+                        backdrop = ambientBackdrop,
+                        cornerRadius = 100.dp,
+                        frosted = true,
+                        modifier = Modifier.fillMaxWidth().clickable(enabled = false) {},
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Requested in browser: ${request.title}" +
+                                    (request.episodeLabel?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LiquidGlassButton(
+                                onClick = { vm.openLanCastRequest() },
+                                backdrop = ambientBackdrop,
+                                primaryWhite = false,
+                                height = 36.dp,
+                            ) {
+                                Text("Open", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            }
+                            LiquidGlassButton(
+                                onClick = { vm.dismissLanCastRequest() },
+                                backdrop = ambientBackdrop,
+                                primaryWhite = false,
+                                height = 36.dp,
+                            ) {
+                                Text("Dismiss", color = Color.White.copy(alpha = 0.8f))
+                            }
+                        }
+                    }
+                }
+            }
             // PIN gate: overlays everything while a PIN-locked profile is locked.
             vm.lockedProfileKey?.let { lockedKey ->
                 val lockedProfile = vm.profiles.firstOrNull { it.id == lockedKey } ?: vm.activeProfile
@@ -1047,7 +1138,7 @@ private fun FluxRoot(
             }
             // Deep-link install confirmation gate: browsable links stage
             // here and install only on explicit confirm (host + type shown).
-            vm.pendingDeepLinkInstall?.let { pending ->
+            vm.pendingDeepLinkInstall?.takeIf { vm.lockedProfileKey == null }?.let { pending ->
                 BackHandler { vm.dismissPendingDeepLinkInstall() }
                 Box(
                     modifier = Modifier

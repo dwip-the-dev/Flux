@@ -159,6 +159,7 @@ internal fun SettingsHubPanel(
     realDebridKey: String,
     torBoxKey: String,
     allDebridKey: String,
+    premiumizeKey: String = "",
     engineMode: PlaybackEngineMode,
     lanCastAudioPhone: Boolean = true,
     subtitleStyle: SubtitleStyleConfig,
@@ -178,12 +179,13 @@ internal fun SettingsHubPanel(
     val repoCount = remember(nuvioPlugins, cloudStreamPlugins) {
         (nuvioPlugins.map { it.repoUrl } + cloudStreamPlugins.map { it.repoUrl }).distinct().size
     }
-    val activeDebridLabel = remember(torrServeUrl, realDebridKey, torBoxKey, allDebridKey) {
+    val activeDebridLabel = remember(torrServeUrl, realDebridKey, torBoxKey, allDebridKey, premiumizeKey) {
         buildList {
             if (torrServeUrl.isNotBlank()) add("TorrServe")
             if (realDebridKey.isNotBlank()) add("RD")
             if (torBoxKey.isNotBlank()) add("TorBox")
             if (allDebridKey.isNotBlank()) add("AllDebrid")
+            if (premiumizeKey.isNotBlank()) add("Premiumize")
         }.joinToString(" · ").ifBlank { "Optional" }
     }
 

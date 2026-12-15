@@ -26,10 +26,11 @@ android {
         versionName = "0.1.0-beta.22"
         val traktClientIdValue = providers.gradleProperty("TRAKT_CLIENT_ID").getOrElse("")
             .ifBlank { System.getenv("TRAKT_CLIENT_ID") ?: "" }
-        val traktClientSecretValue = providers.gradleProperty("TRAKT_CLIENT_SECRET").getOrElse("")
-            .ifBlank { System.getenv("TRAKT_CLIENT_SECRET") ?: "" }
         buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientIdValue\"")
-        buildConfigField("String", "TRAKT_CLIENT_SECRET", "\"$traktClientSecretValue\"")
+        // No baked-in client secret: it would be extractable from every
+        // public APK. Trakt sign-in uses the PKCE public-client flow when
+        // the secret is blank (a user-entered secret in Settings still works).
+        buildConfigField("String", "TRAKT_CLIENT_SECRET", "\"\"")
         // Native engines (mpv/libVLC/libtorrent) ship arm-only; slicing ABIs
         // keeps the APK from packing x86/x86_64 copies of every .so.
         ndk {

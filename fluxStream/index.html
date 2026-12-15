@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Flux</title>
+<link rel="stylesheet" href="fluxStream/style.css?v=6">
+</head>
+<body>
+<header class="topbar">
+  <button class="logo" id="logoBtn" aria-label="Flux home">Flux</button>
+  <nav class="topnav" aria-label="Sections">
+    <button class="navpill active" id="navHome">Watch Now</button>
+    <button class="navpill" id="navNow" hidden>Streaming now</button>
+  </nav>
+  <div class="topactions">
+    <div class="searchbox">
+      <svg class="ic searchicon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+      <input id="searchInput" type="search" placeholder="Search titles…" aria-label="Search titles" autocomplete="off">
+    </div>
+    <button class="pairpill" id="pairBtn" hidden>Pair device</button>
+  </div>
+</header>
+
+<main id="homeView">
+  <section id="hero" class="hero" hidden>
+    <img id="heroImg" alt="">
+    <div class="hero-scrim"></div>
+    <div class="hero-content">
+      <div id="heroKicker" class="hero-kicker"></div>
+      <img id="heroLogo" class="hero-logo" alt="" hidden>
+      <h1 id="heroTitle"></h1>
+      <div id="heroMeta" class="hero-meta"></div>
+      <p id="heroOverview" class="hero-overview"></p>
+      <div class="hero-actions">
+        <button id="heroPlay" class="btn-primary">Details</button>
+        <button id="heroRequest" class="btn-glass">Request this show</button>
+      </div>
+    </div>
+    <div id="heroDots" class="hero-dots" role="tablist" aria-label="Featured"></div>
+  </section>
+
+  <section id="nowSection" class="now-section" hidden>
+    <h2 class="section-title">Streaming now</h2>
+    <button id="nowCard" class="now-card">
+      <img id="nowImg" alt="">
+      <div class="now-scrim"></div>
+      <div class="now-info">
+        <div id="nowTitle"></div>
+        <div id="nowSub"></div>
+        <div class="now-progress"><div id="nowBar"></div></div>
+      </div>
+      <span class="now-watch"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>Watch now</span>
+    </button>
+  </section>
+
+  <div id="rows"></div>
+  <div id="homeStatus" class="status-line" role="status"></div>
+</main>
+
+<main id="detailsView" hidden></main>
+
+<main id="searchView" hidden>
+  <h2 class="section-title" id="searchTitle">Results</h2>
+  <div id="searchGrid" class="grid"></div>
+  <div id="searchStatus" class="status-line" role="status"></div>
+</main>
+
+<div id="pairModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+  <div class="modal-card">
+    <h3 id="pairTitle">Pair this device</h3>
+    <p>Enter the link code shown in Flux on the phone (Settings → Play in Browser) to request shows and watch playback here. Browsing works without pairing.</p>
+    <input id="pairInput" type="text" placeholder="Link code" aria-label="Link code" autocomplete="off">
+    <div class="modal-actions">
+      <button id="pairCancel" class="btn-glass">Cancel</button>
+      <button id="pairConnect" class="btn-primary">Connect</button>
+    </div>
+    <div id="pairError" class="modal-error" role="alert"></div>
+  </div>
+</div>
+
+<script src="fluxStream/app.js?v=6"></script>
+</body>
+</html>

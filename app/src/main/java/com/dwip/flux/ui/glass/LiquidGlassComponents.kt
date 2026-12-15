@@ -8,6 +8,8 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -16,9 +18,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -72,6 +76,7 @@ import androidx.compose.ui.util.fastCoerceAtMost
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
 import androidx.compose.ui.util.lerp
+import com.dwip.flux.ui.FluxMotion
 import com.dwip.flux.ui.LocalFluxPalette
 import com.kashif_e.backdrop.Backdrop
 import com.kashif_e.backdrop.backdrops.layerBackdrop
@@ -140,6 +145,12 @@ fun LiquidGlassButton(
     val interactiveHighlight = remember(animationScope) {
         InteractiveHighlight(animationScope = animationScope)
     }
+    // Focus drives both the highlight's alpha/scale lift (via the shared
+    // interactionSource, collected inside InteractiveHighlight) and the
+    // stronger rim border below, since combinedClickable runs with
+    // indication = null when interactive.
+    val isFocused by interactiveHighlight.interactionSource.collectIsFocusedAsState()
+    val reducedMotion = FluxMotion.rememberReducedMotion()
 
     Row(
         modifier
@@ -158,15 +169,16 @@ fun LiquidGlassButton(
                     {
                         val width = size.width
                         val heightPx = size.height
-                        val progress = interactiveHighlight.pressProgress
-                        val scaleVal = lerp(1f, 1f + 4f.dp.toPx() / heightPx.coerceAtLeast(1f), progress)
+                        val progress = interactiveHighlight.effectiveProgress
+                        val pressedGrow = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
+                        val scaleVal = lerp(1f, 1f + pressedGrow, progress)
 
                         val maxOffset = size.minDimension.coerceAtLeast(1f)
                         val offset = interactiveHighlight.offset
                         translationX = maxOffset * tanh(0.05f * offset.x / maxOffset)
                         translationY = maxOffset * tanh(0.05f * offset.y / maxOffset)
 
-                        val maxDragScale = 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
+                        val maxDragScale = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
                         val angle = atan2(offset.y, offset.x)
                         scaleX = scaleVal +
                             maxDragScale * abs(cos(angle) * offset.x / size.maxDimension.coerceAtLeast(1f)) *
@@ -185,7 +197,7 @@ fun LiquidGlassButton(
                 },
             )
             .combinedClickable(
-                interactionSource = null,
+                interactionSource = interactiveHighlight.interactionSource,
                 indication = if (isInteractive) null else LocalIndication.current,
                 enabled = enabled,
                 role = Role.Button,
@@ -208,8 +220,8 @@ fun LiquidGlassButton(
                 } else Modifier,
             )
             .border(
-                width = RIM_BORDER_WIDTH,
-                brush = rimLightBrush(),
+                width = if (isFocused) 2.dp else RIM_BORDER_WIDTH,
+                brush = rimLightBrush(topAlpha = if (isFocused) RIM_ACTIVE_TOP_ALPHA else RIM_TOP_ALPHA),
                 shape = RoundedCornerShape(100.dp),
             )
             .height(height)
@@ -241,12 +253,14 @@ fun LiquidGlassOrb(
 ) {
     val animationScope = rememberCoroutineScope()
     val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
+    val isFocused by highlight.interactionSource.collectIsFocusedAsState()
+    val reducedMotion = FluxMotion.rememberReducedMotion()
 
     val surface = if (lightweight) {
         Modifier
             .clip(CircleShape)
             .graphicsLayer {
-                val s = lerp(1f, 1.10f, highlight.pressProgress)
+                val s = lerp(1f, if (reducedMotion) 1f else 1.10f, highlight.effectiveProgress)
                 scaleX = s
                 scaleY = s
             }
@@ -264,7 +278,7 @@ fun LiquidGlassOrb(
             highlight = { Highlight.Default },
             shadow = { Shadow(radius = 10.dp, color = Color.Black.copy(alpha = 0.24f)) },
             layerBlock = {
-                val s = lerp(1f, 1.10f, highlight.pressProgress)
+                val s = lerp(1f, if (reducedMotion) 1f else 1.10f, highlight.effectiveProgress)
                 scaleX = s
                 scaleY = s
             },
@@ -274,28 +288,42 @@ fun LiquidGlassOrb(
         )
     }
 
+    // Outer box is the 48dp touch/semantics target (defaultMinSize, so a
+    // 34-44dp orb's layout bound grows to 48dp but the drawn orb below keeps
+    // its [size]); the clickable + press gesture live here so taps in the
+    // expanded ring still press, while the highlight's drawn glow stays
+    // clipped to the visual orb. Parent layouts therefore reserve 48dp for
+    // sub-48dp orbs even though the disc itself is unchanged.
     Box(
         modifier = modifier
-            .then(surface)
-            .size(size)
-            .clip(CircleShape)
-            .border(
-                width = RIM_BORDER_WIDTH,
-                brush = rimLightBrush(topAlpha = if (active) RIM_ACTIVE_TOP_ALPHA else RIM_TOP_ALPHA),
-                shape = CircleShape,
-            )
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clickable(
-                interactionSource = null,
+                interactionSource = highlight.interactionSource,
                 indication = null,
                 enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
             )
-            .then(if (enabled) highlight.modifier else Modifier)
             .then(if (enabled) highlight.gestureModifier else Modifier),
         contentAlignment = Alignment.Center,
-        content = content,
-    )
+    ) {
+        Box(
+            Modifier
+                .then(surface)
+                .size(size)
+                .clip(CircleShape)
+                .border(
+                    width = if (isFocused) 2.dp else RIM_BORDER_WIDTH,
+                    brush = rimLightBrush(
+                        topAlpha = if (active || isFocused) RIM_ACTIVE_TOP_ALPHA else RIM_TOP_ALPHA,
+                    ),
+                    shape = CircleShape,
+                )
+                .then(if (enabled) highlight.modifier else Modifier),
+            contentAlignment = Alignment.Center,
+            content = content,
+        )
+    }
 }
 
 /**
@@ -377,12 +405,18 @@ fun LiquidGlassChip(
     val palette = LocalFluxPalette.current
     val animationScope = rememberCoroutineScope()
     val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
+    val isFocused by highlight.interactionSource.collectIsFocusedAsState()
+    val reducedMotion = FluxMotion.rememberReducedMotion()
     val shape = RoundedCornerShape(100.dp)
 
+    // heightIn(min = 48dp) is outer than the clickable/backdrop below, so the
+    // pill's layout + touch height floor at 48dp (text stays centred by the
+    // Box); FlowRow parents reserve the taller row height.
     Box(
         modifier = modifier
+            .heightIn(min = 48.dp)
             .graphicsLayer {
-                val s = lerp(1f, 0.94f, highlight.pressProgress)
+                val s = lerp(1f, if (reducedMotion) 1f else 0.94f, highlight.effectiveProgress)
                 scaleX = s
                 scaleY = s
             }
@@ -413,7 +447,18 @@ fun LiquidGlassChip(
                         )
                 },
             )
-            .clickable(interactionSource = null, indication = null, role = Role.Tab, onClick = onClick)
+            .then(
+                if (isFocused) {
+                    Modifier.border(
+                        width = 2.dp,
+                        brush = rimLightBrush(topAlpha = RIM_ACTIVE_TOP_ALPHA),
+                        shape = shape,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(interactionSource = highlight.interactionSource, indication = null, role = Role.Tab, onClick = onClick)
             .semantics { this.selected = selected }
             .then(highlight.modifier)
             .then(highlight.gestureModifier)
@@ -435,6 +480,7 @@ fun LiquidGlassToggle(
     onCheckedChange: (Boolean) -> Unit,
     backdrop: Backdrop,
     modifier: Modifier = Modifier,
+    label: String? = null,
 ) {
     val accentColor = Color(0xFF30D158)
     val trackColor = Color.White.copy(alpha = 0.20f)
@@ -449,13 +495,17 @@ fun LiquidGlassToggle(
     // updated-state delegates instead of capturing the first composition's `checked`.
     val currentChecked by rememberUpdatedState(checked)
     val currentOnCheckedChange by rememberUpdatedState(onCheckedChange)
+    // Read via updated-state so a later label change reaches the semantics
+    // node (the semantics lambda below would otherwise keep the first value).
+    val currentLabel by rememberUpdatedState(label)
+    val reducedMotion = FluxMotion.rememberReducedMotion()
     // The drag callbacks below are created once (remember) and would otherwise
     // capture the first composition's layout direction / drag width forever
     // (rotation or locale change flipped drag direction incorrectly).
     val currentIsLtr by rememberUpdatedState(isLtr)
     val currentDragWidth by rememberUpdatedState(dragWidth)
 
-    val drag = remember(animationScope) {
+    val drag = remember(animationScope, reducedMotion) {
         DampedDragAnimation(
             animationScope = animationScope,
             initialValue = fraction,
@@ -463,6 +513,7 @@ fun LiquidGlassToggle(
             visibilityThreshold = 0.001f,
             initialScale = 1f,
             pressedScale = 1.35f,
+            reducedMotion = reducedMotion,
             onDragStarted = {},
             // Drag callbacks drive the thumb directly via updateValue()
             // (receiver scope): the previous snapshotFlow{fraction} collector
@@ -512,14 +563,20 @@ fun LiquidGlassToggle(
 
     val trackBackdrop = rememberLayerBackdrop()
 
-    // Semantics + drag live on the OUTER box so the whole 60x30 track is the
+    // Semantics + drag live on the OUTER box so the whole track is the
     // switch touch/activation target — previously only the 34dp thumb (whose
     // layout bounds sit at the start edge) responded to taps and drags.
+    // heightIn(min = 48dp) floors the outer touch/semantics height at 48dp
+    // while the drawn track stays 60x30dp, centred vertically by
+    // CenterStart (9dp of invisible hit padding top/bottom); parent rows
+    // therefore reserve at least 48dp for the toggle.
     Box(
         modifier
+            .heightIn(min = 48.dp)
             .semantics {
                 role = Role.Switch
                 stateDescription = if (currentChecked) "On" else "Off"
+                currentLabel?.let { contentDescription = it }
                 onClick {
                     fraction = if (currentChecked) 0f else 1f
                     drag.updateValue(fraction)
@@ -599,6 +656,10 @@ fun LiquidGlassSearchField(
     leadingIcon: @Composable (() -> Unit)? = null,
     trailingIcon: @Composable (() -> Unit)? = null,
     onSubmit: () -> Unit = {},
+    keyboardOptions: androidx.compose.foundation.text.KeyboardOptions =
+        androidx.compose.foundation.text.KeyboardOptions(
+            imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+        ),
 ) {
     val palette = LocalFluxPalette.current
     Row(
@@ -645,9 +706,7 @@ fun LiquidGlassSearchField(
             singleLine = true,
             cursorBrush = SolidColor(Color.White),
             textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                imeAction = androidx.compose.ui.text.input.ImeAction.Search,
-            ),
+            keyboardOptions = keyboardOptions,
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(
                 onSearch = { onSubmit() },
             ),
@@ -724,10 +783,11 @@ fun LiquidBottomTabs(
         val currentOnTabSelected by rememberUpdatedState(onTabSelected)
         val currentSelectedTabIndex by rememberUpdatedState(selectedTabIndex)
         val currentPanelOffset by rememberUpdatedState(panelOffset)
+        val reducedMotion = FluxMotion.rememberReducedMotion()
 
         // Keyed on tabsCount: its valueRange must be rebuilt when the tab set
         // changes size, or animateToValue coerces into the old range.
-        val drag = remember(animationScope, tabsCount) {
+        val drag = remember(animationScope, tabsCount, reducedMotion) {
             // Single in-flight panel-offset snap, coalesced across drag
             // events (cancel-and-replace): without it every pointer event
             // queued its own snap coroutine. Captured by the drag callbacks
@@ -740,6 +800,7 @@ fun LiquidBottomTabs(
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
                 pressedScale = 1.24f,
+                reducedMotion = reducedMotion,
                 onDragStarted = {},
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, safeTabsCount - 1)
@@ -813,7 +874,8 @@ fun LiquidBottomTabs(
                     shadow = { Shadow(radius = 20.dp, color = Color.Black.copy(alpha = 0.34f)) },
                     layerBlock = {
                         val p = drag.pressProgress
-                        val s = lerp(1f, 1f + 10f.dp.toPx() / size.width.coerceAtLeast(1f), p)
+                        val grow = if (reducedMotion) 0f else 10f.dp.toPx() / size.width.coerceAtLeast(1f)
+                        val s = lerp(1f, 1f + grow, p)
                         scaleX = s
                         scaleY = s
                     },
@@ -837,7 +899,9 @@ fun LiquidBottomTabs(
         // magnification of the active icon is the dock's signature feel, worth
         // the double composition cost at this fixed 4-tab size.
         CompositionLocalProvider(
-            LocalLiquidBottomTabScale provides { lerp(1f, 1.18f, drag.pressProgress) },
+            LocalLiquidBottomTabScale provides {
+                if (reducedMotion) 1f else lerp(1f, 1.18f, drag.pressProgress)
+            },
         ) {
             Row(
                 Modifier
@@ -911,11 +975,24 @@ fun RowScope.LiquidBottomTab(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scale = LocalLiquidBottomTabScale.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
     Column(
         modifier
             .clip(RoundedCornerShape(100.dp))
+            .then(
+                if (isFocused) {
+                    Modifier.border(
+                        width = 2.dp,
+                        brush = rimLightBrush(topAlpha = RIM_ACTIVE_TOP_ALPHA),
+                        shape = RoundedCornerShape(100.dp),
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .clickable(
-                interactionSource = null,
+                interactionSource = interactionSource,
                 indication = null,
                 role = Role.Tab,
                 onClick = onClick,

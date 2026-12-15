@@ -51,6 +51,7 @@ import coil.compose.AsyncImage
 import com.dwip.flux.data.MediaItem
 import com.dwip.flux.data.PersonCreditItem
 import com.dwip.flux.data.PersonDetail
+import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.Backdrop
 
@@ -73,6 +74,9 @@ fun PersonDetailScreen(
     backdrop: Backdrop,
     onBack: () -> Unit,
     onOpenItem: (MediaItem) -> Unit,
+    // Optional so existing call sites compile unchanged; integrator wires
+    // this to a re-fetch (see report) or the Retry button is a no-op.
+    onRetry: () -> Unit = {},
 ) {
     BackHandler { onBack() }
     val palette = LocalFluxPalette.current
@@ -218,12 +222,28 @@ fun PersonDetailScreen(
                 if (popular.isEmpty() && latest.isEmpty() && !state.loading) {
                     item(key = "person_empty") {
                         Spacer(modifier = Modifier.height(28.dp))
-                        Text(
-                            text = state.error ?: "No credits found across installed addons for $displayName.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.textMuted,
-                            modifier = Modifier.padding(horizontal = 24.dp),
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = state.error ?: "No credits found across installed addons for $displayName.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                            if (state.error != null) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                LiquidGlassChip(
+                                    label = "Retry",
+                                    selected = false,
+                                    onClick = onRetry,
+                                    backdrop = backdrop,
+                                )
+                            }
+                        }
                     }
                 }
             }

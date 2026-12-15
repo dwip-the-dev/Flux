@@ -514,7 +514,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             mpv.setOptionString("ao", "audiotrack,opensles")
             mpv.setOptionString("audio-channels", "stereo")
             mpv.setOptionString("ytdl", "no")
-            mpv.setOptionString("tls-verify", "no")
+            // TLS verification stays ON (mpv default): never set tls-verify=no.
             mpv.setOptionString("force-window", "no")
             mpv.setOptionString("idle", "once")
             // Seek cache: keep ~60s ahead buffered and retain already-played

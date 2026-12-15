@@ -74,6 +74,8 @@ import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -253,6 +255,14 @@ internal fun TraktPanel(
     var simklWebAuthError by remember(activeProfileId) { mutableStateOf<String?>(null) }
     var traktBrowserError by remember(activeProfileId) { mutableStateOf<String?>(null) }
     var anilistTokenText by remember(activeProfileId) { mutableStateOf("") }
+    var traktSecretVisible by remember { mutableStateOf(false) }
+    var traktTokenVisible by remember { mutableStateOf(false) }
+    var simklSecretVisible by remember { mutableStateOf(false) }
+    var simklTokenVisible by remember { mutableStateOf(false) }
+    var tmdbKeyVisible by remember { mutableStateOf(false) }
+    var auddTokenVisible by remember { mutableStateOf(false) }
+    var anilistTokenVisible by remember { mutableStateOf(false) }
+    var confirmRemoveListId by remember { mutableStateOf<String?>(null) }
     var listsCardOpen by remember { mutableStateOf(false) }
     var keysCardOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -305,8 +315,7 @@ internal fun TraktPanel(
                 lightweight = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { traktCardOpen = !traktCardOpen },
+                    .clip(RoundedCornerShape(22.dp)),
             ) {
                 Column(
                     modifier = Modifier
@@ -314,7 +323,13 @@ internal fun TraktPanel(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { traktCardOpen = !traktCardOpen },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (connected) "Trakt · Connected (@${username.ifBlank { "user" }})" else "Trakt.tv Sync",
@@ -362,7 +377,24 @@ internal fun TraktPanel(
                                     color = palette.textMuted,
                                 )
                                 OutlinedTextField(value = idText, onValueChange = { idText = it }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = secretText, onValueChange = { secretText = it }, label = { Text("Trakt Client Secret") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(
+                                    value = secretText,
+                                    onValueChange = { secretText = it },
+                                    label = { Text("Trakt Client Secret") },
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    visualTransformation = if (traktSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { traktSecretVisible = !traktSecretVisible }) {
+                                            Icon(
+                                                imageVector = if (traktSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (traktSecretVisible) "Hide Trakt Client Secret" else "Show Trakt Client Secret",
+                                                tint = palette.textMuted,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                                 LiquidGlassButton(
                                     onClick = {
                                         val cid = idText.trim()
@@ -408,7 +440,24 @@ internal fun TraktPanel(
                                         if (deviceCode != null) {
                                             Text("Code: ${deviceCode.userCode} (${deviceCode.verificationUrl})", style = MaterialTheme.typography.labelLarge, color = Color.White)
                                         }
-                                        OutlinedTextField(value = tokenText, onValueChange = { tokenText = it }, label = { Text("Or Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                        OutlinedTextField(
+                                            value = tokenText,
+                                            onValueChange = { tokenText = it },
+                                            label = { Text("Or Access Token") },
+                                            singleLine = true,
+                                            colors = fieldColors,
+                                            visualTransformation = if (traktTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                            trailingIcon = {
+                                                IconButton(onClick = { traktTokenVisible = !traktTokenVisible }) {
+                                                    Icon(
+                                                        imageVector = if (traktTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                        contentDescription = if (traktTokenVisible) "Hide Trakt Access Token" else "Show Trakt Access Token",
+                                                        tint = palette.textMuted,
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
                                         LiquidGlassButton(onClick = { if (idText.isNotBlank() && tokenText.isNotBlank()) onConnectToken(idText, secretText, tokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                             Text("Connect with Token", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
@@ -433,8 +482,7 @@ internal fun TraktPanel(
                 lightweight = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { simklCardOpen = !simklCardOpen },
+                    .clip(RoundedCornerShape(22.dp)),
             ) {
                 Column(
                     modifier = Modifier
@@ -442,7 +490,13 @@ internal fun TraktPanel(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { simklCardOpen = !simklCardOpen },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (simklConnected) "Simkl Two-Way Sync Connected" else "Simkl Sync",
@@ -486,11 +540,45 @@ internal fun TraktPanel(
                                 }
                                 AnimatedVisibility(visible = simklManualOpen) {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedTextField(value = simklSecretText, onValueChange = { simklSecretText = it }, label = { Text("Simkl Client Secret (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                        OutlinedTextField(
+                                            value = simklSecretText,
+                                            onValueChange = { simklSecretText = it },
+                                            label = { Text("Simkl Client Secret (optional)") },
+                                            singleLine = true,
+                                            colors = fieldColors,
+                                            visualTransformation = if (simklSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                            trailingIcon = {
+                                                IconButton(onClick = { simklSecretVisible = !simklSecretVisible }) {
+                                                    Icon(
+                                                        imageVector = if (simklSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                        contentDescription = if (simklSecretVisible) "Hide Simkl Client Secret" else "Show Simkl Client Secret",
+                                                        tint = palette.textMuted,
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
                                         LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                             Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
-                                        OutlinedTextField(value = simklTokenText, onValueChange = { simklTokenText = it }, label = { Text("Or Simkl Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                                        OutlinedTextField(
+                                            value = simklTokenText,
+                                            onValueChange = { simklTokenText = it },
+                                            label = { Text("Or Simkl Access Token") },
+                                            singleLine = true,
+                                            colors = fieldColors,
+                                            visualTransformation = if (simklTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                            trailingIcon = {
+                                                IconButton(onClick = { simklTokenVisible = !simklTokenVisible }) {
+                                                    Icon(
+                                                        imageVector = if (simklTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                        contentDescription = if (simklTokenVisible) "Hide Simkl Access Token" else "Show Simkl Access Token",
+                                                        tint = palette.textMuted,
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
                                         LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                                             Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
                                         }
@@ -586,7 +674,24 @@ internal fun TraktPanel(
                     Text("AniList", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                     Text("Get your token at anilist.co/settings/apps (create an API token for personal use).", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                     val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                    OutlinedTextField(value = anilistTokenText, onValueChange = { anilistTokenText = it }, label = { Text("AniList Access Token") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = anilistTokenText,
+                        onValueChange = { anilistTokenText = it },
+                        label = { Text("AniList Access Token") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        visualTransformation = if (anilistTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { anilistTokenVisible = !anilistTokenVisible }) {
+                                Icon(
+                                    imageVector = if (anilistTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (anilistTokenVisible) "Hide AniList Access Token" else "Show AniList Access Token",
+                                    tint = palette.textMuted,
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     LiquidGlassButton(onClick = { onLoginAniListToken(anilistTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
                         Text("Save AniList token", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
@@ -630,8 +735,7 @@ internal fun TraktPanel(
                 lightweight = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { listsCardOpen = !listsCardOpen },
+                    .clip(RoundedCornerShape(22.dp)),
             ) {
                 Column(
                     modifier = Modifier
@@ -639,7 +743,13 @@ internal fun TraktPanel(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { listsCardOpen = !listsCardOpen },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Custom Lists on Home (${customLists.size})", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                             Text("Trakt, Simkl & Letterboxd custom carousels", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
@@ -681,8 +791,28 @@ internal fun TraktPanel(
                                         Text(cl.title, style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
                                         Text("${cl.provider.label} · ${cl.urlOrSlug}", style = MaterialTheme.typography.labelSmall, color = palette.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    IconButton(onClick = { onRemoveCustomList(cl.id) }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete list", tint = palette.textMuted)
+                                    if (confirmRemoveListId == cl.id) {
+                                        Text(
+                                            text = "Tap again to confirm",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFFF6B81),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (confirmRemoveListId == cl.id) {
+                                                confirmRemoveListId = null
+                                                onRemoveCustomList(cl.id)
+                                            } else {
+                                                confirmRemoveListId = cl.id
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = if (confirmRemoveListId == cl.id) "Tap again to confirm delete list" else "Delete list",
+                                            tint = palette.textMuted,
+                                        )
                                     }
                                 }
                             }
@@ -700,8 +830,7 @@ internal fun TraktPanel(
                 lightweight = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { keysCardOpen = !keysCardOpen },
+                    .clip(RoundedCornerShape(22.dp)),
             ) {
                 Column(
                     modifier = Modifier
@@ -709,7 +838,13 @@ internal fun TraktPanel(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { keysCardOpen = !keysCardOpen },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("TMDB & AudD Keys (Optional)", style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                             Text("Optional advanced cast credits & audio recognition keys", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
@@ -719,8 +854,42 @@ internal fun TraktPanel(
                     AnimatedVisibility(visible = keysCardOpen) {
                         val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(value = tmdbKeyText, onValueChange = { tmdbKeyText = it; metaSavedHint = false }, label = { Text("TMDB API Key (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(value = auddTokenText, onValueChange = { auddTokenText = it; metaSavedHint = false }, label = { Text("AudD Song API Token (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(
+                                value = tmdbKeyText,
+                                onValueChange = { tmdbKeyText = it; metaSavedHint = false },
+                                label = { Text("TMDB API Key (optional)") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                visualTransformation = if (tmdbKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { tmdbKeyVisible = !tmdbKeyVisible }) {
+                                        Icon(
+                                            imageVector = if (tmdbKeyVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = if (tmdbKeyVisible) "Hide TMDB API Key" else "Show TMDB API Key",
+                                            tint = palette.textMuted,
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = auddTokenText,
+                                onValueChange = { auddTokenText = it; metaSavedHint = false },
+                                label = { Text("AudD Song API Token (optional)") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                visualTransformation = if (auddTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { auddTokenVisible = !auddTokenVisible }) {
+                                        Icon(
+                                            imageVector = if (auddTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = if (auddTokenVisible) "Hide AudD Song API Token" else "Show AudD Song API Token",
+                                            tint = palette.textMuted,
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                             LiquidGlassButton(onClick = { onSaveTmdbAndAuddKeys(tmdbKeyText, auddTokenText); metaSavedHint = true }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
                                 Text(if (metaSavedHint) "Keys Saved ✓" else "Save API Keys", color = Color.Black, fontWeight = FontWeight.Bold)
                             }

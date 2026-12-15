@@ -72,7 +72,6 @@ import androidx.compose.material.icons.rounded.BrightnessLow
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
-import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Forward10
@@ -200,7 +199,6 @@ import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TorrentStreamEngine
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
-import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
@@ -258,6 +256,7 @@ fun PlayerScreen(
     onStopLanCast: () -> Unit = {},
     onSetLanAudioToPhone: (Boolean) -> Unit = {},
     onLanManualSyncAdjust: (Int) -> Unit = {},
+    autoCastOnPlay: Boolean = false,
     onBack: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
@@ -326,8 +325,6 @@ fun PlayerScreen(
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }
-    var showLanCastDialog by remember { mutableStateOf(false) }
-    var lanTranscodeError by remember { mutableStateOf<String?>(null) }
     var showChapters by remember { mutableStateOf(false) }
     var showStreamInfo by remember { mutableStateOf(false) }
     var showSleepTimerPicker by remember { mutableStateOf(false) }
@@ -335,9 +332,12 @@ fun PlayerScreen(
     // Player lock (Nuvio-style): while true, the transport overlay is hidden,
     // a tap-anywhere blocker (near the end of the root Box) absorbs touches,
     // and every gesture handler below checks this flag first. The small
-    // "Locked · tap to unlock" chip rendered with that blocker is the only
-    // visible affordance besides tapping anywhere.
+    // "Locked · double-tap to unlock" chip rendered with that blocker is the
+    // only visible affordance besides double-tapping anywhere.
     var controlsLocked by remember { mutableStateOf(false) }
+    // Double-tap-to-unlock timing (local only): timestamp of the first tap
+    // on the lock blocker/chip; a second tap within 500ms unlocks.
+    var lastLockTapAtMs by remember { mutableLongStateOf(0L) }
     // Seekbar time label mode (tap the time text to cycle) and the ticking
     // wall clock shown in the top bar while controls are visible.
     var seekbarTimeMode by remember { mutableStateOf(SeekbarTimeMode.ELAPSED) }
@@ -357,7 +357,7 @@ fun PlayerScreen(
     // press only unlocks; a second back press (now unlocked, handler disabled)
     // exits the player via MainActivity's handler.
     BackHandler(
-        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showSleepTimerPicker || showTrackPicker || showServerPicker || showLanCastDialog,
+        enabled = controlsLocked || syncByEarOpen || showStreamInfo || showChapters || showSleepTimerPicker || showTrackPicker || showServerPicker,
     ) {
         when {
             controlsLocked -> {
@@ -370,7 +370,6 @@ fun PlayerScreen(
             showChapters -> showChapters = false
             showSleepTimerPicker -> showSleepTimerPicker = false
             showTrackPicker -> showTrackPicker = false
-            showLanCastDialog -> showLanCastDialog = false
             else -> showServerPicker = false
         }
     }
@@ -588,6 +587,7 @@ fun PlayerScreen(
     fun setControlsLocked(locked: Boolean) {
         controlsLocked = locked
         if (locked) {
+            lastLockTapAtMs = 0L
             stopHoldSpeed()
             gestureHudVisible = false
             // Close every modal/picker so nothing interactive survives under
@@ -610,8 +610,19 @@ fun PlayerScreen(
             showStillWatching = false
             showPauseCurtain = false
         } else {
+            lastLockTapAtMs = 0L
             showControls = true
             controlsInteractionTick++
+        }
+    }
+
+    fun tryUnlockOnDoubleTap() {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastLockTapAtMs > 0L && nowMs - lastLockTapAtMs <= 500L) {
+            lastLockTapAtMs = 0L
+            setControlsLocked(false)
+        } else {
+            lastLockTapAtMs = nowMs
         }
     }
 
@@ -1058,7 +1069,18 @@ fun PlayerScreen(
         audioLangHint = preferredAudioHint
             ?: playerDefaults?.audioLangHint?.takeIf { it.isNotBlank() }
             ?: defaultLanguage.takeIf { it.isNotBlank() },
+        poster = session.item.poster,
+        backdrop = session.item.backdrop,
     )
+
+    // Auto-cast on play (server control lives in Settings now): when the
+    // setting is on, start (or retarget, if already running) the LAN cast
+    // for each new item/episode/source. Keyed on identity + url only, not
+    // on running, so a not-yet-running server still starts; onStartLanCast
+    // is idempotent in the VM while running, so this cannot loop.
+    LaunchedEffect(session.item.id, session.episodeLabel, currentOption.url) {
+        if (autoCastOnPlay) onStartLanCast(currentLanStream())
+    }
 
     // Retarget the LAN server when the stream changes under it (source
     // switch / failover / next episode). startLanCast is idempotent while
@@ -1076,16 +1098,6 @@ fun PlayerScreen(
         // updates are cheap: no page reload, no transcoder restart).
         if (lanCastUi.running) {
             onStartLanCast(currentLanStream())
-        }
-    }
-
-    // Surface transcode failures in the Play-on-PC dialog instead of an
-    // endless spinner on the PC page (the page header gets the same via /state).
-    LaunchedEffect(showLanCastDialog, lanCastUi.running) {
-        if (!showLanCastDialog || !lanCastUi.running) return@LaunchedEffect
-        while (true) {
-            lanTranscodeError = lanServer?.transcodeFailure()
-            delay(2_000L)
         }
     }
 
@@ -1291,7 +1303,9 @@ fun PlayerScreen(
         gestureHudVisible || holdSpeedActiveState.value || seekPulseLabel != null ||
         (isBuffering && isPlaying && playerError == null) ||
         identifiedSong != null || showSleepEndedChip || topStatusToast != null ||
-        activeSkipSegment != null || showNextEpisodePill
+        activeSkipSegment != null || showNextEpisodePill ||
+        // Black cast screen: status pill + A/V sync stepper carry glass.
+        (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying)
 
     Box(
         modifier = Modifier
@@ -1527,7 +1541,7 @@ fun PlayerScreen(
         // tap-to-show-controls still owns taps), not a modal the user opened.
         val latestGesturesBlocked by rememberUpdatedState(
             showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
-                showSleepTimerPicker || showStillWatching || showLanCastDialog || playerError != null,
+                showSleepTimerPicker || showStillWatching || playerError != null,
         )
         var dragZone by remember { mutableStateOf(GestureZonePolicy.Zone.NONE) }
         Box(
@@ -1555,7 +1569,10 @@ fun PlayerScreen(
                         },
                         onTap = {
                             if (latestControlsLocked) {
-                                setControlsLocked(false)
+                                // Locked: single tap does nothing — the lock
+                                // blocker requires a double-tap (see
+                                // tryUnlockOnDoubleTap); onDoubleTap below
+                                // unlocks if a gesture ever reaches here.
                             } else if (!latestGesturesBlocked) {
                                 showControls = !showControls
                             }
@@ -1656,16 +1673,20 @@ fun PlayerScreen(
                                     controlsInteractionTick++
                                 },
                                 backdrop = glassBackdrop,
+                                modifier = Modifier.semantics { contentDescription = "Picture earlier" },
                                 size = 36.dp,
+                                enabled = lanCastUi.manualSyncMs > -3_000,
                             ) {
-                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White.copy(alpha = if (lanCastUi.manualSyncMs <= -3_000) 0.35f else 1f))
                             }
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable {
-                                    onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
-                                    controlsInteractionTick++
-                                },
+                                modifier = Modifier
+                                    .semantics { contentDescription = "Reset A/V sync" }
+                                    .clickable {
+                                        onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
+                                        controlsInteractionTick++
+                                    },
                             ) {
                                 Text(
                                     text = String.format(Locale.US, "%+dms", lanCastUi.manualSyncMs),
@@ -1684,12 +1705,45 @@ fun PlayerScreen(
                                     controlsInteractionTick++
                                 },
                                 backdrop = glassBackdrop,
+                                modifier = Modifier.semantics { contentDescription = "Picture later" },
                                 size = 36.dp,
+                                enabled = lanCastUi.manualSyncMs < 3_000,
                             ) {
-                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White.copy(alpha = if (lanCastUi.manualSyncMs >= 3_000) 0.35f else 1f))
                             }
                         }
                     }
+        }
+
+        // Black cast-screen status pill (same active condition as the black
+        // overlay + A/V stepper above). pcBufferingNow() is read during
+        // composition; position polls recompose this ~1/sec anyway.
+        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying) {
+            val pcBuffering = lanServer?.pcBufferingNow() == true
+            LiquidGlassCard(
+                backdrop = glassBackdrop,
+                cornerRadius = 100.dp,
+                frosted = true,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 18.dp)
+                    .clickable(interactionSource = null, indication = null) {
+                        showControls = !showControls
+                        controlsInteractionTick++
+                    }
+                    .semantics {
+                        contentDescription = if (pcBuffering) "Browser buffering…" else "Playing in browser. Tap for controls."
+                    },
+            ) {
+                Text(
+                    text = if (pcBuffering) "Browser buffering…" else "Playing in browser · tap for controls",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
+            }
         }
 
         // Top-Middle Liquid Glass Brightness & Volume Value Meter HUD
@@ -1767,7 +1821,7 @@ fun PlayerScreen(
         // isPlaying is intended playback (engines fold playWhenReady/!paused into it),
         // so a user pause during buffering hides the spinner instead of leaving it stuck.
         AnimatedVisibility(
-            visible = isBuffering && isPlaying && playerError == null,
+            visible = isBuffering && isPlaying && playerError == null && !showServerPicker,
             enter = playerOverlayEnter,
             exit = playerOverlayExit,
             modifier = Modifier
@@ -1779,17 +1833,32 @@ fun PlayerScreen(
                 cornerRadius = 22.dp,
                 frosted = true,
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                    Column {
-                        Text("Buffering Stream", style = MaterialTheme.typography.titleSmall, color = Color.White)
-                        torrentStats?.let { st ->
-                            Text(st.compactBadge(), style = MaterialTheme.typography.labelSmall, color = Color(0xFF6EE7B7))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Column {
+                            Text("Buffering Stream", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                            torrentStats?.let { st ->
+                                Text(st.compactBadge(), style = MaterialTheme.typography.labelSmall, color = Color(0xFF6EE7B7))
+                            }
                         }
+                    }
+                    LiquidGlassButton(
+                        onClick = {
+                            showServerPicker = true
+                            controlsInteractionTick++
+                        },
+                        backdrop = glassBackdrop,
+                        height = 36.dp,
+                    ) {
+                        Text("Switch server", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1933,7 +2002,7 @@ fun PlayerScreen(
         // (activeSkipSegment / showNextEpisodePill are derived above the root
         // Box so the backdrop-capture gate can read them.)
         AnimatedVisibility(
-            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStreamInfo && !showStillWatching && !controlsLocked,
+            visible = (activeSkipSegment != null || showNextEpisodePill) && !showTrackPicker && !showServerPicker && !showChapters && !showStreamInfo && !showStillWatching && !controlsLocked && !showPauseCurtain,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
@@ -2145,9 +2214,9 @@ fun PlayerScreen(
             }
         }
 
-        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere just
-        // brings the controls back — playback stays paused until play is
-        // pressed in the controls; see PauseCurtainTapPolicy)
+        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere
+        // resumes playback and brings the controls back; see
+        // PauseCurtainTapPolicy for the locked gate)
         AnimatedVisibility(
             visible = showPauseCurtain && !controlsLocked,
             enter = fadeIn(tween(280)),
@@ -2163,6 +2232,7 @@ fun PlayerScreen(
                         when (PauseCurtainTapPolicy.decide(controlsLocked)) {
                             PauseCurtainTapPolicy.Action.SHOW_CONTROLS -> {
                                 showPauseCurtain = false
+                                applyPausedIntent(false)
                                 showControls = true
                                 controlsInteractionTick++
                             }
@@ -2271,6 +2341,9 @@ fun PlayerScreen(
                         }
                     }
 
+                    // Portrait (!landscape): hide secondary orbs (engine cycle,
+                    // Song ID, External Player) so PiP + Rotate are never clipped.
+                    if (landscape) {
                     LiquidGlassOrb(
                         onClick = {
                             if (playerError != null) markPlayIntent(true)
@@ -2300,6 +2373,7 @@ fun PlayerScreen(
                             modifier = Modifier.size(18.dp),
                         )
                     }
+                    }
 
                     LiquidGlassOrb(
                         onClick = { showTrackPicker = true },
@@ -2317,18 +2391,7 @@ fun PlayerScreen(
                         Icon(Icons.Rounded.Dns, contentDescription = "Servers", tint = Color.White, modifier = Modifier.size(19.dp))
                     }
 
-                    LiquidGlassOrb(
-                        onClick = {
-                            showLanCastDialog = true
-                            controlsInteractionTick++
-                        },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                        active = lanCastUi.running,
-                    ) {
-                        Icon(Icons.Rounded.Cast, contentDescription = "Play in a browser", tint = Color.White, modifier = Modifier.size(19.dp))
-                    }
-
+                    if (landscape) {
                     LiquidGlassOrb(
                         onClick = {
                             if (!songIdBusy) {
@@ -2365,6 +2428,7 @@ fun PlayerScreen(
                             Icon(Icons.Rounded.MusicNote, contentDescription = "Identify Song", tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                     }
+                    }
 
                     LiquidGlassOrb(
                         onClick = {
@@ -2377,6 +2441,7 @@ fun PlayerScreen(
                         Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Mini-Player PiP", tint = Color.White, modifier = Modifier.size(18.dp))
                     }
 
+                    if (landscape) {
                     LiquidGlassOrb(
                         onClick = {
                             controlsInteractionTick++
@@ -2465,6 +2530,7 @@ fun PlayerScreen(
                         size = 40.dp,
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "External Player", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
                     }
 
                     LiquidGlassOrb(
@@ -3123,137 +3189,6 @@ fun PlayerScreen(
                 },
                 onDismiss = { showSleepTimerPicker = false },
             )
-        }
-
-        if (showLanCastDialog) {
-            val playable = LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .clickable { showLanCastDialog = false },
-                contentAlignment = Alignment.Center,
-            ) {
-                LiquidGlassCard(
-                    backdrop = glassBackdrop,
-                    cornerRadius = 26.dp,
-                    frosted = true,
-                    modifier = Modifier.fillMaxWidth(0.88f).clickable(enabled = false) {},
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Cast, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                            Text(
-                                text = "Play in a browser",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            LiquidGlassOrb(onClick = { showLanCastDialog = false }, backdrop = glassBackdrop, size = 34.dp) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                        if (!lanCastUi.running) {
-                            Text(
-                                text = if (playable) {
-                                    "Starts a local WiFi server on this phone. Open the link in a browser on any device on the same WiFi (laptop, tablet, TV browser…) to watch there."
-                                } else {
-                                    "This stream will be transcoded on your phone so a browser can play it. It uses battery and may take a few seconds to start."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.85f),
-                            )
-                        } else {
-                            Text(
-                                text = if (lanCastUi.pcConnected) {
-                                    "Browser device connected — the stream page is open there."
-                                } else {
-                                    "Server running. Open the link in a browser on any device on this WiFi."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.85f),
-                            )
-                            lanCastUi.url?.let { link ->
-                                Text(link, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9AD1FF))
-                                TextButton(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Flux browser link", link))
-                                        controlsInteractionTick++
-                                    },
-                                ) { Text("Copy link") }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text("Audio:", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                                LiquidGlassChip(
-                                    label = "Phone",
-                                    selected = lanCastUi.audioToPhone,
-                                    onClick = { onSetLanAudioToPhone(true) },
-                                    backdrop = glassBackdrop,
-                                )
-                                LiquidGlassChip(
-                                    label = "This device",
-                                    selected = !lanCastUi.audioToPhone,
-                                    onClick = { onSetLanAudioToPhone(false) },
-                                    backdrop = glassBackdrop,
-                                )
-                            }
-                            Text(
-                                text = if (lanCastUi.audioToPhone) {
-                                    "Sound plays on this phone, synced to the video on the other device. Control playback from the browser page while this is on. (This session only.)"
-                                } else {
-                                    "Sound plays on the browser device. (This session only.)"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.72f),
-                            )
-                        }
-                        lanCastUi.error?.let { err ->
-                            Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
-                        }
-                        lanTranscodeError?.let { err ->
-                            Text(
-                                "Transcode failed: $err",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFFF7A7A),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (lanCastUi.running) {
-                                TextButton(
-                                    onClick = {
-                                        onStopLanCast()
-                                        controlsInteractionTick++
-                                    },
-                                ) { Text("Stop server") }
-                                TextButton(onClick = { showLanCastDialog = false }) { Text("Done") }
-                            } else {
-                                TextButton(
-                                    onClick = {
-                                        onStartLanCast(currentLanStream())
-                                        controlsInteractionTick++
-                                    },
-                                ) { Text("Start server") }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         AnimatedVisibility(
@@ -4023,16 +3958,17 @@ fun PlayerScreen(
             }
         }
 
-        // Locked tap-anywhere-to-unlock layer, composed last so it sits above
+        // Locked double-tap-to-unlock layer, composed last so it sits above
         // every control/picker. It absorbs all touches (buttons, gestures and
-        // the pause curtain underneath stay inert); any tap unlocks. The chip
+        // the pause curtain underneath stay inert); a double-tap (blocker or
+        // chip, timed locally via tryUnlockOnDoubleTap) unlocks. The chip
         // is the only visible affordance while locked.
         if (controlsLocked) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .clickable(interactionSource = null, indication = null) {
-                        setControlsLocked(false)
+                        tryUnlockOnDoubleTap()
                     },
             ) {
                 LiquidGlassCard(
@@ -4044,7 +3980,7 @@ fun PlayerScreen(
                         .statusBarsPadding()
                         .padding(top = 18.dp)
                         .clickable(interactionSource = null, indication = null) {
-                            setControlsLocked(false)
+                            tryUnlockOnDoubleTap()
                         },
                 ) {
                     Row(
@@ -4053,8 +3989,14 @@ fun PlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = Color.White, modifier = Modifier.size(16.dp))
+                        // Non-interactive label (no handler on the text itself;
+                        // double-tap is handled by the chip/blocker above).
                         Text(
-                            text = "Locked · tap to unlock",
+                            text = if (playerError != null) {
+                                "Playback failed — tap chip to unlock"
+                            } else {
+                                "Locked · double-tap to unlock"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold,

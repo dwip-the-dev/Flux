@@ -58,6 +58,17 @@ object CloudStreamClient {
     private val loadLock = Any()
     private val pluginSemaphore = Semaphore(MAX_CONCURRENT_PLUGINS)
 
+    // SHA-256 hex of the canonical (public-http-upgraded) plugin URL, used
+    // for cache filenames instead of the collision-prone String hash code.
+    private fun pluginCacheKey(pluginUrl: String): String =
+        FluxDbPolicy.streamCacheKey(upgradePublicHttpScheme(pluginUrl.trim()))
+
+    private fun renameReplacing(tmp: File, target: File): Boolean {
+        if (tmp.renameTo(target)) return true
+        target.delete()
+        return tmp.renameTo(target)
+    }
+
     fun looksLikeCloudStreamRepo(rawJson: String, url: String): Boolean {
         val trimmed = rawJson.trim()
         if (url.endsWith(".cs3", true)) return true
@@ -76,17 +87,18 @@ object CloudStreamClient {
         repoUrl: String,
     ): List<CloudStreamPluginConfig> {
         val arr = runCatching { JSONArray(rawJson.trim()) }.getOrNull() ?: return emptyList()
-        val baseHttp = repoUrl.toHttpUrlOrNull()
+        val canonicalRepoUrl = httpUrlTextOrNull(repoUrl)?.let(::upgradePublicHttpScheme) ?: repoUrl
+        val baseHttp = canonicalRepoUrl.toHttpUrlOrNull()
         val list = mutableListOf<CloudStreamPluginConfig>()
-        var enabledCount = 0
         for (i in 0 until minOf(arr.length(), MAX_MANIFEST_PLUGINS)) {
             val o = arr.optJSONObject(i) ?: continue
             val name = o.optString("name").ifBlank { o.optString("internalName") }.takeIf { it.isNotBlank() } ?: continue
             val rawPluginUrl = o.optString("url").takeIf { it.isNotBlank() } ?: continue
-            val pluginUrl = if (rawPluginUrl.startsWith("http", true)) {
-                rawPluginUrl
+            val absolutePluginUrl = httpUrlTextOrNull(rawPluginUrl)
+            val pluginUrl = if (absolutePluginUrl != null) {
+                upgradePublicHttpScheme(absolutePluginUrl)
             } else {
-                baseHttp?.resolve(rawPluginUrl)?.toString() ?: continue
+                baseHttp?.resolve(rawPluginUrl.trim())?.toString()?.let(::upgradePublicHttpScheme) ?: continue
             }
             val status = o.optInt("status", 1)
             if (status == 0) continue
@@ -96,40 +108,47 @@ object CloudStreamClient {
                 (0 until tvArr.length()).mapNotNull { tvArr.optString(it).takeIf { s -> s.isNotBlank() } }
             } else listOf("Movie", "TvSeries")
 
-            val enabled = enabledCount < 6
-            if (enabled) enabledCount++
             list += CloudStreamPluginConfig(
                 id = "${baseHttp?.host.orEmpty()}:${o.optString("internalName").ifBlank { name }}",
                 name = name,
                 repoName = repoName,
-                repoUrl = repoUrl,
+                repoUrl = canonicalRepoUrl,
                 pluginUrl = pluginUrl,
                 internalName = o.optString("internalName", name),
                 language = o.optString("language", "en"),
                 tvTypes = tvTypes,
-                iconUrl = o.optString("iconUrl").takeIf { it.startsWith("http") },
+                iconUrl = httpUrlTextOrNull(o.optString("iconUrl"))?.let(::upgradePublicHttpScheme),
                 version = o.optInt("version", 1),
-                enabled = enabled,
+                // No auto-enable: the user enables each plugin in settings.
+                enabled = false,
             )
         }
         return list
     }
 
     suspend fun installFromUrl(rawUrl: String): Result<Pair<String, List<CloudStreamPluginConfig>>> = runCatching {
-        val cleanUrl = rawUrl.trim()
-            .removePrefix("cloudstreamrepo://")
-            .let { if (it.startsWith("http", true)) it else "https://$it" }
+        val trimmedRaw = rawUrl.trim()
+        val stripped = if (trimmedRaw.startsWith("cloudstreamrepo://", ignoreCase = true)) {
+            trimmedRaw.substring("cloudstreamrepo://".length).trim()
+        } else {
+            trimmedRaw
+        }
+        val schemed = if (httpUrlTextOrNull(stripped) != null) stripped else "https://$stripped"
+        val cleanUrl = upgradePublicHttpScheme(schemed)
+        require(httpUrlTextOrNull(cleanUrl) != null && cleanUrl.toHttpUrlOrNull() != null) {
+            "Invalid CloudStream repo URL"
+        }
 
         if (cleanUrl.endsWith(".cs3", true)) {
             val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Plugin" }
             val cfg = CloudStreamPluginConfig(
-                id = cleanUrl.hashCode().toString(),
+                id = pluginCacheKey(cleanUrl),
                 name = fileName.removeSuffix(".cs3"),
                 repoName = cleanUrl.toHttpUrlOrNull()?.host ?: "Direct .cs3",
                 repoUrl = cleanUrl,
                 pluginUrl = cleanUrl,
                 internalName = fileName.removeSuffix(".cs3"),
-                enabled = true,
+                enabled = false,
             )
             return@runCatching cfg.repoName to listOf(cfg)
         }
@@ -152,7 +171,12 @@ object CloudStreamClient {
         val allPlugins = mutableListOf<CloudStreamPluginConfig>()
         for (i in 0 until minOf(listsArr.length(), MAX_PLUGIN_LISTS)) {
             val rawListUrl = listsArr.optString(i).takeIf { it.isNotBlank() } ?: continue
-            val listUrl = if (rawListUrl.startsWith("http", true)) rawListUrl else baseHttp?.resolve(rawListUrl)?.toString() ?: continue
+            val absoluteListUrl = httpUrlTextOrNull(rawListUrl)
+            val listUrl = if (absoluteListUrl != null) {
+                upgradePublicHttpScheme(absoluteListUrl)
+            } else {
+                baseHttp?.resolve(rawListUrl.trim())?.toString()?.let(::upgradePublicHttpScheme) ?: continue
+            }
             val listRes = runCatching { Http.get(listUrl, acceptJson = true) }.getOrNull() ?: continue
             if (listRes.code in 200..299 && listRes.body.isNotBlank()) {
                 allPlugins += parsePluginsArrayJson(listRes.body, repoName, cleanUrl)
@@ -236,12 +260,12 @@ object CloudStreamClient {
                     data = dataUrl,
                     isCasting = false,
                     subtitleCallback = { s: SubtitleFile ->
-                        if (s.url.startsWith("http") && collectedSubs.size < MAX_SUBTITLES_PER_PLUGIN) {
+                        if (httpUrlTextOrNull(s.url) != null && collectedSubs.size < MAX_SUBTITLES_PER_PLUGIN) {
                             collectedSubs += SubtitleTrack(url = s.url, lang = s.lang, source = plugin.name)
                         }
                     },
                     callback = { link: ExtractorLink ->
-                        if (link.url.startsWith("http") && collectedLinks.size < MAX_LINKS_PER_PLUGIN) {
+                        if (httpUrlTextOrNull(link.url) != null && collectedLinks.size < MAX_LINKS_PER_PLUGIN) {
                             collectedLinks += link
                         }
                     },
@@ -295,9 +319,12 @@ object CloudStreamClient {
                 runCatching {
                     val root = cacheDir ?: FluxApp.instance.cacheDir
                     val csDir = File(root, "cloudstream")
-                    File(csDir, "${plugin.pluginUrl.hashCode()}.cs3").delete()
-                    File(csDir, "${plugin.pluginUrl.hashCode()}.dex").delete()
-                    File(csDir, "oat_${plugin.pluginUrl.hashCode()}").deleteRecursively()
+                    val cacheKey = pluginCacheKey(plugin.pluginUrl)
+                    File(csDir, "$cacheKey.cs3").delete()
+                    File(csDir, "$cacheKey.cs3.tmp").delete()
+                    File(csDir, "$cacheKey.dex").delete()
+                    File(csDir, "$cacheKey.dex.tmp").delete()
+                    File(csDir, "oat_$cacheKey").deleteRecursively()
                 }
             }
         }
@@ -343,25 +370,34 @@ object CloudStreamClient {
             val after = runCatching {
                 val root = cacheDir ?: FluxApp.instance.cacheDir
                 val csDir = File(root, "cloudstream").apply { mkdirs() }
-                val csFile = File(csDir, "${plugin.pluginUrl.hashCode()}.cs3")
+                val cacheKey = pluginCacheKey(plugin.pluginUrl)
+                val csFile = File(csDir, "$cacheKey.cs3")
                 if (!csFile.exists() || csFile.length() < 128L) {
-                    val req = okhttp3.Request.Builder().url(plugin.pluginUrl).header("User-Agent", Http.UA).build()
+                    val downloadUrl = httpUrlTextOrNull(plugin.pluginUrl)
+                        ?.let(::upgradePublicHttpScheme) ?: return emptyList()
+                    val req = okhttp3.Request.Builder().url(downloadUrl).header("User-Agent", Http.UA).build()
                     Http.playerClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) return emptyList()
+                        val csTmp = File(csDir, "$cacheKey.cs3.tmp")
                         resp.body?.byteStream()?.use { input ->
-                            csFile.outputStream().use { output ->
+                            csTmp.outputStream().use { output ->
                                 if (!copyBounded(input, output, MAX_CS3_BYTES)) {
-                                    runCatching { csFile.delete() }
+                                    runCatching { csTmp.delete() }
                                     return emptyList()
                                 }
                             }
+                        }
+                        if (!renameReplacing(csTmp, csFile)) {
+                            runCatching { csTmp.delete() }
+                            return emptyList()
                         }
                     }
                 }
                 if (csFile.length() > MAX_CS3_BYTES) return emptyList()
 
                 var pluginClassName: String? = null
-                val dexOut = File(csDir, "${plugin.pluginUrl.hashCode()}.dex")
+                val dexOut = File(csDir, "$cacheKey.dex")
+                val dexTmp = File(csDir, "$cacheKey.dex.tmp")
                 ZipInputStream(csFile.inputStream().buffered()).use { zis ->
                     var entry = zis.nextEntry
                     var entryCount = 0
@@ -376,9 +412,9 @@ object CloudStreamClient {
                                 }
                             }
                             "classes.dex" -> {
-                                dexOut.outputStream().use { out ->
+                                dexTmp.outputStream().use { out ->
                                     if (!copyBounded(zis, out, MAX_DEX_BYTES)) {
-                                        runCatching { dexOut.delete() }
+                                        runCatching { dexTmp.delete() }
                                         return emptyList()
                                     }
                                 }
@@ -388,10 +424,11 @@ object CloudStreamClient {
                         entry = zis.nextEntry
                     }
                 }
+                if (!renameReplacing(dexTmp, dexOut)) return emptyList()
                 val className = pluginClassName ?: return emptyList()
                 if (!dexOut.exists() || dexOut.length() == 0L) return emptyList()
 
-                val optDir = File(csDir, "oat_${plugin.pluginUrl.hashCode()}").apply { mkdirs() }
+                val optDir = File(csDir, "oat_$cacheKey").apply { mkdirs() }
                 val loader = DexClassLoader(dexOut.absolutePath, optDir.absolutePath, null, FluxApp.instance.classLoader)
                 val cls = loader.loadClass(className)
                 val beforeCount = synchronized(PluginManager.registeredApis) {

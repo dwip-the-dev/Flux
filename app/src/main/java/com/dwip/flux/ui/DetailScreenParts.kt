@@ -460,6 +460,7 @@ internal fun EpisodeGlassRow(
                 shape = rowShape,
             )
             .combinedClickable(
+                enabled = !isUnaired,
                 onClick = onPlay,
                 onLongClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -577,11 +578,11 @@ internal fun EpisodeGlassRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                LiquidGlassOrb(onClick = onPlay, backdrop = orbBackdrop, size = 34.dp, lightweight = true) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Play episode", tint = Color.White, modifier = Modifier.size(17.dp))
+                LiquidGlassOrb(onClick = onPlay, backdrop = orbBackdrop, size = 34.dp, lightweight = true, enabled = !isUnaired) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Play episode", tint = if (isUnaired) Color.White.copy(alpha = 0.35f) else Color.White, modifier = Modifier.size(17.dp))
                 }
-                LiquidGlassOrb(onClick = onDownload, backdrop = orbBackdrop, size = 34.dp, lightweight = true) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Download episode", tint = Color.White, modifier = Modifier.size(16.dp))
+                LiquidGlassOrb(onClick = onDownload, backdrop = orbBackdrop, size = 34.dp, lightweight = true, enabled = !isUnaired) {
+                    Icon(Icons.Rounded.Download, contentDescription = "Download episode", tint = if (isUnaired) Color.White.copy(alpha = 0.35f) else Color.White, modifier = Modifier.size(16.dp))
                 }
                 LiquidGlassOrb(
                     onClick = onToggleWatched,
