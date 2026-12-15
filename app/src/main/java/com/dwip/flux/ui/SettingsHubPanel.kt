@@ -281,13 +281,13 @@ internal fun SettingsHubPanel(
                 SettingsHubTile(
                     icon = Icons.Rounded.Cast,
                     iconTint = Color(0xFF93C5FD),
-                    title = "FluxStream",
+                    title = "Play in Browser",
                     subtitle = if (lanCastAudioPhone) {
-                        "Play on PC over local WiFi · phone-speaker audio"
+                        "Watch on any device over local WiFi · phone-speaker audio"
                     } else {
-                        "Play on PC over local WiFi · PC-speaker audio"
+                        "Watch on any device over local WiFi · device-speaker audio"
                     },
-                    badge = if (lanCastAudioPhone) "Phone audio" else "PC audio",
+                    badge = if (lanCastAudioPhone) "Phone audio" else "Device audio",
                     onClick = { onOpen(SettingsDestination.FLUX_STREAM) },
                 )
                 SettingsHairline()

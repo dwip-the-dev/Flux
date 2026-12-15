@@ -333,7 +333,7 @@ class LanCastTranscoder(
             writer = w
             if (audioTrack >= 0 && aMime != null && !willWriteAudio) {
                 audioNote =
-                    "This stream's audio can't be converted for PC playback — use Phone audio"
+                    "This stream's audio can't be converted for browser playback — use Phone audio"
             }
             val startUs = stream.resumeMs.coerceAtLeast(0L) * 1000L
             if (isRemux) {
@@ -472,7 +472,7 @@ class LanCastTranscoder(
                     } catch (e: Exception) {
                         if (running.get()) {
                             audioNote =
-                                "This stream's audio can't be converted for PC playback — use Phone audio"
+                                "This stream's audio can't be converted for browser playback — use Phone audio"
                         }
                     }
                 }

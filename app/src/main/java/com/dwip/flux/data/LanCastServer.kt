@@ -97,7 +97,33 @@ class FluxLanServer(
     @Volatile
     private var phoneSpeedValue: Float = 1f
 
+    @Volatile
+    private var phoneStateWallMs: Long = 0L
+
     private val phoneStateSeq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * Smoothed phone-audio lead over the PC video (ms, -1 = unknown),
+     * measured from PC health samples: how far the picture on the
+     * browser device lags the sound coming from this phone. The page
+     * shifts its mirror target back by this much so lip sync lands.
+     */
+    @Volatile
+    private var audioDelayMsValue: Double = -1.0
+
+    /** Whether the PC page last reported itself buffering (freshness-checked via [pcBufferingNow]). */
+    @Volatile
+    private var pcBufferingValue: Boolean = false
+
+    fun pcBufferingNow(): Boolean =
+        pcBufferingValue && SystemClock.elapsedRealtime() - lastPcPollMs < 3_000L
+
+    /** Phone position extrapolated to now (the page does the same client-side for its seeks). */
+    private fun extrapolatedPhonePosMs(nowMs: Long): Long {
+        val pos = phonePosMsValue
+        if (phonePausedValue || phoneStateWallMs <= 0L) return pos
+        return pos + ((nowMs - phoneStateWallMs).coerceAtLeast(0L) * phoneSpeedValue).toLong()
+    }
 
     @Volatile
     private var audioLangValue: String? = null
@@ -195,6 +221,7 @@ class FluxLanServer(
         phonePausedValue = paused
         phoneDurationMsValue = durationMs.coerceAtLeast(0L)
         phoneSpeedValue = if (speed.isFinite() && speed > 0f) speed else 1f
+        phoneStateWallMs = SystemClock.elapsedRealtime()
         phoneStateSeq.incrementAndGet()
         audioLangValue = audioLangHint
         subtitleLangValue = subtitleLangHint
@@ -297,6 +324,7 @@ class FluxLanServer(
                 old.title != stream.title
             if (coreChanged) {
                 streamSeq += 1
+                audioDelayMsValue = -1.0
                 synchronized(playlistLock) {
                     playlistGeneration += 1
                     playlistState = PlaylistState()
@@ -548,7 +576,27 @@ class FluxLanServer(
                     val action = json.optString("action", "")
                     if (action == "pcState") {
                         pcPlayingValue = json.optBoolean("playing", false)
-                        lastPcPollMs = SystemClock.elapsedRealtime()
+                        val nowWall = SystemClock.elapsedRealtime()
+                        lastPcPollMs = nowWall
+                        if (json.has("buffering")) {
+                            pcBufferingValue = json.optBoolean("buffering", false)
+                        }
+                        if (!audioToPhone) {
+                            audioDelayMsValue = -1.0
+                        } else if (json.optBoolean("sampled", false) && !phonePausedValue) {
+                            // Delay sample: where the PC picture actually is
+                            // (source timeline) vs the extrapolated phone
+                            // position (what the phone speaker is playing).
+                            val pcVideoPosMs = json.optLong("posMs", -1L)
+                            if (pcVideoPosMs >= 0L) {
+                                val rawDelayMs = extrapolatedPhonePosMs(nowWall) - pcVideoPosMs
+                                if (rawDelayMs in -500L..15_000L) {
+                                    val target = rawDelayMs.coerceAtLeast(0L).toDouble()
+                                    val prev = audioDelayMsValue
+                                    audioDelayMsValue = if (prev < 0.0) target else prev * 0.8 + target * 0.2
+                                }
+                            }
+                        }
                         markConnected()
                     } else if (action == "play" || action == "pause" || action == "seek") {
                         pendingControlAction = action
@@ -573,6 +621,7 @@ class FluxLanServer(
                     .put("audioLangHint", audioLangValue ?: "")
                     .put("subtitleLangHint", subtitleLangValue ?: "")
                     .put("subtitleOverlay", snap?.subtitleUrl != null)
+                    .put("audioDelayMs", if (audioToPhone && audioDelayMsValue > 0.0) audioDelayMsValue.toLong() else 0L)
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")
