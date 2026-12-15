@@ -339,7 +339,7 @@ __HLS_SCRIPT__
     // position and preserve the offset forever instead of closing it.
     var delayMs = (st.audioToPhone && typeof st.audioDelayMs === 'number' && isFinite(st.audioDelayMs))
       ? Math.max(0, Math.min(st.audioDelayMs, 10000)) : 0;
-    var manualMs = (typeof st.manualSyncMs === 'number' && isFinite(st.manualSyncMs))
+    var manualMs = (st.audioToPhone && typeof st.manualSyncMs === 'number' && isFinite(st.manualSyncMs))
       ? Math.max(-3000, Math.min(st.manualSyncMs, 3000)) : 0;
     var manualChanged = manualMs !== lastManualMs;
     var manualShiftMs = manualMs - lastManualMs;
@@ -353,13 +353,21 @@ __HLS_SCRIPT__
       mirrorPrimed = true;
       armSeekSuppress(targetMs);
       try { v.currentTime = targetMs / 1000; } catch (e) {}
-    } else if (manualChanged && Math.abs(manualShiftMs) >= 200 && v.readyState >= 2 && !v.seeking) {
-      // Manual sync trim: jump straight to the shifted target so the
-      // adjustment is visible immediately (the shift stays within the
-      // buffered window for typical trims), instead of crawling there
-      // at the catch-up rate cap.
-      armSeekSuppress(targetMs);
-      try { v.currentTime = targetMs / 1000; } catch (e) {}
+    } else if (manualChanged && Math.abs(manualShiftMs) >= 100 && v.readyState >= 2 && !v.seeking) {
+      // Manual sync trim: jump straight to the shifted target so EVERY
+      // 100ms step is visible immediately, instead of crawling there at
+      // the catch-up rate cap (or vanishing into the drift deadband).
+      // Clamp to the seekable range first — near a live edge or short
+      // buffer the raw target can be outside what exists yet.
+      var seekMs = targetMs;
+      if (isFinite(v.duration) && v.duration > 0) seekMs = Math.min(seekMs, v.duration * 1000);
+      try {
+        if (v.seekable && v.seekable.length > 0) {
+          seekMs = Math.min(seekMs, v.seekable.end(v.seekable.length - 1) * 1000);
+        }
+      } catch (e) {}
+      armSeekSuppress(seekMs);
+      try { v.currentTime = seekMs / 1000; } catch (e) {}
     }
     try {
       if (typeof h !== 'undefined' && h) {

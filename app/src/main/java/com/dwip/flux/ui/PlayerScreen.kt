@@ -1505,63 +1505,7 @@ fun PlayerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black),
-            ) {
-                if (lanCastUi.audioToPhone) {
-                    LiquidGlassCard(
-                        backdrop = glassBackdrop,
-                        cornerRadius = 100.dp,
-                        frosted = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 108.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            LiquidGlassOrb(
-                                onClick = {
-                                    onLanManualSyncAdjust(-100)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                            ) {
-                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White)
-                            }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable {
-                                    onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
-                                    controlsInteractionTick++
-                                },
-                            ) {
-                                Text(
-                                    text = String.format(Locale.US, "%+dms", lanCastUi.manualSyncMs),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = Color.White,
-                                )
-                                Text(
-                                    text = "A/V sync",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.65f),
-                                )
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    onLanManualSyncAdjust(100)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                            ) {
-                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White)
-                            }
-                        }
-                    }
-                }
-            }
+            )
         }
 
         // Gesture layer (Tap = show/hide HUD · Double-tap L/R = escalating
@@ -1689,6 +1633,64 @@ fun PlayerScreen(
                     )
                 },
         )
+
+        // A/V sync stepper: composed AFTER the gesture layer so its taps
+        // win hit-testing (the black overlay itself stays above).
+        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && lanCastUi.audioToPhone) {
+                    LiquidGlassCard(
+                        backdrop = glassBackdrop,
+                        cornerRadius = 100.dp,
+                        frosted = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 108.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LiquidGlassOrb(
+                                onClick = {
+                                    onLanManualSyncAdjust(-100)
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                            ) {
+                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
+                                    controlsInteractionTick++
+                                },
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%+dms", lanCastUi.manualSyncMs),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "A/V sync",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.65f),
+                                )
+                            }
+                            LiquidGlassOrb(
+                                onClick = {
+                                    onLanManualSyncAdjust(100)
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                            ) {
+                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                            }
+                        }
+                    }
+
 
         // Top-Middle Liquid Glass Brightness & Volume Value Meter HUD
         val hudTopMargin by animateDpAsState(if (showControls) 66.dp else 18.dp, label = "hudTopMargin")
