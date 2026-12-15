@@ -665,6 +665,10 @@ class FluxViewModel : ViewModel() {
     var preferredSubtitleLanguage by mutableStateOf("en")
         private set
 
+    /** Global default language (blank = auto); top priority for audio+subtitle choice. */
+    var defaultLanguage by mutableStateOf("")
+        private set
+
     /** Persisted "set as default for all videos" player defaults; null = none saved. */
     var playerDefaults by mutableStateOf<PlayerDefaults?>(null)
         private set
@@ -791,6 +795,7 @@ class FluxViewModel : ViewModel() {
         autoPlayNextEpisode = prefs.autoPlayNextEpisode
         preferredSourceLabels = prefs.preferredSourceLabels.sorted()
         preferredSubtitleLanguage = prefs.preferredSubtitleLanguage
+        defaultLanguage = prefs.defaultLanguage
         loadPlayerDefaults()
         streamIncludeText = prefs.streamIncludeText
         streamExcludeText = prefs.streamExcludeText
@@ -5075,6 +5080,24 @@ class FluxViewModel : ViewModel() {
     fun isSourcePreferred(label: String): Boolean {
         val clean = label.trim()
         return clean.isNotBlank() && preferredSourceLabels.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    /**
+     * Sets the global default language: written into BOTH the player
+     * audio/subtitle default hints and the preferred subtitle language,
+     * so phone playback and the browser-cast page keep it top priority
+     * instead of a stream's manifest default. Blank = auto (clears only
+     * the global default; per-type hints are left untouched).
+     */
+    fun setDefaultLanguage(language: String) {
+        val clean = SubtitleLanguagePreference.canonical(language)
+        prefs.defaultLanguage = clean
+        defaultLanguage = clean
+        if (clean.isBlank()) return
+        prefs.playerDefaultAudioLangHint = clean
+        prefs.playerDefaultSubLangHint = clean
+        loadPlayerDefaults()
+        updatePreferredSubtitleLanguage(clean)
     }
 
     /** Sets the preferred subtitle language code (blank resets to "en"). Named `update*`: `set*` would clash with the property's JVM setter. */

@@ -284,6 +284,8 @@ fun SettingsScreen(
     onEngineChange: (PlaybackEngineMode) -> Unit,
     lanCastAudioPhone: Boolean = true,
     onLanCastAudioPhoneChange: (Boolean) -> Unit = {},
+    defaultLanguage: String = "",
+    onDefaultLanguageChange: (String) -> Unit = {},
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
     onResetSubtitleStyle: () -> Unit,
     onPreferredSubtitleLanguageChange: (String) -> Unit = {},
@@ -532,9 +534,11 @@ fun SettingsScreen(
 
             SettingsDestination.FLUX_STREAM -> FluxStreamPanel(
                 audioToPhone = lanCastAudioPhone,
+                defaultLanguage = defaultLanguage,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
                 onAudioPhoneChange = onLanCastAudioPhoneChange,
+                onDefaultLanguageChange = onDefaultLanguageChange,
             )
 
             SettingsDestination.SUBTITLES -> SubtitlesPanel(
