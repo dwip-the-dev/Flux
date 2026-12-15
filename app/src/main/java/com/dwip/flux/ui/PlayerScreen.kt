@@ -1078,7 +1078,7 @@ fun PlayerScreen(
     // for each new item/episode/source. Keyed on identity + url only, not
     // on running, so a not-yet-running server still starts; onStartLanCast
     // is idempotent in the VM while running, so this cannot loop.
-    LaunchedEffect(session.item.id, session.episodeLabel, currentOption.url) {
+    LaunchedEffect(autoCastOnPlay, session.item.id, session.episodeLabel, currentOption.url) {
         if (autoCastOnPlay) onStartLanCast(currentLanStream())
     }
 
@@ -3993,7 +3993,7 @@ fun PlayerScreen(
                         // double-tap is handled by the chip/blocker above).
                         Text(
                             text = if (playerError != null) {
-                                "Playback failed — tap chip to unlock"
+                                "Playback failed — double-tap chip to unlock"
                             } else {
                                 "Locked · double-tap to unlock"
                             },

@@ -1,16 +1,24 @@
 /* Flux browser hub — served by the phone. Token bootstraps from the
    embedded value (when opened via the paired link) into localStorage. */
-var EMBEDDED_TOKEN = "__TOKEN__";
-var token = localStorage.getItem('flux_token') || '';
+function storeGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+function storeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function storeRemove(k) { try { localStorage.removeItem(k); } catch (e) {} }
+/* The token may arrive embedded in index.html (window var, replaced by
+   the server on the root route) or in this file's own placeholder
+   (replaced when app.js itself is fetched with ?t=). A leftover literal
+   "__TOKEN__" means neither happened (e.g. static preview). */
+var EMBEDDED_TOKEN = window.__FLUX_EMBEDDED_TOKEN__ || "__TOKEN__";
+if (EMBEDDED_TOKEN === '__TOKEN__') EMBEDDED_TOKEN = '';
+var token = storeGet('flux_token');
 if (EMBEDDED_TOKEN) {
   token = EMBEDDED_TOKEN;
-  localStorage.setItem('flux_token', token);
+  storeSet('flux_token', token);
   if (location.search.indexOf('t=') >= 0) {
     history.replaceState(null, '', location.pathname + location.hash);
   }
 }
 var requested = {};
-try { requested = JSON.parse(localStorage.getItem('flux_requested') || '{}'); } catch (e) { requested = {}; }
+try { requested = JSON.parse(storeGet('flux_requested') || '{}'); } catch (e) { requested = {}; }
 var pendingAfterPair = null;
 var homeData = null;
 var ICON = {
@@ -46,7 +54,8 @@ function metaLine(item) {
   if (item.rating) parts.push(ICON.star + ' ' + esc(item.rating));
   return parts.join(' · ');
 }
-function saveRequested() { localStorage.setItem('flux_requested', JSON.stringify(requested)); }
+function saveRequested() { storeSet('flux_requested', JSON.stringify(requested)); }
+function clearToken() { token = ''; storeRemove('flux_token'); refreshPairButton(); }
 
 /* ---------------- pairing ---------------- */
 function openPair(after) {
@@ -68,8 +77,12 @@ $('pairModal').addEventListener('click', function (e) { if (e.target === $('pair
 function submitPair() {
   var v = $('pairInput').value.trim();
   if (!v) { $('pairError').textContent = 'Enter the link code from the phone.'; return; }
+  /* Accept a pasted share link too: pull its ?t= token out instead of
+     storing the whole URL as a (never-valid) token. */
+  var tm = v.match(/[?&]t=([^&#\s]+)/);
+  if (tm) { try { v = decodeURIComponent(tm[1]); } catch (e) { v = tm[1]; } }
   token = v;
-  localStorage.setItem('flux_token', v);
+  storeSet('flux_token', v);
   refreshPairButton();
   var after = pendingAfterPair;
   closePair();
@@ -98,7 +111,16 @@ function doRequest(item, episodeLabel, btn) {
           }
         }, 5000);
       })
-      .catch(function () { if (btn) btn.textContent = 'Try again'; });
+      .catch(function (e) {
+        if (e && /403/.test(e.message || '')) {
+          /* Stored token rejected: drop it and re-pair instead of
+             failing forever with the same dead token. */
+          clearToken();
+          if (btn) btn.textContent = 'Try again';
+          openPair(null);
+          $('pairError').textContent = 'That pairing token was rejected. Enter the current token from the Flux share link on the phone.';
+        } else if (btn) btn.textContent = 'Try again';
+      });
   });
 }
 function requestButton(item, episodeLabel, label) {
@@ -357,12 +379,13 @@ function doSearch(q) {
 $('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { location.hash = '#/search/' + encodeURIComponent($('searchInput').value.trim()); } });
 
 /* ---------------- routing ---------------- */
+function decodeSafe(s) { try { return decodeURIComponent(s); } catch (e) { return s; } }
 function route() {
   var h = location.hash || '';
   var m = h.match(/^#\/title\/([^\/]+)\/(.+)$/);
-  if (m) { loadDetails(decodeURIComponent(m[1]), decodeURIComponent(m[2])); return; }
+  if (m) { loadDetails(decodeSafe(m[1]), decodeSafe(m[2])); return; }
   m = h.match(/^#\/search\/(.*)$/);
-  if (m) { doSearch(decodeURIComponent(m[1])); return; }
+  if (m) { doSearch(decodeSafe(m[1])); return; }
   showView('home');
 }
 document.addEventListener('click', function (e) {
