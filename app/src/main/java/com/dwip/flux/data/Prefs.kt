@@ -231,6 +231,18 @@ class Prefs(context: Context) {
             .apply()
 
     /**
+     * Global default language (ISO code, blank = auto): when set, it wins
+     * for BOTH audio and subtitle track choice on the phone and in the
+     * browser-cast page, instead of falling back to a stream's own
+     * manifest default (often not English).
+     */
+    var defaultLanguage: String
+        get() = safeGetString(KEY_DEFAULT_LANGUAGE, "").orEmpty().trim().lowercase()
+        set(value) = prefs.edit()
+            .putString(KEY_DEFAULT_LANGUAGE, value.trim().lowercase())
+            .apply()
+
+    /**
      * Stremio-style stream filter rules: comma-separated substrings, matched
      * case-insensitively against a stream's label+quality+sourceLabel. A
      * stream must contain at least one include term (when non-blank) and no
@@ -1254,6 +1266,7 @@ class Prefs(context: Context) {
         private const val KEY_APP_UPDATE_CHANNEL = "app_update_channel"
         private const val KEY_LAN_CAST_AUDIO_PHONE = "lan_cast_audio_phone_v1"
         private const val KEY_LAN_CAST_TOKEN = "lan_cast_token_v1"
+        private const val KEY_DEFAULT_LANGUAGE = "default_language_v1"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
         private const val KEY_APP_UPDATE_LAST_CHECK_AT = "app_update_last_check_at"
         private const val KEY_APP_UPDATE_LAST_CHECKED_VERSION = "app_update_last_checked_version"

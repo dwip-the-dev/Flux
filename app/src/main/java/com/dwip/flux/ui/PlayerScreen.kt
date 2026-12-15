@@ -200,6 +200,7 @@ import com.dwip.flux.data.SubtitleTrack
 import com.dwip.flux.data.TorrentStreamEngine
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
+import com.dwip.flux.ui.glass.LiquidGlassChip
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
@@ -229,6 +230,9 @@ fun PlayerScreen(
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
+    // Global default language (blank = auto): top seeding priority for
+    // both audio and subtitle hints above the per-type saved defaults.
+    defaultLanguage: String = "",
     // First-time hint for the AI subtitle auto-sync row (shown small, once).
     aiSubtitleHintSeen: Boolean = true,
     onAiSubtitleHintSeen: () -> Unit = {},
@@ -413,7 +417,12 @@ fun PlayerScreen(
     // source failover within the same episode) and seeded from the saved
     // player default at episode start; a manual pick overwrites the seed.
     var preferredAudioHint by remember(session.item.id, session.episodeLabel) {
-        mutableStateOf(PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null))
+        mutableStateOf(
+            PlayerDefaultsPolicy.resolveAudioHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.audioLangHint,
+                null,
+            ),
+        )
     }
     // Handle of the last (engine,url,audioHint) auto-apply, mirroring the
     // subtitle handled-key below so the audio default/manual hint is applied
@@ -427,7 +436,11 @@ fun PlayerScreen(
     // sets subPickedManuallyThisEpisode so a late-arriving default cannot
     // re-seed over the manual choice.
     var preferredSubHint by remember(session.item.id, session.episodeLabel) {
-        mutableStateOf(PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint))
+        mutableStateOf(
+            PlayerDefaultsPolicy.subHintFromLangHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.subLangHint,
+            ),
+        )
     }
     var subsOff by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
     var subPickedManuallyThisEpisode by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
@@ -668,14 +681,19 @@ fun PlayerScreen(
     // If the saved default arrives after first composition (async VM/Prefs
     // load), seed the per-episode hints from it — unless the user already
     // picked subtitles manually this episode or turned them off.
-    LaunchedEffect(playerDefaults?.subLangHint, session.item.id, session.episodeLabel) {
+    LaunchedEffect(playerDefaults?.subLangHint, defaultLanguage, session.item.id, session.episodeLabel) {
         if (!subPickedManuallyThisEpisode && !subsOff && activeExternalSub == null && preferredSubHint == null) {
-            preferredSubHint = PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint)
+            preferredSubHint = PlayerDefaultsPolicy.subHintFromLangHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.subLangHint,
+            )
         }
     }
-    LaunchedEffect(playerDefaults?.audioLangHint, session.item.id, session.episodeLabel) {
+    LaunchedEffect(playerDefaults?.audioLangHint, defaultLanguage, session.item.id, session.episodeLabel) {
         if (preferredAudioHint == null) {
-            preferredAudioHint = PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null)
+            preferredAudioHint = PlayerDefaultsPolicy.resolveAudioHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.audioLangHint,
+                null,
+            )
         }
     }
 
@@ -1031,7 +1049,14 @@ fun PlayerScreen(
         // while the phone has subs off or an embedded track selected.
         subtitleUrl = if (option.url == currentOption.url) activeExternalSub?.url else null,
         transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
-        audioLangHint = preferredAudioHint,
+        // Fallback chain so the browser never silently takes a stream's
+        // manifest-default language (often not English) when no manual
+        // pick exists yet: saved audio default, then the explicit global
+        // default language. (Never the subtitle preference: that is a
+        // separate axis and must not dictate audio.)
+        audioLangHint = preferredAudioHint
+            ?: playerDefaults?.audioLangHint?.takeIf { it.isNotBlank() }
+            ?: defaultLanguage.takeIf { it.isNotBlank() },
     )
 
     // Retarget the LAN server when the stream changes under it (source
@@ -1081,6 +1106,8 @@ fun PlayerScreen(
     LaunchedEffect(lanCastUi.running) {
         val server = lanServer
         if (server == null || !lanCastUi.running) return@LaunchedEffect
+        var lastGoodPosMs = 0L
+        var pcBufferHold = false
         while (true) {
             // PC-issued transport controls (bidirectional mirror).
             server.consumeControl()?.let { (action, posMs) ->
@@ -1094,6 +1121,21 @@ fun PlayerScreen(
                     }
                 }
             }
+            // Browser-device buffering hold (phone-audio mode): while the
+            // picture stalls there, pause this phone too instead of letting
+            // its sound run ahead and stranding the video seconds behind.
+            // Resumes when the page reports healthy again (or disconnects).
+            val pcBuffering = server.audioToPhone && server.pcBufferingNow() && !isBuffering
+            if (pcBuffering && playIntent) {
+                // Latched: re-assert the pause even if a Play command
+                // (browser or phone) arrived during the hold — the
+                // picture is still buffering, so sound must wait.
+                pcBufferHold = true
+                applyPausedIntent(true)
+            } else if (!pcBuffering && pcBufferHold) {
+                pcBufferHold = false
+                applyPausedIntent(false)
+            }
             // Mirror the phone's ACTUAL subtitle selection (external pick,
             // selected embedded track, or explicit none) — not the global
             // language preference, which would re-enable captions the
@@ -1102,12 +1144,20 @@ fun PlayerScreen(
                 ?: tracks.firstOrNull { !it.isAudio && it.selected }
                     ?.let { it.langHint?.takeIf { h -> h.isNotBlank() } ?: it.label }
                 ?: ""
+            // While this phone buffers (subtitle switches, source
+            // hitches), publish a HELD position as paused: the browser
+            // page pauses with us instead of playing ahead and then
+            // seek-jittering back when buffering clears.
+            if (!isBuffering) lastGoodPosMs = positionMs
+            val publishPosMs = if (isBuffering) maxOf(positionMs, lastGoodPosMs) else positionMs
             server.updatePhoneState(
-                positionMs,
-                !playIntent,
+                publishPosMs,
+                !playIntent || isBuffering,
                 durationMs,
                 if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
-                preferredAudioHint,
+                preferredAudioHint
+                    ?: playerDefaults?.audioLangHint?.takeIf { it.isNotBlank() }
+                    ?: defaultLanguage.takeIf { it.isNotBlank() },
                 selectedSubtitleHint,
             )
             delay(500L)
@@ -2204,7 +2254,7 @@ fun PlayerScreen(
                         size = 40.dp,
                         active = lanCastUi.running,
                     ) {
-                        Icon(Icons.Rounded.Cast, contentDescription = "Play on PC", tint = Color.White, modifier = Modifier.size(19.dp))
+                        Icon(Icons.Rounded.Cast, contentDescription = "Play in a browser", tint = Color.White, modifier = Modifier.size(19.dp))
                     }
 
                     LiquidGlassOrb(
@@ -3005,35 +3055,66 @@ fun PlayerScreen(
 
         if (showLanCastDialog) {
             val playable = LanCastPolicy.isBrowserPlayable(currentOption.url, currentOption.isHls)
-            AlertDialog(
-                onDismissRequest = { showLanCastDialog = false },
-                title = { Text("Play on PC") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { showLanCastDialog = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                LiquidGlassCard(
+                    backdrop = glassBackdrop,
+                    cornerRadius = 26.dp,
+                    frosted = true,
+                    modifier = Modifier.fillMaxWidth(0.88f).clickable(enabled = false) {},
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Rounded.Cast, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Text(
+                                text = "Play in a browser",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LiquidGlassOrb(onClick = { showLanCastDialog = false }, backdrop = glassBackdrop, size = 34.dp) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(16.dp))
+                            }
+                        }
                         if (!lanCastUi.running) {
                             Text(
                                 text = if (playable) {
-                                    "Starts a local WiFi server on this phone. Open the link on your PC browser to play this stream on the PC screen."
+                                    "Starts a local WiFi server on this phone. Open the link in a browser on any device on the same WiFi (laptop, tablet, TV browser…) to watch there."
                                 } else {
-                                    "This stream will be transcoded on your phone so the PC browser can play it. It uses battery and may take a few seconds to start."
+                                    "This stream will be transcoded on your phone so a browser can play it. It uses battery and may take a few seconds to start."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.85f),
                             )
                         } else {
                             Text(
                                 text = if (lanCastUi.pcConnected) {
-                                    "PC connected — the stream page is open there."
+                                    "Browser device connected — the stream page is open there."
                                 } else {
-                                    "Server running. Open the link on your PC browser."
+                                    "Server running. Open the link in a browser on any device on this WiFi."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.85f),
                             )
                             lanCastUi.url?.let { link ->
                                 Text(link, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9AD1FF))
                                 TextButton(
                                     onClick = {
                                         val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Flux PC link", link))
+                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Flux browser link", link))
                                         controlsInteractionTick++
                                     },
                                 ) { Text("Copy link") }
@@ -3042,19 +3123,25 @@ fun PlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("Audio:", style = MaterialTheme.typography.labelLarge)
-                                TextButton(onClick = { onSetLanAudioToPhone(true) }) {
-                                    Text(if (lanCastUi.audioToPhone) "Phone ✓" else "Phone")
-                                }
-                                TextButton(onClick = { onSetLanAudioToPhone(false) }) {
-                                    Text(if (!lanCastUi.audioToPhone) "PC ✓" else "PC")
-                                }
+                                Text("Audio:", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                                LiquidGlassChip(
+                                    label = "Phone",
+                                    selected = lanCastUi.audioToPhone,
+                                    onClick = { onSetLanAudioToPhone(true) },
+                                    backdrop = glassBackdrop,
+                                )
+                                LiquidGlassChip(
+                                    label = "This device",
+                                    selected = !lanCastUi.audioToPhone,
+                                    onClick = { onSetLanAudioToPhone(false) },
+                                    backdrop = glassBackdrop,
+                                )
                             }
                             Text(
                                 text = if (lanCastUi.audioToPhone) {
-                                    "Sound plays on this phone, synced to the PC video. Control playback from the PC page while this is on. (This session only.)"
+                                    "Sound plays on this phone, synced to the video on the other device. Control playback from the browser page while this is on. (This session only.)"
                                 } else {
-                                    "Sound plays on the PC. (This session only.)"
+                                    "Sound plays on the browser device. (This session only.)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.72f),
@@ -3070,31 +3157,31 @@ fun PlayerScreen(
                                 color = Color(0xFFFF7A7A),
                             )
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (lanCastUi.running) {
+                                TextButton(
+                                    onClick = {
+                                        onStopLanCast()
+                                        controlsInteractionTick++
+                                    },
+                                ) { Text("Stop server") }
+                                TextButton(onClick = { showLanCastDialog = false }) { Text("Done") }
+                            } else {
+                                TextButton(
+                                    onClick = {
+                                        onStartLanCast(currentLanStream())
+                                        controlsInteractionTick++
+                                    },
+                                ) { Text("Start server") }
+                            }
+                        }
                     }
-                },
-                confirmButton = {
-                    if (!lanCastUi.running) {
-                        TextButton(
-                            onClick = {
-                                onStartLanCast(currentLanStream())
-                                controlsInteractionTick++
-                            },
-                        ) { Text("Start server") }
-                    } else {
-                        TextButton(onClick = { showLanCastDialog = false }) { Text("Done") }
-                    }
-                },
-                dismissButton = {
-                    if (lanCastUi.running) {
-                        TextButton(
-                            onClick = {
-                                onStopLanCast()
-                                controlsInteractionTick++
-                            },
-                        ) { Text("Stop server") }
-                    }
-                },
-            )
+                }
+            }
         }
 
         AnimatedVisibility(
