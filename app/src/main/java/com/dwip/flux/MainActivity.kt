@@ -484,6 +484,7 @@ private fun FluxRoot(
                                 playerAudioConfig = vm.playerAudioConfig,
                                 auddApiToken = vm.auddApiToken,
                                 preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
+                                defaultLanguage = vm.defaultLanguage,
                                 aiSubtitleHintSeen = vm.aiSubtitleHintSeen,
                                 onAiSubtitleHintSeen = vm::markAiSubtitleHintSeen,
                                 playerDefaults = vm.playerDefaults,
@@ -731,6 +732,7 @@ private fun FluxRoot(
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,
                                             lanCastAudioPhone = vm.lanCastAudioPhone,
+                                            defaultLanguage = vm.defaultLanguage,
                                             subtitleStyle = vm.subtitleStyle,
                                             preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
                                             streamIncludeText = vm.streamIncludeText,
@@ -843,6 +845,7 @@ private fun FluxRoot(
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
+                                            onDefaultLanguageChange = vm::updateDefaultLanguage,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
                                             onPreferredSubtitleLanguageChange = { language ->

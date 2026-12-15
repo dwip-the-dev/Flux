@@ -28,7 +28,7 @@ internal object LanCastPage {
         } else {
             ""
         }
-        val audioLabel = if (audioToPhone) "Sound: phone speaker" else "Sound: PC speaker"
+        val audioLabel = if (audioToPhone) "Sound: this phone" else "Sound: this device"
         // Expand __HLS_SCRIPT__ FIRST, before any stream-influenced value
         // (title/token/audio hint) is inserted: String.replace rescans
         // the whole document, so a hint literally containing
@@ -125,6 +125,7 @@ __HLS_SCRIPT__
   var lastPhonePaused = true;
   var lastStateSeq = -1;
   var lastStateOkWall = Date.now();
+  var pcBufferingLatched = false;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -319,6 +320,24 @@ __HLS_SCRIPT__
     lastPhoneWall = nowWall;
     lastPhoneSpeed = baseRate;
     lastPhonePaused = !!st.phonePaused;
+    // Health heartbeat: buffering flag (phone holds its timeline back in
+    // phone-audio mode while this page buffers) + delay sample (where
+    // this picture actually is, for the server's audio-delay estimate).
+    // The flag LATCHES until genuinely recovered (readyState>=3 and not
+    // seeking): once the phone holds, the mirror pauses this page, and
+    // an unlatched "!paused && buffering" would read healthy again and
+    // flap the hold on/off.
+    if (v.readyState < 3 || v.seeking) pcBufferingLatched = true;
+    else if (v.readyState >= 3) pcBufferingLatched = false;
+    var pcBuffering = pcBufferingLatched;
+    var pcSampled = !v.paused && v.readyState >= 3 && !v.seeking;
+    postPcHealth(pcBuffering, pcSampled ? Math.round(v.currentTime * 1000) + Math.round(subOffsetMs) : 0, pcSampled);
+    // Phone-audio lag estimate from the server: used ONLY to boost the
+    // catch-up rate below. The target stays the raw phone timeline —
+    // subtracting the lag would aim at the already-behind browser
+    // position and preserve the offset forever instead of closing it.
+    var delayMs = (st.audioToPhone && typeof st.audioDelayMs === 'number' && isFinite(st.audioDelayMs))
+      ? Math.max(0, Math.min(st.audioDelayMs, 10000)) : 0;
     var targetMs = Math.max(0, predictedMs - subOffsetMs);
     if (!mirrorPrimed) {
       // First state after (re)load: jump straight to the phone's live
@@ -331,10 +350,8 @@ __HLS_SCRIPT__
     try {
       if (typeof h !== 'undefined' && h) {
         if (!st.audioToPhone && st.audioLangHint && h.audioTracks && h.audioTracks.length > 0) {
-          var wantA = String(st.audioLangHint).toLowerCase();
           for (var ai = 0; ai < h.audioTracks.length; ai++) {
-            var alang = (h.audioTracks[ai].lang || '').toLowerCase();
-            if (alang && (alang === wantA || wantA.indexOf(alang) === 0)) {
+            if (langMatches(st.audioLangHint, h.audioTracks[ai].lang, h.audioTracks[ai].name)) {
               if (h.audioTrack !== ai) h.audioTrack = ai;
               break;
             }
@@ -350,12 +367,8 @@ __HLS_SCRIPT__
           }
           var si = -1;
           if (!st.subtitleOverlay && st.subtitleLangHint) {
-            var wantS = String(st.subtitleLangHint).toLowerCase();
             for (var sj = 0; sj < h.subtitleTracks.length; sj++) {
-              var slang = (h.subtitleTracks[sj].lang || '').toLowerCase();
-              var sname = (h.subtitleTracks[sj].name || '').toLowerCase();
-              if ((slang && (slang === wantS || wantS.indexOf(slang) === 0)) ||
-                  (sname && (sname === wantS || sname.indexOf(wantS) === 0 || wantS.indexOf(sname) === 0))) { si = sj; break; }
+              if (langMatches(st.subtitleLangHint, h.subtitleTracks[sj].lang, h.subtitleTracks[sj].name)) { si = sj; break; }
             }
           }
           if (h.subtitleTrack !== si) h.subtitleTrack = si;
@@ -416,13 +429,39 @@ __HLS_SCRIPT__
     } else if (drift > 120) {
       v.playbackRate = Math.max(baseRate * 0.97, baseRate * (1 - drift / 10000));
     } else if (drift < -120) {
-      v.playbackRate = Math.min(baseRate * 1.03, baseRate * (1 - drift / 10000));
+      // Catch up toward the phone timeline; a measured phone-audio lag
+      // raises the cap a little so startup/buffer lags close faster.
+      var capRate = baseRate * 1.03;
+      if (delayMs > 300) capRate = baseRate * (1.03 + Math.min(0.05, delayMs / 30000));
+      v.playbackRate = Math.min(capRate, baseRate * (1 - drift / 10000));
     } else if (v.playbackRate !== baseRate) {
       v.playbackRate = baseRate;
     }
   }
+  // Canonical language for track matching: names ("English"), 639-1
+  // ("en") and 639-2 ("eng") all collapse to one code, so the phone's
+  // preferred/default language wins over a manifest's own DEFAULT
+  // (which is often not English) instead of missing the match.
+  var LANG_ALIASES = { eng:'en', english:'en', spa:'es', spanish:'es', fra:'fr', fre:'fr', french:'fr', deu:'de', ger:'de', german:'de', hin:'hi', hindi:'hi', ara:'ar', arabic:'ar', por:'pt', portuguese:'pt', jpn:'ja', japanese:'ja', kor:'ko', korean:'ko', rus:'ru', russian:'ru', ita:'it', italian:'it', ben:'bn', bengali:'bn', zho:'zh', chi:'zh', chinese:'zh', tur:'tr', turkish:'tr', tam:'ta', tamil:'ta', tel:'te', telugu:'te', mal:'ml', malayalam:'ml', mar:'mr', marathi:'mr', pan:'pa', punjabi:'pa', urd:'ur', urdu:'ur' };
+  function canonLang(raw){
+    if (!raw) return '';
+    var p = String(raw).toLowerCase().trim().split(/[\s\-_]/)[0];
+    return LANG_ALIASES[p] || p;
+  }
+  function langMatches(hint, trackLang, trackName){
+    var want = canonLang(hint);
+    if (!want) return false;
+    if (canonLang(trackLang) === want) return true;
+    if (canonLang(trackName) === want) return true;
+    var tl = String(trackLang || '').toLowerCase();
+    return !!tl && String(hint).toLowerCase().indexOf(tl) === 0;
+  }
   // PC-side transport controls post back to the phone (bidirectional mirror);
   // mirror-applied changes are suppressed above so they don't echo back.
+  function postPcHealth(buffering, sampledPosMs, sampled){
+    var body = JSON.stringify({ action: 'pcState', playing: !v.paused, posMs: sampledPosMs, buffering: !!buffering, sampled: !!sampled });
+    fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+  }
   function postControl(action, posMs, playing){
     var bodyObj = { action: action, posMs: posMs };
     if (typeof playing !== 'undefined') bodyObj.playing = playing;
@@ -473,13 +512,13 @@ __HLS_SCRIPT__
       if (banner && banner.textContent.indexOf('phone') >= 0 &&
           Date.now() - lastStateOkWall < 5000) showBanner('');
       var el = document.getElementById('am');
-      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker'));
+      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: this phone' : 'Sound: this device'));
     }).catch(function(){});
   }, 2000);
 
   function initHls(){
     var cfg = { maxBufferLength: 180, maxMaxBufferLength: 240, maxBufferSize: 268435456, backBufferLength: 120, capLevelToPlayerSize: false };
-    if (audioLangHint) cfg.audioPreference = { lang: audioLangHint };
+    if (audioLangHint) cfg.audioPreference = { lang: canonLang(audioLangHint) || audioLangHint };
     h = new Hls(cfg);
     h.loadSource('/hls/master.m3u8?t=' + token);
     h.attachMedia(v);
