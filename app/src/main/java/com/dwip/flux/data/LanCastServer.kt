@@ -1884,7 +1884,9 @@ class FluxLanServer(
         } else {
             text
         }
-        writeText(out, 200, contentType, served, cacheControl = "public, max-age=3600")
+        // Token substitution happens above for html/js, so these responses
+        // must never be publicly cacheable (matches the root route's no-cache).
+        writeText(out, 200, contentType, served, cacheControl = "private, no-cache")
     }
 
     private fun writeHead(

@@ -249,6 +249,10 @@ fun LiquidGlassOrb(
     active: Boolean = false,
     enabled: Boolean = true,
     lightweight: Boolean = false,
+    // Dense LazyList rows (episode/download actions) pass false: the 48dp
+    // floor around three side-by-side orbs would starve the row's text
+    // column on phone widths. The drawn disc keeps [size] either way.
+    enforceMinTouchTarget: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val animationScope = rememberCoroutineScope()
@@ -296,7 +300,10 @@ fun LiquidGlassOrb(
     // sub-48dp orbs even though the disc itself is unchanged.
     Box(
         modifier = modifier
-            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .then(
+                if (enforceMinTouchTarget) Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                else Modifier
+            )
             .clickable(
                 interactionSource = highlight.interactionSource,
                 indication = null,

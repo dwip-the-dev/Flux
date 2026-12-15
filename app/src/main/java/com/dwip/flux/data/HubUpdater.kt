@@ -48,6 +48,8 @@ object HubUpdater {
             val files = manifest.optJSONObject("files") ?: return false
             val dir = hubDir(cacheDir).apply { mkdirs() }
             var updatedAny = false
+            var validCount = 0
+            var okCount = 0
             val names = mutableListOf<String>()
             val keys = files.keys()
             while (keys.hasNext()) names += keys.next()
@@ -55,6 +57,7 @@ object HubUpdater {
                 if (!SAFE_NAME.matches(name) || name.contains("..")) continue
                 val expectedSha = files.optString(name).trim().lowercase()
                 if (expectedSha.length != 64) continue
+                validCount++
                 val page = Http.get("$BASE_URL/$name", acceptJson = false)
                 if (page.code !in 200..299 || page.body.isBlank()) continue
                 val bytes = page.body.toByteArray(Charsets.UTF_8)
@@ -66,9 +69,18 @@ object HubUpdater {
                     target.delete()
                     tmp.renameTo(target)
                 }
-                if (renamed) updatedAny = true else runCatching { tmp.delete() }
+                if (renamed) {
+                    updatedAny = true
+                    okCount++
+                } else {
+                    runCatching { tmp.delete() }
+                }
             }
-            if (updatedAny) {
+            // Only persist the new version when EVERY manifest file landed:
+            // bumping on a partial download would make the next launch skip
+            // the retry (version <= stored) and leave a stale/missing asset
+            // served (or 404'd) until the following manifest version.
+            if (updatedAny && validCount > 0 && okCount == validCount) {
                 File(dir, "version.txt").writeText(version.toString())
             }
             updatedAny

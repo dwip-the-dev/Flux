@@ -4947,10 +4947,17 @@ class FluxViewModel : ViewModel() {
                         }
                         is StremioAddonClient.InstallResult.NuvioRepo -> {
                             val newIds = result.plugins.map { it.id }.toSet()
-                            val updated = nuvioPlugins.filterNot { it.id in newIds } + result.plugins
+                            // Re-install/update must not clobber the user's
+                            // per-plugin enabled toggles with the manifest's
+                            // fresh-install default (enabled=false).
+                            val prevEnabled = nuvioPlugins.associate { it.id to it.enabled }
+                            val merged = result.plugins.map { p ->
+                                prevEnabled[p.id]?.let { p.copy(enabled = it) } ?: p
+                            }
+                            val updated = nuvioPlugins.filterNot { it.id in newIds } + merged
                             nuvioPlugins = updated
                             prefs.saveNuvioPlugins(updated)
-                            val activeCount = result.plugins.count { it.enabled }
+                            val activeCount = merged.count { it.enabled }
                             val msg = "Installed ${result.plugins.size} Nuvio plugins from ${result.repoName} ($activeCount active)"
                             addonInstallState = AddonInstallState(busy = false, message = msg, isError = false)
                             if (navigateOnSuccess) {
@@ -4960,10 +4967,14 @@ class FluxViewModel : ViewModel() {
                         }
                         is StremioAddonClient.InstallResult.CloudStreamRepo -> {
                             val newIds = result.plugins.map { it.id }.toSet()
-                            val updated = cloudStreamPlugins.filterNot { it.id in newIds } + result.plugins
+                            val prevEnabled = cloudStreamPlugins.associate { it.id to it.enabled }
+                            val merged = result.plugins.map { p ->
+                                prevEnabled[p.id]?.let { p.copy(enabled = it) } ?: p
+                            }
+                            val updated = cloudStreamPlugins.filterNot { it.id in newIds } + merged
                             cloudStreamPlugins = updated
                             prefs.saveCloudStreamPlugins(updated)
-                            val activeCount = result.plugins.count { it.enabled }
+                            val activeCount = merged.count { it.enabled }
                             val msg = "Installed ${result.plugins.size} CloudStream plugins from ${result.repoName} ($activeCount active)"
                             addonInstallState = AddonInstallState(busy = false, message = msg, isError = false)
                             if (navigateOnSuccess) {
@@ -5793,6 +5804,9 @@ class FluxViewModel : ViewModel() {
         val callbackState = TraktClient.parseRedirectState(uri)
         val stateMatches = !expectedState.isNullOrBlank() && callbackState == expectedState
         if (!stateMatches) {
+            // Clear only the spinner: the pending state/verifier stay put so
+            // a legitimate in-flight sign-in is not destroyed (see above).
+            traktSyncBusy = false
             if (!expectedState.isNullOrBlank()) {
                 traktStatusMessage = "Trakt sign-in failed: invalid authorization state. Please try again."
             }

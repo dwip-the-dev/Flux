@@ -136,7 +136,14 @@ internal fun upgradePublicHttpScheme(raw: String): String {
     if (!canon.startsWith("http://")) return canon
     val host = hostOfAddonUrl(canon) ?: return canon
     if (isLocalOrPrivateAddonHost(host)) return canon
-    return "https://" + canon.substring("http://".length)
+    val afterScheme = canon.substring("http://".length)
+    // An explicit :80 is the http default port: carrying it over would aim
+    // TLS at port 80 (https://host:80/...). Drop it so https uses 443.
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        .let { if (it < 0) afterScheme.length else it }
+    val authority = afterScheme.substring(0, authorityEnd)
+    val cleanAuthority = if (authority.endsWith(":80")) authority.dropLast(3) else authority
+    return "https://" + cleanAuthority + afterScheme.substring(authorityEnd)
 }
 
 /** Normalizes a persisted/fetched query suffix: null for blank, "?" alone

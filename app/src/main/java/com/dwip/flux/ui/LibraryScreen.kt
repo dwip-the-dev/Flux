@@ -585,7 +585,7 @@ fun LibraryScreen(
                                     LiquidGlassOrb(
                                         onClick = { historyActionEntry = entry },
                                         backdrop = backdrop,
-                                        size = 36.dp,
+                                        size = 36.dp, enforceMinTouchTarget = false,
                                         lightweight = true,
                                     ) {
                                         Icon(
@@ -699,13 +699,13 @@ fun LibraryScreen(
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    LiquidGlassOrb(onClick = { onPlayLocalTorrent(entry) }, backdrop = backdrop, size = 36.dp, active = true, lightweight = true) {
+                                    LiquidGlassOrb(onClick = { onPlayLocalTorrent(entry) }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, active = true, lightweight = true) {
                                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Play torrent", tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
                                     if (confirmLocalDelete) {
                                         LiquidGlassChip(
-                                            label = "Tap again to confirm",
+                                            label = "Confirm delete",
                                             selected = true,
                                             onClick = {
                                                 confirmLocalDelete = false
@@ -714,7 +714,7 @@ fun LibraryScreen(
                                             backdrop = backdrop,
                                         )
                                     } else {
-                                        LiquidGlassOrb(onClick = { confirmLocalDelete = true }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                        LiquidGlassOrb(onClick = { confirmLocalDelete = true }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, lightweight = true) {
                                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove local torrent", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                         }
                                     }
@@ -891,17 +891,17 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     when (dl.status) {
                                         DownloadStatus.COMPLETED -> {
-                                            LiquidGlassOrb(onClick = { onPlayDownload(dl) }, backdrop = backdrop, size = 36.dp, active = true, lightweight = true) {
+                                            LiquidGlassOrb(onClick = { onPlayDownload(dl) }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, active = true, lightweight = true) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Play offline", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                         DownloadStatus.DOWNLOADING -> {
-                                            LiquidGlassOrb(onClick = { onPauseDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                            LiquidGlassOrb(onClick = { onPauseDownload(dl.id) }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, lightweight = true) {
                                                 Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                         else -> {
-                                            LiquidGlassOrb(onClick = { onResumeDownload(dl.id) }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                            LiquidGlassOrb(onClick = { onResumeDownload(dl.id) }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, lightweight = true) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
                                         }
@@ -909,7 +909,7 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     if (confirmDownloadDelete) {
                                         LiquidGlassChip(
-                                            label = "Tap again to confirm",
+                                            label = "Confirm delete",
                                             selected = true,
                                             onClick = {
                                                 confirmDownloadDelete = false
@@ -918,7 +918,7 @@ fun LibraryScreen(
                                             backdrop = backdrop,
                                         )
                                     } else {
-                                        LiquidGlassOrb(onClick = { confirmDownloadDelete = true }, backdrop = backdrop, size = 36.dp, lightweight = true) {
+                                        LiquidGlassOrb(onClick = { confirmDownloadDelete = true }, backdrop = backdrop, size = 36.dp, enforceMinTouchTarget = false, lightweight = true) {
                                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete file", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                         }
                                     }
@@ -1041,13 +1041,13 @@ fun LibraryScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        LiquidGlassOrb(onClick = { onStreamDebridFile(cf) }, backdrop = backdrop, size = 38.dp, active = true, lightweight = true) {
+                                        LiquidGlassOrb(onClick = { onStreamDebridFile(cf) }, backdrop = backdrop, size = 38.dp, enforceMinTouchTarget = false, active = true, lightweight = true) {
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Stream", tint = Color.White, modifier = Modifier.size(19.dp))
                                         }
                                         Spacer(modifier = Modifier.width(6.dp))
                                         if (confirmCloudDelete) {
                                             LiquidGlassChip(
-                                                label = "Tap again to confirm",
+                                                label = "Confirm delete",
                                                 selected = true,
                                                 onClick = {
                                                     confirmCloudDelete = false
@@ -1056,7 +1056,7 @@ fun LibraryScreen(
                                                 backdrop = backdrop,
                                             )
                                         } else {
-                                            LiquidGlassOrb(onClick = { confirmCloudDelete = true }, backdrop = backdrop, size = 38.dp, lightweight = true) {
+                                            LiquidGlassOrb(onClick = { confirmCloudDelete = true }, backdrop = backdrop, size = 38.dp, enforceMinTouchTarget = false, lightweight = true) {
                                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete from cloud", tint = palette.textMuted, modifier = Modifier.size(18.dp))
                                             }
                                         }

@@ -182,7 +182,7 @@ internal fun FluxStreamPanel(
                 ) {
                     Text("Audio routing", style = MaterialTheme.typography.titleMedium, color = Color.White)
                     Text(
-                        text = "Applies when browser playback starts: where the sound plays. You can still flip it per session in the player dialog.",
+                        text = "Applies when browser playback starts: where the sound plays. Change it here any time before you press play in the browser.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textMuted,
                     )
