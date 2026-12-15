@@ -230,6 +230,9 @@ fun PlayerScreen(
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
+    // Global default language (blank = auto): top seeding priority for
+    // both audio and subtitle hints above the per-type saved defaults.
+    defaultLanguage: String = "",
     // First-time hint for the AI subtitle auto-sync row (shown small, once).
     aiSubtitleHintSeen: Boolean = true,
     onAiSubtitleHintSeen: () -> Unit = {},
@@ -414,7 +417,12 @@ fun PlayerScreen(
     // source failover within the same episode) and seeded from the saved
     // player default at episode start; a manual pick overwrites the seed.
     var preferredAudioHint by remember(session.item.id, session.episodeLabel) {
-        mutableStateOf(PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null))
+        mutableStateOf(
+            PlayerDefaultsPolicy.resolveAudioHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.audioLangHint,
+                null,
+            ),
+        )
     }
     // Handle of the last (engine,url,audioHint) auto-apply, mirroring the
     // subtitle handled-key below so the audio default/manual hint is applied
@@ -428,7 +436,11 @@ fun PlayerScreen(
     // sets subPickedManuallyThisEpisode so a late-arriving default cannot
     // re-seed over the manual choice.
     var preferredSubHint by remember(session.item.id, session.episodeLabel) {
-        mutableStateOf(PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint))
+        mutableStateOf(
+            PlayerDefaultsPolicy.subHintFromLangHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.subLangHint,
+            ),
+        )
     }
     var subsOff by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
     var subPickedManuallyThisEpisode by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
@@ -669,14 +681,19 @@ fun PlayerScreen(
     // If the saved default arrives after first composition (async VM/Prefs
     // load), seed the per-episode hints from it — unless the user already
     // picked subtitles manually this episode or turned them off.
-    LaunchedEffect(playerDefaults?.subLangHint, session.item.id, session.episodeLabel) {
+    LaunchedEffect(playerDefaults?.subLangHint, defaultLanguage, session.item.id, session.episodeLabel) {
         if (!subPickedManuallyThisEpisode && !subsOff && activeExternalSub == null && preferredSubHint == null) {
-            preferredSubHint = PlayerDefaultsPolicy.subHintFromLangHint(playerDefaults?.subLangHint)
+            preferredSubHint = PlayerDefaultsPolicy.subHintFromLangHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.subLangHint,
+            )
         }
     }
-    LaunchedEffect(playerDefaults?.audioLangHint, session.item.id, session.episodeLabel) {
+    LaunchedEffect(playerDefaults?.audioLangHint, defaultLanguage, session.item.id, session.episodeLabel) {
         if (preferredAudioHint == null) {
-            preferredAudioHint = PlayerDefaultsPolicy.resolveAudioHint(playerDefaults?.audioLangHint, null)
+            preferredAudioHint = PlayerDefaultsPolicy.resolveAudioHint(
+                defaultLanguage.takeIf { it.isNotBlank() } ?: playerDefaults?.audioLangHint,
+                null,
+            )
         }
     }
 
@@ -1034,10 +1051,12 @@ fun PlayerScreen(
         transcode = LanCastPolicy.needsTranscode(option.url, option.isHls),
         // Fallback chain so the browser never silently takes a stream's
         // manifest-default language (often not English) when no manual
-        // pick exists yet: saved default, then the global preferred one.
+        // pick exists yet: saved audio default, then the explicit global
+        // default language. (Never the subtitle preference: that is a
+        // separate axis and must not dictate audio.)
         audioLangHint = preferredAudioHint
             ?: playerDefaults?.audioLangHint?.takeIf { it.isNotBlank() }
-            ?: preferredSubtitleLanguage.takeIf { it.isNotBlank() },
+            ?: defaultLanguage.takeIf { it.isNotBlank() },
     )
 
     // Retarget the LAN server when the stream changes under it (source
@@ -1135,7 +1154,7 @@ fun PlayerScreen(
                 if (holdSpeedActiveState.value) HoldSpeedPolicy.SPEED else speed,
                 preferredAudioHint
                     ?: playerDefaults?.audioLangHint?.takeIf { it.isNotBlank() }
-                    ?: preferredSubtitleLanguage.takeIf { it.isNotBlank() },
+                    ?: defaultLanguage.takeIf { it.isNotBlank() },
                 selectedSubtitleHint,
             )
             delay(500L)

@@ -5083,21 +5083,15 @@ class FluxViewModel : ViewModel() {
     }
 
     /**
-     * Sets the global default language: written into BOTH the player
-     * audio/subtitle default hints and the preferred subtitle language,
-     * so phone playback and the browser-cast page keep it top priority
-     * instead of a stream's manifest default. Blank = auto (clears only
-     * the global default; per-type hints are left untouched).
+     * Sets the global default language. It is applied as a seeding
+     * priority in the player (above the per-type saved defaults) rather
+     * than overwriting them, so selecting Auto cleanly restores the
+     * previous automatic/per-type behavior.
      */
     fun updateDefaultLanguage(language: String) {
         val clean = SubtitleLanguagePreference.canonical(language)
         prefs.defaultLanguage = clean
         defaultLanguage = clean
-        if (clean.isBlank()) return
-        prefs.playerDefaultAudioLangHint = clean
-        prefs.playerDefaultSubLangHint = clean
-        loadPlayerDefaults()
-        updatePreferredSubtitleLanguage(clean)
     }
 
     /** Sets the preferred subtitle language code (blank resets to "en"). Named `update*`: `set*` would clash with the property's JVM setter. */

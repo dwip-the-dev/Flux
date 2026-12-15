@@ -484,6 +484,7 @@ private fun FluxRoot(
                                 playerAudioConfig = vm.playerAudioConfig,
                                 auddApiToken = vm.auddApiToken,
                                 preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
+                                defaultLanguage = vm.defaultLanguage,
                                 aiSubtitleHintSeen = vm.aiSubtitleHintSeen,
                                 onAiSubtitleHintSeen = vm::markAiSubtitleHintSeen,
                                 playerDefaults = vm.playerDefaults,

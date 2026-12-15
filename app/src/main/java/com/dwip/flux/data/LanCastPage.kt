@@ -125,6 +125,7 @@ __HLS_SCRIPT__
   var lastPhonePaused = true;
   var lastStateSeq = -1;
   var lastStateOkWall = Date.now();
+  var pcBufferingLatched = false;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -322,7 +323,13 @@ __HLS_SCRIPT__
     // Health heartbeat: buffering flag (phone holds its timeline back in
     // phone-audio mode while this page buffers) + delay sample (where
     // this picture actually is, for the server's audio-delay estimate).
-    var pcBuffering = !v.paused && (v.readyState < 3 || v.seeking);
+    // The flag LATCHES until genuinely recovered (readyState>=3 and not
+    // seeking): once the phone holds, the mirror pauses this page, and
+    // an unlatched "!paused && buffering" would read healthy again and
+    // flap the hold on/off.
+    if (v.readyState < 3 || v.seeking) pcBufferingLatched = true;
+    else if (v.readyState >= 3) pcBufferingLatched = false;
+    var pcBuffering = pcBufferingLatched;
     var pcSampled = !v.paused && v.readyState >= 3 && !v.seeking;
     postPcHealth(pcBuffering, pcSampled ? Math.round(v.currentTime * 1000) + Math.round(subOffsetMs) : 0, pcSampled);
     // Phone-audio lip-sync: the server measures how far this picture lags
