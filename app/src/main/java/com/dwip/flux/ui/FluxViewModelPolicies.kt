@@ -957,6 +957,13 @@ object LanCastPolicy {
  * (resolved against the playlist URL) are returned in encounter order, so
  * the server can proxy them by index. Non-URI lines pass through untouched.
  */
+/** Result of [HlsPlaylistRewriter.rewrite]: rewritten text plus the two index spaces its references point into. */
+data class HlsRewriteResult(
+    val text: String,
+    val playlistUrls: List<String>,
+    val segmentUrls: List<String>,
+)
+
 object HlsPlaylistRewriter {
     private val URI_ATTR = Regex("""URI="([^"]+)"""")
 
@@ -966,16 +973,27 @@ object HlsPlaylistRewriter {
         token: String,
         uriPrefix: String = "/seg",
         segmentPrefix: String = uriPrefix,
-    ): Pair<String, List<String>> {
-        val urls = mutableListOf<String>()
-        fun segRef(absoluteUrl: String, prefix: String = uriPrefix): String {
-            val idx = urls.size
-            urls += absoluteUrl
+        bareLinesArePlaylists: Boolean = false,
+        playlistIndexOffset: Int = 0,
+    ): HlsRewriteResult {
+        val playlistUrls = mutableListOf<String>()
+        val segmentUrls = mutableListOf<String>()
+        fun segRef(absoluteUrl: String, isSegment: Boolean): String {
+            val list = if (isSegment) segmentUrls else playlistUrls
+            val idx = if (isSegment) list.size else playlistIndexOffset + list.size
+            list += absoluteUrl
+            val prefix = if (isSegment) segmentPrefix else uriPrefix
             return "$prefix/$idx?t=$token"
         }
-        fun resolve(raw: String): String =
-            runCatching { java.net.URI(playlistUrl).resolve(raw.trim()).toString() }
-                .getOrDefault(raw.trim())
+        fun resolve(raw: String): String {
+            val trimmed = raw.trim()
+            return runCatching { java.net.URI(playlistUrl).resolve(trimmed).toString() }
+                .getOrElse {
+                    runCatching {
+                        java.net.URI(playlistUrl).resolve(trimmed.replace(" ", "%20")).toString()
+                    }.getOrDefault(trimmed)
+                }
+        }
         val outLines = playlistText.lineSequence().map { rawLine ->
             val line = rawLine.trimEnd('\r')
             val trimmed = line.trim()
@@ -983,29 +1001,26 @@ object HlsPlaylistRewriter {
                 trimmed.isEmpty() -> line
                 trimmed.startsWith("#") && line.contains("URI=\"") -> {
                     // Any tag carrying a URI (KEY/MAP/MEDIA renditions…):
-                    // rewrite it through the indexed proxy routes so separate
-                    // audio/subtitle renditions resolve via the nested-
-                    // playlist route instead of 404ing on the server. Key and
-                    // init-segment bytes must stay on the segment route —
-                    // routing them via the playlist route would serve a
-                    // rewritten playlist where key bytes are expected.
-                    val attrPrefix = if (
-                        trimmed.startsWith("#EXT-X-KEY") ||
+                    // key/init bytes route to the segment space, rendition
+                    // playlists to the nested-playlist space — mixing them
+                    // up serves playlists where key bytes belong (or 404s).
+                    val isSegment = trimmed.startsWith("#EXT-X-KEY") ||
                         trimmed.startsWith("#EXT-X-SESSION-KEY") ||
-                        trimmed.startsWith("#EXT-X-MAP")
-                    ) {
-                        segmentPrefix
-                    } else {
-                        uriPrefix
-                    }
+                        trimmed.startsWith("#EXT-X-MAP") ||
+                        trimmed.startsWith("#EXT-X-PART") ||
+                        trimmed.startsWith("#EXT-X-PRELOAD-HINT")
                     URI_ATTR.replace(line) { m ->
-                        "URI=\"${segRef(resolve(m.groupValues[1]), attrPrefix)}\""
+                        "URI=\"${segRef(resolve(m.groupValues[1]), isSegment)}\""
                     }
                 }
                 trimmed.startsWith("#") -> line
-                else -> segRef(resolve(trimmed))
+                else -> segRef(resolve(trimmed), isSegment = !bareLinesArePlaylists)
             }
         }
-        return outLines.joinToString("\n") to urls
+        return HlsRewriteResult(
+            text = outLines.joinToString("\n"),
+            playlistUrls = playlistUrls,
+            segmentUrls = segmentUrls,
+        )
     }
 }

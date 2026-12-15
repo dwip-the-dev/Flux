@@ -499,7 +499,7 @@ private fun FluxRoot(
                                 lanServer = vm.lanServer,
                                 onStartLanCast = vm::startLanCast,
                                 onStopLanCast = vm::stopLanCast,
-                                onSetLanAudioToPhone = vm::setLanAudioToPhone,
+                                onSetLanAudioToPhone = vm::setLanAudioSession,
                                 onBack = vm::closePlayer,
                             )
                         }

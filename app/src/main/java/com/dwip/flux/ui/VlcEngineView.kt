@@ -118,7 +118,15 @@ internal fun VlcEngineView(
     }
     val mediaPlayer = remember { MediaPlayer(libVlc) }
     var seekedInitial by remember(url) { mutableStateOf(false) }
-    var pendingSeekMs by remember { mutableLongStateOf(-1L) }
+    // Keyed by URL: an unkeyed pending seek from the previous media (e.g.
+    // armed by a cast-toggle reload) must never fire into the next
+    // episode/source that happens to load before a Playing event.
+    var pendingSeekMs by remember(url) { mutableLongStateOf(-1L) }
+    // User track picks survive a cast-toggle reload (same URL, new
+    // Media): the engine resets to defaults on reload, so re-apply
+    // these instead of silently reverting the listener's choices.
+    var preservedAudioTrackId by remember { mutableStateOf<Int?>(null) }
+    var preservedSpuTrackId by remember { mutableStateOf<Int?>(null) }
     var audioOnlyReloadArmed by remember { mutableStateOf(false) }
     // A seek issued before the Playing event (scrub during buffering) must
     // not be overwritten by the initial resume seek on Playing.
@@ -358,6 +366,9 @@ internal fun VlcEngineView(
 
     LaunchedEffect(url) {
         seekedInitial = false
+        pendingSeekMs = -1L
+        preservedAudioTrackId = null
+        preservedSpuTrackId = null
         tracksSent = false
         playIntent = !latestStartPaused
         ended = false
@@ -394,8 +405,16 @@ internal fun VlcEngineView(
         }
         if (vlcDisposed.get()) return@LaunchedEffect
         val posMs = runCatching { mediaPlayer.time }.getOrDefault(0L).coerceAtLeast(0L)
-        pendingSeekMs = posMs
-        userSeekedBeforePlay = true
+        // Toggling while still buffering reads time=0; arming a 0 seek
+        // would clobber the resume position when Playing lands. Fall
+        // back to the resume target, or to no pending seek at all.
+        val resumeFallback = if (!seekedInitial && latestResumePositionMs > 5_000L) {
+            latestResumePositionMs
+        } else {
+            -1L
+        }
+        pendingSeekMs = if (posMs > 0L) posMs else resumeFallback
+        userSeekedBeforePlay = posMs > 0L
         val previousMedia = currentMedia
         val media = runCatching {
             val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
@@ -450,6 +469,25 @@ internal fun VlcEngineView(
                 // settled selections still reach the picker without
                 // spamming the parent every poll.
                 if (dur > 0L || mediaPlayer.isPlaying) {
+                    val trackList = readTracks()
+                    // A cast-toggle reload recreated the Media with
+                    // default selections; put the user's picks back
+                    // before reporting, so the parent picker never
+                    // shows (or keeps) the wrong track as selected.
+                    preservedAudioTrackId?.let { pid ->
+                        if (trackList.any { it.isAudio && it.id.toIntOrNull() == pid } &&
+                            mediaPlayer.audioTrack != pid
+                        ) {
+                            runCatching { mediaPlayer.setAudioTrack(pid) }
+                        }
+                    }
+                    preservedSpuTrackId?.let { pid ->
+                        if (pid == -1 || trackList.any { !it.isAudio && it.id.toIntOrNull() == pid }) {
+                            if (mediaPlayer.spuTrack != pid) {
+                                runCatching { mediaPlayer.setSpuTrack(pid) }
+                            }
+                        }
+                    }
                     reportTracks(readTracks())
                 }
             }
@@ -497,10 +535,18 @@ internal fun VlcEngineView(
             { track, isAudio ->
                 if (!vlcDisposed.get()) {
                     if (track == null) {
-                        if (!isAudio) runCatching { mediaPlayer.setSpuTrack(-1) }
+                        if (!isAudio) {
+                            preservedSpuTrackId = -1
+                            runCatching { mediaPlayer.setSpuTrack(-1) }
+                        }
                     } else {
                         val tid = track.id.toIntOrNull()
                         if (tid != null) {
+                            if (isAudio) {
+                                preservedAudioTrackId = tid
+                            } else {
+                                preservedSpuTrackId = tid
+                            }
                             runCatching {
                                 if (isAudio) mediaPlayer.setAudioTrack(tid) else mediaPlayer.setSpuTrack(tid)
                             }

@@ -29,19 +29,39 @@ internal object LanCastPage {
             ""
         }
         val audioLabel = if (audioToPhone) "Sound: phone speaker" else "Sound: PC speaker"
+        // Expand __HLS_SCRIPT__ FIRST, before any stream-influenced value
+        // (title/token/audio hint) is inserted: String.replace rescans
+        // the whole document, so a hint literally containing
+        // "__HLS_SCRIPT__" would otherwise re-expand into a raw script
+        // tag inside the JS string and terminate the inline script.
         return PAGE
+            .replace("__HLS_SCRIPT__", hlsScript)
             .replace("__TOKEN__", token)
             .replace("__TITLE__", escapeHtml(stream.title.ifBlank { "Flux stream" }))
             .replace("__STARTMS__", stream.resumeMs.coerceAtLeast(0L).toString())
-            .replace("__SUBOFFSET__", subtitleOffsetMs.coerceAtLeast(0L).toString())
+            .replace("__SUBOFFSET__", subtitleOffsetMs.toString())
             .replace("__SUBFONTSIZE__", fontSizePx.toString())
             .replace("__SUBBG__", String.format(java.util.Locale.US, "%.2f", bgAlpha.coerceIn(0f, 1f)))
             .replace("__SUBCOLOR__", textColorCss)
             .replace("__AUDIOPHONE__", if (audioToPhone) "1" else "0")
+            .replace("__SUBOVERLAY__", if (stream.subtitleUrl != null) "1" else "0")
             .replace("__ISHLS__", if (stream.isHls) "1" else "0")
             .replace("__STREAMSEQ__", streamSeq.toString())
             .replace("__AUDIOLABEL__", audioLabel)
-            .replace("__HLS_SCRIPT__", hlsScript)
+            .replace(
+                "__AUDIOLANG__",
+                // Script-context escaping: backslash/quote for the JS
+                // string, plus < (and line separators) so an attacker-
+                // controlled track label can never close the inline
+                // <script> element and inject code into the PC page.
+                (stream.audioLangHint ?: "")
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"")
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                    .replace("\u2028", "\\u2028")
+                    .replace("\u2029", "\\u2029"),
+            )
     }
 
     private fun escapeHtml(text: String): String = text
@@ -65,6 +85,7 @@ internal object LanCastPage {
   video{width:100%;height:100%;background:#000}
   #subs{position:absolute;left:50%;transform:translateX(-50%);bottom:9%;max-width:88%;text-align:center;z-index:2;pointer-events:none}
   #subs div{display:inline-block;background:rgba(0,0,0,__SUBBG__);color:__SUBCOLOR__;font-size:__SUBFONTSIZE__px;line-height:1.35;padding:4px 12px;border-radius:8px;text-shadow:0 1px 3px #000}
+  #banner{position:absolute;top:64px;left:50%;transform:translateX(-50%);background:rgba(20,20,20,.88);color:#fff;padding:8px 14px;border-radius:8px;font-size:14px;z-index:4;display:none;max-width:88%;text-align:center}
 </style>
 __HLS_SCRIPT__
 </head>
@@ -72,6 +93,7 @@ __HLS_SCRIPT__
 <header><h1>__TITLE__</h1><span id="am">__AUDIOLABEL__</span></header>
 <div class="wrap">
   <video id="v" controls playsinline preload="auto"></video>
+  <div id="banner"></div>
   <div id="subs"></div>
 </div>
 <script>
@@ -79,22 +101,82 @@ __HLS_SCRIPT__
   var token = "__TOKEN__";
   var startMs = __STARTMS__;
   var subOffsetMs = __SUBOFFSET__;
-  var suppressUntil = 0;
-  var suppressNextSeek = false;
+  var audioLangHint = "__AUDIOLANG__";
+  // Seek suppression is matched by target position + deadline, never a
+  // blind timer/flag: a user scrub arriving while a mirror seek is in
+  // flight must still post to the phone, and a slow mirror seek must not
+  // echo its stale target back seconds later.
+  var suppressSeekTargetMs = -1;
+  var suppressSeekDeadline = 0;
+  // Expected mirror-caused play/pause events (consumed one-shot), so a
+  // genuine user click inside the window is never swallowed.
+  var expectPlayUntil = 0;
+  var expectPauseUntil = 0;
+  // Genuine PC transport intent, held until /state reflects it (bounded):
+  // mirror polls with the pre-command phone state must not revert it.
+  var intentPaused = null;
+  var intentUntil = 0;
+  var intentSeekPosMs = -1;
+  var intentSeekUntil = 0;
+  var mirrorPrimed = false;
+  var lastPhonePosMs = -1;
+  var lastPhoneWall = 0;
+  var lastPhoneSpeed = 1;
+  var lastPhonePaused = true;
+  var lastStateSeq = -1;
+  var lastStateOkWall = Date.now();
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
+  var banner = document.getElementById('banner');
   var cues = [];
   var seekDone = false;
-  v.muted = ('__AUDIOPHONE__' === '1');
+  var h = null;
+  // Start muted regardless of routing so autoplay is never blocked;
+  // unmute on the first user gesture when sound belongs on the PC.
+  var lastAudioToPhone = ('__AUDIOPHONE__' === '1');
+  var loadedAudioToPhone = lastAudioToPhone;
+  var routingReloadDone = false;
+  var loadedSubtitleOverlay = ('__SUBOVERLAY__' === '1');
+  var subtitleReloadDone = false;
+  var userGestured = false;
+  v.muted = true;
+
+  function showBanner(msg){
+    if (!banner) return;
+    banner.textContent = msg;
+    banner.style.display = msg ? 'block' : 'none';
+  }
+  function armSeekSuppress(targetMs){
+    suppressSeekTargetMs = targetMs;
+    suppressSeekDeadline = Date.now() + 4000;
+  }
+  function applyAudioRouting(st){
+    if (typeof st.audioToPhone === 'undefined') return;
+    if (!!st.audioToPhone !== lastAudioToPhone) {
+      lastAudioToPhone = !!st.audioToPhone;
+      v.muted = lastAudioToPhone || !userGestured;
+    }
+  }
+  function noteGesture(){
+    userGestured = true;
+    if (!lastAudioToPhone) v.muted = false;
+  }
+  v.addEventListener('pointerdown', noteGesture);
+  v.addEventListener('keydown', noteGesture);
+  document.addEventListener('keydown', noteGesture);
 
   function seekStart(){
     if (seekDone) return;
     seekDone = true;
-    if (startMs > 0) { try { v.currentTime = startMs / 1000; } catch (e) {} }
-    suppressUntil = Date.now() + 1200;
+    if (startMs > 0) {
+      var targetMs = Math.max(0, startMs - subOffsetMs);
+      armSeekSuppress(targetMs);
+      try { v.currentTime = targetMs / 1000; } catch (e) {}
+    }
+    expectPlayUntil = Date.now() + 1500;
     var p = v.play();
-    if (p && p.catch) { p.catch(function(){}); }
+    if (p && p.catch) { p.catch(function(){ showBanner('Tap play to start'); }); }
   }
   function parseTime(s){
     s = s.trim().replace(',', '.');
@@ -103,10 +185,43 @@ __HLS_SCRIPT__
     if (parts.length === 3) return (+parts[0]) * 3600 + (+parts[1]) * 60 + (+parts[2]);
     return parseFloat(s) || 0;
   }
-  function stripTags(s){ return s.replace(/<[^>]*>/g, ''); }
-  function parseCues(txt){
+  function stripTags(s){
+    // Loop until stable: one pass over `<<b>img …>` reassembles a live
+    // tag from the leftovers. Real line breaks (<br> variants) survive
+    // as newlines; everything else becomes plain text rendered via DOM
+    // text nodes below, never innerHTML.
+    var prev = null;
+    var cur = s.replace(/<br\s*\/?>/gi, '\n');
+    while (prev !== cur) { prev = cur; cur = cur.replace(/<[^>]*>/g, ''); }
+    return cur;
+  }
+  function cueTextLines(raw){
+    var lines = stripTags(raw).split('\n');
+    var cleaned = [];
+    for (var i = 0; i < lines.length; i++){ if (lines[i].trim()) cleaned.push(lines[i].trim()); }
+    return cleaned;
+  }
+  function parseAssCues(txt){
     var out = [];
-    if (!txt) return out;
+    var lines = txt.replace(/\r\n/g, '\n').split('\n');
+    for (var i = 0; i < lines.length; i++){
+      var line = lines[i].trim();
+      if (line.toLowerCase().indexOf('dialogue:') !== 0) continue;
+      // JS split(limit) truncates and discards the rest; ASS dialogue
+      // text may itself contain commas, so split fully and re-join
+      // everything from field 9 onward as the cue text.
+      var fields = line.substring(9).split(',');
+      if (fields.length < 10) continue;
+      var text = fields.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\n/gi, '\n');
+      var cleaned = cueTextLines(text);
+      if (cleaned.length) out.push({ s: parseTime(fields[1]), e: parseTime(fields[2]), t: cleaned });
+    }
+    return out;
+  }
+  function parseCues(txt){
+    if (!txt) return [];
+    if (txt.indexOf('Dialogue:') >= 0) return parseAssCues(txt);
+    var out = [];
     var blocks = txt.replace(/\r\n/g, '\n').split('\n\n');
     for (var i = 0; i < blocks.length; i++){
       var lines = blocks[i].split('\n');
@@ -117,52 +232,190 @@ __HLS_SCRIPT__
       if (ti < 0) continue;
       var seg = lines[ti].split('-->');
       var st = parseTime(seg[0]);
-      var en = parseTime(seg[1].trim().split(' ')[0]);
-      var cleaned = [];
-      for (var k = ti + 1; k < lines.length; k++){ cleaned.push(stripTags(lines[k])); }
-      var text = cleaned.join('<br>');
-      if (text) out.push({ s: st, e: en, t: text });
+      var en = parseTime(seg[1].trim().split(/\s+/)[0]);
+      var rawLines = [];
+      for (var k = ti + 1; k < lines.length; k++){ rawLines.push(lines[k]); }
+      var cleaned = cueTextLines(rawLines.join('\n'));
+      if (cleaned.length) out.push({ s: st, e: en, t: cleaned });
     }
     return out;
   }
+  var subGen = 0;
   function loadSubtitle(){
-    fetch('/subtitle?t=' + token).then(function(r){ return r.ok ? r.text() : ''; })
-      .then(function(txt){ cues = parseCues(txt); }).catch(function(){});
+    var gen = ++subGen;
+    fetch('/subtitle?t=' + token).then(function(r){
+      // 404 means "no subtitle selected" — clear stale cues. Other
+      // failures are transient and keep what's on screen.
+      if (!r.ok) return r.status === 404 ? '' : null;
+      return r.text();
+    }).then(function(txt){
+      if (txt === null || gen !== subGen) return;
+      cues = parseCues(txt);
+      lastSubSig = '';
+    }).catch(function(){});
   }
-  setInterval(function(){
+  var lastSubSig = '';
+  function renderSubs(){
     var t = v.currentTime + subOffsetMs / 1000;
-    var cur = '';
+    var active = [];
+    var sig = '';
     for (var i = 0; i < cues.length; i++){
-      if (t >= cues[i].s && t <= cues[i].e) { cur = '<div>' + cues[i].t + '</div>'; break; }
+      if (t >= cues[i].s && t <= cues[i].e) { active.push(cues[i]); sig += i + ','; }
     }
-    if (subs.innerHTML !== cur) subs.innerHTML = cur;
-  }, 200);
+    if (sig === lastSubSig) return;
+    lastSubSig = sig;
+    subs.textContent = '';
+    for (var a = 0; a < active.length; a++){
+      var box = document.createElement('div');
+      for (var l = 0; l < active[a].t.length; l++){
+        if (l > 0) box.appendChild(document.createElement('br'));
+        box.appendChild(document.createTextNode(active[a].t[l]));
+      }
+      subs.appendChild(box);
+      if (a < active.length - 1) subs.appendChild(document.createElement('br'));
+    }
+  }
+  setInterval(renderSubs, 200);
+  v.addEventListener('timeupdate', renderSubs);
+  v.addEventListener('seeked', renderSubs);
 
   // Mirror mode: the phone timeline is master; this page follows it.
   function applyMirror(st){
+    if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
+    if (typeof st.phoneStateSeq === 'number') {
+      if (st.phoneStateSeq < lastStateSeq) return;
+      lastStateSeq = st.phoneStateSeq;
+    }
+    lastStateOkWall = Date.now();
     if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
-    v.muted = !!st.audioToPhone;
+    // If the page loaded in phone-audio mode, the server stripped the
+    // separate audio renditions from the master it fetched — switching
+    // routing to the PC afterwards needs a fresh master, so reload once.
+    if (!routingReloadDone && loadedAudioToPhone && st.audioToPhone === false &&
+        '__ISHLS__' === '1') {
+      routingReloadDone = true;
+      location.reload();
+      return;
+    }
+    // Same for subtitles: loaded in external-overlay mode, the server
+    // stripped embedded subtitle renditions from the fetched master.
+    // Switching the phone to an embedded track (overlay off) needs a
+    // fresh master to select from. (Transcoded pages serve extracted
+    // cues via the overlay either way, so they don't reload.)
+    if (!subtitleReloadDone && loadedSubtitleOverlay && st.subtitleOverlay === false &&
+        !st.transcoding && '__ISHLS__' === '1') {
+      subtitleReloadDone = true;
+      location.reload();
+      return;
+    }
+    applyAudioRouting(st);
     if (typeof st.phonePosMs === 'undefined') return;
     var baseRate = (typeof st.phoneSpeed === 'number' && isFinite(st.phoneSpeed) && st.phoneSpeed > 0) ? st.phoneSpeed : 1;
-    var targetMs = Math.max(0, st.phonePosMs - subOffsetMs);
+    var nowWall = Date.now();
+    var predictedMs = lastPhonePosMs >= 0
+      ? (lastPhonePaused ? lastPhonePosMs : lastPhonePosMs + (nowWall - lastPhoneWall) * lastPhoneSpeed)
+      : st.phonePosMs;
+    lastPhonePosMs = st.phonePosMs;
+    lastPhoneWall = nowWall;
+    lastPhoneSpeed = baseRate;
+    lastPhonePaused = !!st.phonePaused;
+    var targetMs = Math.max(0, predictedMs - subOffsetMs);
+    if (!mirrorPrimed) {
+      // First state after (re)load: jump straight to the phone's live
+      // position instead of playing from the stale start snapshot and
+      // seeking later (which discards the freshly built buffer).
+      mirrorPrimed = true;
+      armSeekSuppress(targetMs);
+      try { v.currentTime = targetMs / 1000; } catch (e) {}
+    }
+    try {
+      if (typeof h !== 'undefined' && h) {
+        if (!st.audioToPhone && st.audioLangHint && h.audioTracks && h.audioTracks.length > 0) {
+          var wantA = String(st.audioLangHint).toLowerCase();
+          for (var ai = 0; ai < h.audioTracks.length; ai++) {
+            var alang = (h.audioTracks[ai].lang || '').toLowerCase();
+            if (alang && (alang === wantA || wantA.indexOf(alang) === 0)) {
+              if (h.audioTrack !== ai) h.audioTrack = ai;
+              break;
+            }
+          }
+        }
+        if (h.subtitleTracks && h.subtitleTracks.length > 0) {
+          // External subtitle active on the phone: our overlay carries it,
+          // so embedded renditions must stay OFF even though the hint
+          // language would match one (fresh loads strip them server-side;
+          // mid-cast switches rely on this).
+          if (st.subtitleOverlay) {
+            if (h.subtitleTrack !== -1) h.subtitleTrack = -1;
+          }
+          var si = -1;
+          if (!st.subtitleOverlay && st.subtitleLangHint) {
+            var wantS = String(st.subtitleLangHint).toLowerCase();
+            for (var sj = 0; sj < h.subtitleTracks.length; sj++) {
+              var slang = (h.subtitleTracks[sj].lang || '').toLowerCase();
+              var sname = (h.subtitleTracks[sj].name || '').toLowerCase();
+              if ((slang && (slang === wantS || wantS.indexOf(slang) === 0)) ||
+                  (sname && (sname === wantS || sname.indexOf(wantS) === 0 || wantS.indexOf(sname) === 0))) { si = sj; break; }
+            }
+          }
+          if (h.subtitleTrack !== si) h.subtitleTrack = si;
+        }
+      }
+    } catch (e) {}
+    // Hold mirror transport while a genuine PC command is still awaiting
+    // acknowledgement in /state (bounded, so a lost command can't wedge).
+    if (intentPaused !== null) {
+      if (!!st.phonePaused === intentPaused) {
+        intentPaused = null;
+      } else if (Date.now() < intentUntil) {
+        return;
+      } else {
+        intentPaused = null;
+      }
+    }
     if (st.phonePaused) {
-      if (!v.paused) { suppressUntil = Date.now() + 1200; v.pause(); }
+      if (!v.paused) { expectPauseUntil = Date.now() + 1500; v.pause(); }
       if (v.playbackRate !== baseRate) v.playbackRate = baseRate;
       return;
     }
-    if (v.paused) { suppressUntil = Date.now() + 1200; var p = v.play(); if (p && p.catch) { p.catch(function(){}); } }
-    if (!isFinite(v.duration)) return;
-    if (v.readyState < 3) return;
+    if (v.paused) {
+      expectPlayUntil = Date.now() + 1500;
+      var p = v.play();
+      if (p && p.catch) { p.catch(function(){}); }
+    }
+    if (v.readyState < 3 || v.seeking) return;
+    // Clamp to what this source can actually seek to; seeking past the
+    // transcoder frontier every poll would thrash the buffer.
+    if (isFinite(v.duration) && v.duration > 0) {
+      var durMs = v.duration * 1000;
+      if (targetMs > durMs) targetMs = durMs;
+    }
+    try {
+      if (v.seekable && v.seekable.length > 0) {
+        var seekEndMs = v.seekable.end(v.seekable.length - 1) * 1000;
+        if (targetMs > seekEndMs + 2000) return;
+        if (targetMs > seekEndMs) targetMs = seekEndMs;
+      }
+    } catch (e) {}
+    // A PC scrub posts to the phone; until /state reflects it, don't let
+    // a mirror poll seek this page straight back to the old position.
+    if (intentSeekPosMs >= 0) {
+      if (Math.abs(st.phonePosMs - intentSeekPosMs) < 1000) {
+        intentSeekPosMs = -1;
+      } else if (Date.now() < intentSeekUntil) {
+        return;
+      } else {
+        intentSeekPosMs = -1;
+      }
+    }
     var drift = v.currentTime * 1000 - targetMs;
-    if (drift > 300 || drift < -300) {
-      suppressUntil = Date.now() + 1200;
-      suppressNextSeek = true;
-      setTimeout(function(){ suppressNextSeek = false; }, 2500);
+    if (drift > 2000 || drift < -2000) {
+      armSeekSuppress(targetMs);
       try { v.currentTime = targetMs / 1000; } catch (e) {}
       v.playbackRate = baseRate;
-    } else if (drift > 40) {
+    } else if (drift > 120) {
       v.playbackRate = Math.max(baseRate * 0.97, baseRate * (1 - drift / 10000));
-    } else if (drift < -40) {
+    } else if (drift < -120) {
       v.playbackRate = Math.min(baseRate * 1.03, baseRate * (1 - drift / 10000));
     } else if (v.playbackRate !== baseRate) {
       v.playbackRate = baseRate;
@@ -176,37 +429,92 @@ __HLS_SCRIPT__
     var body = JSON.stringify(bodyObj);
     fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
   }
-  v.addEventListener('play', function(){ postControl('pcState', 0, true); if (Date.now() > suppressUntil) postControl('play', 0); });
-  v.addEventListener('pause', function(){ postControl('pcState', 0, false); if (Date.now() > suppressUntil) postControl('pause', 0); });
+  v.addEventListener('play', function(){
+    postControl('pcState', 0, true);
+    // NOTE: no noteGesture() here — programmatic play() (autoplay,
+    // mirror) fires this too and must not unmute before a real gesture.
+    if (Date.now() < expectPlayUntil) { expectPlayUntil = 0; return; }
+    intentPaused = false;
+    intentUntil = Date.now() + 2500;
+    postControl('play', 0);
+  });
+  v.addEventListener('pause', function(){
+    postControl('pcState', 0, false);
+    if (Date.now() < expectPauseUntil) { expectPauseUntil = 0; return; }
+    intentPaused = true;
+    intentUntil = Date.now() + 2500;
+    postControl('pause', 0);
+  });
   v.addEventListener('seeked', function(){
-    if (suppressNextSeek) { suppressNextSeek = false; return; }
-    postControl('seek', Math.round(v.currentTime * 1000) + subOffsetMs);
+    renderSubs();
+    var hereMs = v.currentTime * 1000;
+    if (suppressSeekTargetMs >= 0 && Date.now() < suppressSeekDeadline &&
+        Math.abs(hereMs - suppressSeekTargetMs) < 1500) {
+      suppressSeekTargetMs = -1;
+      return;
+    }
+    suppressSeekTargetMs = -1;
+    var posMs = Math.round(hereMs) + subOffsetMs;
+    intentSeekPosMs = posMs;
+    intentSeekUntil = Date.now() + 2000;
+    postControl('seek', posMs);
   });
   setInterval(function(){
-    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){});
+    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){
+      if (Date.now() - lastStateOkWall > 5000) showBanner('Connection to phone lost — retrying…');
+    });
   }, 500);
 
   setInterval(function(){
     fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(function(st){
       if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
       if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
-      v.muted = !!st.audioToPhone;
+      applyAudioRouting(st);
+      if (banner && banner.textContent.indexOf('phone') >= 0 &&
+          Date.now() - lastStateOkWall < 5000) showBanner('');
       var el = document.getElementById('am');
       if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: phone speaker' : 'Sound: PC speaker'));
     }).catch(function(){});
   }, 2000);
 
+  function initHls(){
+    var cfg = { maxBufferLength: 180, maxMaxBufferLength: 240, maxBufferSize: 268435456, backBufferLength: 120, capLevelToPlayerSize: false };
+    if (audioLangHint) cfg.audioPreference = { lang: audioLangHint };
+    h = new Hls(cfg);
+    h.loadSource('/hls/master.m3u8?t=' + token);
+    h.attachMedia(v);
+    h.on(Hls.Events.ERROR, function(ev, data){
+      if (!data || !data.fatal) return;
+      var now = Date.now();
+      if (now - lastRecoverWall > 30000) recoverCount = 0;
+      if (recoverCount >= 3) {
+        showBanner('Playback failed — try reloading the page');
+        return;
+      }
+      recoverCount += 1;
+      lastRecoverWall = now;
+      showBanner('Playback problem — retrying…');
+      try {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) { h.startLoad(); }
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { h.recoverMediaError(); }
+        else { h.destroy(); initHls(); }
+      } catch (e) { showBanner('Playback failed — try reloading the page'); }
+    });
+    h.on(Hls.Events.MANIFEST_PARSED, function(){ seekStart(); try { if (h.levels && h.levels.length > 1) h.currentLevel = h.levels.length - 1; } catch (e) {} });
+    return h;
+  }
+  var recoverCount = 0;
+  var lastRecoverWall = 0;
   if ('__ISHLS__' === '1'){
     if (window.Hls && window.Hls.isSupported()){
-      var h = new Hls({ maxBufferLength: 600, maxMaxBufferLength: 900, maxBufferSize: 1000000000, backBufferLength: 120, capLevelToPlayerSize: false });
-      h.loadSource('/hls/master.m3u8?t=' + token);
-      h.attachMedia(v);
-      h.on(Hls.Events.ERROR, function(ev, data){ if (data && data.fatal){ var el=document.getElementById('am'); if (el) el.textContent='Playback failed — try another source'; } });
-      h.on(Hls.Events.MANIFEST_PARSED, function(){ seekStart(); try { if (h.levels && h.levels.length > 1) h.currentLevel = h.levels.length - 1; } catch (e) {} });
-    } else {
+      initHls();
+    } else if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
       v.src = '/hls/master.m3u8?t=' + token;
       v.addEventListener('loadedmetadata', seekStart);
+    } else {
+      showBanner('This browser cannot play HLS — try Chrome or Edge');
     }
+    v.addEventListener('error', function(){ showBanner('Playback failed — try reloading the page'); });
   } else {
     v.src = '/stream?t=' + token;
     v.addEventListener('loadedmetadata', seekStart);

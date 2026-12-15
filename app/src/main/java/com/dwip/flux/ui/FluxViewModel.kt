@@ -954,6 +954,9 @@ class FluxViewModel : ViewModel() {
     }
 
     override fun onCleared() {
+        lanPollJob?.cancel()
+        lanStartJob?.cancel()
+        runCatching { lanServer.stop() }
         TorrentStreamEngine.stop()
         super.onCleared()
     }
@@ -3636,7 +3639,45 @@ class FluxViewModel : ViewModel() {
     /** FluxStream defaults (Settings → FluxStream), persisted via Prefs. */
     var lanCastAudioPhone by mutableStateOf(prefs.lanCastAudioPhone)
 
+    private var lanStartJob: Job? = null
+    private var lanPollJob: Job? = null
+
+    @Volatile
+    private var lanCastGeneration: Int = 0
+
+    /**
+     * Tracks the LAN start coroutine and mirrors PC freshness into UI
+     * state (drives black-screen mode + dialog status). Double-taps are
+     * no-ops while a start is in flight or already running, and a stop
+     * landing mid-bind wins via the generation check: the late start
+     * completion stops the freshly bound server instead of resurrecting
+     * a UI session the user already dismissed.
+     */
+    private fun launchLanPoll() {
+        lanPollJob?.cancel()
+        lanPollJob = viewModelScope.launch {
+            while (lanCastUi.running) {
+                lanServer.refreshBindingIfNeeded()
+                val playing = lanServer.pcPlayingNow()
+                val connected = lanServer.pcConnectedNow()
+                val url = lanServer.lanUrl()
+                if (playing != lanCastUi.pcPlaying ||
+                    connected != lanCastUi.pcConnected ||
+                    (url != null && url != lanCastUi.url)
+                ) {
+                    lanCastUi = lanCastUi.copy(
+                        pcPlaying = playing,
+                        pcConnected = connected,
+                        url = url ?: lanCastUi.url,
+                    )
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
     fun startLanCast(stream: LanStream) {
+        if (lanStartJob?.isActive == true) return
         if (lanServer.isRunning) {
             // Already serving (source/episode switched while PC connected):
             // retarget only, keep port and token. Unsupported streams are
@@ -3647,14 +3688,18 @@ class FluxViewModel : ViewModel() {
                     lanCastUi = LanCastUiState(
                         running = true,
                         url = url,
-                        pcConnected = false,
+                        pcConnected = lanServer.pcConnectedNow(),
+                        pcPlaying = lanServer.pcPlayingNow(),
                         audioToPhone = lanServer.audioToPhone,
                     )
+                    launchLanPoll()
                 }
             }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        lanCastUi = lanCastUi.copy(error = null)
+        val generation = ++lanCastGeneration
+        lanStartJob = viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 lanServer.audioToPhone = lanCastAudioPhone
                 val url = lanServer.start(stream) {
@@ -3663,6 +3708,12 @@ class FluxViewModel : ViewModel() {
                     }
                 }
                 withContext(Dispatchers.Main) {
+                    if (generation != lanCastGeneration) {
+                        // Stopped (or superseded) while binding: tear the
+                        // just-started server back down on IO and stay off.
+                        viewModelScope.launch(Dispatchers.IO) { runCatching { lanServer.stop() } }
+                        return@withContext
+                    }
                     lanCastUi = LanCastUiState(
                         running = true,
                         url = url,
@@ -3670,34 +3721,40 @@ class FluxViewModel : ViewModel() {
                         audioToPhone = lanServer.audioToPhone,
                         error = null,
                     )
-                    // Mirror PC playing state into UI state (drives the
-                    // phone's black-screen mode); ends when the cast stops.
-                    viewModelScope.launch {
-                        while (lanCastUi.running) {
-                            val playing = lanServer.pcPlayingNow()
-                            if (playing != lanCastUi.pcPlaying) {
-                                lanCastUi = lanCastUi.copy(pcPlaying = playing)
-                            }
-                            delay(1_000L)
-                        }
-                    }
+                    launchLanPoll()
                 }
             }.onFailure { err ->
-                viewModelScope.launch(Dispatchers.Main) {
-                    lanCastUi = lanCastUi.copy(error = err.message ?: "Could not start LAN server")
+                if (generation == lanCastGeneration) {
+                    viewModelScope.launch(Dispatchers.Main) {
+                        if (generation == lanCastGeneration) {
+                            lanCastUi = lanCastUi.copy(error = err.message ?: "Could not start LAN server")
+                        }
+                    }
                 }
             }
         }
     }
 
     fun stopLanCast() {
+        lanCastGeneration += 1
+        lanPollJob?.cancel()
+        lanPollJob = null
+        lanStartJob?.cancel()
+        lanStartJob = null
         lanServer.stop()
         lanCastUi = LanCastUiState(audioToPhone = lanServer.audioToPhone)
     }
 
+    /** Persisted default (Settings → FluxStream). */
     fun setLanAudioToPhone(toPhone: Boolean) {
         prefs.lanCastAudioPhone = toPhone
         lanCastAudioPhone = toPhone
+        lanServer.audioToPhone = toPhone
+        lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
+    }
+
+    /** Player-dialog toggle: this cast session only, never rewrites the persisted default. */
+    fun setLanAudioSession(toPhone: Boolean) {
         lanServer.audioToPhone = toPhone
         lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
     }
@@ -3711,9 +3768,8 @@ class FluxViewModel : ViewModel() {
         bingePrefetchJob?.cancel()
         lastPrefetchRequestedKey = null
         playerSession = null
-        if (lanServer.isRunning) {
-            lanServer.stop()
-            lanCastUi = LanCastUiState(audioToPhone = lanServer.audioToPhone)
+        if (lanServer.isRunning || lanStartJob?.isActive == true) {
+            stopLanCast()
         }
         TorrentStreamEngine.stop()
     }
@@ -3724,6 +3780,12 @@ class FluxViewModel : ViewModel() {
 
     fun dockPlayerInPip(posMs: Long) {
         val session = playerSession ?: return
+        // The mini-player has no cast mirror push: stop the cast instead
+        // of orphaning a server whose timeline freezes while the
+        // transcoder keeps burning battery in the background.
+        if (lanCastUi.running || lanServer.isRunning || lanStartJob?.isActive == true) {
+            stopLanCast()
+        }
         playerSession = session.copy(resumePositionMs = posMs.coerceAtLeast(0L), isPipDocked = true)
     }
 
