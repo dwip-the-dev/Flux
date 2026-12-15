@@ -332,11 +332,13 @@ __HLS_SCRIPT__
     var pcBuffering = pcBufferingLatched;
     var pcSampled = !v.paused && v.readyState >= 3 && !v.seeking;
     postPcHealth(pcBuffering, pcSampled ? Math.round(v.currentTime * 1000) + Math.round(subOffsetMs) : 0, pcSampled);
-    // Phone-audio lip-sync: the server measures how far this picture lags
-    // the phone speaker and we aim the mirror target back by that much.
+    // Phone-audio lag estimate from the server: used ONLY to boost the
+    // catch-up rate below. The target stays the raw phone timeline —
+    // subtracting the lag would aim at the already-behind browser
+    // position and preserve the offset forever instead of closing it.
     var delayMs = (st.audioToPhone && typeof st.audioDelayMs === 'number' && isFinite(st.audioDelayMs))
       ? Math.max(0, Math.min(st.audioDelayMs, 10000)) : 0;
-    var targetMs = Math.max(0, predictedMs - subOffsetMs - delayMs);
+    var targetMs = Math.max(0, predictedMs - subOffsetMs);
     if (!mirrorPrimed) {
       // First state after (re)load: jump straight to the phone's live
       // position instead of playing from the stale start snapshot and
@@ -427,7 +429,11 @@ __HLS_SCRIPT__
     } else if (drift > 120) {
       v.playbackRate = Math.max(baseRate * 0.97, baseRate * (1 - drift / 10000));
     } else if (drift < -120) {
-      v.playbackRate = Math.min(baseRate * 1.03, baseRate * (1 - drift / 10000));
+      // Catch up toward the phone timeline; a measured phone-audio lag
+      // raises the cap a little so startup/buffer lags close faster.
+      var capRate = baseRate * 1.03;
+      if (delayMs > 300) capRate = baseRate * (1.03 + Math.min(0.05, delayMs / 30000));
+      v.playbackRate = Math.min(capRate, baseRate * (1 - drift / 10000));
     } else if (v.playbackRate !== baseRate) {
       v.playbackRate = baseRate;
     }
