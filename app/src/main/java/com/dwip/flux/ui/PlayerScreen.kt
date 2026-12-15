@@ -1690,7 +1690,7 @@ fun PlayerScreen(
                             }
                         }
                     }
-
+        }
 
         // Top-Middle Liquid Glass Brightness & Volume Value Meter HUD
         val hudTopMargin by animateDpAsState(if (showControls) 66.dp else 18.dp, label = "hudTopMargin")
