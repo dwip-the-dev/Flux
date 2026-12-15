@@ -228,6 +228,7 @@ data class LanCastUiState(
     val pcConnected: Boolean = false,
     val pcPlaying: Boolean = false,
     val audioToPhone: Boolean = true,
+    val manualSyncMs: Int = 0,
     val error: String? = null,
 )
 
