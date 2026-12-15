@@ -844,7 +844,7 @@ private fun FluxRoot(
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
-                                            onDefaultLanguageChange = vm::setDefaultLanguage,
+                                            onDefaultLanguageChange = vm::updateDefaultLanguage,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
                                             onPreferredSubtitleLanguageChange = { language ->
