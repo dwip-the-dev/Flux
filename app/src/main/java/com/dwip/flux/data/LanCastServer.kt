@@ -602,11 +602,12 @@ class FluxLanServer(
             range?.let { runCatching { builder.header("Range", it) } }
             val call = Http.playerClient.newCall(builder.build())
             activeCalls.add(call)
-            val response = try {
-                call.execute()
-            } finally {
-                activeCalls.remove(call)
-            }
+            // Stay registered until the body has fully streamed (not just
+            // until headers arrive): stop() cancels activeCalls, which is
+            // the only way to abort a body read stalled on a trickling
+            // upstream after the LAN socket is closed.
+            val response = call.execute()
+            try {
             response.use { resp ->
                 val bodyStream = resp.body?.byteStream()
                 if (bodyStream == null) {
@@ -631,6 +632,9 @@ class FluxLanServer(
                     }
                     out.flush()
                 }
+            }
+            } finally {
+                activeCalls.remove(call)
             }
         } catch (e: Exception) {
             // Once upstream headers are relayed, a 502 status page would
