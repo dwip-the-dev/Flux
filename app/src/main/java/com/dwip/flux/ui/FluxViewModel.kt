@@ -3696,6 +3696,7 @@ class FluxViewModel : ViewModel() {
                         pcConnected = lanServer.pcConnectedNow(),
                         pcPlaying = lanServer.pcPlayingNow(),
                         audioToPhone = lanServer.audioToPhone,
+                        manualSyncMs = lanServer.manualSyncMs(),
                     )
                     launchLanPoll()
                 }
@@ -3756,6 +3757,13 @@ class FluxViewModel : ViewModel() {
         lanCastAudioPhone = toPhone
         lanServer.audioToPhone = toPhone
         lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
+    }
+
+    /** Black-screen A/V sync stepper: trims the browser picture vs the phone sound by [deltaMs]. */
+    fun adjustLanManualSync(deltaMs: Int) {
+        val next = (lanServer.manualSyncMs() + deltaMs).coerceIn(-3_000, 3_000)
+        lanServer.setManualSyncMs(next)
+        lanCastUi = lanCastUi.copy(manualSyncMs = next)
     }
 
     /** Player-dialog toggle: this cast session only, never rewrites the persisted default. */

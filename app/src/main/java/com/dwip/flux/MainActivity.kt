@@ -501,6 +501,7 @@ private fun FluxRoot(
                                 onStartLanCast = vm::startLanCast,
                                 onStopLanCast = vm::stopLanCast,
                                 onSetLanAudioToPhone = vm::setLanAudioSession,
+                                onLanManualSyncAdjust = vm::adjustLanManualSync,
                                 onBack = vm::closePlayer,
                             )
                         }

@@ -103,6 +103,21 @@ class FluxLanServer(
     private val phoneStateSeq = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
+     * User-trimmed A/V sync offset (ms, -3000..3000): added to the mirror
+     * target on the browser page. Positive = show a later frame (picture
+     * was behind the phone sound). Adjusted from the black-screen
+     * sync stepper while casting; reset on new cast/core stream change.
+     */
+    @Volatile
+    private var manualSyncMsValue: Int = 0
+
+    fun manualSyncMs(): Int = manualSyncMsValue
+
+    fun setManualSyncMs(valueMs: Int) {
+        manualSyncMsValue = valueMs.coerceIn(-3_000, 3_000)
+    }
+
+    /**
      * Smoothed phone-audio lead over the PC video (ms, -1 = unknown),
      * measured from PC health samples: how far the picture on the
      * browser device lags the sound coming from this phone. The page
@@ -261,6 +276,7 @@ class FluxLanServer(
                 connectedFired.set(false)
                 streamSeq = 0
                 audioDelayMsValue = -1.0
+                manualSyncMsValue = 0
                 pcBufferingValue = false
                 synchronized(playlistLock) {
                     playlistGeneration += 1
@@ -327,6 +343,7 @@ class FluxLanServer(
             if (coreChanged) {
                 streamSeq += 1
                 audioDelayMsValue = -1.0
+                manualSyncMsValue = 0
                 synchronized(playlistLock) {
                     playlistGeneration += 1
                     playlistState = PlaylistState()
@@ -624,6 +641,7 @@ class FluxLanServer(
                     .put("subtitleLangHint", subtitleLangValue ?: "")
                     .put("subtitleOverlay", snap?.subtitleUrl != null)
                     .put("audioDelayMs", if (audioToPhone && audioDelayMsValue > 0.0) audioDelayMsValue.toLong() else 0L)
+                    .put("manualSyncMs", manualSyncMsValue)
                     .put("subOffsetMs", transcoder?.timelineBaseMs() ?: 0L)
                     .put("transcoding", transcoder != null)
                     .put("transcodeError", transcoder?.failure ?: "")

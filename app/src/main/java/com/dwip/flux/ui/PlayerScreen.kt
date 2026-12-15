@@ -257,6 +257,7 @@ fun PlayerScreen(
     onStartLanCast: (LanStream) -> Unit = {},
     onStopLanCast: () -> Unit = {},
     onSetLanAudioToPhone: (Boolean) -> Unit = {},
+    onLanManualSyncAdjust: (Int) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val palette = LocalFluxPalette.current
@@ -1108,6 +1109,7 @@ fun PlayerScreen(
         if (server == null || !lanCastUi.running) return@LaunchedEffect
         var lastGoodPosMs = 0L
         var pcBufferHold = false
+        try {
         while (true) {
             // PC-issued transport controls (bidirectional mirror).
             server.consumeControl()?.let { (action, posMs) ->
@@ -1161,6 +1163,14 @@ fun PlayerScreen(
                 selectedSubtitleHint,
             )
             delay(500L)
+        }
+        } finally {
+            // Server stopped (or screen left) mid-hold: release the
+            // temporary pause so local playback doesn't stay paused.
+            if (pcBufferHold) {
+                pcBufferHold = false
+                applyPausedIntent(false)
+            }
         }
     }
 
@@ -1485,13 +1495,73 @@ fun PlayerScreen(
 
         // LAN-cast mirror: while the PC page is connected the phone screen
         // stays black (VLC-style) — engines also disable their video track in
-        // audioOnly mode. Non-clickable, so taps still reach the gesture layer.
+        // audioOnly mode. In phone-audio routing a small glass A/V sync
+        // stepper sits on the black screen: −/+ trims the browser picture
+        // against this phone's sound by 100ms steps (tap the value to
+        // re-zero). The rest of the black surface stays non-clickable, so
+        // taps still reach the gesture layer.
         if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black),
-            )
+            ) {
+                if (lanCastUi.audioToPhone) {
+                    LiquidGlassCard(
+                        backdrop = glassBackdrop,
+                        cornerRadius = 100.dp,
+                        frosted = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 108.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LiquidGlassOrb(
+                                onClick = {
+                                    onLanManualSyncAdjust(-100)
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                            ) {
+                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
+                                    controlsInteractionTick++
+                                },
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%+dms", lanCastUi.manualSyncMs),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "A/V sync",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.65f),
+                                )
+                            }
+                            LiquidGlassOrb(
+                                onClick = {
+                                    onLanManualSyncAdjust(100)
+                                    controlsInteractionTick++
+                                },
+                                backdrop = glassBackdrop,
+                                size = 36.dp,
+                            ) {
+                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Gesture layer (Tap = show/hide HUD · Double-tap L/R = escalating

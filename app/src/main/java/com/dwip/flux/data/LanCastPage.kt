@@ -338,7 +338,9 @@ __HLS_SCRIPT__
     // position and preserve the offset forever instead of closing it.
     var delayMs = (st.audioToPhone && typeof st.audioDelayMs === 'number' && isFinite(st.audioDelayMs))
       ? Math.max(0, Math.min(st.audioDelayMs, 10000)) : 0;
-    var targetMs = Math.max(0, predictedMs - subOffsetMs);
+    var manualMs = (typeof st.manualSyncMs === 'number' && isFinite(st.manualSyncMs))
+      ? Math.max(-3000, Math.min(st.manualSyncMs, 3000)) : 0;
+    var targetMs = Math.max(0, predictedMs - subOffsetMs + manualMs);
     if (!mirrorPrimed) {
       // First state after (re)load: jump straight to the phone's live
       // position instead of playing from the stale start snapshot and
