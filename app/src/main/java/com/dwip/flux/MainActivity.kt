@@ -878,7 +878,7 @@ private fun FluxRoot(
                                             lanCastAutoOnPlay = vm.lanCastAutoOnPlay,
                                             onLanCastStartServer = vm::startLanCastServerOnly,
                                             onLanCastStopServer = vm::stopLanCast,
-                                            onLanCastAutoOnPlayChange = vm::setLanCastAutoOnPlay,
+                                            onLanCastAutoOnPlayChange = vm::updateLanCastAutoOnPlay,
                                             onDefaultLanguageChange = vm::updateDefaultLanguage,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,

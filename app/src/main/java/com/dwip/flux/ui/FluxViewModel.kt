@@ -3660,7 +3660,7 @@ class FluxViewModel : ViewModel() {
     var lanCastAutoOnPlay by mutableStateOf(prefs.lanCastAutoOnPlay)
         private set
 
-    fun setLanCastAutoOnPlay(value: Boolean) {
+    fun updateLanCastAutoOnPlay(value: Boolean) {
         prefs.lanCastAutoOnPlay = value
         lanCastAutoOnPlay = value
     }
