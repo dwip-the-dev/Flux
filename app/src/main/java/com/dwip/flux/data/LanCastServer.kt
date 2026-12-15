@@ -260,6 +260,8 @@ class FluxLanServer(
                 this.onPcConnected = onPcConnected
                 connectedFired.set(false)
                 streamSeq = 0
+                audioDelayMsValue = -1.0
+                pcBufferingValue = false
                 synchronized(playlistLock) {
                     playlistGeneration += 1
                     playlistState = PlaylistState()
