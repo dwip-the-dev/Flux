@@ -127,24 +127,25 @@ object TorrentSearchAggregator {
     fun localToFileLinks(entries: List<LocalTorrentEntry>): List<FileLink> = entries.map { entry ->
         val normalizedHash = MagnetParser.normalizeInfoHash(entry.infoHash)
             ?: MagnetParser.normalizeInfoHash(entry.magnetUri)
-        // Rebuild the magnet from the validated hash, mirroring the remote
-        // (gated) path: a persisted/deserialized entry may carry an
-        // attacker-supplied magnetUri whose scheme/cap we must not trust.
-        val safeMagnet = normalizedHash
-            ?.let { MagnetParser.buildMagnet(it, entry.displayName, emptyList()) }
-            ?.takeIf { it.isNotBlank() }
-            ?: entry.magnetUri
+        // Gate the stored magnet like the remote path: a persisted/
+        // deserialized entry may carry a crafted magnetUri (intent:, control
+        // chars, oversize). Keep it only when it is a real btih magnet;
+        // otherwise rebuild from the validated hash, never passing raw junk.
+        val safeMagnet = TorrentSiteParser.validMagnet(entry.magnetUri)
+            ?: normalizedHash
+                ?.let { MagnetParser.buildMagnet(it, entry.displayName, emptyList()) }
+                ?.takeIf { it.isNotBlank() }
         FileLink(
             label = entry.displayName?.take(1024)?.takeIf { it.isNotBlank() }
                 ?: normalizedHash
-                ?: entry.magnetUri,
-            url = safeMagnet,
+                ?: safeMagnet.orEmpty(),
+            url = safeMagnet.orEmpty(),
             size = Util.formatBytes(entry.sizeBytes ?: 0L),
             sourceLabel = "Local",
             infoHash = normalizedHash,
             seeders = null,
         )
-    }
+    }.filter { it.url.isNotBlank() }
 
     /**
      * One site's contribution: applies the per-site deadline and converts ANY failure

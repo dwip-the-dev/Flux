@@ -522,8 +522,12 @@ object BackupRestore {
                     localUri.startsWith("content://", ignoreCase = true) ||
                     (localUri.startsWith("file://", ignoreCase = true) &&
                         runCatching {
+                            // canonicalPath resolves ".." first, so a marker
+                            // match on the canonical form cannot be a
+                            // traversal escape (…/Android/data/com.dwip.flux/
+                            // ../../../evil canonicalizes without the marker).
                             java.io.File(java.net.URI(localUri)).canonicalPath
-                                .startsWith(APP_EXTERNAL_FILE_MARKER)
+                                .contains(APP_EXTERNAL_FILE_MARKER)
                         }.getOrDefault(false))
                 if (!keep) obj.remove("localUri")
             }

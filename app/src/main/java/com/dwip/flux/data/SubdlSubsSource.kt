@@ -42,7 +42,6 @@ object SubdlSubsSource {
 
     private const val API_BASE = "https://api.subdl.com/api/v1/subtitles"
     private const val DOWNLOAD_BASE = "https://dl.subdl.com"
-    private const val DOWNLOAD_HOST = "dl.subdl.com"
 
     // Same order of magnitude as the per-target budget in
     // StremioAddonClient.fetchAddonSubtitles (7s); the fan-out wraps this
@@ -206,16 +205,12 @@ object SubdlSubsSource {
         return when {
             t.startsWith("http://", ignoreCase = true) ||
                 t.startsWith("https://", ignoreCase = true) -> {
-                // The API documents relative paths on dl.subdl.com; an
-                // absolute URL must stay on that host (or a subdomain of it)
-                // so a hostile response cannot point the app at
-                // loopback/LAN/metadata endpoints.
+                // The API documents relative paths on dl.subdl.com, but some
+                // responses carry absolute CDN URLs. Keep only http(s) hosts
+                // that are public-reachable, never loopback/LAN/metadata
+                // (blind SSRF when a track is fetched).
                 val host = runCatching { t.toHttpUrlOrNull()?.host }.getOrNull()
-                if (host != null && (host.equals(DOWNLOAD_HOST, true) || host.endsWith(".$DOWNLOAD_HOST", true))) {
-                    t
-                } else {
-                    null
-                }
+                if (host != null && Http.isAcceptableContentUrl(t)) t else null
             }
             t.startsWith("/") -> DOWNLOAD_BASE + t
             else -> "$DOWNLOAD_BASE/$t"

@@ -579,8 +579,8 @@ object StremioAddonClient {
     }
 
     private val ttIdRegex = Regex("^tt\\d+$", RegexOption.IGNORE_CASE)
-    private val YOUTUBE_ID = Regex("youtu(?:be\\.com/(?:watch\\?v=|v/|embed/)|\\.be/)([A-Za-z0-9_-]{6,20})")
-    private val YOUTUBE_ID_ONLY = Regex("^[A-Za-z0-9_-]{6,20}$")
+    private val YOUTUBE_ID = Regex("youtu(?:be\\.com/(?:watch\\?v=|v/|embed/)|\\.be/)([A-Za-z0-9_-]{1,20})")
+    private val YOUTUBE_ID_ONLY = Regex("^[A-Za-z0-9_-]{1,20}$")
     // Headers a hostile addon must never inject into the player request.
     private val DROPPED_STREAM_HEADERS = setOf(
         "host", "content-length", "connection", "transfer-encoding", "keep-alive",
