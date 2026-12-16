@@ -50,14 +50,14 @@ class BlackScreenPolicyTest {
         // The hole in the old formula: 4K Main10 capable, but no DV decoder.
         assertTrue(
             DeviceCapabilities.prefersMpvFor(
-                "Movie 2026 2160p DV HDR",
+                "Movie 2026 2160p DV",
                 likelyHevc10Bit = true,
                 caps = caps(hasDolbyVision = false, hasDolbyVisionProfile7 = false),
             ),
         )
         assertFalse(
             DeviceCapabilities.prefersMpvFor(
-                "Movie 2026 2160p DV HDR",
+                "Movie 2026 2160p DV",
                 likelyHevc10Bit = true,
                 caps = caps(hasDolbyVision = true),
             ),
