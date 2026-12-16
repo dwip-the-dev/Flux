@@ -1,0 +1,353 @@
+package com.dwip.flux.ui
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.dwip.flux.data.EmbedLinkExtractor
+import com.dwip.flux.data.Http
+import com.dwip.flux.data.Util
+import com.dwip.flux.ui.glass.LiquidGlassOrb
+import com.kashif_e.backdrop.Backdrop
+import kotlinx.coroutines.delay
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * In-app player for embed/external sources (VidSrc-style JS players, SPA
+ * embeds, encrypted stream APIs — everything static extraction cannot see).
+ *
+ * The page's own JS runs in a WebView; two detectors watch for the real
+ * stream and hand it to [onMediaFound] so playback continues in the native
+ * Exo/MPV player with full Flux controls:
+ *  1. network interception — playlist requests (.m3u8/.mpd) as the page's
+ *     player makes them, with the request's Referer/Origin captured;
+ *  2. a JS poll of the top frame's <video> element + resource timings.
+ * If neither fires (capture-proof player), the WebView itself keeps playing
+ * the embed fullscreen — still in-app, with an Open-in-browser escape hatch.
+ *
+ * Main-frame navigations are confined to the embed host and hosts the page
+ * itself has already loaded subresources from, which stops ad click-throughs
+ * from hijacking the screen while letting legitimate landing->player
+ * redirects through.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun EmbedPlayerScreen(
+    session: EmbedSession,
+    backdrop: Backdrop,
+    onClose: () -> Unit,
+    onMediaFound: (url: String, headers: Map<String, String>) -> Unit,
+) {
+    val context = LocalContext.current
+    val latestOnMediaFound by rememberUpdatedState(onMediaFound)
+    val latestOnClose by rememberUpdatedState(onClose)
+    var pageLoaded by remember(session.embedUrl) { mutableStateOf(false) }
+    val found = remember(session.embedUrl) { AtomicBoolean(false) }
+    val seenHosts = remember(session.embedUrl) { ConcurrentHashMap.newKeySet<String>() }
+    val initialHost = remember(session.embedUrl) { Util.hostOf(session.embedUrl).lowercase() }
+    var webView by remember(session.embedUrl) { mutableStateOf<WebView?>(null) }
+    var customView by remember(session.embedUrl) { mutableStateOf<View?>(null) }
+    var customViewCallback by remember(session.embedUrl) { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    fun reportMedia(url: String, headers: Map<String, String>) {
+        if (!EmbedLinkExtractor.shouldCapture(url)) return
+        if (!found.compareAndSet(false, true)) return
+        // shouldInterceptRequest runs on a background thread; the VM
+        // callback must land on the main thread.
+        webView?.post { latestOnMediaFound(url, headers) } ?: latestOnMediaFound(url, headers)
+    }
+
+    BackHandler { latestOnClose() }
+
+    // JS poll (top frame): <video>.currentSrc + resource-timing entries.
+    LaunchedEffect(session.embedUrl) {
+        while (!found.get()) {
+            delay(3_000L)
+            val view = webView ?: continue
+            view.evaluateJavascript(
+                "(function(){var v=document.querySelector('video');" +
+                    "if(v){var s=v.currentSrc||v.src||'';" +
+                    "if(s&&s.indexOf('blob:')!==0)return s;}" +
+                    "var e=performance.getEntriesByType('resource');" +
+                    "for(var i=e.length-1;i>=0;i--){var n=e[i].name;" +
+                    "if(n.indexOf('.m3u8')>=0)return n;}" +
+                    "return '';})()",
+            ) { raw ->
+                val url = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+                if (url.isNotBlank()) {
+                    reportMedia(
+                        url,
+                        mapOf(
+                            "Referer" to session.embedUrl,
+                            "Origin" to Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
+                                .find(session.embedUrl)?.value.orEmpty(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                val root = FrameLayout(ctx)
+                val wv = WebView(ctx).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    keepScreenOn = true
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    settings.setSupportMultipleWindows(false)
+                    settings.userAgentString = Http.UA
+                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            url?.let { Util.hostOf(it).lowercase().takeIf { h -> h.isNotBlank() }?.let(seenHosts::add) }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            pageLoaded = true
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString().orEmpty()
+                            Util.hostOf(url).lowercase().takeIf { h -> h.isNotBlank() }?.let(seenHosts::add)
+                            // Playlists only at intercept time: direct files
+                            // are confirmed via the <video> poll so an ad's
+                            // mp4 cannot win the race. Returning null lets
+                            // the page keep loading/playing regardless.
+                            if (EmbedLinkExtractor.isPlaylist(url) && EmbedLinkExtractor.shouldCapture(url)) {
+                                val headers = request?.requestHeaders.orEmpty().filterKeys { key ->
+                                    key.equals("Referer", true) || key.equals("Origin", true) ||
+                                        key.equals("User-Agent", true)
+                                }
+                                view?.post { reportMedia(url, headers) }
+                            }
+                            return null
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                            return decideNavigation(url.orEmpty(), initialHost, seenHosts)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            if (request?.isForMainFrame != true) return false
+                            return decideNavigation(request.url?.toString().orEmpty(), initialHost, seenHosts)
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: SslErrorHandler?,
+                            error: SslError?,
+                        ) {
+                            // Embed CDNs frequently rotate certs/hosts; the
+                            // alternative is a permanently blank player for
+                            // user-picked sources. The stream is handed to
+                            // the native player (strict TLS) once captured.
+                            handler?.proceed()
+                        }
+                    }
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                            if (customView != null) {
+                                callback?.onCustomViewHidden()
+                                return
+                            }
+                            customView = view
+                            customViewCallback = callback
+                            if (view != null && view.parent !is FrameLayout) {
+                                root.addView(
+                                    view,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                            view?.systemUiVisibility =
+                                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        }
+
+                        override fun onHideCustomView() {
+                            val view = customView ?: return
+                            (view.parent as? FrameLayout)?.removeView(view)
+                            customViewCallback?.onCustomViewHidden()
+                            customView = null
+                            customViewCallback = null
+                        }
+                    }
+                }
+                root.addView(wv)
+                webView = wv
+                val loadHeaders = session.headers.filterKeys { key ->
+                    key.equals("Referer", true) || key.equals("User-Agent", true)
+                }
+                wv.loadUrl(session.embedUrl, loadHeaders)
+                root
+            },
+            onRelease = { root ->
+                (0 until root.childCount)
+                    .map { root.getChildAt(it) }
+                    .filterIsInstance<WebView>()
+                    .forEach { it.destroy() }
+            },
+        )
+
+        if (!pageLoaded && customView == null) {
+            CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier.align(Alignment.Center).size(36.dp),
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(14.dp)
+                .fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            LiquidGlassOrb(onClick = { latestOnClose() }, backdrop = backdrop, size = 44.dp) {
+                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            LiquidGlassOrb(
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(session.embedUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                },
+                backdrop = backdrop,
+                size = 44.dp,
+            ) {
+                Icon(Icons.Rounded.OpenInNew, contentDescription = "Open in browser", tint = Color.White, modifier = Modifier.size(19.dp))
+            }
+        }
+
+        if (customView == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
+            ) {
+                Text(
+                    text = "Tap play inside the player — Flux switches to the native player when the stream is detected.",
+                    color = Color.White,
+                    style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+
+    DisposableEffect(session.embedUrl) {
+        onDispose {
+            customViewCallback?.onCustomViewHidden()
+            customView = null
+            customViewCallback = null
+            // Silence callbacks first; AndroidView.onRelease owns destroy()
+            // so the WebView is torn down exactly once.
+            webView?.let { view ->
+                runCatching { view.stopLoading() }
+                runCatching { view.evaluateJavascript("window.__fluxEmbedGone = true;", null) }
+                runCatching { view.webChromeClient = null }
+                runCatching { view.webViewClient = WebViewClient() }
+            }
+            webView = null
+        }
+    }
+}
+
+/**
+ * Main-frame navigation policy for the embed player: allow http(s) only,
+ * and only to the embed's own host (or a subdomain) or a host the page has
+ * already loaded subresources from (its landing->player redirect targets).
+ * Everything else — ad click-throughs, intent:// schemes, popunder hosts —
+ * is blocked.
+ */
+internal fun decideNavigation(
+    url: String,
+    initialHost: String,
+    seenHosts: Set<String>,
+): Boolean {
+    val trimmed = url.trim()
+    if (trimmed.isBlank() || trimmed.equals("about:blank", true)) return false
+    val scheme = trimmed.substringBefore("://", "").lowercase()
+    if (scheme != "http" && scheme != "https") return true
+    val host = Util.hostOf(trimmed).lowercase()
+    if (host.isBlank()) return true
+    if (host == initialHost) return false
+    if (initialHost.isNotBlank() && host.endsWith(".$initialHost")) return false
+    if (host in seenHosts) return false
+    return true
+}

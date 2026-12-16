@@ -444,6 +444,12 @@ internal fun MpvEngineView(
             val snap = hostView.readTimingSnapshotSerialized()
             if (snap != null) {
                 latestOnStateUpdate(!snap.paused, snap.buffering, snap.posMs, snap.durMs)
+            } else if (!latestStartPaused) {
+                // Pre-load (time-pos still null): report buffering-intent
+                // instead of staying silent. Silence left the parent's
+                // isPlaying stale-false, which disabled the stall watchdog
+                // entirely for a stuck libmpv load.
+                latestOnStateUpdate(true, true, 0L, 0L)
             }
         }
     }

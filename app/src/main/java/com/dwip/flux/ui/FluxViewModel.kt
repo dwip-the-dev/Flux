@@ -585,6 +585,10 @@ class FluxViewModel : ViewModel() {
     var playerSession by mutableStateOf<PlayerSession?>(null)
         private set
 
+    /** Active WebView embed-player session, or null when not embedding. */
+    var embedSession by mutableStateOf<EmbedSession?>(null)
+        private set
+
     var watchlist by mutableStateOf<List<MediaItem>>(emptyList())
         private set
 
@@ -2355,7 +2359,7 @@ class FluxViewModel : ViewModel() {
                 url = file.directUrl,
                 isHls = file.directIsHls,
                 headers = file.directHeaders,
-                prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                 subtitles = file.subtitles,
             )
             detailState = detailState.copy(
@@ -2411,22 +2415,32 @@ class FluxViewModel : ViewModel() {
         }
 
         if (ExternalEmbedPolicy.isOpenableExternal(file)) {
-            // An embed pick wins over any in-flight resolve (mirroring the
-            // direct branch): without the cancel/seq bump, the previous
+            // Embed picks play in the in-app WebView embed player instead
+            // of bouncing to a browser: the page runs its own JS and the
+            // captured stream is handed to the native player; if capture
+            // never fires the WebView itself keeps playing ("Open in
+            // browser" stays available inside the embed screen). The pick
+            // wins over any in-flight resolve (mirroring the direct
+            // branch): without the cancel/seq bump, the previous
             // torrent/http resolve still held the current token and its
-            // late completion auto-played over this pick. The file stays
-            // in the list (other providers remain tappable); DetailScreen
-            // surfaces its "Open External Link" action for resolvingFile
-            // entries carrying an externalUrl.
+            // late completion auto-played over this pick.
             resolveJob?.cancel()
             resolveSeq++
+            val embedUrl = ExternalEmbedPolicy.openableExternalUrl(file) ?: return
+            embedSession = EmbedSession(
+                item = item,
+                embedUrl = embedUrl,
+                label = file.label,
+                headers = file.directHeaders,
+                episodeLabel = episodeLabel,
+            )
             detailState = detailState.copy(
-                streamSheetOpen = true,
+                streamSheetOpen = false,
                 resolvingFile = file,
                 activeEpisodeLabel = episodeLabel,
-                resolveLogs = listOf("external · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
+                resolveLogs = listOf("embed · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
                 resolvedOptions = emptyList(),
-                resolveError = "This source is an embed player and plays in your browser — tap Open External Link below.",
+                resolveError = null,
             )
             return
         }
@@ -2806,6 +2820,7 @@ class FluxViewModel : ViewModel() {
                 activeIndex = session.activeIndex + 1,
                 resumePositionMs = resumeAtMs,
                 failoverBanner = banner,
+                failoverExhausted = false,
             )
             scheduleFailoverBannerClear(banner, session.item.id)
             return
@@ -2816,7 +2831,18 @@ class FluxViewModel : ViewModel() {
             key !in failedFailoverKeys && Util.isPlayableVideoSource(f)
         }.take(6)
 
-        if (candidates.isEmpty() || session.switchingSource) {
+        if (candidates.isEmpty()) {
+            // Terminal: nothing left to try. Flag it so the player shows a
+            // real error instead of re-firing the watchdog forever while
+            // its banner flaps (PlayerScreen cannot derive this from raw
+            // option/source counts, which never shrink to zero).
+            playerSession = session.copy(
+                failoverBanner = failedReason,
+                failoverExhausted = true,
+            )
+            return
+        }
+        if (session.switchingSource) {
             playerSession = session.copy(failoverBanner = failedReason)
             return
         }
@@ -2836,6 +2862,7 @@ class FluxViewModel : ViewModel() {
                     cur.activeSeason == session.activeSeason &&
                     cur.activeEpisode == session.activeEpisode &&
                     (expectedUrl == null || cur.options.getOrNull(cur.activeIndex)?.url == expectedUrl)
+            try {
             for ((idx, file) in candidates.withIndex()) {
                 val fileKey = file.directUrl ?: file.url
                 val latestBefore = playerSession ?: return@launch
@@ -2844,14 +2871,17 @@ class FluxViewModel : ViewModel() {
                     switchingSource = true,
                     failoverBanner = "Source failed · trying backup ${idx + 1}/${candidates.size} (${file.sourceLabel.ifBlank { file.host }})…",
                 )
-                val resolved: List<StreamOption> = when {
+                // Per-candidate deadline: one hanging backup must not pin
+                // switchingSource (and silence the watchdog) for minutes.
+                val resolved: List<StreamOption> = withTimeoutOrNull(45_000L) {
+                    when {
                     file.directUrl != null -> listOf(
                         StreamOption(
                             label = file.label,
                             url = file.directUrl,
                             isHls = file.directIsHls,
                             headers = file.directHeaders,
-                            prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                            prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                             subtitles = file.subtitles,
                         ),
                     )
@@ -2868,7 +2898,8 @@ class FluxViewModel : ViewModel() {
                             is ResolveResult.Failure -> emptyList()
                         }
                     }
-                }.filter { it.url !in failedFailoverKeys }
+                    }
+                }?.filter { it.url !in failedFailoverKeys } ?: emptyList()
                 // Mark this candidate failed only AFTER building/filtering
                 // its options: for direct-CDN files the option url IS
                 // fileKey, so adding it beforehand filtered every direct
@@ -2885,6 +2916,7 @@ class FluxViewModel : ViewModel() {
                         resumePositionMs = resumeAtMs,
                         switchingSource = false,
                         failoverBanner = banner,
+                        failoverExhausted = false,
                     )
                     scheduleFailoverBannerClear(banner, latestAfter.item.id)
                     return@launch
@@ -2895,7 +2927,20 @@ class FluxViewModel : ViewModel() {
                     playerSession = cur.copy(
                         switchingSource = false,
                         failoverBanner = "All backup sources failed ($failedReason)",
+                        failoverExhausted = true,
                     )
+                }
+            }
+            } finally {
+                // Guarantee the watchdog is never left silenced: if this job
+                // exits any other way (exception, timeout), clear the flag
+                // on a still-current session. Success publishes already
+                // cleared it (and changed the active URL, so stillCurrent
+                // is false then) — this is a no-op in the happy path.
+                playerSession?.let { cur ->
+                    if (cur.switchingSource && stillCurrent(cur)) {
+                        playerSession = cur.copy(switchingSource = false)
+                    }
                 }
             }
         }
@@ -3091,7 +3136,7 @@ class FluxViewModel : ViewModel() {
                                 url = cand.directUrl,
                                 isHls = cand.directIsHls,
                                 headers = cand.directHeaders,
-                                prefersMpv = cand.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                                prefersMpv = DeviceCapabilities.prefersMpvFor(cand.label + " " + cand.url, cand.likelyHevc10Bit),
                                 subtitles = cand.subtitles,
                             ),
                         )
@@ -3160,6 +3205,7 @@ class FluxViewModel : ViewModel() {
         playerSession = session.copy(
             activeIndex = index,
             switchingSource = false,
+            failoverExhausted = false,
             failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
         )
     }
@@ -3172,6 +3218,7 @@ class FluxViewModel : ViewModel() {
         val targetSeason = session.activeSeason
         val targetEpisode = session.activeEpisode
         playerSourceJob = viewModelScope.launch {
+            try {
             if (mySourceSeq != playerSourceSeq) return@launch
             playerSession = playerSession?.copy(
                 switchingSource = true,
@@ -3180,14 +3227,15 @@ class FluxViewModel : ViewModel() {
                 // survive recovery through the Sources sheet.
                 failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
             )
-            val resolved: List<StreamOption> = when {
+            val resolved: List<StreamOption> = withTimeoutOrNull(60_000L) {
+                when {
                 file.directUrl != null -> listOf(
                     StreamOption(
                         label = file.label,
                         url = file.directUrl,
                         isHls = file.directIsHls,
                         headers = file.directHeaders,
-                        prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                        prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                         subtitles = file.subtitles,
                     ),
                 )
@@ -3204,7 +3252,8 @@ class FluxViewModel : ViewModel() {
                         is ResolveResult.Failure -> emptyList()
                     }
                 }
-            }
+                }
+            } ?: emptyList()
             val latest = playerSession ?: return@launch
             // Episode/item may have changed while resolving (next-episode
             // switch, new launchPlayer): never overwrite that session with
@@ -3225,6 +3274,7 @@ class FluxViewModel : ViewModel() {
                     resumePositionMs = resumeAtMs,
                     sourceFiles = cleanedSources,
                     switchingSource = false,
+                    failoverExhausted = false,
                     // Re-assert on the published session too: an auto-failover
                     // job could have raised a banner while resolution ran.
                     failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
@@ -3233,8 +3283,23 @@ class FluxViewModel : ViewModel() {
                 latest.copy(
                     sourceFiles = cleanedSources,
                     switchingSource = false,
+                    failoverExhausted = false,
                     failoverBanner = FailoverBannerPolicy.bannerAfterManualSwitch(),
                 )
+            }
+            } finally {
+                // Same guarantee as the auto-failover loop: never leave
+                // switchingSource set (it silences the stall watchdog) when
+                // this job exits by exception/timeout on a current session.
+                val cur = playerSession
+                if (cur != null && cur.switchingSource &&
+                    mySourceSeq == playerSourceSeq &&
+                    cur.item.id == targetItemId &&
+                    cur.activeSeason == targetSeason &&
+                    cur.activeEpisode == targetEpisode
+                ) {
+                    playerSession = cur.copy(switchingSource = false)
+                }
             }
         }
     }
@@ -3840,6 +3905,42 @@ class FluxViewModel : ViewModel() {
     fun setLanAudioSession(toPhone: Boolean) {
         lanServer.audioToPhone = toPhone
         lanCastUi = lanCastUi.copy(audioToPhone = toPhone)
+    }
+
+    /** Leaves the WebView embed player (back to the detail/sheet it came from). */
+    fun closeEmbedPlayer() {
+        embedSession = null
+    }
+
+    /**
+     * The WebView embed player captured a direct stream URL: swap the embed
+     * session for a native playback session on it. Guarded to fire once per
+     * embed session (the session is cleared before launching, so a second
+     * capture racing in from the WebView thread is dropped). Referer/Origin
+     * from the embed page always ride along — these CDNs hotlink-check them.
+     */
+    fun onEmbedMediaFound(mediaUrl: String, headers: Map<String, String>) {
+        val session = embedSession ?: return
+        if (!com.dwip.flux.data.EmbedLinkExtractor.shouldCapture(mediaUrl)) return
+        embedSession = null
+        val mergedHeaders = LinkedHashMap<String, String>()
+        mergedHeaders.putAll(headers.filterKeys { it.isNotBlank() })
+        if (mergedHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
+            mergedHeaders["Referer"] = session.embedUrl
+        }
+        val origin = Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
+            .find(session.embedUrl)?.value.orEmpty()
+        if (origin.isNotBlank() && mergedHeaders.keys.none { it.equals("Origin", ignoreCase = true) }) {
+            mergedHeaders["Origin"] = origin
+        }
+        val opt = StreamOption(
+            label = session.label,
+            url = mediaUrl,
+            isHls = mediaUrl.substringBefore('?').lowercase().endsWith(".m3u8"),
+            headers = mergedHeaders,
+            subtitles = emptyList(),
+        )
+        launchPlayer(session.item, listOf(opt), 0, session.episodeLabel)
     }
 
     fun closePlayer() {
@@ -5350,7 +5451,7 @@ class FluxViewModel : ViewModel() {
                     url = file.directUrl,
                     isHls = file.directIsHls,
                     headers = file.directHeaders,
-                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                 ),
                 previewBusy = false,
                 previewError = null,

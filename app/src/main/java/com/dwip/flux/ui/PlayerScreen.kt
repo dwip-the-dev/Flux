@@ -864,6 +864,16 @@ fun PlayerScreen(
         bufferedMs = 0L
     }
 
+    // Terminal failover: the VM exhausted every backup candidate. Without
+    // this the watchdog re-fires forever (its canFailover math never goes
+    // false) and the spinner never resolves into an error.
+    LaunchedEffect(session.failoverExhausted) {
+        if (session.failoverExhausted) {
+            playerError = "All backup sources failed to play. Pick another source or try again later."
+            isBuffering = false
+        }
+    }
+
     // Stall watchdog: both engines report buffering+position via onStateUpdate, so a
     // polling parent loop can fail over when intended playback makes no progress.
     // lastProgressAtMs is refreshed on real progress (onStateUpdate) and whenever we

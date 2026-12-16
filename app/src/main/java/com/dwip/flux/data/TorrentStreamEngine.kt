@@ -648,7 +648,7 @@ object TorrentStreamEngine {
                     label = "P2P Fast Stream · $title",
                     url = localUrl,
                     isHls = false,
-                    prefersMpv = hintPrefersMpv && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor("$title $selectedPath", hintPrefersMpv),
                 ),
             ),
             log = listOf("p2p · streaming -> $localUrl"),

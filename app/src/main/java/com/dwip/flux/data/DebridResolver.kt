@@ -116,7 +116,7 @@ object DebridResolver {
                         StreamOption(
                             label = "TorrServe · ${file.label}",
                             url = streamUrl,
-                            prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                            prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                             subtitles = file.subtitles,
                         ),
                     ),
@@ -256,7 +256,7 @@ object DebridResolver {
                 StreamOption(
                     label = "Real-Debrid · ${file.label}",
                     url = downloadUrl,
-                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                     subtitles = file.subtitles,
                 ),
             ),
@@ -344,7 +344,7 @@ object DebridResolver {
                 StreamOption(
                     label = "TorBox · ${file.label}",
                     url = dlUrl,
-                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                     subtitles = file.subtitles,
                 ),
             ),
@@ -424,7 +424,7 @@ object DebridResolver {
                 StreamOption(
                     label = "AllDebrid · ${file.label}",
                     url = directUrl,
-                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                     subtitles = file.subtitles,
                 ),
             ),
@@ -476,7 +476,7 @@ object DebridResolver {
                 StreamOption(
                     label = label,
                     url = url,
-                    prefersMpv = file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10,
+                    prefersMpv = DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit),
                     subtitles = file.subtitles,
                 ),
             ),

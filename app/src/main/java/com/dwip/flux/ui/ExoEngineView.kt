@@ -363,6 +363,14 @@ internal fun ExoEngineView(
     // player is never touched (Media3 throws IllegalStateException).
     var playerReleased by remember { mutableStateOf(false) }
 
+    // Silent-black detection state (see ExoSilentBlackPolicy): a decoder can
+    // accept a HEVC10/DV/AV1 track and render nothing while the audio clock
+    // advances — no error, STATE_READY, watchdog blind. loadStart is per-url
+    // so the first-frame window restarts on every source/episode switch.
+    var firstFrameAtMs by remember(url) { mutableLongStateOf(0L) }
+    var silentBlackLoadStartMs by remember(url) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var silentBlackHandedOff by remember(url) { mutableStateOf(false) }
+
     // Last position this engine actually reached (polls + explicit seeks +
     // the initial resume target). The subtitle-rebuild fallback resumes from
     // currentPosition, which reads 0 while a fresh item is still buffering —
@@ -376,6 +384,7 @@ internal fun ExoEngineView(
     val latestOnVideoFormatChanged by rememberUpdatedState(onVideoFormatChanged)
     val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
+    val latestAudioOnly by rememberUpdatedState(audioOnly)
     val latestOnFatalError by rememberUpdatedState(onFatalError)
     val latestOnBindControls by rememberUpdatedState(onBindControls)
     val latestUrl by rememberUpdatedState(url)
@@ -600,6 +609,12 @@ internal fun ExoEngineView(
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (firstFrameAtMs == 0L) {
+                    firstFrameAtMs = SystemClock.elapsedRealtime()
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playerReleased) return
                 val intendedPlaying = player.isPlaying ||
@@ -673,6 +688,25 @@ internal fun ExoEngineView(
                         )
                     },
                 )
+                // Every video track beyond this device's decoders: Exo will
+                // play the audio over a black surface with no error — hand
+                // off to libmpv (software decode) instead of staying black.
+                if (!silentBlackHandedOff) {
+                    val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                    val anySupported = videoGroups.any { grp ->
+                        (0 until grp.length).any { grp.isTrackSupported(it) }
+                    }
+                    if (
+                        ExoSilentBlackPolicy.shouldHandoffUnsupportedVideo(
+                            hasVideoTrack = videoGroups.isNotEmpty(),
+                            anyVideoTrackSupported = anySupported,
+                            audioOnly = latestAudioOnly,
+                        )
+                    ) {
+                        silentBlackHandedOff = true
+                        latestOnDecoderUnsupported(lastRequestedAudioHint)
+                    }
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -719,6 +753,24 @@ internal fun ExoEngineView(
                     (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
                 val pos = EnginePlaybackPolicy.clampReportedMs(player.currentPosition)
                 if (pos > 0L) lastKnownPositionMs = pos
+                // Silent-black watchdog: playing, advancing, READY — but no
+                // frame has ever rendered (decoder accepted the track and
+                // outputs nothing). Hand off to libmpv once per url.
+                if (
+                    !silentBlackHandedOff &&
+                    latestTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO } &&
+                    ExoSilentBlackPolicy.shouldHandoffNoFirstFrame(
+                        audioOnly = latestAudioOnly,
+                        firstFrameRendered = firstFrameAtMs > 0L,
+                        elapsedSinceLoadMs = SystemClock.elapsedRealtime() - silentBlackLoadStartMs,
+                        positionMs = pos,
+                        isPlaying = player.isPlaying,
+                        playbackReady = player.playbackState == Player.STATE_READY,
+                    )
+                ) {
+                    silentBlackHandedOff = true
+                    latestOnDecoderUnsupported(lastRequestedAudioHint)
+                }
                 latestOnStateUpdate(
                     intendedPlaying,
                     player.playbackState == Player.STATE_BUFFERING,

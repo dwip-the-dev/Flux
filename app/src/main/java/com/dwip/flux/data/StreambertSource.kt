@@ -39,8 +39,10 @@ import java.util.concurrent.ConcurrentHashMap
  *   [Util.isPlayableVideoSource] so the generic StreamResolver hop runs on
  *   pick (exactly like HDHub file-host pages), and it is NOT marked
  *   external-only, which `publishBatch` would filter out before display.
- *   JS-obfuscated players may still fail that resolve gracefully; playing
- *   those needs a WebView player, which is integrator scope, not faked here.
+ *   JS-obfuscated/encrypted players (see EmbedLinkExtractor for the static
+ *   packed-JS cases) fall through to the in-app WebView embed player, which
+ *   runs the page's own JS and hands the captured stream to the native
+ *   player; if capture never fires the WebView itself keeps playing.
  *   Do NOT add this source to the ViewModel's `directFileSources` set —
  *   that set means "detail() files are directly playable", which embeds
  *   are not; wire a job like the YTS one instead (see integrator report).
@@ -244,7 +246,12 @@ object StreambertSource : Source {
                         if (page.code !in 200..299 || page.body.isBlank()) {
                             emptyList()
                         } else {
-                            parseDirectMediaUrls(page.body, page.url.ifBlank { embedUrl })
+                            // Static regex first, then the generic embed
+                            // extractor (packed-JS unpacking included) for
+                            // players that hide the playlist in obfuscated JS.
+                            (parseDirectMediaUrls(page.body, page.url.ifBlank { embedUrl }) +
+                                EmbedLinkExtractor.extract(page.body, page.url.ifBlank { embedUrl }))
+                                .distinctBy { it.substringBefore('?') }
                         }
                     } ?: emptyList()
                 }

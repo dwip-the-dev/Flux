@@ -691,7 +691,7 @@ internal fun FileReleaseGlassCard(
         DeviceCapabilities.checkStreamCompatibility(file.label, file.quality)
     }
     val needsMpvHint = remember(file.likelyHevc10Bit) {
-        file.likelyHevc10Bit && !DeviceCapabilities.current.decodes4kHevcMain10
+        DeviceCapabilities.prefersMpvFor(file.label + " " + file.url, file.likelyHevc10Bit)
     }
     val mediaFlags = remember(file.label, file.quality) {
         MediaFlags.parse(file.label, file.quality)
