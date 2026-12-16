@@ -145,7 +145,7 @@ object TorrentSearchAggregator {
             infoHash = normalizedHash,
             seeders = null,
         )
-    }.filter { it.url.isNotBlank() }
+    }
 
     /**
      * One site's contribution: applies the per-site deadline and converts ANY failure
