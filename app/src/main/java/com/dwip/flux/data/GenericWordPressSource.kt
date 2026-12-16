@@ -610,8 +610,10 @@ class GenericWordPressSource(
     // misconfigured custom base must not let the scraper probe LAN/loopback
     // services on home/search. RFC1918 LAN servers remain allowed by design.
     val baseUrl: String = baseUrl.trim().trimEnd('/').let { cleaned ->
-        val host = cleaned.toHttpUrlOrNull()?.host ?: return cleaned
-        require(!isLoopbackOrLinkLocal(host)) { "Refusing loopback/link-local base $host" }
+        val host = cleaned.toHttpUrlOrNull()?.host
+        if (host != null) {
+            require(!isLoopbackOrLinkLocal(host)) { "Refusing loopback/link-local base $host" }
+        }
         cleaned
     }
 

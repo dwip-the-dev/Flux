@@ -1219,7 +1219,7 @@ class Prefs(context: Context) {
         val safe = mutableMapOf<String, Any?>()
         for ((k, v) in entries) {
             if (v == null) continue
-            val result = sanitizeRestoredEntry(k, v) ?: continue
+            val result = BackupRestore.sanitizeRestoredEntry(k, v) ?: continue
             if (result is String || result is Boolean || result is Int ||
                 result is Long || result is Float || result is Set<*>
             ) {
