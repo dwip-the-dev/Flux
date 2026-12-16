@@ -836,8 +836,6 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             val next = !(runCatching { mpv.getPropertyBoolean("pause") }.getOrNull() ?: pausedState)
             pausedState = next
             mpv.setPropertyBoolean("pause", next)
-            // Don't hold audio focus while paused; re-request on resume.
-            if (next) abandonAudioFocus() else requestAudioFocus()
         }
     }
 
@@ -846,7 +844,6 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         exec {
             pausedState = paused
             mpv.setPropertyBoolean("pause", paused)
-            if (paused) abandonAudioFocus() else requestAudioFocus()
         }
     }
 

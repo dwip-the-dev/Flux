@@ -123,7 +123,7 @@ object MagnetParser {
                 in '2'..'7' -> ch - '2' + 26
                 else -> return null
             }
-            buffer = (buffer shl 5) or value
+            buffer = (buffer shl 5) or value.toLong()
             bits += 5
             if (bits >= 8) {
                 bits -= 8

@@ -415,7 +415,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         val trimmedUrl = url.trim()
         // Cap the TTL: a caller (or hostile future source) must not pin a
         // resolved URL in the cache indefinitely.
-        val cappedTtl = ttlMs.coerceAtMost(MAX_STREAM_CACHE_TTL_MS)
+        val cappedTtl = ttlMs.coerceAtMost(FluxDbPolicy.MAX_STREAM_CACHE_TTL_MS)
         val values = ContentValues().apply {
             put(FluxDbPolicy.COL_STREAM_URL_HASH, FluxDbPolicy.streamCacheKey(trimmedUrl))
             put(FluxDbPolicy.COL_STREAM_URL, trimmedUrl)
@@ -441,8 +441,8 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
                 arrayOf("COUNT(*)"),
                 null, null, null, null, null,
             ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
-            if (count > MAX_STREAM_CACHE_ROWS) {
-                val excess = count - MAX_STREAM_CACHE_ROWS
+            if (count > FluxDbPolicy.MAX_STREAM_CACHE_ROWS) {
+                val excess = count - FluxDbPolicy.MAX_STREAM_CACHE_ROWS
                 db.delete(
                     FluxDbPolicy.TABLE_STREAM_CACHE,
                     "${FluxDbPolicy.COL_STREAM_URL_HASH} IN (" +
@@ -535,7 +535,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         if (seriesKey.isBlank() || episodes.isEmpty()) return
         // Cap a single guide: one automatic 30-episode-per-season multi-season
         // dump is far under this; a hostile 100k-list must not flood the DB.
-        val capped = episodes.take(MAX_EPISODES_PER_SERIES)
+        val capped = episodes.take(FluxDbPolicy.MAX_EPISODES_PER_SERIES)
         withDatabase(writable = true) { db ->
             db.beginTransaction()
             try {

@@ -526,8 +526,7 @@ class DownloadService : Service() {
                 if (deduped.size >= MAX_QUEUE_SIZE) {
                     val trimmed = deduped.filterNot {
                         it.status == DownloadStatus.COMPLETED ||
-                            it.status == DownloadStatus.FAILED ||
-                            it.status == DownloadStatus.CANCELLED
+                            it.status == DownloadStatus.FAILED
                     }
                     if (trimmed.size >= MAX_QUEUE_SIZE) {
                         accepted = false
