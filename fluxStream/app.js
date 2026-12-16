@@ -5,10 +5,12 @@ function storeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function storeRemove(k) { try { localStorage.removeItem(k); } catch (e) {} }
 /* The token may arrive embedded in index.html (window var, replaced by
    the server on the root route) or in this file's own placeholder
-   (replaced when app.js itself is fetched with ?t=). A leftover literal
-   "__TOKEN__" means neither happened (e.g. static preview). */
+   (replaced when app.js itself is fetched with ?t=). A leftover
+   placeholder means neither happened (e.g. static file preview). The
+   sentinel is built by concatenation so the server's blanket placeholder
+   replacement cannot rewrite this comparison itself. */
 var EMBEDDED_TOKEN = window.__FLUX_EMBEDDED_TOKEN__ || "__TOKEN__";
-if (EMBEDDED_TOKEN === '__TOKEN__') EMBEDDED_TOKEN = '';
+if (EMBEDDED_TOKEN === '__' + 'TOKEN__') EMBEDDED_TOKEN = '';
 var token = storeGet('flux_token');
 if (EMBEDDED_TOKEN) {
   token = EMBEDDED_TOKEN;
