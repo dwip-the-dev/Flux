@@ -393,10 +393,10 @@ object StremioAddonClient {
         baseUrl: String,
         querySuffix: String? = null,
     ): StremioAddonConfig {
-        val id = obj.optJsonText("id") ?: error("Manifest missing addon id")
-        val name = obj.optJsonText("name", allowNumber = false) ?: id
-        val desc = obj.optJsonText("description", allowNumber = false).orEmpty()
-        val logo = httpUrlTextOrNull(obj.optJsonText("logo", allowNumber = false))
+        val id = obj.optJsonText("id")?.take(512) ?: error("Manifest missing addon id")
+        val name = obj.optJsonText("name", allowNumber = false)?.take(1_000) ?: id
+        val desc = obj.optJsonText("description", allowNumber = false).orEmpty().take(10_000)
+        val logo = httpUrlTextOrNull(obj.optJsonText("logo", allowNumber = false))?.take(4_096)
 
         val topTypes = obj.optJsonTextListField("types")
         val topPrefixes = obj.optJsonTextListField("idPrefixes")
@@ -550,8 +550,16 @@ object StremioAddonClient {
         return "$cleanBase/catalog/${segments.joinToString("/")}.json$suffix"
     }
 
-    private fun encodeCatalogSegment(raw: String): String =
-        URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+    private fun encodeCatalogSegment(raw: String): String {
+        val encoded = URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+        // Prevent dot-segment path escape: a catalog/meta type of "." or ".."
+        // would otherwise normalize to the base root after URL resolution.
+        return when (encoded) {
+            "." -> "%2E"
+            ".." -> "%2E%2E"
+            else -> encoded
+        }
+    }
 
     /**
      * Encodes a meta/stream/subtitle id for use as ONE path segment while
@@ -571,6 +579,13 @@ object StremioAddonClient {
     }
 
     private val ttIdRegex = Regex("^tt\\d+$", RegexOption.IGNORE_CASE)
+    private val YOUTUBE_ID = Regex("youtu(?:be\\.com/(?:watch\\?v=|v/|embed/)|\\.be/)([A-Za-z0-9_-]{6,20})")
+    private val YOUTUBE_ID_ONLY = Regex("^[A-Za-z0-9_-]{6,20}$")
+    // Headers a hostile addon must never inject into the player request.
+    private val DROPPED_STREAM_HEADERS = setOf(
+        "host", "content-length", "connection", "transfer-encoding", "keep-alive",
+        "proxy-connection", "te", "trailer", "upgrade", "range", "expect",
+    )
 
     /** Genuine IMDb ids only (`tt` + digits), lowercased. The previous
      *  `startsWith("tt")` test promoted ids like "tt" or "ttbogus" to
@@ -593,7 +608,10 @@ object StremioAddonClient {
                 else -> null
             } ?: continue
             val clean = found.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) } ?: continue
-            return clean
+            // Only a bare YouTube id or a youtube URL: a free-form source
+            // string must never reach a browser/intent as a scheme carrier.
+            YOUTUBE_ID.find(clean)?.groupValues?.get(1)?.let { return it }
+            if (clean.matches(YOUTUBE_ID_ONLY)) return clean
         }
         return null
     }
@@ -606,11 +624,13 @@ object StremioAddonClient {
         for (entry in meta.jsonEntries("links", maxItems = MAX_CATALOG_ITEMS)) {
             val o = entry as? JSONObject ?: continue
             val link = MetaLink(
-                name = o.optJsonText("name", allowNumber = false),
-                type = o.optJsonText("type", allowNumber = false),
-                category = o.optJsonText("category", allowNumber = false),
-                url = o.optJsonText("url", allowNumber = false),
-                id = o.optJsonText("id"),
+                name = o.optJsonText("name", allowNumber = false)?.take(1_000),
+                type = o.optJsonText("type", allowNumber = false)?.take(256),
+                category = o.optJsonText("category", allowNumber = false)?.take(256),
+                // http(s)-only and capped: this URL is later opened by the UI,
+                // and a raw value could carry intent:/javascript:/file:.
+                url = httpUrlTextOrNull(o.optJsonText("url", allowNumber = false))?.take(4_096),
+                id = o.optJsonText("id")?.take(512),
             )
             if (link.name == null && link.type == null && link.category == null &&
                 link.url == null && link.id == null
@@ -1089,7 +1109,8 @@ object StremioAddonClient {
             val seenUrls = mutableSetOf<String>()
             for (i in 0 until minOf(arr.length(), MAX_SUBTITLES)) {
                 val o = arr.optJSONObject(i) ?: continue
-                val url = httpUrlTextOrNull(o.optJsonText("url", allowNumber = false)) ?: continue
+                val rawSubUrl = o.optJsonText("url", allowNumber = false) ?: continue
+                val url = httpUrlTextOrNull(rawSubUrl)?.takeIf { Http.isAcceptableContentUrl(it) } ?: continue
                 if (!seenUrls.add(url)) continue
                 val lang = normalizeSubtitleLang(
                     o.optJsonText("lang", allowNumber = false) ?: o.optJsonText("language", allowNumber = false),
@@ -1204,7 +1225,7 @@ object StremioAddonClient {
             for (i in 0 until minOf(arr.length(), MAX_STREAMS)) {
                 val s = arr.optJSONObject(i) ?: continue
                 val rawUrl = s.optJsonText("url", allowNumber = false).orEmpty()
-                val direct = httpUrlTextOrNull(rawUrl)
+                val direct = httpUrlTextOrNull(rawUrl)?.takeIf { Http.isAcceptableContentUrl(it) }
                 // Accept only real infoHashes: 40-char hex or 32-char base32 (length>=32 alone
                 // admitted garbage like \"zzzz…\"), normalized lowercase for dedup/resolvers.
                 // Sloppy addons also stash the hash inside a magnet URI — either in the
@@ -1221,6 +1242,7 @@ object StremioAddonClient {
                 // keep it as an external-only link so the addon still shows
                 // in stream selection instead of vanishing entirely.
                 val externalUrl = httpUrlTextOrNull(s.optJsonText("externalUrl", allowNumber = false))
+                    ?.takeIf { Http.isAcceptableContentUrl(it) }
                 // Tolerant read: Android org.json optInt does not coerce numeric
                 // strings, so a string-typed "2" collapsed to 0 (wrong file)
                 // on-device while desktop tests passed. Junk now yields null
@@ -1265,9 +1287,14 @@ object StremioAddonClient {
                     // hostile addon must never reach the HTTP layer.
                     for (k in o.keys()) {
                         if (headers.size >= MAX_HEADERS) break
-                        val key = k.trim()
+                        val key = k.trim().take(128)
                         if (key.isBlank() || key.any { it.isISOControl() || it == ' ' || it == ':' }) continue
-                        val v = o.opt(k) as? String ?: continue
+                        // Case-insensitive dedupe + denylist: Host/CL/TE/
+                        // Connection/Range would let an addon reshape the
+                        // request or proxy semantics of the player call.
+                        if (headers.keys.any { it.equals(key, ignoreCase = true) }) continue
+                        if (key.lowercase() in DROPPED_STREAM_HEADERS) continue
+                        val v = (o.opt(k) as? String)?.take(8192) ?: continue
                         if (v.isBlank() || v.any { it == '\r' || it == '\n' || it.isISOControl() }) continue
                         headers[key] = v
                     }
@@ -1304,6 +1331,7 @@ object StremioAddonClient {
                     (0 until minOf(subArr.length(), 100)).mapNotNull { idx ->
                         val sub = subArr.optJSONObject(idx) ?: return@mapNotNull null
                         val subUrl = httpUrlTextOrNull(sub.optJsonText("url", allowNumber = false))
+                            ?.takeIf { Http.isAcceptableContentUrl(it) }
                             ?: return@mapNotNull null
                         val subLang = normalizeSubtitleLang(
                             sub.optJsonText("lang", allowNumber = false)

@@ -2224,9 +2224,9 @@ fun PlayerScreen(
             }
         }
 
-        // 5-Second Pause Detail Curtain ("You're watching" · Tap anywhere
-        // resumes playback and brings the controls back; see
-        // PauseCurtainTapPolicy for the locked gate)
+        // 5-Second Pause Detail Curtain ("You're watching" · Tap brings the
+        // controls back WITHOUT resuming playback; see PauseCurtainTapPolicy
+        // for the locked gate)
         AnimatedVisibility(
             visible = showPauseCurtain && !controlsLocked,
             enter = fadeIn(tween(280)),
@@ -2241,8 +2241,10 @@ fun PlayerScreen(
                     .clickable(interactionSource = null, indication = null) {
                         when (PauseCurtainTapPolicy.decide(controlsLocked)) {
                             PauseCurtainTapPolicy.Action.SHOW_CONTROLS -> {
+                                // Reveal the transport controls only; do NOT
+                                // resume. The curtain is the idle-paused state,
+                                // and tapping it must never start playback.
                                 showPauseCurtain = false
-                                applyPausedIntent(false)
                                 showControls = true
                                 controlsInteractionTick++
                             }

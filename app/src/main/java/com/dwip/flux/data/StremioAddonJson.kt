@@ -27,7 +27,12 @@ import java.net.URLEncoder
 internal fun jsonNumberText(value: Number): String = when (value) {
     is Double, is Float -> {
         val d = value.toDouble()
-        if (d.isFinite() && d % 1.0 == 0.0) d.toLong().toString() else value.toString()
+        if (d.isFinite() && d % 1.0 == 0.0) {
+            // Clamp to Long range: huge doubles like 1e30 would saturate
+            // toLong() -> Long.MAX_VALUE (wrong for videoSize/ID fields).
+            val l = d.toLong()
+            if (d in 0.0..Long.MAX_VALUE.toDouble()) l.toString() else value.toString()
+        } else value.toString()
     }
     else -> value.toString()
 }

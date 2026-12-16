@@ -672,6 +672,52 @@ class GenericTorrentSiteScraper(
     val config: TorrentSiteConfig = TorrentSiteConfig(),
     val sourceLabel: String,
 ) {
+    // Same loopback/link-local rejection as GenericWordPressSource: a supplied
+    // custom base must not probe LAN/loopback/metadata services on search.
+    // RFC1918 LAN indexers remain allowed by design.
+    init {
+        val host = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()?.host
+        if (host != null) {
+            val h = host.lowercase()
+            val bad = h == "localhost" || h.endsWith(".localhost") ||
+                h == "::1" || h == "::" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd") ||
+                parseIpv4Literal(host)?.let { b ->
+                    b[0] == 127 || b[0] == 0 || (b[0] == 169 && b[1] == 254)
+                } == true
+            require(!bad) { "Refusing loopback/link-local base $host" }
+        }
+    }
+
+    private fun parseIpv4Literal(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val arr = intArrayOf(
+                parts[0].toIntOrNull() ?: return null,
+                parts[1].toIntOrNull() ?: return null,
+                parts[2].toIntOrNull() ?: return null,
+                parts[3].toIntOrNull() ?: return null,
+            )
+            return arr.takeIf { arr.all { it in 0..255 } }
+        }
+        // inet_aton short forms ("2130706433", "0x7f000001") folded to a quad.
+        if (parts.size == 1) {
+            val p = parts[0]
+            val value = when {
+                p.startsWith("0x", ignoreCase = true) -> p.substring(2).toLongOrNull(16)
+                p.length > 1 && p[0] == '0' && p.all { it in '0'..'7' } -> p.toLongOrNull(8)
+                p.all { it.isDigit() } -> p.toLongOrNull()
+                else -> null
+            } ?: return null
+            if (value !in 0..0xFFFF_FFFFL) return null
+            return intArrayOf(
+                ((value shr 24) and 0xFF).toInt(), ((value shr 16) and 0xFF).toInt(),
+                ((value shr 8) and 0xFF).toInt(), (value and 0xFF).toInt(),
+            )
+        }
+        return null
+    }
+
     suspend fun search(query: String): List<FileLink> {
         val url = buildSearchUrl(query)
         val page = runCatching { Http.get(url, referer = "${normalizedBase()}/") }.getOrNull()

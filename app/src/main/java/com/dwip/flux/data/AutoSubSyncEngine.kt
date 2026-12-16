@@ -491,10 +491,12 @@ object AutoSubSyncEngine {
 
     private fun parseAssMs(text: String): Long? {
         val m = assTimeRegex.matchEntire(text) ?: return null
-        val h = m.groupValues[1].toLongOrNull() ?: return null
-        val min = m.groupValues[2].toLongOrNull() ?: return null
-        val s = m.groupValues[3].toLongOrNull() ?: return null
-        val cs = m.groupValues[4].toLongOrNull() ?: return null
+        // Saturate components like toMillis(): ASS hours are \d+ unbounded,
+        // and h * 3_600_000 would overflow Long on adversarial timestamps.
+        val h = (m.groupValues[1].toLongOrNull() ?: return null).coerceIn(0L, 10_000L)
+        val min = (m.groupValues[2].toLongOrNull() ?: return null).coerceIn(0L, 10_000L)
+        val s = (m.groupValues[3].toLongOrNull() ?: return null).coerceIn(0L, 100_000L)
+        val cs = (m.groupValues[4].toLongOrNull() ?: return null).coerceIn(0L, 100L)
         return h * 3_600_000L + min * 60_000L + s * 1_000L + cs * 10L
     }
 
@@ -630,11 +632,14 @@ object AutoSubSyncEngine {
             if (targets.isEmpty()) return emptyList()
 
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return emptyList()
+            // Clamp container-declared audio parameters: a hostile file can
+            // claim 768 kHz / 64 channels, inflating the PCM buffer cap and
+            // the per-chunk decode work. 192 kHz × 8 is already generous.
             val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
             } else 44100
             val channels = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
             } else 2
 
             val chunks = mutableListOf<VadAudioChunk>()
@@ -691,8 +696,8 @@ object AutoSubSyncEngine {
         onFormatChanged: (Int, Int) -> Unit,
         sileroEngine: SileroVadEngine? = null,
     ): VadAudioChunk? {
-        var sr = initialSampleRate.coerceAtLeast(8000)
-        var ch = initialChannels.coerceAtLeast(1)
+        var sr = initialSampleRate.coerceIn(8_000, 192_000)
+        var ch = initialChannels.coerceIn(1, 8)
         val numBins = (durationMs / BIN_MS).toInt().coerceAtLeast(20)
         val binEnergies = DoubleArray(numBins)
         val binSpeechRatios = DoubleArray(numBins)
@@ -782,10 +787,10 @@ object AutoSubSyncEngine {
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val outFmt = codec.outputFormat
                 if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                    sr = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                    sr = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
                 }
                 if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                    ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                 }
                 onFormatChanged(sr, ch)
                 updateFilter(sr)

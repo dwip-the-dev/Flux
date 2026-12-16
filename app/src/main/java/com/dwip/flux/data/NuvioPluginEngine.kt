@@ -21,6 +21,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -33,6 +34,7 @@ object NuvioPluginEngine {
     private const val MAX_RESULT_CHARS = 4_000_000
     private const val MAX_HTML_CHARS = 2_000_000
     private const val MAX_ELEMENTS = 8_192
+    private const val MAX_TOTAL_HTML_BYTES = 16_000_000
     private const val MAX_FETCHES_PER_EXECUTION = 24
     private const val MAX_CONCURRENT_FETCHES = 16
     private const val MAX_CONCURRENT_EXECUTIONS = 4
@@ -92,6 +94,7 @@ object NuvioPluginEngine {
 
                 val nextId = AtomicInteger(1)
                 val elements = ConcurrentHashMap<Int, Element>()
+                val parsedHtmlBytes = AtomicLong(0)
                 val capturedResult = AtomicReference("[]")
 
                 fun registerElement(el: Element): Int {
@@ -107,7 +110,7 @@ object NuvioPluginEngine {
                 }
 
                 function("__fluxLog") { args ->
-                    val msg = args.firstOrNull()?.toString().orEmpty()
+                    val msg = args.firstOrNull()?.toString().orEmpty().take(4096)
                     if (msg.isNotBlank()) System.err.println("[NuvioJS] $msg")
                 }
 
@@ -126,6 +129,12 @@ object NuvioPluginEngine {
                 function("__fluxHtmlParse") { args ->
                     if (elements.size >= MAX_ELEMENTS) return@function -1
                     val html = args.firstOrNull()?.toString().orEmpty()
+                    // Budget TOTAL parsed bytes per execution: the element
+                    // cap alone allowed 8192 × 2 MB Jsoup documents on the
+                    // Java heap (outside the QuickJS memory limit) -> OOM.
+                    if (parsedHtmlBytes.addAndGet(html.length.toLong()) > MAX_TOTAL_HTML_BYTES) {
+                        return@function -1
+                    }
                     val doc = Jsoup.parse(html.take(MAX_HTML_CHARS))
                     registerElement(doc)
                 }

@@ -1,6 +1,7 @@
 package com.dwip.flux.data
 
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -41,6 +42,7 @@ object SubdlSubsSource {
 
     private const val API_BASE = "https://api.subdl.com/api/v1/subtitles"
     private const val DOWNLOAD_BASE = "https://dl.subdl.com"
+    private const val DOWNLOAD_HOST = "dl.subdl.com"
 
     // Same order of magnitude as the per-target budget in
     // StremioAddonClient.fetchAddonSubtitles (7s); the fan-out wraps this
@@ -147,6 +149,10 @@ object SubdlSubsSource {
                 var emittedFromPack = false
                 if (unpack != null) {
                     for (j in 0 until minOf(unpack.length(), MAX_UNPACK_FILES)) {
+                        // Cap TOTAL emitted tracks across all parents, not just
+                        // per-array: 1000 parents × many files could emit
+                        // hundreds of thousands before distinctBy.
+                        if (out.size >= MAX_SUBTITLES) break
                         val file = unpack.optJSONObject(j) ?: continue
                         if (!episodeMatches(file, season, episode)) continue
                         val resolved = resolveDownloadUrl(firstString(file, "url"))
@@ -162,6 +168,7 @@ object SubdlSubsSource {
                     }
                 }
                 if (emittedFromPack) continue
+                if (out.size >= MAX_SUBTITLES) break
 
                 // No usable unpacked file: only a directly playable
                 // (non-zip) parent URL becomes a track.
@@ -195,9 +202,21 @@ object SubdlSubsSource {
     /** Resolves a documented relative download path against dl.subdl.com. */
     internal fun resolveDownloadUrl(raw: String?): String? {
         val t = raw?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        if (t.length > 4096) return null
         return when {
             t.startsWith("http://", ignoreCase = true) ||
-                t.startsWith("https://", ignoreCase = true) -> t
+                t.startsWith("https://", ignoreCase = true) -> {
+                // The API documents relative paths on dl.subdl.com; an
+                // absolute URL must stay on that host (or a subdomain of it)
+                // so a hostile response cannot point the app at
+                // loopback/LAN/metadata endpoints.
+                val host = runCatching { t.toHttpUrlOrNull()?.host }.getOrNull()
+                if (host != null && (host.equals(DOWNLOAD_HOST, true) || host.endsWith(".$DOWNLOAD_HOST", true))) {
+                    t
+                } else {
+                    null
+                }
+            }
             t.startsWith("/") -> DOWNLOAD_BASE + t
             else -> "$DOWNLOAD_BASE/$t"
         }

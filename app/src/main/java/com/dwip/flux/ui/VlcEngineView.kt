@@ -67,6 +67,7 @@ private fun buildVlcMedia(
     // Http.UA like Exo/MPV do.
     fun headerValue(name: String): String? =
         headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            ?.replace(Regex("[\\r\\n\\x00-\\x1F\\x7F]"), " ")
     m.addOption(":http-user-agent=${headerValue("User-Agent") ?: Http.UA}")
     headerValue("Referer")?.let { m.addOption(":http-referrer=$it") }
     headerValue("Cookie")?.let { m.addOption(":http-cookie=$it") }
@@ -222,36 +223,44 @@ internal fun VlcEngineView(
 
     fun reportVlcState(actualBuffering: Boolean, posOverride: Long? = null) {
         if (vlcDisposed.get()) return
+        // Called from libVLC's event thread: a dispose can slip between the
+        // flag check and the native getters, so wrap them rather than crash.
+        val pos = runCatching { posOverride ?: mediaPlayer.time }.getOrDefault(0L)
+        val length = runCatching { mediaPlayer.length }.getOrDefault(0L)
+        if (vlcDisposed.get()) return
         val intended = playIntent && !ended
         latestOnStateUpdate(
             intended,
             intended && actualBuffering,
-            EnginePlaybackPolicy.clampReportedMs(posOverride ?: mediaPlayer.time),
-            EnginePlaybackPolicy.clampReportedMs(mediaPlayer.length),
+            EnginePlaybackPolicy.clampReportedMs(pos),
+            EnginePlaybackPolicy.clampReportedMs(length),
         )
     }
 
     fun readTracks(): List<PlayerTrackInfo> = runCatching {
         val list = mutableListOf<PlayerTrackInfo>()
+        if (vlcDisposed.get()) return@runCatching list
         // TrackDescription in libVLC 3.7 exposes id/name only (no language).
-        mediaPlayer.audioTracks?.forEach { tr ->
-            val label = tr.name?.takeIf { it.isNotBlank() } ?: "Audio ${tr.id}"
+        // Caps: crafted containers can advertise thousands of tracks and
+        // multi-KB names re-read on every poll.
+        mediaPlayer.audioTracks?.take(128)?.forEach { tr ->
+            val label = tr.name?.takeIf { it.isNotBlank() }?.take(128) ?: "Audio ${tr.id}"
             list += PlayerTrackInfo(
                 id = tr.id.toString(),
                 label = label,
                 selected = tr.id == mediaPlayer.audioTrack,
                 isAudio = true,
-                langHint = tr.name,
+                langHint = tr.name?.take(128),
             )
         }
-        mediaPlayer.spuTracks?.forEach { tr ->
-            val label = tr.name?.takeIf { it.isNotBlank() } ?: "Subtitle ${tr.id}"
+        mediaPlayer.spuTracks?.take(128)?.forEach { tr ->
+            val label = tr.name?.takeIf { it.isNotBlank() }?.take(128) ?: "Subtitle ${tr.id}"
             list += PlayerTrackInfo(
                 id = tr.id.toString(),
                 label = label,
                 selected = tr.id == mediaPlayer.spuTrack,
                 isAudio = false,
-                langHint = tr.name,
+                langHint = tr.name?.take(128),
             )
         }
         list

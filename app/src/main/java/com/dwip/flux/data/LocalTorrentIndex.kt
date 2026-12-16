@@ -21,6 +21,7 @@ data class MagnetInfo(
 object MagnetParser {
 
     private const val MAX_TRACKERS = 50
+    private const val MAX_MAGNET_CHARS = 8192
 
     /**
      * Parses `magnet:?xt=urn:btih:<hash>&dn=...&tr=...` URIs manually
@@ -28,11 +29,14 @@ object MagnetParser {
      * `magnet:?` (case-insensitive) or when no valid btih hash is present.
      * Values are URL-decoded per value; a value that fails to decode is kept raw.
      */
+    private val TRACKER_SCHEME = Regex("^(udp|https?|wss)://\\S+$", RegexOption.IGNORE_CASE)
+
     fun parseMagnet(uri: String?): MagnetInfo? {
         if (uri.isNullOrBlank()) return null
         val trimmed = uri.trim()
         // "magnet:?" is 8 chars; anything else (incl. "magnet:xt=...") is rejected.
-        if (trimmed.length <= 8 || !trimmed.startsWith("magnet:?", ignoreCase = true)) return null
+        if (trimmed.length <= 8 || trimmed.length > MAX_MAGNET_CHARS) return null
+        if (!trimmed.startsWith("magnet:?", ignoreCase = true)) return null
         val query = trimmed.substring(8)
         if (query.isBlank()) return null
 
@@ -60,7 +64,11 @@ object MagnetParser {
                     if (displayName == null && value.isNotBlank()) displayName = value
                 }
                 "tr" -> {
-                    if (value.isNotBlank() && trackers.size < MAX_TRACKERS) trackers.add(value)
+                    if (value.isNotBlank() && trackers.size < MAX_TRACKERS &&
+                        TRACKER_SCHEME.matches(value)
+                    ) {
+                        trackers.add(value)
+                    }
                 }
             }
         }
@@ -103,7 +111,9 @@ object MagnetParser {
     private fun base32ToHex(input: String): String? {
         if (input.length != 32) return null
         val bytes = ByteArray(20)
-        var buffer = 0
+        // Long, not Int: a 32-char base32 string carries 160 bits and an Int
+        // buffer overflows after ~6 chars, corrupting high-order hash bytes.
+        var buffer = 0L
         var bits = 0
         var out = 0
         for (ch in input) {
@@ -401,7 +411,11 @@ object LocalTorrentIndex {
             infoHash = normalized,
             magnetUri = magnet,
             displayName = meta.name,
-            sizeBytes = meta.files.sumOf { it.sizeBytes },
+            // Saturate instead of overflowing to a negative size on hostile
+            // torrents whose per-file sizes sum past Long.MAX_VALUE.
+            sizeBytes = meta.files.fold(0L) { acc, f ->
+                if (f.sizeBytes > Long.MAX_VALUE - acc) Long.MAX_VALUE else acc + f.sizeBytes
+            },
             addedAtMs = nowMs,
             source = SOURCE_TORRENT_FILE,
         )

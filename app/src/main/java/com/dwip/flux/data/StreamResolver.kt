@@ -37,6 +37,7 @@ class StreamResolver {
         private const val MAX_TOTAL_TIME_SECONDS = 10L
         private const val MAX_RESOLVE_TIME_MS = 120_000L
         private const val MAX_HOP_DEPTH = 12
+        private const val MAX_INLINE_SUBREQUESTS = 12
         private const val WP_HTTP_MAX_RETRIES = 5
         private const val WP_HTTP_RETRY_DELAY_MS = 2000L
         private const val HUBCLOUD_RETRY_DELAY_MS = 2500L
@@ -103,6 +104,14 @@ class StreamResolver {
                 note("skip dead · $host")
                 continue
             }
+            // Only http(s) targets may be fetched/queued. Note the initial
+            // (depth 0) fileUrl is exempt so users can still paste LAN /
+            // loopback media; every later hop (attacker-decoded) must resolve
+            // only to public hosts already validated by Http guards.
+            if (hop.depth > 0) {
+                val parsedHop = url.toHttpUrlOrNull() ?: continue
+                if (parsedHop.scheme != "http" && parsedHop.scheme != "https") continue
+            }
 
             if (Util.isDirectMedia(url)) {
                 addOption(options, StreamOption(labelForDirect(url), url, prefersMpv = hintPrefersMpv || shouldPreferMpv(url)))
@@ -141,10 +150,10 @@ class StreamResolver {
                         )
                         if (target != null) {
                             note("-> ${Util.hostOf(target)}")
-                            queue.add(Hop(target, page.url, hop.depth + 1))
+                            queue.add(Hop(target, refererTo(target, page.url), hop.depth + 1))
                         } else {
                             extractRedirect(page.body, page.url)?.let {
-                                queue.add(Hop(it, page.url, hop.depth + 1))
+                                queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1))
                             }
                         }
                     }
@@ -164,7 +173,7 @@ class StreamResolver {
                             // queue far past what the visited cap will process.
                             .take(12)
                         note("hblinks · ${links.size} servers")
-                        links.forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
+                        links.forEach { queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1)) }
                     }
 
                     host.contains("hubdrive") -> {
@@ -182,10 +191,10 @@ class StreamResolver {
                             }
                             ?.let { it.absUrl("href").ifBlank { it.attr("href") } }
                         if (!hub.isNullOrBlank()) {
-                            queue.add(Hop(hub, page.url, hop.depth + 1))
+                            queue.add(Hop(hub, refererTo(hub, page.url), hop.depth + 1))
                         } else {
                             extractRedirect(page.body, page.url)?.let {
-                                queue.add(Hop(it, page.url, hop.depth + 1))
+                                queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1))
                             }
                         }
                     }
@@ -201,7 +210,7 @@ class StreamResolver {
                                 addOption(options, StreamOption("HubCloud · CDN", target, prefersMpv = hintPrefersMpv || shouldPreferMpv(target)))
                                 note("hubcdn -> ${Util.hostOf(target)}")
                             } else {
-                                queue.add(Hop(target, page.url, hop.depth + 1))
+                                queue.add(Hop(target, refererTo(target, page.url), hop.depth + 1))
                             }
                         } else {
                             extractVideoFromHtml(page.body)?.let {
@@ -218,7 +227,8 @@ class StreamResolver {
                         val gdOptions = parseGdflixPage(page.body, page.url)
                         if (gdOptions.isNotEmpty()) {
                             note("gdflix · ${gdOptions.size} options")
-                            for (opt in gdOptions) {
+                            for (opt in gdOptions.take(MAX_INLINE_SUBREQUESTS)) {
+                                if (System.currentTimeMillis() - resolveStartMs > MAX_RESOLVE_TIME_MS) break
                                 if (Util.isDirectMedia(opt.url)) {
                                     addOption(options, opt.copy(prefersMpv = hintPrefersMpv || shouldPreferMpv(opt.url)))
                                 } else {
@@ -226,7 +236,7 @@ class StreamResolver {
                                     if (resolved != null && Util.isDirectMedia(resolved)) {
                                         addOption(options, opt.copy(url = resolved, isHls = resolved.contains(".m3u8", ignoreCase = true), prefersMpv = hintPrefersMpv || shouldPreferMpv(resolved)))
                                     } else {
-                                        queue.add(Hop(resolved ?: opt.url, page.url, hop.depth + 1))
+                                        queue.add(Hop(resolved ?: opt.url, refererTo(resolved ?: opt.url, page.url), hop.depth + 1))
                                     }
                                 }
                             }
@@ -253,7 +263,7 @@ class StreamResolver {
                             extractStckCookieName(page.body)?.let { cookieName ->
                                 Http.setCookie(redirectUrl, "$cookieName=s4t; Path=/")
                             }
-                            queue.add(Hop(redirectUrl, page.url, hop.depth + 1))
+                            queue.add(Hop(redirectUrl, refererTo(redirectUrl, page.url), hop.depth + 1))
                         }
                     }
 
@@ -280,7 +290,8 @@ class StreamResolver {
                         val parsed = if (valid) parseServerPage(page.body, page.url) else emptyList()
 
                         if (parsed.isNotEmpty()) {
-                            for (option in parsed) {
+                            for (option in parsed.take(MAX_INLINE_SUBREQUESTS)) {
+                                if (System.currentTimeMillis() - resolveStartMs > MAX_RESOLVE_TIME_MS) break
                                 resolveServerOption(option, page.url)?.let { resolvedOpt ->
                                     val mpvFlag = hintPrefersMpv || shouldPreferMpv("$titleHint ${resolvedOpt.url}")
                                     addOption(options, resolvedOpt.copy(prefersMpv = mpvFlag))
@@ -298,7 +309,7 @@ class StreamResolver {
                             queue.add(Hop(lastHubCloud, null, 0))
                         } else {
                             extractRedirect(page.body, page.url)?.let {
-                                queue.add(Hop(it, page.url, hop.depth + 1))
+                                queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1))
                             }
                         }
                     }
@@ -339,7 +350,7 @@ class StreamResolver {
                             deadlineMs = resolveStartMs + MAX_RESOLVE_TIME_MS,
                         )
                         if (decodedTarget != null) {
-                            queue.add(Hop(decodedTarget, page.url, hop.depth + 1))
+                            queue.add(Hop(decodedTarget, refererTo(decodedTarget, page.url), hop.depth + 1))
                             continue
                         }
                         val doc = Jsoup.parse(page.body, page.url)
@@ -348,7 +359,7 @@ class StreamResolver {
                             .filter { Util.isHubHost(it) || Util.isFileHost(it) }
                             .distinct()
                             .take(12)
-                            .forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
+                            .forEach { queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1)) }
                         extractVideoFromHtml(page.body)?.let {
                             // Media lifted out of a page usually sits behind
                             // hotlink protection keyed to that page; without
@@ -391,7 +402,7 @@ class StreamResolver {
                             .filter { it.startsWith("http", ignoreCase = true) && !EmbedLinkExtractor.isAdLikeUrl(it) }
                             .distinct()
                             .take(3)
-                            .forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
+                            .forEach { queue.add(Hop(it, refererTo(it, page.url), hop.depth + 1)) }
                     }
                 }
             } catch (e: CancellationException) {
@@ -456,6 +467,12 @@ class StreamResolver {
                 val obj = array.optJSONObject(i) ?: continue
                 val url = obj.optString("url").trim()
                 if (url.isBlank()) continue
+                // Never replay a cached entry that points at a non-public
+                // host: cache is keyed only on fileUrl, so an attacker-
+                // influenced first resolution (incl. private-IP directs from
+                // earlier SSRF paths) must not be replayed to the player.
+                val parsed = url.toHttpUrlOrNull() ?: continue
+                if (parsed.scheme != "http" && parsed.scheme != "https") continue
                 val headers = mutableMapOf<String, String>()
                 obj.optJSONObject("headers")?.let { h ->
                     h.keys().forEachRemaining { k ->
@@ -479,6 +496,15 @@ class StreamResolver {
         return DeviceCapabilities.prefersMpvFor(text, Util.isLikelyHevc10Bit(text)) ||
             (!DeviceCapabilities.current.decodes4kHevcMain10 &&
                 Util.qualityOf(text).equals("4K", ignoreCase = true))
+    }
+
+    private fun refererTo(nextUrl: String, prevReferer: String?): String? {
+        if (prevReferer.isNullOrBlank()) return null
+        val next = nextUrl.toHttpUrlOrNull() ?: return prevReferer
+        val prev = prevReferer.toHttpUrlOrNull() ?: return prevReferer
+        // Reduce to origin on cross-host hops so query tokens in the previous
+        // URL never leak to the next, attacker-chosen host.
+        return if (prev.host == next.host) prev.toString() else Http.originOf(prev)
     }
 
     private suspend fun resolveServerOption(option: StreamOption, referer: String): StreamOption? {
@@ -554,6 +580,10 @@ class StreamResolver {
     private fun addOption(map: LinkedHashMap<String, StreamOption>, option: StreamOption) {
         if (option.url.isBlank()) return
         if (isZipUrl(option.url)) return
+        // Only http(s) media URLs: an attacker-controlled redirector page can
+        // lift arbitrary schemes/hosts into options without a fetch.
+        val parsed = option.url.toHttpUrlOrNull() ?: return
+        if (parsed.scheme != "http" && parsed.scheme != "https") return
         if (!map.containsKey(option.url)) map[option.url] = option
     }
 

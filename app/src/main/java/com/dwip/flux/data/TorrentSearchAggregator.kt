@@ -127,11 +127,18 @@ object TorrentSearchAggregator {
     fun localToFileLinks(entries: List<LocalTorrentEntry>): List<FileLink> = entries.map { entry ->
         val normalizedHash = MagnetParser.normalizeInfoHash(entry.infoHash)
             ?: MagnetParser.normalizeInfoHash(entry.magnetUri)
+        // Rebuild the magnet from the validated hash, mirroring the remote
+        // (gated) path: a persisted/deserialized entry may carry an
+        // attacker-supplied magnetUri whose scheme/cap we must not trust.
+        val safeMagnet = normalizedHash
+            ?.let { MagnetParser.buildMagnet(it, entry.displayName, emptyList()) }
+            ?.takeIf { it.isNotBlank() }
+            ?: entry.magnetUri
         FileLink(
-            label = entry.displayName?.takeIf { it.isNotBlank() }
+            label = entry.displayName?.take(1024)?.takeIf { it.isNotBlank() }
                 ?: normalizedHash
                 ?: entry.magnetUri,
-            url = entry.magnetUri,
+            url = safeMagnet,
             size = Util.formatBytes(entry.sizeBytes ?: 0L),
             sourceLabel = "Local",
             infoHash = normalizedHash,

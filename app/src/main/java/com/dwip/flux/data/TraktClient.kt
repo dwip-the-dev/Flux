@@ -121,6 +121,19 @@ object TraktClient {
     private var lastRefreshAttemptAtMs = 0L
     private var lastRefreshFailedToken: String? = null
     private var lastRefreshFailedAtMs = 0L
+
+    /**
+     * Drops the process-wide refresh single-flight cache. Call on disconnect
+     * and profile switch: a cached tuple minted for profile A's token must
+     * never be handed to profile B's sync.
+     */
+    fun clearRefreshCache() {
+        lastRefreshAttemptToken = null
+        lastRefreshedTokens = null
+        lastRefreshAttemptAtMs = 0L
+        lastRefreshFailedToken = null
+        lastRefreshFailedAtMs = 0L
+    }
     private const val REFRESH_SUCCESS_CACHE_MS = 30 * 60_000L
     private const val REFRESH_FAILURE_COOLDOWN_MS = 10_000L
     private val scrobbleMutex = Mutex()

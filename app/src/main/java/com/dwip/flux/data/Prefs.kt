@@ -486,7 +486,9 @@ class Prefs(context: Context) {
             )
             saveProfiles(currentList)
         }
-        val target = currentList.firstOrNull { it.id == targetProfileId } ?: currentList.first()
+        val target = currentList.firstOrNull { it.id == targetProfileId }
+            ?: currentList.firstOrNull()
+            ?: HouseholdProfile.defaultProfiles().first()
         activeProfileId = target.id
         return target
     }
@@ -1074,12 +1076,15 @@ class Prefs(context: Context) {
         set(value) = prefs.edit().putString(pKey(KEY_TRAKT_USERNAME), value.trim()).apply()
 
     var traktOAuthState: String
-        get() = safeGetString(KEY_TRAKT_OAUTH_STATE, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_TRAKT_OAUTH_STATE, value.trim()).apply()
+        // Profile-scoped like the tokens: a state minted for profile A must
+        // never be consumable by profile B's redirect handler, and profile
+        // switch/deletion clears it with the rest of the flow.
+        get() = safeGetString(pKey(KEY_TRAKT_OAUTH_STATE), "").orEmpty()
+        set(value) = prefs.edit().putString(pKey(KEY_TRAKT_OAUTH_STATE), value.trim()).apply()
 
     var traktCodeVerifier: String
-        get() = safeGetString(KEY_TRAKT_CODE_VERIFIER, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_TRAKT_CODE_VERIFIER, value.trim()).apply()
+        get() = safeGetString(pKey(KEY_TRAKT_CODE_VERIFIER), "").orEmpty()
+        set(value) = prefs.edit().putString(pKey(KEY_TRAKT_CODE_VERIFIER), value.trim()).apply()
 
     var traktLastActivitiesSig: String
         get() = safeGetString(pKey(KEY_TRAKT_LAST_SIG), "").orEmpty()
@@ -1100,16 +1105,18 @@ class Prefs(context: Context) {
         get() = simklAccessToken.isNotBlank() && simklClientId.isNotBlank()
 
     var stremioCoreAuthKey: String
-        get() = safeGetString(KEY_STREMIO_CORE_AUTH_KEY, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_STREMIO_CORE_AUTH_KEY, value.trim()).apply()
+        // Profile-scoped like every other auth credential: a Stremio connect
+        // made under profile A must not light up as connected for profile B.
+        get() = safeGetString(pKey(KEY_STREMIO_CORE_AUTH_KEY), "").orEmpty()
+        set(value) = prefs.edit().putString(pKey(KEY_STREMIO_CORE_AUTH_KEY), value.trim()).apply()
 
     var stremioCoreEmail: String
-        get() = safeGetString(KEY_STREMIO_CORE_EMAIL, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_STREMIO_CORE_EMAIL, value.trim()).apply()
+        get() = safeGetString(pKey(KEY_STREMIO_CORE_EMAIL), "").orEmpty()
+        set(value) = prefs.edit().putString(pKey(KEY_STREMIO_CORE_EMAIL), value.trim()).apply()
 
     var anilistAccessToken: String
-        get() = safeGetString(KEY_ANILIST_ACCESS_TOKEN, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_ANILIST_ACCESS_TOKEN, value.trim()).apply()
+        get() = safeGetString(pKey(KEY_ANILIST_ACCESS_TOKEN), "").orEmpty()
+        set(value) = prefs.edit().putString(pKey(KEY_ANILIST_ACCESS_TOKEN), value.trim()).apply()
 
     val isStremioCoreConnected: Boolean
         get() = stremioCoreAuthKey.isNotBlank()
@@ -1168,7 +1175,17 @@ class Prefs(context: Context) {
      * under their stored names and import as-is (see [importAllEntries]); no
      * profile expansion or remapping is performed here.
      */
-    fun exportAllEntries(): Map<String, Any?> = HashMap(prefs.all)
+    fun exportAllEntries(): Map<String, Any?> = HashMap(prefs.all).filterKeys { key ->
+        // Never export ephemeral/brute-forceable auth material: a PIN
+        // verifier is one salted SHA-256 over a low-entropy PIN (instant
+        // offline brute force), and OAuth state/verifier have no restore
+        // value. Credentials (API keys/tokens) stay exportable behind the
+        // existing sensitive-keys warning; these are re-set on restore.
+        val k = key.lowercase()
+        !k.startsWith("profile_password_pin") &&
+            !k.contains("oauth_state") &&
+            !k.contains("code_verifier")
+    }
 
     /**
      * Replaces **all** entries in `flux_prefs` with [entries] (backup restore).
@@ -1196,10 +1213,23 @@ class Prefs(context: Context) {
      * restart silently resurrects the pre-restore file.
      */
     fun importAllEntries(entries: Map<String, Any?>): Int {
+        // Enforce the restore sanitization at the single choke point, so no
+        // caller (present/future) bypasses the pin/token/oauth drops and
+        // downloads-queue hardening that sanitizeRestoredEntry applies.
+        val safe = mutableMapOf<String, Any?>()
+        for ((k, v) in entries) {
+            if (v == null) continue
+            val result = sanitizeRestoredEntry(k, v) ?: continue
+            if (result is String || result is Boolean || result is Int ||
+                result is Long || result is Float || result is Set<*>
+            ) {
+                safe[k] = result
+            }
+        }
         val editor = prefs.edit()
         editor.clear()
         var written = 0
-        for ((key, value) in entries) {
+        for ((key, value) in safe) {
             when (value) {
                 is String -> editor.putString(key, value)
                 is Boolean -> editor.putBoolean(key, value)
@@ -1379,8 +1409,13 @@ class Prefs(context: Context) {
             KEY_TRAKT_REFRESH_TOKEN,
             KEY_TRAKT_USERNAME,
             KEY_TRAKT_LAST_SIG,
+            KEY_TRAKT_OAUTH_STATE,
+            KEY_TRAKT_CODE_VERIFIER,
             KEY_SIMKL_CLIENT_ID,
             KEY_SIMKL_ACCESS_TOKEN,
+            KEY_STREMIO_CORE_AUTH_KEY,
+            KEY_STREMIO_CORE_EMAIL,
+            KEY_ANILIST_ACCESS_TOKEN,
             KEY_CUSTOM_LISTS,
             KEY_HOME_CACHE,
             KEY_EPISODE_NOTIFIED_KEYS,

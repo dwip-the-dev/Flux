@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import okio.Buffer
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -22,6 +23,7 @@ object Http {
     // Bound for text bodies read into memory (get/request String returns).
     private const val MAX_TEXT_BODY_BYTES: Long = 8L * 1024 * 1024
     private const val MAX_COOKIES_PER_DOMAIN = 100
+    private const val MAX_COOKIE_DOMAINS = 500
     private const val MAX_REQUEST_REDIRECTS = 10
     private const val REQUEST_TOTAL_TIMEOUT_MS = 120_000L
     private const val SCRAPE_TOTAL_TIMEOUT_MS = 120_000L
@@ -54,7 +56,8 @@ object Http {
         val n = name.lowercase()
         return n == "cookie" || n == "cookie2" || n.contains("authorization") ||
             n.contains("token") || n.contains("secret") || n.contains("password") ||
-            n.contains("api-key") || n.contains("apikey")
+            n.contains("api-key") || n.contains("apikey") ||
+            n.contains("auth") || n.contains("session") || n.contains("cred")
     }
 
     // Caller headers OkHttp would otherwise throw on (CRLF/control chars) or
@@ -140,15 +143,26 @@ object Http {
         val bytes = try {
             InetAddress.getByName(host).address
         } catch (_: Exception) {
-            return false
+            // Fail closed: an unparseable colon-host is not provably public.
+            return true
         }
         if (bytes.size == 4) {
             return isNonPublicIpv4(IntArray(4) { bytes[it].toInt() and 0xFF })
         }
-        if (bytes.size != 16) return false
+        if (bytes.size != 16) return true
         fun u(i: Int) = bytes[i].toInt() and 0xFF
         if ((0 until 10).all { u(it) == 0 } && u(10) == 0xFF && u(11) == 0xFF) {
             return isNonPublicIpv4(intArrayOf(u(12), u(13), u(14), u(15)))
+        }
+        // NAT64 64:ff9b::/96 embeds an IPv4 in the last 4 bytes.
+        if (u(0) == 0x00 && u(1) == 0x64 && u(2) == 0xFF && u(3) == 0x9B &&
+            (4 until 12).all { u(it) == 0 }
+        ) {
+            return isNonPublicIpv4(intArrayOf(u(12), u(13), u(14), u(15)))
+        }
+        // 6to4 2002::/16 embeds an IPv4 in bytes 2..5.
+        if (u(0) == 0x20 && u(1) == 0x02) {
+            return isNonPublicIpv4(intArrayOf(u(2), u(3), u(4), u(5)))
         }
         if ((0 until 16).all { u(it) == 0 }) return true
         if ((0 until 15).all { u(it) == 0 } && u(15) == 1) return true
@@ -167,13 +181,32 @@ object Http {
         if (h.isEmpty()) return true
         if (h == "localhost" || h.endsWith(".localhost")) return true
         if (h == "metadata.google.internal" || h == "metadata.google.com" ||
-            h == "instance-data"
+            h == "instance-data" || h.endsWith(".metadata.oraclecloud.com")
         ) {
             return true
         }
         if (h.contains(':')) return isNonPublicIpv6(h)
         val v4 = parseIpv4Literal(h) ?: return false
         return isNonPublicIpv4(v4)
+    }
+
+    /**
+     * Validates a content URL (media/stream/subtitle/poster) that an addon or
+     * source hands us to fetch or play. http(s)-only, host required, no
+     * userinfo/backslash, length cap, and literal private/link-local/metadata
+     * hosts rejected. RFC1918 LAN hosts (TorrServe, local debrid) pass by
+     * design; DNS-rebinding is out of scope for this literal check.
+     */
+    internal fun isAcceptableContentUrl(url: String, maxLen: Int = 4096): Boolean {
+        if (url.isBlank() || url.length > maxLen) return false
+        if (url.contains('\\') || url.any { it.isWhitespace() || it.code < 0x20 }) return false
+        if (!url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) return false
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.host.isNotBlank() &&
+            parsed.username.isEmpty() &&
+            !isNonPublicHost(parsed.host)
     }
 
     internal fun isPublicSuffixDomain(domain: String): Boolean {
@@ -209,7 +242,7 @@ object Http {
     // Android Uri.parse in callers can disagree on the host; reject them at
     // the Http boundary instead of fetching a differently-parsed URL.
     internal fun isAcceptableUrlInput(url: String): Boolean =
-        !url.contains('\\') && url.none { (it.code < 0x20 && it.code != 0x09) || it.code == 0x7F }
+        !url.contains('\\') && url.none { it.code < 0x20 || it.code == 0x7F }
 
     private fun parseUrlInput(raw: String): HttpUrl? {
         val trimmed = raw.trim()
@@ -238,6 +271,17 @@ object Http {
                 if (host != domain && !host.endsWith(".$domain")) continue
                 if (!cookie.hostOnly && !isIpLiteral(domain) && isPublicSuffixDomain(domain)) continue
                 val list = cookieStore.computeIfAbsent(domain) { mutableListOf<Cookie>() }
+                // Global domain-key cap: evict the least-recently-expiring
+                // domain when a hostile host mints endless distinct domains.
+                // Never evict the domain being written.
+                while (cookieStore.size > MAX_COOKIE_DOMAINS) {
+                    val oldest = cookieStore.entries
+                        .filter { it.key != domain }
+                        .minByOrNull { (_, l) ->
+                            synchronized(l) { l.minOfOrNull { c -> c.expiresAt } ?: Long.MIN_VALUE }
+                        }?.key ?: break
+                    cookieStore.remove(oldest)
+                }
                 synchronized(list) {
                     list.removeAll { it.name == cookie.name && it.path == cookie.path }
                     if (cookie.expiresAt > now) {
@@ -286,14 +330,25 @@ object Http {
     // Media path (ExoPlayer/downloads/updater): auto-follow redirects for
     // CDN compatibility, but NEVER https->http downgrades (followSslRedirects
     // off): a redirect must not strip TLS from a credentialed media URL.
-    // OkHttp strips Authorization on cross-connection redirects and jar
-    // cookies stay domain-scoped (Secure cookies withheld on http); other
-    // caller headers are forwarded across redirects as browsers/media
-    // players do. No call timeout: streaming.
+    // A network interceptor additionally refuses public->non-public literal
+    // redirects (the auto path would otherwise 302 http media URLs into
+    // LAN/loopback targets unguarded).
     val playerClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            if (response.isRedirect) {
+                val to = request.url.resolve(response.header("Location") ?: "")
+                if (to != null && isPublicToNonPublicRedirect(request.url, to)) {
+                    response.close()
+                    throw IOException("Refusing redirect to non-public host ${to.host}")
+                }
+            }
+            response
+        }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
@@ -622,6 +677,9 @@ object Http {
             }
             if (!sameOrigin(currentUrl, nextUrl)) {
                 carried = carried.filterKeys { !isSensitiveHeader(it) }
+                // 307/308 replay the full body; never carry a caller body
+                // (may embed tokens) to a different origin.
+                if (redirectCode == 307 || redirectCode == 308) currentBody = null
                 val refKey = carried.keys.firstOrNull { it.equals("Referer", ignoreCase = true) }
                 if (refKey != null) {
                     val rewritten = carried.toMutableMap()

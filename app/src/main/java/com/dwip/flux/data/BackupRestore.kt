@@ -274,6 +274,11 @@ object BackupRestore {
                 }
             }
             BackupData(version = version, exportedAtMs = exportedAtMs, entries = entries)
+        } catch (e: StackOverflowError) {
+            // StackOverflowError is thrown by org.json's recursive tokener on a
+            // deeply nested 8M-char payload: catch it explicitly so the
+            // restore of a crafted backup cannot crash the whole process.
+            null
         } catch (e: Exception) {
             null
         }
@@ -386,7 +391,9 @@ object BackupRestore {
     private fun parseStringSet(array: JSONArray?): Set<String>? {
         if (array == null) return null
         val out = LinkedHashSet<String>()
-        for (i in 0 until array.length()) {
+        // Cap elements: a tiny-element 8M-char array could otherwise force a
+        // multi-million-entry set (heap spike on low-end devices).
+        for (i in 0 until minOf(array.length(), MAX_BACKUP_ENTRIES)) {
             val element = array.opt(i)
             if (element is String) out.add(element)
         }
@@ -425,8 +432,17 @@ object BackupRestore {
      *   is stripped — DownloadService writes/truncates and deletes whatever
      *   path a task's `localUri` names.
      */
-    private fun sanitizeRestoredEntry(key: String, value: Any): Any? {
-        if (value !is String) return value
+    internal fun sanitizeRestoredEntry(key: String, value: Any): Any? {
+        if (value !is String) {
+            // Non-string values pass through today, but PIN verifier flags and
+            // the PIN gate must never be injectable via restore: drop them.
+            val k = key.lowercase()
+            if (k.contains("password") || k.contains("oauth_state") ||
+                k.contains("code_verifier") || k == "lan_cast_token_v1" ||
+                k == "require_pin_on_launch_v1" || k == "lock_settings_with_pin_v1"
+            ) return null
+            return value
+        }
         return when {
             key in HTTP_URL_KEYS -> {
                 val v = value.trim()
@@ -442,6 +458,11 @@ object BackupRestore {
                 disablePlugins = key in PLUGIN_KEYS,
             ) ?: value
             key == DOWNLOADS_KEY -> sanitizeRestoredDownloads(value) ?: value
+            key.startsWith("profile_password_pin_v1") || key == "require_pin_on_launch_v1" ||
+                key == "lock_settings_with_pin_v1" || key == "lan_cast_token_v1" ||
+                key.contains("oauth_state", ignoreCase = true) ||
+                key.contains("code_verifier", ignoreCase = true) ||
+                key.contains("password", ignoreCase = true) -> null
             else -> value
         }
     }
@@ -483,17 +504,27 @@ object BackupRestore {
             val obj = arr.optJSONObject(i) ?: continue
             // Resume only on the user's explicit tap in Library: a restored
             // in-flight task must not auto-fetch. Terminal states
-            // (COMPLETED/FAILED) and PAUSED keep their meaning.
+            // (COMPLETED/FAILED) and PAUSED keep their meaning; anything
+            // missing/unparseable defaults to QUEUED downstream, so force
+            // PAUSED unless the status is explicitly recognized.
             val status = obj.optString("status")
-            if (status.equals("QUEUED", ignoreCase = true) || status.equals("DOWNLOADING", ignoreCase = true)) {
+            val recognized = listOf("PAUSED", "COMPLETED", "FAILED", "CANCELLED")
+            if (recognized.none { it.equals(status, ignoreCase = true) }) {
                 obj.put("status", "PAUSED")
             }
             if (obj.has("localUri") && !obj.isNull("localUri")) {
                 val localUri = obj.optString("localUri").trim()
+                // Canonicalize before the prefix test: a raw substring check
+                // let "../../../" escape the marker. Only content:// or a
+                // canonical file:// path under this app's external folder may
+                // survive (DownloadService truncates/deletes what it names).
                 val keep = localUri.isEmpty() ||
                     localUri.startsWith("content://", ignoreCase = true) ||
                     (localUri.startsWith("file://", ignoreCase = true) &&
-                        localUri.contains(APP_EXTERNAL_FILE_MARKER))
+                        runCatching {
+                            java.io.File(java.net.URI(localUri)).canonicalPath
+                                .startsWith(APP_EXTERNAL_FILE_MARKER)
+                        }.getOrDefault(false))
                 if (!keep) obj.remove("localUri")
             }
             out.put(obj)

@@ -396,7 +396,7 @@ internal fun ExoEngineView(
     LaunchedEffect(player) {
         latestOnBindControls(
             {
-                runCatching {
+                if (!playerReleased) runCatching {
                     if (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)) player.pause() else player.play()
                 }
             },
@@ -407,7 +407,7 @@ internal fun ExoEngineView(
                 }
             },
             { spd ->
-                EnginePlaybackPolicy.sanitizeSpeed(spd)?.let { safe ->
+                if (!playerReleased) EnginePlaybackPolicy.sanitizeSpeed(spd)?.let { safe ->
                     runCatching { player.setPlaybackSpeed(safe) }
                 }
             },
@@ -501,7 +501,9 @@ internal fun ExoEngineView(
                     latestSubtitles + extSub
                 }
                 itemBuilder.setSubtitleConfigurations(
-                    subsForItem.map { sub ->
+                    // Cap side-loaded subs: Exo fetches every configuration at
+                    // prepare, so thousands of hostile entries = fetch storm.
+                    subsForItem.take(32).map { sub ->
                         Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                             .setId(sub.url)
                             .setMimeType(EnginePlaybackPolicy.subtitleMimeType(sub.url))
@@ -577,7 +579,7 @@ internal fun ExoEngineView(
         val builder = Media3Item.Builder().setUri(url)
         if (isHls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         if (subtitles.isNotEmpty()) {
-            val subConfigs = subtitles.map { sub ->
+            val subConfigs = subtitles.take(32).map { sub ->
                 val mime = EnginePlaybackPolicy.subtitleMimeType(sub.url)
                 Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                     // URL as configuration id + source-qualified label: this is
@@ -646,14 +648,16 @@ internal fun ExoEngineView(
                 latestTracks = tracks
                 val list = mutableListOf<PlayerTrackInfo>()
                 tracks.groups.forEachIndexed { gIdx, grp ->
+                    if (list.size >= 128) return@forEachIndexed
                     if (grp.type == C.TRACK_TYPE_AUDIO || grp.type == C.TRACK_TYPE_TEXT) {
                         val isAudio = grp.type == C.TRACK_TYPE_AUDIO
                         for (tIdx in 0 until grp.length) {
+                            if (list.size >= 128) break
                             val fmt = grp.getTrackFormat(tIdx)
                             val supported = grp.isTrackSupported(tIdx)
                             val label = listOfNotNull(
-                                fmt.label?.takeIf { it.isNotBlank() },
-                                fmt.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(),
+                                fmt.label?.takeIf { it.isNotBlank() }?.take(128),
+                                fmt.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase()?.take(32),
                             ).distinct().joinToString(" · ").ifBlank {
                                 if (isAudio) "Audio ${tIdx + 1}" else "Subtitle ${tIdx + 1}"
                             }

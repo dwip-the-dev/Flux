@@ -226,7 +226,14 @@ object AniListClient {
         val trimmedUrl = url?.trim()?.takeIf { it.isNotBlank() } ?: return false
         val trimmedRedirect = redirectUri.trim()
         if (trimmedRedirect.isEmpty()) return false
-        return trimmedUrl.lowercase().startsWith(trimmedRedirect.lowercase())
+        val lowerUrl = trimmedUrl.lowercase()
+        val lowerRedirect = trimmedRedirect.lowercase()
+        if (!lowerUrl.startsWith(lowerRedirect)) return false
+        // Boundary check: `flux://anilist-auth-evil/...` must not match the
+        // `flux://anilist-auth` redirect prefix. The next char must end the
+        // URI or be a separator.
+        val next = lowerUrl.getOrNull(lowerRedirect.length) ?: return true
+        return next == '?' || next == '#' || next == '/' || next == '&'
     }
 
     /** Fragment params taking precedence over query params; null for null/blank [url]. */
