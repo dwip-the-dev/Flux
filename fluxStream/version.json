@@ -1,8 +1,8 @@
 {
-  "version": 7,
+  "version": 8,
   "files": {
-    "index.html": "83298b0c470893e950ec4c6a6f99438d04e72245a7fc035677d6e7e42e90c8fa",
+    "index.html": "09b9df536d1b04a8a177941d8d1c452d91e3955b137e588f25180fa7a0e8d97b",
     "style.css": "b651d3219c4ca3da7a077ed277f6954e5b1f435577a7ecd027ad799066ad1f50",
-    "app.js": "0c0c24d1cc74d90346cd9ebc8c90c1a2debfd998fa6a8d3849bdc63f43378b36"
+    "app.js": "f08440c2e5b8ef507108f167012c47e60299bdddf7635486ec3fcf7297dc2521"
   }
 }
