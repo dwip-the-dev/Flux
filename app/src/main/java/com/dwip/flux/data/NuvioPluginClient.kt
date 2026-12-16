@@ -83,6 +83,7 @@ object NuvioPluginClient {
     private const val MAX_SCRIPT_BYTES = 4_000_000L
     private const val MAX_MANIFEST_PLUGINS = 1_000
     private const val MAX_RAW_STREAMS_CHARS = 4_000_000
+    private const val MAX_AGGREGATED_LINKS = 5_000
 
     // SHA-256 hex of the canonical (public-http-upgraded) script URL, used
     // for cache filenames instead of the collision-prone String hash code.
@@ -232,7 +233,15 @@ object NuvioPluginClient {
     ): List<FileLink> = coroutineScope {
         val out = java.util.Collections.synchronizedList(mutableListOf<FileLink>())
         fetchPluginStreamsStreaming(plugins, tmdbId, kind, season, episode, imdbId, title, year) { chunk ->
-            out.addAll(chunk)
+            // Cap total output: even with per-plugin limits, 1000 plugins
+            // each yielding up to MAX_LINKS_PER_PLUGIN could produce 500,000
+            // FileLinks, each with strings/headers. Cap at 5000.
+            synchronized(out) {
+                if (out.size < MAX_AGGREGATED_LINKS) {
+                    val space = MAX_AGGREGATED_LINKS - out.size
+                    out.addAll(chunk.take(space))
+                }
+            }
         }
         out.toList()
     }

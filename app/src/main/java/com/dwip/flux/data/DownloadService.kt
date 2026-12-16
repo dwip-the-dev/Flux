@@ -498,6 +498,7 @@ class DownloadService : Service() {
     companion object {
         private const val CHANNEL_ID = "flux_downloads"
         private const val NOTIF_ID = 4102
+        private const val MAX_QUEUE_SIZE = 500
         const val ACTION_START = "com.dwip.flux.DOWNLOAD_START"
         const val ACTION_PAUSE = "com.dwip.flux.DOWNLOAD_PAUSE"
         const val ACTION_RESUME = "com.dwip.flux.DOWNLOAD_RESUME"
@@ -516,10 +517,28 @@ class DownloadService : Service() {
         fun enqueue(context: Context, task: DownloadTask) {
             // Append (FIFO): list order is execution order, so prepending let
             // each new task jump ahead of older queued ones (starvation under
-            // sustained enqueues).
+            // sustained enqueues). Bound the queue so a runaway caller cannot
+            // grow the in-memory list (and its persisted copy) without limit:
+            // drop the oldest terminal entries first, then refuse if still full.
+            var accepted = true
             mutateDownloads { list ->
-                list.filterNot { it.id == task.id } + task.copy(status = DownloadStatus.QUEUED)
+                val deduped = list.filterNot { it.id == task.id }
+                if (deduped.size >= MAX_QUEUE_SIZE) {
+                    val trimmed = deduped.filterNot {
+                        it.status == DownloadStatus.COMPLETED ||
+                            it.status == DownloadStatus.FAILED ||
+                            it.status == DownloadStatus.CANCELLED
+                    }
+                    if (trimmed.size >= MAX_QUEUE_SIZE) {
+                        accepted = false
+                        return@mutateDownloads list
+                    }
+                    trimmed + task.copy(status = DownloadStatus.QUEUED)
+                } else {
+                    deduped + task.copy(status = DownloadStatus.QUEUED)
+                }
             }
+            if (!accepted) return
             val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -723,7 +742,11 @@ class DownloadService : Service() {
             // which previously failed the whole download with a misleading
             // "could not open folder" error.
             val cleanTitle = title.replace(Regex("[^A-Za-z0-9._ -]"), "").trim()
-                .replace(" ", "_").take(100).ifBlank { "FluxVideo" }
+                .replace(" ", "_").take(100)
+                // Defensive: a dots-only title would make File(dir, name)
+                // resolve oddly if ever used without an extension.
+                .let { t -> if (t.all { it == '.' }) "" else t }
+                .ifBlank { "FluxVideo" }
             val q = quality?.replace(Regex("[^A-Za-z0-9]"), "")?.take(16)?.takeIf { it.isNotBlank() }
             return listOfNotNull(cleanTitle, q).joinToString("_") + ".$ext"
         }

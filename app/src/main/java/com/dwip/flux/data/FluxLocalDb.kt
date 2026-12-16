@@ -48,6 +48,12 @@ object FluxDbPolicy {
     const val INDEX_STREAM_EXPIRES_AT = "idx_stream_cache_expires_at"
     const val INDEX_EPISODE_SERIES_KEY = "idx_episode_guide_series_key"
 
+    // Row/TTL caps for the stream cache: resolved payloads are re-derivable,
+    // so the table must not grow without bound (one row per resolved URL).
+    private const val MAX_STREAM_CACHE_ROWS = 2_000
+    private const val MAX_STREAM_CACHE_TTL_MS = 24L * 60 * 60 * 1_000
+    private const val MAX_EPISODES_PER_SERIES = 2_000
+
     /**
      * Stable cache key for a stream URL: lowercase hex SHA-256 (64 chars) of
      * the trimmed URL encoded as UTF-8. URLs differing only in surrounding
@@ -407,11 +413,14 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     ) {
         if (url.isBlank()) return
         val trimmedUrl = url.trim()
+        // Cap the TTL: a caller (or hostile future source) must not pin a
+        // resolved URL in the cache indefinitely.
+        val cappedTtl = ttlMs.coerceAtMost(MAX_STREAM_CACHE_TTL_MS)
         val values = ContentValues().apply {
             put(FluxDbPolicy.COL_STREAM_URL_HASH, FluxDbPolicy.streamCacheKey(trimmedUrl))
             put(FluxDbPolicy.COL_STREAM_URL, trimmedUrl)
             put(FluxDbPolicy.COL_STREAM_RESOLVED_JSON, resolvedJson)
-            put(FluxDbPolicy.COL_STREAM_EXPIRES_AT, FluxDbPolicy.cacheExpiryMs(nowMs, ttlMs))
+            put(FluxDbPolicy.COL_STREAM_EXPIRES_AT, FluxDbPolicy.cacheExpiryMs(nowMs, cappedTtl))
         }
         withDatabase(writable = true) { db ->
             db.insertWithOnConflict(
@@ -420,6 +429,28 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
                 values,
                 SQLiteDatabase.CONFLICT_REPLACE,
             )
+            // Bound the table: drop expired rows first, then trim past the
+            // row cap keeping the newest entries.
+            db.delete(
+                FluxDbPolicy.TABLE_STREAM_CACHE,
+                "${FluxDbPolicy.COL_STREAM_EXPIRES_AT} > 0 AND ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} <= ?",
+                arrayOf(nowMs.toString()),
+            )
+            val count = db.query(
+                FluxDbPolicy.TABLE_STREAM_CACHE,
+                arrayOf("COUNT(*)"),
+                null, null, null, null, null,
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            if (count > MAX_STREAM_CACHE_ROWS) {
+                val excess = count - MAX_STREAM_CACHE_ROWS
+                db.delete(
+                    FluxDbPolicy.TABLE_STREAM_CACHE,
+                    "${FluxDbPolicy.COL_STREAM_URL_HASH} IN (" +
+                        "SELECT ${FluxDbPolicy.COL_STREAM_URL_HASH} FROM ${FluxDbPolicy.TABLE_STREAM_CACHE} " +
+                        "ORDER BY ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} ASC LIMIT $excess)",
+                    null,
+                )
+            }
         }
     }
 
@@ -502,6 +533,9 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun putEpisodes(seriesKey: String, episodes: List<EpisodeGuideRow>) {
         if (seriesKey.isBlank() || episodes.isEmpty()) return
+        // Cap a single guide: one automatic 30-episode-per-season multi-season
+        // dump is far under this; a hostile 100k-list must not flood the DB.
+        val capped = episodes.take(MAX_EPISODES_PER_SERIES)
         withDatabase(writable = true) { db ->
             db.beginTransaction()
             try {
@@ -510,12 +544,12 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
                     "${FluxDbPolicy.COL_EPISODE_SERIES_KEY} = ?",
                     arrayOf(seriesKey),
                 )
-                episodes.forEach { episode ->
+                capped.forEach { episode ->
                     val values = ContentValues().apply {
                         put(FluxDbPolicy.COL_EPISODE_SERIES_KEY, seriesKey)
                         put(FluxDbPolicy.COL_EPISODE_SEASON, episode.season)
                         put(FluxDbPolicy.COL_EPISODE_EPISODE, episode.episode)
-                        put(FluxDbPolicy.COL_EPISODE_TITLE, episode.title)
+                        put(FluxDbPolicy.COL_EPISODE_TITLE, episode.title?.take(512))
                         put(FluxDbPolicy.COL_EPISODE_AIR_EPOCH_MS, episode.airEpochMs)
                     }
                     db.insertWithOnConflict(

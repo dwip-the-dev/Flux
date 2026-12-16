@@ -7,12 +7,11 @@ import com.ead.lib.moongetter.client.request.Request
 import com.ead.lib.moongetter.client.response.Response
 import com.ead.lib.moongetter.client.response.body.ResponseBody
 import com.ead.lib.moongetter.client.response.url.Url
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -60,7 +59,59 @@ class FluxMoonClient(
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            // baseClient auto-follows redirects, which would let a hostile
+            // embed host bounce the extractor's request (and its forwarded
+            // Cookie/X-* headers) to LAN/loopback targets. Follow manually so
+            // each hop gets the same literal non-public check as Http.get.
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
+    }
+
+    /**
+     * Manual redirect follower: each hop gets the literal non-public check,
+     * https->http downgrades are refused, and headers are re-evaluated
+     * against the current hop so Cookie/X-* never cross to another host.
+     */
+    private fun executeFollowingRedirects(initial: okhttp3.Request, body: okhttp3.RequestBody?): Response {
+        var current = initial
+        var redirects = 0
+        while (true) {
+            val executed = httpClient.newCall(current).execute()
+            val code = executed.code
+            val location = if (code in REDIRECT_CODES && redirects < MAX_REDIRECTS) {
+                executed.header("Location")
+            } else {
+                null
+            }
+            if (location == null) {
+                return executed.use { readMoonResponse(it, bodyNeeded = true) }
+            }
+            val next = current.url.resolve(location)
+            if (next == null) {
+                // Unparseable Location: stop redirecting and return this
+                // response's body rather than chasing a bogus target.
+                return executed.use { readMoonResponse(it, bodyNeeded = true) }
+            }
+            executed.close()
+            if (current.url.isHttps && next.scheme != "https") {
+                throw IOException("Refusing https->http downgrade redirect")
+            }
+            if (Http.isNonPublicHost(next.host)) {
+                throw IOException("Refusing redirect to non-public host ${next.host}")
+            }
+            val sameHost = next.host.equals(current.url.host, ignoreCase = true)
+            val keepsBody = code == 307 || code == 308
+            val rebuilt = okhttp3.Request.Builder()
+                .url(next)
+                .method(if (keepsBody) current.method else "GET", if (keepsBody) body else null)
+            current.headers.toMultimap().forEach { (name, values) ->
+                val drop = !sameHost && (Http.isSensitiveHeader(name) || name.equals("cookie", true))
+                if (!drop) values.forEach { rebuilt.addHeader(name, it) }
+            }
+            current = rebuilt.build()
+            redirects++
+        }
     }
 
     override suspend fun <T> request(request: Request<T>): Response {
@@ -69,27 +120,21 @@ class FluxMoonClient(
         Http.cleanRequestHeaders(request.headers).forEach { (name, value) ->
             builder.addHeader(name, value)
         }
-        when (request.method) {
+        val method = request.method
+        val requestBody = if (method == HttpMethod.POST) buildRequestBody(request) else null
+        val okhttpRequest = when (method) {
             HttpMethod.GET -> if (request.isResponseBodyNeeded) builder.get() else builder.head()
-            HttpMethod.POST -> builder.post(buildRequestBody(request))
+            HttpMethod.POST -> builder.post(requestBody!!)
+        }.build()
+        // Reject non-public literal targets up front (same policy as
+        // Http.get's initial-URL handling for scraper traffic) and follow
+        // redirects manually so extractor sessions cannot be bounced to
+        // LAN/loopback hosts by a hostile embed.
+        if (Http.isNonPublicHost(okhttpRequest.url.host)) {
+            throw IOException("Refusing request to non-public host ${okhttpRequest.url.host}")
         }
-        val call = httpClient.newCall(builder.build())
-        return suspendCancellableCoroutine { continuation ->
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWith(Result.failure(e))
-                }
-
-                override fun onResponse(call: Call, response: OkHttpResponse) {
-                    try {
-                        val mapped = response.use { readMoonResponse(it, request.isResponseBodyNeeded) }
-                        if (continuation.isActive) continuation.resumeWith(Result.success(mapped))
-                    } catch (t: Throwable) {
-                        if (continuation.isActive) continuation.resumeWith(Result.failure(t))
-                    }
-                }
-            })
-            continuation.invokeOnCancellation { runCatching { call.cancel() } }
+        return withContext(Dispatchers.IO) {
+            executeFollowingRedirects(okhttpRequest, requestBody)
         }
     }
 
@@ -137,6 +182,8 @@ class FluxMoonClient(
         private const val MIN_TIMEOUT_MS = 1_000L
         private const val MAX_TIMEOUT_MS = 120_000L
         private const val MAX_BODY_BYTES = 8L * 1024 * 1024
+        private const val MAX_REDIRECTS = 8
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaTypeOrNull()
 

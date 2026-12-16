@@ -606,7 +606,53 @@ class GenericWordPressSource(
 ) : Source {
 
     // Normalized once (trimmed, no trailing slash) so home/search/detail joins are consistent.
-    val baseUrl: String = baseUrl.trim().trimEnd('/')
+    // Loopback/link-local/metadata bases are rejected up front: a malicious or
+    // misconfigured custom base must not let the scraper probe LAN/loopback
+    // services on home/search. RFC1918 LAN servers remain allowed by design.
+    val baseUrl: String = baseUrl.trim().trimEnd('/').let { cleaned ->
+        val host = cleaned.toHttpUrlOrNull()?.host ?: return cleaned
+        require(!isLoopbackOrLinkLocal(host)) { "Refusing loopback/link-local base $host" }
+        cleaned
+    }
+
+    private fun isLoopbackOrLinkLocal(host: String): Boolean {
+        val h = host.lowercase()
+        if (h == "localhost" || h.endsWith(".localhost")) return true
+        if (h.contains(':')) {
+            // IPv6: loopback, unspecified, link-local and ULA literals.
+            return h == "::1" || h == "::" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd") ||
+                h.startsWith("[::1]") || h.startsWith("[fe80:")
+        }
+        val b = parseIpv4ShortForm(host) ?: return false
+        return b[0] == 127 || b[0] == 0 || (b[0] == 169 && b[1] == 254)
+    }
+
+    private fun parseIpv4ShortForm(host: String): IntArray? {
+        // Same folding as Http.parseIpv4Literal's short forms (bare decimal /
+        // hex / octal) so `http://2130706433/` can't slip through as an int.
+        return host.split('.').let { parts ->
+            if (parts.size == 1) {
+                // bare decimal / hex / octal integer -> treat as inet_aton short form
+                parseAtonPart(parts[0])?.let { v ->
+                    intArrayOf(
+                        ((v shr 24) and 0xFF).toInt(), ((v shr 16) and 0xFF).toInt(),
+                        ((v shr 8) and 0xFF).toInt(), (v and 0xFF).toInt(),
+                    )
+                }
+            } else if (parts.size == 4) {
+                IntArray(4) { parts[it].toIntOrNull() ?: -1 }.takeIf { it.all { it in 0..255 } }
+            } else null
+        }
+    }
+
+    private fun parseAtonPart(p: String): Long? = when {
+        p.isEmpty() -> null
+        p.startsWith("0x", ignoreCase = true) -> p.substring(2).toLongOrNull(16)
+        p.length > 1 && p[0] == '0' && p.all { it in '0'..'7' } -> p.toLongOrNull(8)
+        p.all { it.isDigit() } -> p.toLongOrNull()
+        else -> null
+    }
 
     override suspend fun home(): List<MediaItem> {
         // Degrade like the other sources: a failed/non-2xx/challenged page is

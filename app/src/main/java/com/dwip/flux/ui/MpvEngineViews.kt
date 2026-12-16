@@ -190,6 +190,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private const val MAX_EXTERNAL_SUBTITLES = 32
+
 @Composable
 internal fun MpvEngineView(
     url: String,
@@ -646,6 +648,11 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     fun isReleased(): Boolean = released.get()
 
+    private fun sanitizeMpvHeaderValue(value: String): String =
+        value.replace(Regex("[\\r\\n\\x00-\\x1F\\x7F]"), " ")
+            .replace("\\", "\\\\")
+            .replace(",", "\\,")
+
     suspend fun loadUrl(
         url: String,
         headers: Map<String, String>,
@@ -655,15 +662,22 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         surfaceReady.await()
         exec {
             val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: Http.UA
-            mpv.setPropertyString("user-agent", ua)
+            mpv.setPropertyString("user-agent", sanitizeMpvHeaderValue(ua))
             val others = headers.filterKeys { !it.equals("User-Agent", true) }
-                .map { (k, v) -> "$k: ${v.replace(",", "\\,")}" }
+                .map { (k, v) ->
+                    // Escape backslash first so an embedded `\,` in a value
+                    // cannot smuggle a new header field out of its string.
+                    "$k: ${sanitizeMpvHeaderValue(v)}"
+                }
                 .joinToString(",")
             mpv.setPropertyString("http-header-fields", others)
             mpv.setPropertyBoolean("pause", startPaused)
             pausedState = startPaused
             mpv.command("loadfile", url, "replace")
-            subtitles.forEachIndexed { idx, sub ->
+            // Cap side-loaded subtitles: every entry is a sub-add (and, for
+            // Exo, a prepare-time fetch). A hostile addon response with
+            // thousands of entries would otherwise trigger a fetch storm.
+            subtitles.take(MAX_EXTERNAL_SUBTITLES).forEachIndexed { idx, sub ->
                 val flag = if (idx == 0) "select" else "auto"
                 mpv.command("sub-add", sub.url, flag, sub.lang.uppercase(), sub.lang)
             }
@@ -676,11 +690,14 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             val count = (mpv.getPropertyInt("track-list/count") ?: 0).coerceIn(0, 128)
             buildList {
                 for (i in 0 until count) {
+                    // Re-check per iteration: dispose may release mpv while
+                    // this loop runs on the event thread.
+                    if (released.get()) break
                     val type = mpv.getPropertyString("track-list/$i/type").orEmpty()
                     if (type != "audio" && type != "sub") continue
                     val id = mpv.getPropertyInt("track-list/$i/id")?.toString() ?: continue
-                    val title = mpv.getPropertyString("track-list/$i/title")?.takeIf { it.isNotBlank() }
-                    val lang = mpv.getPropertyString("track-list/$i/lang")?.takeIf { it.isNotBlank() }?.uppercase()
+                    val title = mpv.getPropertyString("track-list/$i/title")?.takeIf { it.isNotBlank() }?.take(128)
+                    val lang = mpv.getPropertyString("track-list/$i/lang")?.takeIf { it.isNotBlank() }?.uppercase()?.take(32)
                     val selected = mpv.getPropertyBoolean("track-list/$i/selected") == true
                     val externalFilename = mpv.getPropertyString("track-list/$i/external-filename")?.takeIf { it.isNotBlank() }
                     val label = listOfNotNull(title, lang).distinct().joinToString(" · ")
@@ -768,9 +785,12 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
                 ?: (mpv.getPropertyInt("chapters") ?: 0)
             val count = ChapterList.clampedChapterCount(claimedCount)
             for (i in 0 until count) {
+                // Re-check per iteration: dispose may release mpv while this
+                // runs on the event thread.
+                if (released.get()) break
                 val startSec = mpv.getPropertyDouble("chapter-list/$i/time") ?: continue
                 if (!startSec.isFinite()) continue
-                val title = mpv.getPropertyString("chapter-list/$i/title").orEmpty()
+                val title = mpv.getPropertyString("chapter-list/$i/title").orEmpty().take(256)
                 raw += PlayerChapter(
                     title = title,
                     startMs = EnginePlaybackPolicy.clampReportedMs((startSec * 1000.0).toLong()),
@@ -816,6 +836,8 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             val next = !(runCatching { mpv.getPropertyBoolean("pause") }.getOrNull() ?: pausedState)
             pausedState = next
             mpv.setPropertyBoolean("pause", next)
+            // Don't hold audio focus while paused; re-request on resume.
+            if (next) abandonAudioFocus() else requestAudioFocus()
         }
     }
 
@@ -824,6 +846,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         exec {
             pausedState = paused
             mpv.setPropertyBoolean("pause", paused)
+            if (paused) abandonAudioFocus() else requestAudioFocus()
         }
     }
 

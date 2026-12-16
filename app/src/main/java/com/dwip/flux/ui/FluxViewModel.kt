@@ -3997,6 +3997,10 @@ class FluxViewModel : ViewModel() {
     fun switchProfile(profileId: String) {
         syncGeneration.incrementAndGet()
         simklSyncGeneration.incrementAndGet()
+        // Refresh single-flight caches are keyed by token, not profile: drop
+        // them so a tuple minted for the previous profile's token is never
+        // handed to the next profile's sync.
+        TraktClient.clearRefreshCache()
         // Everything profile-scoped (profiles JSON + ~10 JSON-backed prefs
         // reads + the legacy-PIN migration write) used to parse/serialize
         // synchronously on the main thread inside this click handler —
@@ -6285,6 +6289,7 @@ class FluxViewModel : ViewModel() {
         traktDeviceCode = null
         pendingTraktOAuthState = null; prefs.traktOAuthState = ""; prefs.traktCodeVerifier = ""
         traktSyncBusy = false
+        TraktClient.clearRefreshCache()
         traktStatusMessage = "Disconnected from Trakt (local device tracking active)"
     }
 

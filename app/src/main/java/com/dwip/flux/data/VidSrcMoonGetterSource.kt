@@ -35,6 +35,7 @@ import com.ead.lib.moongetter.voe.factory.VoeFactory
 import com.ead.lib.moongetter.xtwitter.factory.XTwitterFactory
 import com.ead.lib.moongetter.yourupload.factory.YourUploadFactory
 import kotlinx.coroutines.CancellationException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import java.util.Locale
 
@@ -213,8 +214,13 @@ object VidSrcMoonGetterSource {
     private fun isUsableHttpUrl(url: String): Boolean {
         val trimmed = url.trim()
         if (trimmed.isBlank() || trimmed.any { it.isWhitespace() || it.code < 0x20 }) return false
-        return trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
+        if (trimmed.length > 8192) return false
+        val parsed = runCatching { trimmed.toHttpUrlOrNull() }.getOrNull() ?: return false
+        if (parsed.scheme != "http" && parsed.scheme != "https") return false
+        if (parsed.username.isNotEmpty() || trimmed.contains('\\')) return false
+        // Skip loopback/link-local/metadata/ULA targets mined out of pages;
+        // those are never legitimate embed player frames or API endpoints.
+        return !Http.isNonPublicHost(parsed.host)
     }
 
     /** Absolutizes [raw] against [pageUrl] for the common relative shapes. */

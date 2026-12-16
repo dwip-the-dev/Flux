@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -445,7 +446,16 @@ object PersonalMediaServerClient {
 
     private fun plexImageUrl(baseUrl: String, path: String?): String? {
         val clean = path?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
-        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        val baseHost = normalizeBaseUrl(baseUrl).toHttpUrlOrNull()?.host
+        if (clean.startsWith("http://") || clean.startsWith("https://")) {
+            // A Plex server may hand back an absolute thumb/art URL: only keep
+            // it when it points at the configured server itself, so a hostile
+            // server cannot turn an image fetch into SSRF/probe of arbitrary
+            // hosts (and never leak a future X-Plex-Token there).
+            val parsed = runCatching { clean.toHttpUrlOrNull() }.getOrNull() ?: return null
+            if (baseHost != null && parsed.host.equals(baseHost, ignoreCase = true)) return clean
+            return null
+        }
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank()) return clean
         return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
