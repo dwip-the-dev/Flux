@@ -138,7 +138,8 @@ class BlackScreenPolicyTest {
 
     @Test
     fun noFirstFrameHandsOffOnlyWhenPlayingReadyAndAdvanced() {
-        val handoff = { elapsed: Long, pos: Long, playing: Boolean, ready: Boolean, frame: Boolean ->
+        // (elapsedMs, positionMs, isPlaying, playbackReady, firstFrameRendered)
+        fun handoff(elapsed: Long, pos: Long, playing: Boolean, ready: Boolean, frame: Boolean) =
             ExoSilentBlackPolicy.shouldHandoffNoFirstFrame(
                 audioOnly = false,
                 firstFrameRendered = frame,
@@ -147,14 +148,13 @@ class BlackScreenPolicyTest {
                 isPlaying = playing,
                 playbackReady = ready,
             )
-        }
-        assertTrue(handoff(10_000L, 5_000L, playing = true, ready = true, frame = false))
+        assertTrue(handoff(10_000L, 5_000L, true, true, false))
         // Still inside the grace window.
-        assertFalse(handoff(3_000L, 900L, playing = true, ready = true, frame = false))
+        assertFalse(handoff(3_000L, 900L, true, true, false))
         // Paused or buffering: the watchdog must not fire.
-        assertFalse(handoff(30_000L, 5_000L, playing = false, ready = true, frame = false))
-        assertFalse(handoff(30_000L, 5_000L, playing = true, ready = false, frame = false))
+        assertFalse(handoff(30_000L, 5_000L, false, true, false))
+        assertFalse(handoff(30_000L, 5_000L, true, false, false))
         // A frame rendered at any point: definitely fine.
-        assertFalse(handoff(30_000L, 5_000L, playing = true, ready = true, frame = true))
+        assertFalse(handoff(30_000L, 5_000L, true, true, true))
     }
 }
