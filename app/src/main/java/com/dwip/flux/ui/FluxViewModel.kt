@@ -3936,7 +3936,7 @@ class FluxViewModel : ViewModel() {
         val opt = StreamOption(
             label = session.label,
             url = mediaUrl,
-            isHls = mediaUrl.substringBefore('?').lowercase().endsWith(".m3u8"),
+            isHls = com.dwip.flux.data.EmbedLinkExtractor.isPlaylist(mediaUrl),
             headers = mergedHeaders,
             subtitles = emptyList(),
         )
