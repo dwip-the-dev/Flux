@@ -86,13 +86,25 @@ object EmbedLinkExtractor {
         if (clean.isBlank() || clean.startsWith("blob:", ignoreCase = true)) return false
         if (isAdLikeUrl(clean)) return false
         val path = clean.substringBefore('?').substringBefore('#').lowercase()
-        return path.endsWith(".m3u8") || path.endsWith(".mpd") ||
-            path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv")
+        return path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv") ||
+            isPlaylistPath(path)
     }
 
-    fun isPlaylist(url: String): Boolean {
-        val path = url.substringBefore('?').substringBefore('#').lowercase()
-        return path.endsWith(".m3u8") || path.endsWith(".mpd")
+    fun isPlaylist(url: String): Boolean =
+        isPlaylistPath(url.substringBefore('?').substringBefore('#').lowercase())
+
+    /**
+     * Loose playlist shape: real embed CDNs serve playlists at extensionless
+     * paths (`/hls/<token>/…`, `…/playlist?…`) as often as `.m3u8`. A path
+     * merely containing a segment suffix does not qualify — `.ts` segment
+     * URLs contain neither marker. [path] must already be query-stripped
+     * and lowercased.
+     */
+    private fun isPlaylistPath(path: String): Boolean {
+        // Segment URLs live under /hls/ too but are not playlists.
+        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".aac")) return false
+        return path.contains(".m3u8") || path.endsWith(".mpd") ||
+            path.contains("/hls/") || path.contains("playlist")
     }
 
     // ------------------------------------------------------------ packed JS

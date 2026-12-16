@@ -8,6 +8,7 @@ import android.net.http.SslError
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -17,7 +18,9 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +59,7 @@ import com.dwip.flux.data.Http
 import com.dwip.flux.data.Util
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.Backdrop
+import androidx.webkit.WebViewCompat
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -96,8 +101,21 @@ fun EmbedPlayerScreen(
     var customView by remember(session.embedUrl) { mutableStateOf<View?>(null) }
     var customViewCallback by remember(session.embedUrl) { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
 
-    fun reportMedia(url: String, headers: Map<String, String>) {
+    // Every media-ish URL any detector saw (url -> isPlaylist), for the
+    // manual "Play in Flux" fallback. Auto-handoff needs a playlist;
+    // direct files recorded here can still be handed off on tap.
+    val candidates = remember(session.embedUrl) { mutableStateMapOf<String, Boolean>() }
+
+    fun recordCandidate(url: String) {
+        if (EmbedLinkExtractor.shouldCapture(url) && url !in candidates) {
+            candidates[url] = EmbedLinkExtractor.isPlaylist(url)
+        }
+    }
+
+    fun reportMedia(url: String, headers: Map<String, String>, force: Boolean = false) {
+        recordCandidate(url)
         if (!EmbedLinkExtractor.shouldCapture(url)) return
+        if (!force && !EmbedLinkExtractor.isPlaylist(url)) return
         if (!found.compareAndSet(false, true)) return
         // Some CDNs gate segments on cookies the page earned (clearance /
         // session); carry them into the native player when present.
@@ -113,6 +131,26 @@ fun EmbedPlayerScreen(
         webView?.post { latestOnMediaFound(url, merged) } ?: latestOnMediaFound(url, merged)
     }
 
+    // JS bridge: the document-start hook (injected into EVERY frame,
+    // including cross-origin player iframes the top-frame poll cannot see)
+    // reports fetch/XHR/video URLs here. Runs on the JavaBridge thread, so
+    // bounce to the WebView's main-thread queue before touching state.
+    val bridge = remember(session.embedUrl) {
+        object {
+            @JavascriptInterface
+            fun capture(url: String?) {
+                val clean = url?.trim().orEmpty()
+                if (clean.isBlank()) return
+                webView?.post {
+                    recordCandidate(clean)
+                    if (EmbedLinkExtractor.isPlaylist(clean)) {
+                        reportMedia(clean, emptyMap())
+                    }
+                }
+            }
+        }
+    }
+
     BackHandler { latestOnClose() }
 
     // JS poll (top frame): <video>.currentSrc + resource-timing entries.
@@ -126,7 +164,7 @@ fun EmbedPlayerScreen(
                     "if(s&&s.indexOf('blob:')!==0)return s;}" +
                     "var e=performance.getEntriesByType('resource');" +
                     "for(var i=e.length-1;i>=0;i--){var n=e[i].name;" +
-                    "if(n.indexOf('.m3u8')>=0)return n;}" +
+                    "if(n.indexOf('m3u8')>=0||n.indexOf('/hls/')>=0)return n;}" +
                     "return '';})()",
             ) { raw ->
                 val url = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
@@ -180,6 +218,7 @@ fun EmbedPlayerScreen(
                         ): WebResourceResponse? {
                             val url = request?.url?.toString().orEmpty()
                             Util.hostOf(url).lowercase().takeIf { h -> h.isNotBlank() }?.let(seenHosts::add)
+                            recordCandidate(url)
                             // Playlists only at intercept time: direct files
                             // are confirmed via the <video> poll so an ad's
                             // mp4 cannot win the race. Returning null lets
@@ -253,6 +292,15 @@ fun EmbedPlayerScreen(
                 }
                 root.addView(wv)
                 webView = wv
+                // Capture hook in every frame (cross-origin player iframes
+                // included): wrap fetch/XHR before page scripts run and
+                // report media URLs over the JS bridge. Best-effort on
+                // very old WebViews (document-start needs a new-enough
+                // WebView; the intercept + poll detectors still apply).
+                wv.addJavascriptInterface(bridge, "FluxEmbedBridge")
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(wv, EMBED_HOOK_JS, setOf("*"))
+                }
                 val loadHeaders = session.headers.filterKeys { key ->
                     key.equals("Referer", true) || key.equals("User-Agent", true)
                 }
@@ -303,21 +351,52 @@ fun EmbedPlayerScreen(
         }
 
         if (customView == null) {
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color.Black.copy(alpha = 0.62f))
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "Tap play inside the player — Flux switches to the native player when the stream is detected.",
-                    color = Color.White,
-                    style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
-                    textAlign = TextAlign.Center,
-                )
+                if (candidates.isNotEmpty()) {
+                    // A stream was observed but auto-handoff criteria were
+                    // not met (extensionless playlist, direct file, …):
+                    // let the user send the best candidate to the native
+                    // player explicitly while the WebView keeps playing.
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White)
+                            .clickable {
+                                val best = candidates.entries
+                                    .firstOrNull { it.value }
+                                    ?.key ?: candidates.keys.firstOrNull()
+                                if (best != null) reportMedia(best, emptyMap(), force = true)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 11.dp),
+                    ) {
+                        Text(
+                            text = "▶  Play in Flux player",
+                            color = Color.Black,
+                            style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                ) {
+                    Text(
+                        text = "Tap play inside the player — Flux switches to the native player when the stream is detected.",
+                        color = Color.White,
+                        style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
     }
@@ -331,6 +410,7 @@ fun EmbedPlayerScreen(
             // so the WebView is torn down exactly once.
             webView?.let { view ->
                 runCatching { view.stopLoading() }
+                runCatching { view.removeJavascriptInterface("FluxEmbedBridge") }
                 runCatching { view.evaluateJavascript("window.__fluxEmbedGone = true;", null) }
                 runCatching { view.webChromeClient = null }
                 runCatching { view.webViewClient = WebViewClient() }
@@ -339,6 +419,49 @@ fun EmbedPlayerScreen(
         }
     }
 }
+
+/**
+ * Document-start hook injected into EVERY frame (top page + cross-origin
+ * player iframes): wraps fetch/XHR before page scripts run and reports
+ * media-ish URLs to the FluxEmbedBridge. Also polls each frame's <video>
+ * element (currentSrc is a blob: URL under MSE, so those reports are
+ * filtered out app-side; the fetch/XHR reports are the useful ones).
+ * The bridge name in quotes: Kotlin raw-string interpolation is avoided by
+ * keeping the script free of `$` sequences (regex-free, string concat only).
+ */
+private val EMBED_HOOK_JS = """
+(function () {
+  if (window.__fluxEmbedHook) return;
+  window.__fluxEmbedHook = true;
+  function send(u) {
+    try {
+      if (u && window.FluxEmbedBridge) window.FluxEmbedBridge.capture(String(u));
+    } catch (e) {}
+  }
+  var of = window.fetch;
+  if (of) {
+    window.fetch = function () {
+      try {
+        var a0 = arguments[0];
+        send(a0 && a0.url ? a0.url : a0);
+      } catch (e) {}
+      return of.apply(this, arguments);
+    };
+  }
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    try { send(u); } catch (e) {}
+    return oo.apply(this, arguments);
+  };
+  function scan() {
+    try {
+      var v = document.querySelector('video');
+      if (v && (v.currentSrc || v.src)) send(v.currentSrc || v.src);
+    } catch (e) {}
+  }
+  setInterval(scan, 2000);
+})();
+""".trimIndent()
 
 /**
  * Main-frame navigation policy for the embed player: allow http(s) only,

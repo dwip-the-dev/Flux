@@ -73,6 +73,17 @@ class EmbedLinkExtractorTest {
     }
 
     @Test
+    fun capturePolicyAcceptsExtensionlessPlaylists() {
+        // Real embed CDNs serve playlists at extensionless /hls/ or
+        // "playlist" paths (the beta.24 capture missed those entirely).
+        assertTrue(EmbedLinkExtractor.isPlaylist("https://cdn.example.com/hls/9f3token/master"))
+        assertTrue(EmbedLinkExtractor.shouldCapture("https://cdn.example.com/hls/9f3token/master"))
+        assertTrue(EmbedLinkExtractor.isPlaylist("https://cdn.example.com/stream/playlist?id=42"))
+        assertTrue(EmbedLinkExtractor.isPlaylist("https://cdn.example.com/a/track.m3u8/child"))
+        assertFalse(EmbedLinkExtractor.isPlaylist("https://cdn.example.com/hls/seg0.ts"))
+    }
+
+    @Test
     fun capturePolicyRejectsAdsBlobsAndSegments() {
         assertFalse(EmbedLinkExtractor.shouldCapture("https://ads.example.com/preroll.m3u8"))
         assertFalse(EmbedLinkExtractor.shouldCapture("blob:https://player.example.com/1234"))
