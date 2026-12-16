@@ -362,6 +362,36 @@ class StreamResolver {
                                 ),
                             )
                         }
+                        // Generic embed-player pages (packed JS, JSON blobs):
+                        // the host-specific parsers above do not know these
+                        // players, so fall back to static media extraction.
+                        // Hotlink protection is keyed to this page, hence the
+                        // Referer/Origin headers on every lifted option.
+                        val embedHeaders = buildMap {
+                            put("Referer", page.url)
+                            val origin = Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
+                                .find(page.url)?.value.orEmpty()
+                            if (origin.isNotBlank()) put("Origin", origin)
+                        }
+                        EmbedLinkExtractor.extract(page.body, page.url).forEach { media ->
+                            addOption(
+                                options,
+                                StreamOption(
+                                    labelForDirect(media), media,
+                                    headers = embedHeaders,
+                                    prefersMpv = hintPrefersMpv || shouldPreferMpv(media),
+                                ),
+                            )
+                        }
+                        // Player iframes embedded in the page are hops too:
+                        // some file pages only expose the stream one frame
+                        // deep, and that frame's static HTML may carry it.
+                        doc.select("iframe[src]")
+                            .map { it.absUrl("src").ifBlank { it.attr("src") } }
+                            .filter { it.startsWith("http", ignoreCase = true) && !EmbedLinkExtractor.isAdLikeUrl(it) }
+                            .distinct()
+                            .take(3)
+                            .forEach { queue.add(Hop(it, page.url, hop.depth + 1)) }
                     }
                 }
             } catch (e: CancellationException) {
@@ -446,8 +476,9 @@ class StreamResolver {
     }
 
     private fun shouldPreferMpv(text: String): Boolean {
-        if (DeviceCapabilities.current.decodes4kHevcMain10) return false
-        return Util.isLikelyHevc10Bit(text) || Util.qualityOf(text).equals("4K", ignoreCase = true)
+        return DeviceCapabilities.prefersMpvFor(text, Util.isLikelyHevc10Bit(text)) ||
+            (!DeviceCapabilities.current.decodes4kHevcMain10 &&
+                Util.qualityOf(text).equals("4K", ignoreCase = true))
     }
 
     private suspend fun resolveServerOption(option: StreamOption, referer: String): StreamOption? {

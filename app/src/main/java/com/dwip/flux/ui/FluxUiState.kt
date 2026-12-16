@@ -198,11 +198,27 @@ data class PlayerSession(
     val activeSeason: Int? = null,
     val activeEpisode: Int? = null,
     val switchingSource: Boolean = false,
+    /** Terminal: auto-failover ran out of backup candidates. The player
+     *  surfaces this as a real error instead of buffering forever. */
+    val failoverExhausted: Boolean = false,
     val introSkipData: IntroSkipData = IntroSkipData(),
     val failoverBanner: String? = null,
     val nextEpisodeLabel: String? = null,
     val nextEpisodePrefetched: Boolean = false,
     val isPipDocked: Boolean = false,
+)
+
+/**
+ * An embed/external page being shown in the in-app WebView embed player.
+ * The WebView runs the page's own JS; when it captures a direct stream URL
+ * the ViewModel swaps this session for a native [PlayerSession].
+ */
+data class EmbedSession(
+    val item: MediaItem,
+    val embedUrl: String,
+    val label: String,
+    val headers: Map<String, String> = emptyMap(),
+    val episodeLabel: String? = null,
 )
 
 data class PrefetchedEpisodeStream(

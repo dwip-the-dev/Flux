@@ -245,6 +245,38 @@ object VlcSubtitleDedupePolicy {
     fun key(mediaUrl: String): String = mediaUrl
 }
 
+/**
+ * Silent-black video detection for ExoPlayer. Some decoders accept a track
+ * (HEVC Main10 / Dolby Vision / AV1 on unsuitable hardware) and then render
+ * nothing: position advances on the audio clock, state stays READY, no
+ * exception fires — the stall watchdog can never see it. These pure checks
+ * decide when to hand off to libmpv instead. [audioOnly] is the LAN-cast
+ * mirror mode, where a black phone screen is intentional.
+ */
+object ExoSilentBlackPolicy {
+    const val FIRST_FRAME_TIMEOUT_MS = 9_000L
+    const val MIN_POSITION_MS = 1_500L
+
+    /** Every video track is beyond this device's decoder capabilities. */
+    fun shouldHandoffUnsupportedVideo(
+        hasVideoTrack: Boolean,
+        anyVideoTrackSupported: Boolean,
+        audioOnly: Boolean,
+    ): Boolean = hasVideoTrack && !anyVideoTrackSupported && !audioOnly
+
+    /** Playing with an advancing position but no frame ever rendered. */
+    fun shouldHandoffNoFirstFrame(
+        audioOnly: Boolean,
+        firstFrameRendered: Boolean,
+        elapsedSinceLoadMs: Long,
+        positionMs: Long,
+        isPlaying: Boolean,
+        playbackReady: Boolean,
+    ): Boolean =
+        !audioOnly && !firstFrameRendered && isPlaying && playbackReady &&
+            positionMs >= MIN_POSITION_MS && elapsedSinceLoadMs >= FIRST_FRAME_TIMEOUT_MS
+}
+
 object EnginePlaybackPolicy {
 
     /** 10 years in ms: above any plausible media duration, below every engine's tick-overflow threshold. */

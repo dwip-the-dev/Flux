@@ -153,6 +153,33 @@ object DeviceCapabilities {
         }
     }
 
+    /**
+     * Single source of truth for "should this stream prefer libmpv over
+     * ExoPlayer" based on probed hardware decoders. Replaces the scattered
+     * `likelyHevc10Bit && !decodes4kHevcMain10` formula, which missed:
+     * Dolby Vision (P7 especially) on 4K-Main10-capable devices without DV,
+     * and AV1 at resolutions the device can only software-decode — both of
+     * which ExoPlayer can render as silent black video with advancing audio.
+     * Conditions mirror [checkStreamCompatibility] so badges and engine
+     * choice agree.
+     */
+    fun prefersMpvFor(
+        text: String,
+        likelyHevc10Bit: Boolean,
+        caps: DeviceVideoCapabilities = current,
+    ): Boolean {
+        val t = text.lowercase()
+        val isDvP7 = dvP7Regex.containsMatchIn(t) &&
+            !t.contains("hdr10") && !t.contains("p8")
+        val isAnyDv = anyDvRegex.containsMatchIn(t) && !t.contains("hdr")
+        val isAv1 = av1Regex.containsMatchIn(t)
+        val is4k = t.contains("2160p") || t.contains("4k")
+        return (likelyHevc10Bit && !caps.decodes4kHevcMain10) ||
+            (isDvP7 && !caps.hasDolbyVisionProfile7) ||
+            (isAnyDv && !caps.hasDolbyVision) ||
+            (isAv1 && !(caps.hasHardwareAv1 && (!is4k || caps.decodes4kAv1)))
+    }
+
     private fun MediaCodecInfo.isHardwareDecoder(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             isHardwareAccelerated

@@ -82,6 +82,7 @@ import kotlinx.coroutines.launch
 import com.dwip.flux.data.DeviceCapabilities
 import com.dwip.flux.ui.AmbientAuroraWallpaper
 import com.dwip.flux.ui.DetailScreen
+import com.dwip.flux.ui.EmbedPlayerScreen
 import com.dwip.flux.ui.FirstLaunchOnboardingScreen
 import com.dwip.flux.ui.FloatingGlassNavBar
 import com.dwip.flux.ui.FluxMotion
@@ -158,7 +159,7 @@ private val TABS = listOf(
     "Settings" to Icons.Rounded.Settings,
 )
 
-private enum class RootLayer { TABS, DETAIL, PERSON, PLAYER }
+private enum class RootLayer { TABS, DETAIL, PERSON, PLAYER, EMBED }
 
 @Composable
 private fun FluxRoot(
@@ -252,8 +253,10 @@ private fun FluxRoot(
         val playerSession = vm.playerSession
         val detailState = vm.detailState
         val personState = vm.personState
+        val embedSession = vm.embedSession
         val activeLayer = when {
             playerSession != null && !playerSession.isPipDocked -> RootLayer.PLAYER
+            embedSession != null -> RootLayer.EMBED
             personState.queryName.isNotBlank() -> RootLayer.PERSON
             detailState.item != null -> RootLayer.DETAIL
             else -> RootLayer.TABS
@@ -352,6 +355,7 @@ private fun FluxRoot(
                     predictiveProgress = 0f
                     when (latestActiveLayer) {
                         RootLayer.PLAYER -> vm.closePlayer()
+                        RootLayer.EMBED -> vm.closeEmbedPlayer()
                         RootLayer.PERSON -> vm.closePersonDetail()
                         RootLayer.DETAIL -> {
                             val ds = vm.detailState
@@ -522,6 +526,18 @@ private fun FluxRoot(
                                 autoCastOnPlay = vm.lanCastAutoOnPlay,
                                 onLanManualSyncAdjust = vm::adjustLanManualSync,
                                 onBack = vm::closePlayer,
+                            )
+                        }
+                    }
+
+                    RootLayer.EMBED -> {
+                        val embed = embedSession
+                        if (embed != null) {
+                            EmbedPlayerScreen(
+                                session = embed,
+                                backdrop = ambientBackdrop,
+                                onClose = vm::closeEmbedPlayer,
+                                onMediaFound = vm::onEmbedMediaFound,
                             )
                         }
                     }
