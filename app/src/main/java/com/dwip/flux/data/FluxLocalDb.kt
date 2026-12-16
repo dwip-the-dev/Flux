@@ -50,9 +50,9 @@ object FluxDbPolicy {
 
     // Row/TTL caps for the stream cache: resolved payloads are re-derivable,
     // so the table must not grow without bound (one row per resolved URL).
-    private const val MAX_STREAM_CACHE_ROWS = 2_000
-    private const val MAX_STREAM_CACHE_TTL_MS = 24L * 60 * 60 * 1_000
-    private const val MAX_EPISODES_PER_SERIES = 2_000
+    internal const val MAX_STREAM_CACHE_ROWS = 2_000
+    internal const val MAX_STREAM_CACHE_TTL_MS = 24L * 60 * 60 * 1_000
+    internal const val MAX_EPISODES_PER_SERIES = 2_000
 
     /**
      * Stable cache key for a stream URL: lowercase hex SHA-256 (64 chars) of
