@@ -7,6 +7,7 @@ import android.net.Uri
 import android.net.http.SslError
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -98,9 +99,18 @@ fun EmbedPlayerScreen(
     fun reportMedia(url: String, headers: Map<String, String>) {
         if (!EmbedLinkExtractor.shouldCapture(url)) return
         if (!found.compareAndSet(false, true)) return
+        // Some CDNs gate segments on cookies the page earned (clearance /
+        // session); carry them into the native player when present.
+        val merged = headers.toMutableMap()
+        if (merged.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+            runCatching { CookieManager.getInstance().getCookie(url) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { merged["Cookie"] = it }
+        }
         // shouldInterceptRequest runs on a background thread; the VM
         // callback must land on the main thread.
-        webView?.post { latestOnMediaFound(url, headers) } ?: latestOnMediaFound(url, headers)
+        webView?.post { latestOnMediaFound(url, merged) } ?: latestOnMediaFound(url, merged)
     }
 
     BackHandler { latestOnClose() }
