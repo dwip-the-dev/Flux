@@ -19,6 +19,7 @@ import com.dwip.flux.data.EpisodeReleaseNotifier
 import com.dwip.flux.data.FluxLanServer
 import com.dwip.flux.data.HubUpdater
 import com.dwip.flux.data.LanStream
+import com.dwip.flux.data.LanCastKeepAliveService
 import com.dwip.flux.data.PlayerDefaults
 import com.dwip.flux.data.PlayerDefaultsPolicy
 import com.dwip.flux.data.CloudStreamClient
