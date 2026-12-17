@@ -141,14 +141,12 @@ function cardHtml(item) {
   var art = item.backdrop || item.poster || '';
   var meta = metaLine(item);
   return '<button class="card" tabindex="0" data-open="' + esc(item.type || 'movie') + '/' + esc(item.id) + '" aria-label="' + esc(item.title) + '">' +
-    (art ? '<img loading="lazy" src="' + esc(art) + '" alt="" onerror="thisremove()">' : '') +
+    (art ? '<img loading="lazy" src="' + esc(art) + '" alt="" onerror="this.style.display=\'none\'">' : '') +
     '<span class="card-grad"></span>' +
     (item.rating ? '<span class="card-badge">' + ICON.star + ' ' + esc(item.rating) + '</span>' : '') +
     '<span class="card-info"><span class="card-title">' + esc(item.title) + '</span>' +
     (meta ? '<span class="card-meta">' + meta + '</span>' : '') + '</span></button>';
 }
-function thisremove() { /* image failed: gradient background remains */ }
-window.thisremove = thisremove;
 
 var heroItems = [];
 var heroIdx = 0;
