@@ -3632,6 +3632,8 @@ fun PlayerScreen(
                                                     }
                                                     var chosenSub = candidates.first()
                                                     var subBody = ""
+                                                    var fallbackBody = ""
+                                                    var fallbackSub: com.dwip.flux.data.SubtitleTrack? = null
                                                     var lastSubError: String? = null
                                                     val subReferer = currentOption.headers.entries
                                                         .firstOrNull { it.key.equals("Referer", true) }?.value
@@ -3647,6 +3649,19 @@ fun PlayerScreen(
                                                             subBody = body
                                                             break
                                                         }
+                                                        // Keep the first non-blank body as a
+                                                        // last resort: the cue parser accepts
+                                                        // formats the shape gate does not (e.g.
+                                                        // MicroDVD), so a mismatch must not
+                                                        // discard a usable download.
+                                                        if (fallbackBody.isBlank() && !body.isNullOrBlank()) {
+                                                            fallbackBody = body
+                                                            fallbackSub = candidate
+                                                        }
+                                                    }
+                                                    if (subBody.isBlank() && fallbackBody.isNotBlank()) {
+                                                        subBody = fallbackBody
+                                                        fallbackSub?.let { chosenSub = it }
                                                     }
                                                     if (subBody.isBlank()) {
                                                         vadSyncBusy = false
