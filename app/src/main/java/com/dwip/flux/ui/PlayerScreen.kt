@@ -503,6 +503,7 @@ fun PlayerScreen(
     // Last automatic-failover signature/time, debouncing error flapping.
     var lastFailoverKey by remember { mutableStateOf<String?>(null) }
     var lastFailoverAtMs by remember { mutableLongStateOf(0L) }
+    var lastEngineSwitchAtMs by remember { mutableLongStateOf(0L) }
 
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -672,6 +673,34 @@ fun PlayerScreen(
         lastFailoverKey = null
         lastFailoverAtMs = 0L
         lastProgressAtMs = SystemClock.elapsedRealtime()
+    }
+
+    fun cycleEngine(fromErrorOverlay: Boolean) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastEngineSwitchAtMs < 450L) return
+        lastEngineSwitchAtMs = nowMs
+        if (fromErrorOverlay || playerError != null) markPlayIntent(true)
+        if (activeEngine == ActiveEngine.MPV && SubtitleDelayEnginePolicy.requiresMpv(subDelaySec)) {
+            if (fromErrorOverlay) {
+                // Allow escaping a broken MPV playback from the error card.
+                subDelaySec = 0.0
+            } else {
+                vadSyncMessage = "Reset subtitle delay to 0.0s before leaving libmpv."
+                showControls = true
+                controlsInteractionTick++
+                return
+            }
+        }
+        playerError = null
+        isBuffering = true
+        resetStallWatchdog()
+        activeEngine = when (activeEngine) {
+            ActiveEngine.EXO -> ActiveEngine.MPV
+            ActiveEngine.MPV -> ActiveEngine.VLC
+            ActiveEngine.VLC -> ActiveEngine.EXO
+        }
+        showControls = true
+        controlsInteractionTick++
     }
     val latestSession by rememberUpdatedState(session)
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
@@ -2357,19 +2386,7 @@ fun PlayerScreen(
                     // Song ID, External Player) so PiP + Rotate are never clipped.
                     if (landscape) {
                     LiquidGlassOrb(
-                        onClick = {
-                            if (playerError != null) markPlayIntent(true)
-                            playerError = null
-                            isBuffering = true
-                            resetStallWatchdog()
-                            activeEngine = when (activeEngine) {
-                                ActiveEngine.EXO -> ActiveEngine.MPV
-                                ActiveEngine.MPV -> ActiveEngine.VLC
-                                ActiveEngine.VLC -> ActiveEngine.EXO
-                            }
-                            showControls = true
-                            controlsInteractionTick++
-                        },
+                        onClick = { cycleEngine(fromErrorOverlay = false) },
                         backdrop = glassBackdrop,
                         size = 40.dp,
                         active = activeEngine != ActiveEngine.EXO,
@@ -2575,19 +2592,7 @@ fun PlayerScreen(
                             Text(playerError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF7A7A))
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LiquidGlassButton(
-                                    onClick = {
-                                        markPlayIntent(true)
-                                        playerError = null
-                                        isBuffering = true
-                                        resetStallWatchdog()
-                                        activeEngine = when (activeEngine) {
-                                ActiveEngine.EXO -> ActiveEngine.MPV
-                                ActiveEngine.MPV -> ActiveEngine.VLC
-                                ActiveEngine.VLC -> ActiveEngine.EXO
-                            }
-                                        showControls = true
-                                        controlsInteractionTick++
-                                    },
+                                    onClick = { cycleEngine(fromErrorOverlay = true) },
                                     backdrop = glassBackdrop,
                                     primaryWhite = true,
                                 ) {
@@ -3677,6 +3682,7 @@ fun PlayerScreen(
                                                         subtitleText = subBody,
                                                         durationHintMs = durationMs.takeIf { it > 0L } ?: 2_400_000L,
                                                         audioHint = preferredAudioHint,
+                                                        isHlsHint = currentOption.isHls,
                                                         onProgress = { msg -> vadSyncMessage = msg },
                                                     )
                                                     // The stream may have been switched while the

@@ -1145,7 +1145,7 @@ private fun FluxRoot(
                     onCancel = null,
                 )
             }
-            if (!showIntro && !vm.hasCompletedOnboarding && !startupPinHold) {
+            if (!showIntro && !vm.hasCompletedOnboarding && !startupPinHold && vm.lockedProfileKey == null) {
                 BackHandler {}
                 FirstLaunchOnboardingScreen(
                     backdrop = ambientBackdrop,
@@ -1242,7 +1242,79 @@ private fun FluxRoot(
                     }
                 }
             }
-            if (showIntro && !startupPinHold) {
+            // One-way, one-time QR setup transfer confirmation gate.
+            vm.pendingWebSetupTransfer?.takeIf { vm.lockedProfileKey == null }?.let { pending ->
+                BackHandler { vm.dismissPendingWebSetupTransfer() }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .clickable(enabled = false) {},
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LiquidGlassCard(
+                        backdrop = ambientBackdrop,
+                        cornerRadius = 26.dp,
+                        frosted = true,
+                        modifier = Modifier.fillMaxWidth(0.86f).clickable(enabled = false) {},
+                    ) {
+                        Column(modifier = Modifier.padding(20.dp)) {
+                            Text(
+                                text = "Send setup to FluxWeb?",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            )
+                            Text(
+                                text = "This will perform a one-time transfer to your local FluxWeb server at ${pending.hostDisplay}:",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFB0B3BE),
+                                modifier = Modifier.padding(bottom = 8.dp),
+                            )
+                            Text(
+                                text = "• ${pending.addonCount} Stremio add-on(s) & ${pending.pluginCount} plugin(s)\n• Debrid keys, Trakt/Simkl/AniList logins & settings\n• Watchlist & continue-watching history",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.padding(bottom = 16.dp),
+                            )
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                LiquidGlassButton(
+                                    onClick = { vm.dismissPendingWebSetupTransfer() },
+                                    backdrop = ambientBackdrop,
+                                    primaryWhite = false,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        "Cancel",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                                Box(modifier = Modifier.padding(horizontal = 5.dp))
+                                LiquidGlassButton(
+                                    onClick = { vm.confirmPendingWebSetupTransfer() },
+                                    backdrop = ambientBackdrop,
+                                    primaryWhite = true,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        "Send once",
+                                        color = Color(0xFF07070A),
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (showIntro && !startupPinHold && vm.lockedProfileKey == null) {
                 BackHandler {}
                 NetflixFluxIntroOverlay(
                     onFinished = {

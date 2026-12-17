@@ -1,0 +1,30 @@
+{
+  "name": "flux-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Node + React web client for Flux",
+  "scripts": {
+    "dev": "node server/dev.mjs",
+    "build": "vite build client",
+    "start": "node server/index.mjs",
+    "test": "node --test server/test/*.test.mjs",
+    "typecheck": "tsc -p client/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "framer-motion": "^15.0.3",
+    "hls.js": "^1.5.18",
+    "lucide-react": "^0.511.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

@@ -34,3 +34,8 @@ Thumbs.db
 
 # Agent planning docs (local only, never publish)
 docs/superpowers/
+
+# FluxWeb Node / Vite build artifacts
+fluxWeb/node_modules/
+fluxWeb/client/dist/
+fluxWeb/.vite/

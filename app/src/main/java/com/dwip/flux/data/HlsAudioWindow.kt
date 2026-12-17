@@ -38,7 +38,14 @@ internal object HlsAudioWindow {
         val segments: List<Segment>,
         val isMaster: Boolean,
         val audioRenditionUri: String?,
-    )
+    ) {
+        /** Media playlist target for master playlists: separate audio rendition first, else first variant stream. */
+        val preferredMediaPlaylistUri: String?
+            get() = audioRenditionUri ?: if (isMaster) segments.firstOrNull()?.uri else null
+    }
+
+    fun looksLikePlaylist(text: String): Boolean =
+        text.trimStart().removePrefix("\uFEFF").startsWith("#EXTM3U", ignoreCase = true)
 
     private val KEY_ATTR = Regex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)")
 

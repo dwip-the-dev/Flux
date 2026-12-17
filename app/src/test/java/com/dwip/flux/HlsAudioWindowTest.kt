@@ -65,6 +65,23 @@ class HlsAudioWindowTest {
         val p = HlsAudioWindow.parse(master, "https://cdn.example/hls/master.m3u8")
         assertTrue(p.isMaster)
         assertEquals("https://cdn.example/hls/audio/en.m3u8", p.audioRenditionUri)
+        assertEquals("https://cdn.example/hls/audio/en.m3u8", p.preferredMediaPlaylistUri)
+    }
+
+    @Test
+    fun `master playlist without audio rendition falls back to first muxed variant`() {
+        val muxedMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1800000
+            720p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=900000
+            480p/index.m3u8
+        """.trimIndent()
+        val p = HlsAudioWindow.parse(muxedMaster, "https://cdn.example/hls/master.m3u8")
+        assertTrue(p.isMaster)
+        assertNull(p.audioRenditionUri)
+        assertEquals("https://cdn.example/hls/720p/index.m3u8", p.preferredMediaPlaylistUri)
+        assertTrue(HlsAudioWindow.looksLikePlaylist("\uFEFF  #EXTM3U\n#EXTINF:6.0"))
     }
 
     @Test

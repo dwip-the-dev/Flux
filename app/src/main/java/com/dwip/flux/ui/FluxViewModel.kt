@@ -735,6 +735,9 @@ class FluxViewModel : ViewModel() {
     var pendingDeepLinkInstall by mutableStateOf<DeepLinkInstallRequest?>(null)
         private set
 
+    var pendingWebSetupTransfer by mutableStateOf<WebSetupTransferRequest?>(null)
+        private set
+
     var requestedSettingsDest by mutableStateOf<SettingsDestination?>(null)
         private set
 
@@ -2683,6 +2686,17 @@ class FluxViewModel : ViewModel() {
     }
 
     fun handleInstallDeepLink(rawUri: String?) {
+        val webSetup = com.dwip.flux.data.WebSetupTransfer.parseSetupLink(rawUri)
+        if (webSetup != null) {
+            pendingWebSetupTransfer = WebSetupTransferRequest(
+                id = webSetup.id,
+                targetUrl = webSetup.targetUrl,
+                hostDisplay = webSetup.hostDisplay,
+                addonCount = addons.size,
+                pluginCount = nuvioPlugins.size + cloudStreamPlugins.size,
+            )
+            return
+        }
         val installUrl = StremioAddonClient.extractInstallUrlFromIntent(rawUri) ?: return
         val isLikelyNuvio = rawUri?.startsWith("nuvio://", true) == true ||
             installUrl.contains("nuvio", true) ||
@@ -2715,6 +2729,56 @@ class FluxViewModel : ViewModel() {
     fun dismissPendingDeepLinkInstall() {
         pendingDeepLinkInstall = null
         deepLinkBanner = "Install cancelled — nothing was added."
+    }
+
+    fun confirmPendingWebSetupTransfer() {
+        val pending = pendingWebSetupTransfer ?: return
+        pendingWebSetupTransfer = null
+        deepLinkBanner = "Sending setup to FluxWeb (${pending.hostDisplay})…"
+        viewModelScope.launch {
+            val payload = com.dwip.flux.data.WebSetupTransfer.buildPayloadJson(
+                addons = addons,
+                nuvioPlugins = nuvioPlugins,
+                cloudStreamPlugins = cloudStreamPlugins,
+                accounts = com.dwip.flux.data.WebSetupTransfer.AccountsSnapshot(
+                    realDebridKey = prefs.realDebridKey,
+                    torBoxKey = prefs.torBoxKey,
+                    allDebridKey = prefs.allDebridKey,
+                    premiumizeKey = prefs.premiumizeKey,
+                    torrServeUrl = prefs.torrServeUrl,
+                    tmdbApiKey = prefs.tmdbApiKey,
+                    subdlApiKey = prefs.subdlApiKey,
+                    traktUsername = prefs.traktUsername,
+                    traktAccessToken = prefs.traktAccessToken,
+                    traktRefreshToken = prefs.traktRefreshToken,
+                    traktClientId = prefs.traktClientId,
+                    traktClientSecret = prefs.traktClientSecret,
+                    simklClientId = prefs.simklClientId,
+                    simklAccessToken = prefs.simklAccessToken,
+                    anilistAccessToken = prefs.anilistAccessToken,
+                ),
+                settings = com.dwip.flux.data.WebSetupTransfer.SettingsSnapshot(
+                    subtitleLang = prefs.preferredSubtitleLanguage,
+                    subtitleFontSizePx = (prefs.subtitleStyle.fontSizeSp * 1.2f).toInt(),
+                    autoplay = prefs.autoPlayBest,
+                    streamIncludeText = prefs.streamIncludeText,
+                    streamExcludeText = prefs.streamExcludeText,
+                    defaultLanguage = prefs.defaultLanguage,
+                ),
+                watchlist = watchlist,
+                history = history,
+            )
+            val result = com.dwip.flux.data.WebSetupTransfer.postPayload(pending.targetUrl, payload)
+            deepLinkBanner = result.fold(
+                onSuccess = { "Setup sent to FluxWeb (${pending.hostDisplay})." },
+                onFailure = { err -> err.message ?: "Failed to send setup to FluxWeb." },
+            )
+        }
+    }
+
+    fun dismissPendingWebSetupTransfer() {
+        pendingWebSetupTransfer = null
+        deepLinkBanner = "FluxWeb transfer cancelled."
     }
 
     fun dismissStreamSheet() {

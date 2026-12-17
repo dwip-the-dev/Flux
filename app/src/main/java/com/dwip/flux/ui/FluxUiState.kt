@@ -141,6 +141,18 @@ data class DeepLinkInstallRequest(
     val likelyPluginRepo: Boolean,
 )
 
+/**
+ * Staged `flux://web-setup` QR transfer request awaiting user confirmation
+ * before posting addons, plugins, logins, and settings to the PC's FluxWeb server.
+ */
+data class WebSetupTransferRequest(
+    val id: String,
+    val targetUrl: String,
+    val hostDisplay: String,
+    val addonCount: Int,
+    val pluginCount: Int,
+)
+
 enum class SearchMode(val label: String) {
     CATALOG("All Addons"),
     HDHUB4U("HDHub4u"),

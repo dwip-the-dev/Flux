@@ -1,6 +1,7 @@
 package com.dwip.flux.data
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
@@ -14,6 +15,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.Charset
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 import java.nio.ByteOrder
 import java.util.Locale
@@ -83,6 +85,10 @@ object AutoSubSyncEngine {
         """(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""",
     )
     private val assDialogueRegex = Regex("""Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2}),""")
+    private val ttmlBeginEndRegex = Regex(
+        """\bbegin\s*=\s*["'](?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?["'][^>]*\bend\s*=\s*["'](?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?["']""",
+        RegexOption.IGNORE_CASE,
+    )
 
     // One process-wide Silero engine/session reused across syncs instead of
     // creating (asset read + native session) and closing it on every sync.
@@ -118,6 +124,15 @@ object AutoSubSyncEngine {
             for (m in assDialogueRegex.findAll(rawText)) {
                 val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4] + "0")
                 val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8] + "0")
+                if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
+                if (out.size >= MAX_SUBTITLE_CUES) break
+            }
+        }
+
+        if (out.isEmpty()) {
+            for (m in ttmlBeginEndRegex.findAll(rawText)) {
+                val sMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4].ifEmpty { "0" })
+                val eMs = toMillis(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8].ifEmpty { "0" })
                 if (eMs > sMs) out += SubtitleCueInterval(sMs, eMs)
                 if (out.size >= MAX_SUBTITLE_CUES) break
             }
@@ -253,14 +268,34 @@ object AutoSubSyncEngine {
         ) {
             unzipFirstSubtitle(bytes)?.let { return it }
         }
-        val body = bytes.copyOfRange(
-            if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() &&
-                bytes[2] == 0xBF.toByte()
+        val decodedBytes = if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
+            gunzipBounded(bytes) ?: bytes
+        } else {
+            bytes
+        }
+        val body = decodedBytes.copyOfRange(
+            if (decodedBytes.size >= 3 && decodedBytes[0] == 0xEF.toByte() && decodedBytes[1] == 0xBB.toByte() &&
+                decodedBytes[2] == 0xBF.toByte()
             ) 3 else 0,
-            bytes.size,
+            decodedBytes.size,
         )
         return runCatching { String(body, charset ?: Charsets.UTF_8) }.getOrDefault("")
     }
+
+    private fun gunzipBounded(bytes: ByteArray): ByteArray? = runCatching {
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { gis ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (total < 8 * 1024 * 1024) {
+                val n = gis.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+            out.toByteArray()
+        }
+    }.getOrNull()
 
     private fun unzipFirstSubtitle(bytes: ByteArray): String? = runCatching {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
@@ -536,6 +571,33 @@ object AutoSubSyncEngine {
     }
 
     /**
+     * Candidate audio track order for MediaCodec extraction:
+     * preferred-language tracks first, standard Android-decodable MIME types
+     * (AAC/MP3/Opus/Vorbis/FLAC/PCM) ahead of surround formats (AC3/EAC3/DTS/TrueHD)
+     * that frequently lack platform MediaCodec decoders on mobile devices.
+     */
+    internal fun orderedAudioTrackIndices(
+        languages: List<String?>,
+        mimes: List<String>,
+        hint: String?,
+    ): List<Int> {
+        val wanted = SubtitlePreferencePolicy.canonicalLanguage(hint)
+        fun isWidelySupported(mime: String): Boolean {
+            val m = mime.lowercase(Locale.US)
+            return m.contains("mp4a") || m.contains("aac") || m.contains("mpeg") ||
+                m.contains("opus") || m.contains("vorbis") || m.contains("flac") ||
+                m.contains("raw")
+        }
+        return languages.indices.sortedWith(
+            compareByDescending<Int> { idx ->
+                val langMatch = wanted.isNotEmpty() && SubtitlePreferencePolicy.canonicalLanguage(languages[idx]) == wanted
+                val mimeOk = isWidelySupported(mimes.getOrElse(idx) { "" })
+                (if (langMatch) 10 else 0) + (if (mimeOk) 2 else 0)
+            }.thenBy { it },
+        )
+    }
+
+    /**
      * Total size from a Range probe, or null when the response does not prove
      * Range support. A Content-Range header (any 2xx) proves it; a bare 206
      * Content-Length is trusted; a Range-ignoring 200 Content-Length is NOT
@@ -669,9 +731,21 @@ object AutoSubSyncEngine {
         return String.format(Locale.US, "%02d:%02d:%02d,%03d", h, m, s, milli)
     }
 
+    private data class AudioExtractionResult(
+        val chunks: List<VadAudioChunk>,
+        val errorReason: String? = null,
+    )
+
+    private data class StreamProbeInfo(
+        val finalUrl: String,
+        val contentLength: Long,
+        val isHls: Boolean,
+        val httpError: String? = null,
+    )
+
     /**
      * Runs the full multi-chunk VAD extraction & alignment on Android for a stream URL or local URI,
-     * paired with the text body of a subtitle track (SRT/VTT/ASS).
+     * paired with the text body of a subtitle track (SRT/VTT/ASS/TTML).
      */
     suspend fun autoSyncFromMedia(
         context: Context,
@@ -680,37 +754,43 @@ object AutoSubSyncEngine {
         subtitleText: String,
         durationHintMs: Long,
         audioHint: String? = null,
+        isHlsHint: Boolean? = null,
         onProgress: (String) -> Unit = {},
     ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
         runCatching {
             withTimeout(AUTO_SYNC_TIMEOUT_MS) {
-            val cues = parseSubtitleCues(subtitleText)
-            if (cues.size < 6) {
-                error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")
-            }
+                val cues = parseSubtitleCues(subtitleText)
+                if (cues.size < 6) {
+                    error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")
+                }
 
-            onProgress("Probing audio stream headers…")
-            val chunks = extractAudioChunksActivity(
-                context = context,
-                mediaUrl = mediaUrl,
-                headers = headers,
-                durationHintMs = durationHintMs,
-                audioHint = audioHint,
-                onProgress = onProgress,
-            )
-            if (chunks.isEmpty()) {
-                error("Could not decode range-requested audio chunks from this stream host (use Sync by Ear).")
-            }
+                onProgress("Probing audio stream headers…")
+                val extracted = extractAudioChunksActivity(
+                    context = context,
+                    mediaUrl = mediaUrl,
+                    headers = headers,
+                    durationHintMs = durationHintMs,
+                    audioHint = audioHint,
+                    isHlsHint = isHlsHint,
+                    onProgress = onProgress,
+                )
+                val chunks = extracted.chunks
+                if (chunks.isEmpty()) {
+                    error(
+                        extracted.errorReason
+                            ?: "Could not decode audio chunks from this stream host (use Sync by Ear).",
+                    )
+                }
 
-            onProgress("Matching ${chunks.size} speech windows against ${cues.size} cues…")
-            val sync = findBestAlignment(chunks, cues)
-            // Don't apply noise-level estimates: below the engine's own weak threshold
-            // (0.12) the "best" offset/FPS ratio is likely spurious and can shift subs
-            // by minutes. Fail so the caller keeps the original track.
-            if (sync.confidence < 0.12f) {
-                error("Weak speech correlation (${chunks.size} chunks, confidence ${sync.confidence}) — sync not applied. Use Sync by Ear.")
-            }
-            sync
+                onProgress("Matching ${chunks.size} speech windows against ${cues.size} cues…")
+                val sync = findBestAlignment(chunks, cues)
+                // Don't apply noise-level estimates: below the engine's own weak threshold
+                // (0.12) the "best" offset/FPS ratio is likely spurious and can shift subs
+                // by minutes. Fail so the caller keeps the original track.
+                if (sync.confidence < 0.12f) {
+                    error("Weak speech correlation (${chunks.size} chunks, confidence ${sync.confidence}) — sync not applied. Use Sync by Ear.")
+                }
+                sync
             }
         }
     }
@@ -721,36 +801,51 @@ object AutoSubSyncEngine {
         headers: Map<String, String>,
         durationHintMs: Long,
         audioHint: String? = null,
+        isHlsHint: Boolean? = null,
         onProgress: (String) -> Unit,
-    ): List<VadAudioChunk> {
-        // HLS cannot be read by MediaExtractor: fetch each window's segments
-        // (decrypting AES-128) into a temp file and decode that instead.
-        if (isHlsMediaUrl(mediaUrl)) {
-            return extractHlsAudioChunks(context, mediaUrl, headers, durationHintMs, audioHint, onProgress)
+    ): AudioExtractionResult {
+        val isHttp = mediaUrl.startsWith("http://", ignoreCase = true) ||
+            mediaUrl.startsWith("https://", ignoreCase = true)
+        var effectiveUrl = mediaUrl
+        var probedLength = -1L
+        var hlsDetected = isHlsHint == true || isStrictHlsUrl(mediaUrl)
+
+        if (isHttp) {
+            val probe = probeStreamInfo(mediaUrl, headers)
+            effectiveUrl = probe.finalUrl
+            probedLength = probe.contentLength
+            if (probe.isHls) hlsDetected = true
+            if (hlsDetected) {
+                return extractHlsAudioChunks(context, effectiveUrl, headers, durationHintMs, audioHint, onProgress)
+            }
+            if (probe.httpError != null && probedLength <= 0L) {
+                return AudioExtractionResult(emptyList(), "${probe.httpError} (use Sync by Ear).")
+            }
+        } else if (hlsDetected) {
+            return extractHlsAudioChunks(context, effectiveUrl, headers, durationHintMs, audioHint, onProgress)
         }
+
         val extractor = MediaExtractor()
         var rangeSource: HttpRangeMediaDataSource? = null
         try {
-            if (mediaUrl.startsWith("http", ignoreCase = true)) {
-                val contentLength = probeContentLength(mediaUrl, headers)
-                if (contentLength > 0L) {
-                    rangeSource = HttpRangeMediaDataSource(mediaUrl, headers, contentLength)
+            if (isHttp) {
+                if (probedLength > 0L) {
+                    rangeSource = HttpRangeMediaDataSource(effectiveUrl, headers, probedLength)
                     extractor.setDataSource(rangeSource)
                 } else {
-                    extractor.setDataSource(context, Uri.parse(mediaUrl), headers)
+                    val safeHeaders = headers.filter { (k, v) -> Http.isValidHeader(k, v) }
+                    extractor.setDataSource(context, Uri.parse(effectiveUrl), safeHeaders)
                 }
-            } else if (mediaUrl.startsWith("content://", ignoreCase = true) || mediaUrl.startsWith("file://", ignoreCase = true)) {
-                extractor.setDataSource(context, Uri.parse(mediaUrl), null)
+            } else if (effectiveUrl.startsWith("content://", ignoreCase = true) || effectiveUrl.startsWith("file://", ignoreCase = true)) {
+                extractor.setDataSource(context, Uri.parse(effectiveUrl), null)
             } else {
-                extractor.setDataSource(mediaUrl)
+                extractor.setDataSource(effectiveUrl)
             }
 
-            // Pick the audio track matching the preferred language when the
-            // container offers several (commentary/descriptive dubs correlate
-            // with nothing); falls back to the first audio track.
             val audioIndices = mutableListOf<Int>()
             val audioFormats = mutableListOf<MediaFormat>()
             val audioLanguages = mutableListOf<String?>()
+            val audioMimes = mutableListOf<String>()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -758,30 +853,64 @@ object AutoSubSyncEngine {
                     audioIndices += i
                     audioFormats += fmt
                     audioLanguages += fmt.getString(MediaFormat.KEY_LANGUAGE)
+                    audioMimes += mime
                 }
             }
-            if (audioIndices.isEmpty()) return emptyList()
-            val pickedPos = pickAudioTrackIndex(audioLanguages, audioHint)
-            val audioTrack = audioIndices[pickedPos]
-            val audioFormat = audioFormats[pickedPos]
-            extractor.selectTrack(audioTrack)
+            if (audioIndices.isEmpty()) {
+                return AudioExtractionResult(emptyList(), "No decodable audio track found in stream (use Sync by Ear).")
+            }
 
-            val formatDurationMs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            val candidateOrder = orderedAudioTrackIndices(audioLanguages, audioMimes, audioHint)
+            var activeTrackIndex = -1
+            var activeFormat: MediaFormat? = null
+            var activeCodec: MediaCodec? = null
+            val failedMimes = mutableListOf<String>()
+
+            for (pos in candidateOrder) {
+                val fmt = audioFormats[pos]
+                val mime = audioMimes[pos]
+                var candidateCodec: MediaCodec? = null
+                try {
+                    candidateCodec = MediaCodec.createDecoderByType(mime)
+                    candidateCodec.configure(fmt, null, null, 0)
+                    candidateCodec.start()
+                    activeTrackIndex = audioIndices[pos]
+                    activeFormat = fmt
+                    activeCodec = candidateCodec
+                    break
+                } catch (_: Throwable) {
+                    failedMimes += mime
+                    runCatching { candidateCodec?.release() }
+                }
+            }
+
+            val codec = activeCodec
+            val audioFormat = activeFormat
+            if (codec == null || audioFormat == null || activeTrackIndex < 0) {
+                val mimeNote = failedMimes.distinct().joinToString(", ").ifBlank { "unknown" }
+                return AudioExtractionResult(
+                    emptyList(),
+                    "Audio codec ($mimeNote) unsupported by MediaCodec on this device (use Sync by Ear).",
+                )
+            }
+
+            extractor.selectTrack(activeTrackIndex)
+
+            val hasDeclaredDuration = audioFormat.containsKey(MediaFormat.KEY_DURATION) &&
+                audioFormat.getLong(MediaFormat.KEY_DURATION) > 0L
+            val formatDurationMs = if (hasDeclaredDuration) {
                 audioFormat.getLong(MediaFormat.KEY_DURATION) / 1000L
             } else {
                 durationHintMs
             }.coerceAtLeast(300_000L)
 
-            // 20-second windows spread across the whole runtime (see
-            // chunkTargets): a drift baseline from the first minutes alone
-            // extrapolates badly over a two-hour film.
             val targets = chunkTargets(formatDurationMs)
-            if (targets.isEmpty()) return emptyList()
+            if (targets.isEmpty()) {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                return AudioExtractionResult(emptyList(), "Stream duration too short for VAD sampling.")
+            }
 
-            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return emptyList()
-            // Clamp container-declared audio parameters: a hostile file can
-            // claim 768 kHz / 64 channels, inflating the PCM buffer cap and
-            // the per-chunk decode work. 192 kHz × 8 is already generous.
             val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
             } else 44100
@@ -790,61 +919,76 @@ object AutoSubSyncEngine {
             } else 2
 
             val chunks = mutableListOf<VadAudioChunk>()
-            // Optional ML VAD for all chunks; null (or any per-chunk failure) keeps
-            // the DSP bins computed in decodeChunkBins, bit-for-bit the old behaviour.
             val sileroEngine = sharedSileroEngine(context)
-            val codec = MediaCodec.createDecoderByType(mime)
             try {
-                codec.configure(audioFormat, null, null, 0)
-                codec.start()
                 var outSampleRate = sampleRate
                 var outChannels = channels
 
-                targets.forEachIndexed { idx, chunkStartMs ->
-                    onProgress("Decoding VAD sample ${idx + 1}/${targets.size}…")
-                    codec.flush()
-                    extractor.seekTo(chunkStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                    val decoded = decodeChunkBins(
-                        extractor = extractor,
-                        codec = codec,
-                        targetStartMs = chunkStartMs,
-                        durationMs = CHUNK_DURATION_MS,
-                        initialSampleRate = outSampleRate,
-                        initialChannels = outChannels,
-                        onFormatChanged = { sr, ch ->
-                            outSampleRate = sr
-                            outChannels = ch
-                        },
-                        sileroEngine = sileroEngine,
-                    )
-                    if (decoded != null) chunks += decoded
+                fun sampleTargets(targetList: List<Long>) {
+                    targetList.forEachIndexed { idx, chunkStartMs ->
+                        onProgress("Decoding VAD sample ${idx + 1}/${targetList.size}…")
+                        runCatching {
+                            codec.flush()
+                            extractor.seekTo(chunkStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                            val decoded = decodeChunkBins(
+                                extractor = extractor,
+                                codec = codec,
+                                targetStartMs = chunkStartMs,
+                                durationMs = CHUNK_DURATION_MS,
+                                initialSampleRate = outSampleRate,
+                                initialChannels = outChannels,
+                                onFormatChanged = { sr, ch ->
+                                    outSampleRate = sr
+                                    outChannels = ch
+                                },
+                                sileroEngine = sileroEngine,
+                                stopRelativeToFirstSample = false,
+                            )
+                            if (decoded != null) chunks += decoded
+                        }
+                    }
+                }
+
+                sampleTargets(targets)
+                // If duration came from a guessed hint (not the container) and initial
+                // targets overshot EOF or hit silence, probe early in-bounds windows.
+                if (chunks.isEmpty() && !hasDeclaredDuration) {
+                    sampleTargets(listOf(45_000L, 120_000L, 240_000L))
                 }
             } finally {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
-                // Shared Silero engine is intentionally not closed here.
             }
-            return chunks
-        } catch (_: Throwable) {
-            return emptyList()
+            return if (chunks.isNotEmpty()) {
+                AudioExtractionResult(chunks)
+            } else {
+                AudioExtractionResult(
+                    emptyList(),
+                    "No speech/PCM frames decoded from audio stream (use Sync by Ear).",
+                )
+            }
+        } catch (t: Throwable) {
+            val detail = t.message?.takeIf { it.isNotBlank() }?.take(100)
+            return AudioExtractionResult(
+                emptyList(),
+                if (detail != null) "Audio extraction failed: $detail (use Sync by Ear)." else null,
+            )
         } finally {
             runCatching { extractor.release() }
             runCatching { rangeSource?.close() }
         }
     }
 
-    private fun isHlsMediaUrl(url: String): Boolean {
-        val path = url.substringBefore('?').substringBefore('#').lowercase()
-        return path.contains(".m3u8") || path.contains("/hls/") || path.contains("playlist")
+    private fun isStrictHlsUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return path.endsWith(".m3u8") || path.contains(".m3u8") || path.contains("/hls/")
     }
 
     /**
      * HLS variant of [extractAudioChunksActivity]: resolves the media
-     * playlist (following one master -> audio rendition), then for each VAD
-     * window writes init + covering segments (AES-128 decrypted) to a temp
-     * file and decodes it with a fresh extractor/codec. Any per-window
-     * failure just skips that window; a stream with no readable windows
-     * returns empty (caller reports the range-decode error).
+     * playlist (following master -> audio rendition or muxed variant), then
+     * for each VAD window writes init + covering segments (AES-128 decrypted)
+     * to a temp file and decodes it with a fresh extractor/codec.
      */
     private fun extractHlsAudioChunks(
         context: Context,
@@ -853,16 +997,15 @@ object AutoSubSyncEngine {
         durationHintMs: Long,
         audioHint: String?,
         onProgress: (String) -> Unit,
-    ): List<VadAudioChunk> {
-        fun fetchBytes(url: String, cap: Long = 8L * 1024 * 1024): ByteArray? {
-            val req = Request.Builder().url(url).header("User-Agent", Http.UA)
-            headers.forEach { (name, value) ->
-                if (Http.isValidHeader(name, value)) req.header(name, value)
-            }
-            return runCatching {
-                Http.playerClient.newCall(req.build()).execute().use { res ->
-                    if (res.code !in 200..299) return@use null
-                    val source = res.body?.source() ?: return@use null
+    ): AudioExtractionResult {
+        fun fetchBytes(url: String, cap: Long = 8L * 1024 * 1024): Pair<ByteArray?, String?> {
+            val req = Request.Builder().url(url).apply {
+                applyStreamHeaders(this, headers)
+            }.build()
+            return try {
+                Http.playerClient.newCall(req).execute().use { res ->
+                    if (res.code !in 200..299) return@use null to "HTTP ${res.code}"
+                    val source = res.body?.source() ?: return@use null to "empty response"
                     val sink = okio.Buffer()
                     var remaining = cap
                     while (remaining > 0L) {
@@ -870,110 +1013,177 @@ object AutoSubSyncEngine {
                         if (n == -1L) break
                         remaining -= n
                     }
-                    sink.readByteArray()
+                    sink.readByteArray() to null
                 }
-            }.getOrNull()
+            } catch (t: Throwable) {
+                null to (t.message ?: "network error")
+            }
         }
 
-        val playlistText = fetchBytes(playlistUrl)?.toString(Charsets.UTF_8) ?: return emptyList()
-        var playlist = HlsAudioWindow.parse(playlistText, playlistUrl)
-        if (playlist.isMaster) {
-            val audio = playlist.audioRenditionUri ?: return emptyList()
-            val text = fetchBytes(audio)?.toString(Charsets.UTF_8) ?: return emptyList()
-            playlist = HlsAudioWindow.parse(text, audio)
+        val (rootBytes, rootErr) = fetchBytes(playlistUrl)
+        if (rootBytes == null) {
+            return AudioExtractionResult(emptyList(), "HLS playlist fetch failed (${rootErr ?: "network error"}). Use Sync by Ear.")
         }
-        if (playlist.segments.isEmpty()) return emptyList()
+        var playlistText = rootBytes.toString(Charsets.UTF_8)
+        if (!HlsAudioWindow.looksLikePlaylist(playlistText)) {
+            return AudioExtractionResult(emptyList(), "Stream host returned non-HLS payload instead of M3U8 playlist.")
+        }
+        var playlist = HlsAudioWindow.parse(playlistText, playlistUrl)
+        var hops = 0
+        while (playlist.isMaster && hops < 2) {
+            hops++
+            val nextUri = playlist.preferredMediaPlaylistUri
+                ?: return AudioExtractionResult(emptyList(), "HLS master playlist has no playable stream variants.")
+            val (nextBytes, nextErr) = fetchBytes(nextUri)
+            if (nextBytes == null) {
+                return AudioExtractionResult(emptyList(), "HLS variant fetch failed (${nextErr ?: "error"}). Use Sync by Ear.")
+            }
+            playlistText = nextBytes.toString(Charsets.UTF_8)
+            playlist = HlsAudioWindow.parse(playlistText, nextUri)
+        }
+        if (playlist.segments.isEmpty()) {
+            return AudioExtractionResult(emptyList(), "HLS playlist contained no decodable segments (DRM/unsupported).")
+        }
 
         val approxDurationMs = playlist.segments.sumOf { it.durationMs }.takeIf { it > 0L }
             ?: durationHintMs
         val targets = chunkTargets(approxDurationMs.coerceAtLeast(300_000L))
-        if (targets.isEmpty()) return emptyList()
+        if (targets.isEmpty()) return AudioExtractionResult(emptyList(), "HLS stream too short for VAD sampling.")
 
         val keyCache = HashMap<String, ByteArray?>()
         val chunks = mutableListOf<VadAudioChunk>()
         val sileroEngine = sharedSileroEngine(context)
-        val tmpFile = File(context.cacheDir, "hls_vad_${System.currentTimeMillis()}.bin")
+        val unsupportedKeyMethods = mutableSetOf<String>()
+        val failedMimes = mutableSetOf<String>()
 
         targets.forEachIndexed { idx, chunkStartMs ->
             onProgress("Decoding VAD sample ${idx + 1}/${targets.size}…")
-            runCatching {
-                val indices = HlsAudioWindow.windowIndices(playlist.segments, chunkStartMs, CHUNK_DURATION_MS)
-                if (indices.isEmpty()) return@runCatching
+            val segIndices = HlsAudioWindow.windowIndices(playlist.segments, chunkStartMs, CHUNK_DURATION_MS)
+            if (segIndices.isEmpty()) return@forEachIndexed
+            val first = playlist.segments[segIndices.first()]
+            val ext = if (first.mapUri != null) "mp4" else "ts"
+            val tmpFile = File(context.cacheDir, "hls_vad_${System.nanoTime()}_$idx.$ext")
+            try {
                 val out = ByteArrayOutputStream()
-                val first = playlist.segments[indices.first()]
-                // fMP4 init segment once per window.
                 first.mapUri?.let { mapUri ->
-                    fetchBytes(mapUri)?.let { out.write(it) }
+                    fetchBytes(mapUri).first?.let { out.write(it) }
                 }
-                for (i in indices) {
+                for (i in segIndices) {
                     if (out.size() > HlsAudioWindow.MAX_WINDOW_BYTES) break
                     val seg = playlist.segments[i]
-                    val raw = fetchBytes(seg.uri) ?: continue
+                    val raw = fetchBytes(seg.uri).first ?: continue
                     val data = when {
                         seg.key == null -> raw
                         seg.key.method.equals("AES-128", true) -> {
-                            val key = keyCache.getOrPut(seg.key.uri) { fetchBytes(seg.key.uri, cap = 1024) }
+                            val key = keyCache.getOrPut(seg.key.uri) { fetchBytes(seg.key.uri, cap = 1024).first }
                             if (key == null) null
                             else HlsAudioWindow.decryptAes128(raw, key, seg.key.ivHex, seg.sequence)
                         }
-                        else -> null // SAMPLE-AES etc: not decodable here
+                        else -> {
+                            unsupportedKeyMethods += seg.key.method
+                            null
+                        }
                     } ?: continue
                     out.write(data)
                 }
                 val bytes = out.toByteArray()
-                if (bytes.isEmpty()) return@runCatching
+                if (bytes.isEmpty()) return@forEachIndexed
                 tmpFile.writeBytes(bytes)
 
                 val extractor = MediaExtractor()
                 var codec: MediaCodec? = null
                 try {
                     extractor.setDataSource(tmpFile.absolutePath)
-                    val indices = mutableListOf<Int>()
+                    val trackIndices = mutableListOf<Int>()
                     val formats = mutableListOf<MediaFormat>()
                     val langs = mutableListOf<String?>()
+                    val mimes = mutableListOf<String>()
                     for (t in 0 until extractor.trackCount) {
                         val fmt = extractor.getTrackFormat(t)
-                        if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
-                            indices += t
+                        val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                        if (mime.startsWith("audio/")) {
+                            trackIndices += t
                             formats += fmt
                             langs += fmt.getString(MediaFormat.KEY_LANGUAGE)
+                            mimes += mime
                         }
                     }
-                    if (indices.isEmpty()) return@runCatching
-                    val picked = pickAudioTrackIndex(langs, audioHint)
-                    extractor.selectTrack(indices[picked])
-                    val audioFormat = formats[picked]
-                    val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@runCatching
+                    if (trackIndices.isEmpty()) return@forEachIndexed
+                    val order = orderedAudioTrackIndices(langs, mimes, audioHint)
+                    var selectedFormat: MediaFormat? = null
+                    var selectedTrack = -1
+                    for (pos in order) {
+                        val fmt = formats[pos]
+                        val mime = mimes[pos]
+                        val c = runCatching {
+                            MediaCodec.createDecoderByType(mime).apply {
+                                configure(fmt, null, null, 0)
+                                start()
+                            }
+                        }.getOrNull()
+                        if (c != null) {
+                            codec = c
+                            selectedFormat = fmt
+                            selectedTrack = trackIndices[pos]
+                            break
+                        } else {
+                            failedMimes += mime
+                        }
+                    }
+                    val activeCodec = codec ?: return@forEachIndexed
+                    val audioFormat = selectedFormat ?: return@forEachIndexed
+                    extractor.selectTrack(selectedTrack)
                     val sr = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
                     } else 44100
                     val ch = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                         audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                     } else 2
-                    val decoder = MediaCodec.createDecoderByType(mime)
-                    codec = decoder
-                    decoder.configure(audioFormat, null, null, 0)
-                    decoder.start()
                     val decoded = decodeChunkBins(
                         extractor = extractor,
-                        codec = decoder,
-                        targetStartMs = 0L,
+                        codec = activeCodec,
+                        targetStartMs = first.startMs,
                         durationMs = CHUNK_DURATION_MS,
                         initialSampleRate = sr,
                         initialChannels = ch,
                         onFormatChanged = { _, _ -> },
                         sileroEngine = sileroEngine,
+                        stopRelativeToFirstSample = true,
                     )
-                    if (decoded != null) chunks += decoded
+                    if (decoded != null) {
+                        // Many HLS packagers reset segment PTS to 0 instead of stream time;
+                        // restore timeline position from the playlist segment startMs.
+                        val normalized = if (decoded.startMs < 5_000L && first.startMs > 15_000L) {
+                            decoded.copy(startMs = first.startMs)
+                        } else {
+                            decoded
+                        }
+                        chunks += normalized
+                    }
                 } finally {
                     runCatching { codec?.stop() }
                     runCatching { codec?.release() }
                     runCatching { extractor.release() }
                 }
+            } catch (_: Throwable) {
+                // Keep trying remaining chunks.
+            } finally {
+                runCatching { tmpFile.delete() }
             }
         }
-        runCatching { tmpFile.delete() }
-        return chunks
+        return if (chunks.isNotEmpty()) {
+            AudioExtractionResult(chunks)
+        } else {
+            val reason = when {
+                unsupportedKeyMethods.isNotEmpty() ->
+                    "HLS uses encrypted segments (${unsupportedKeyMethods.joinToString()}) unsupported for offline VAD."
+                failedMimes.isNotEmpty() ->
+                    "HLS audio codec (${failedMimes.joinToString()}) unsupported by MediaCodec (use Sync by Ear)."
+                else ->
+                    "Could not extract speech frames from HLS audio segments (use Sync by Ear)."
+            }
+            AudioExtractionResult(emptyList(), reason)
+        }
     }
 
     private fun decodeChunkBins(
@@ -985,9 +1195,11 @@ object AutoSubSyncEngine {
         initialChannels: Int,
         onFormatChanged: (Int, Int) -> Unit,
         sileroEngine: SileroVadEngine? = null,
+        stopRelativeToFirstSample: Boolean = false,
     ): VadAudioChunk? {
         var sr = initialSampleRate.coerceIn(8_000, 192_000)
         var ch = initialChannels.coerceIn(1, 8)
+        var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
         val numBins = (durationMs / BIN_MS).toInt().coerceAtLeast(20)
         val binEnergies = DoubleArray(numBins)
         val binSpeechRatios = DoubleArray(numBins)
@@ -1011,10 +1223,6 @@ object AutoSubSyncEngine {
         updateFilter(sr)
         var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
 
-        // Native-rate mono capture for the optional Silero pass, fed with the same
-        // per-sample mono mix the DSP features already compute. Abandoned (set to
-        // null) if the stream sample rate changes mid-chunk or the buffer grows past
-        // the expected chunk length, in which case DSP bins are used unchanged.
         var pcmCapture: FloatArray? = FloatArray(16_384)
         var pcmCount = 0
         var pcmRate = -1
@@ -1045,17 +1253,13 @@ object AutoSubSyncEngine {
         }
 
         val info = MediaCodec.BufferInfo()
-        val endMs = targetStartMs + durationMs + 1_500L
+        var firstInputPtsMs = -1L
         var inputDone = false
         var actualStartMs = -1L
         var loops = 0
-        // A wedged codec otherwise loops TRY_AGAIN_LATER for up to
-        // 900 x (8s input + 8s output) dequeue waits per chunk. The wall
-        // deadline (plus short dequeue waits) bounds every chunk; partial
-        // bins below the usability check are discarded as before.
         val decodeDeadlineNanos = System.nanoTime() + CHUNK_DECODE_TIMEOUT_MS * 1_000_000L
 
-        while (loops++ < 4_000) {
+        while (loops++ < 12_000) {
             if (System.nanoTime() >= decodeDeadlineNanos) break
             if (!inputDone) {
                 val inIdx = codec.dequeueInputBuffer(1_000L)
@@ -1063,7 +1267,16 @@ object AutoSubSyncEngine {
                     val buf = codec.getInputBuffer(inIdx)
                     val read = if (buf != null) extractor.readSampleData(buf, 0) else -1
                     val ptsUs = extractor.sampleTime
-                    if (read < 0 || ptsUs < 0L || ptsUs / 1000L > endMs) {
+                    val ptsMsPacket = ptsUs / 1000L
+                    if (read >= 0 && ptsUs >= 0L && firstInputPtsMs < 0L) {
+                        firstInputPtsMs = ptsMsPacket
+                    }
+                    val cutoffMs = when {
+                        firstInputPtsMs < 0L -> Long.MAX_VALUE
+                        stopRelativeToFirstSample -> firstInputPtsMs + durationMs + 1_500L
+                        else -> max(targetStartMs, firstInputPtsMs) + durationMs + 1_500L
+                    }
+                    if (read < 0 || ptsUs < 0L || ptsMsPacket > cutoffMs) {
                         codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
                     } else {
@@ -1082,6 +1295,9 @@ object AutoSubSyncEngine {
                 if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                     ch = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                 }
+                if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                }
                 onFormatChanged(sr, ch)
                 updateFilter(sr)
             } else if (outIdx >= 0) {
@@ -1091,9 +1307,12 @@ object AutoSubSyncEngine {
                     if (actualStartMs < 0L) actualStartMs = ptsMs
                     outBuf.position(info.offset)
                     outBuf.limit(info.offset + info.size)
-                    val sBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                    val totalShorts = sBuf.remaining()
-                    val frames = totalShorts / ch
+                    val leBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                    val isFloat = pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT
+                    val fBuf = if (isFloat) leBuf.asFloatBuffer() else null
+                    val sBuf = if (!isFloat) leBuf.asShortBuffer() else null
+                    val totalSamples = fBuf?.remaining() ?: sBuf?.remaining() ?: 0
+                    val frames = totalSamples / ch
                     val samplesPerBin = max(1, (sr * BIN_MS / 1000L).toInt())
 
                     var pos = 0
@@ -1109,8 +1328,13 @@ object AutoSubSyncEngine {
                             for (k in 0 until block) {
                                 var mono = 0.0
                                 val base = (pos + k) * ch
-                                for (c in 0 until ch) mono += sBuf.get(base + c) / 32768.0
+                                if (fBuf != null) {
+                                    for (c in 0 until ch) mono += fBuf.get(base + c).toDouble()
+                                } else if (sBuf != null) {
+                                    for (c in 0 until ch) mono += sBuf.get(base + c) / 32768.0
+                                }
                                 mono /= ch
+                                if (!mono.isFinite()) mono = 0.0
                                 if (pcmValid) appendMono(mono.toFloat().coerceIn(-1f, 1f))
                                 val bp = b0 * mono + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
                                 x2 = x1; x1 = mono; y2 = y1; y1 = bp
@@ -1217,19 +1441,66 @@ object AutoSubSyncEngine {
         return if (anyUsable) out else null
     }
 
-    private fun probeContentLength(url: String, headers: Map<String, String>): Long {
+    private fun applyStreamHeaders(
+        builder: Request.Builder,
+        headers: Map<String, String>,
+        rangeHeader: String? = null,
+    ) {
+        val customUa = headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) && Http.isValidHeader(it.key, it.value) }
+            ?.value
+        builder.header("User-Agent", customUa ?: Http.UA)
+        headers.forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true) &&
+                !k.equals("Range", ignoreCase = true) &&
+                Http.isValidHeader(k, v)
+            ) {
+                builder.header(k, v)
+            }
+        }
+        if (rangeHeader != null) builder.header("Range", rangeHeader)
+    }
+
+    private fun probeStreamInfo(url: String, headers: Map<String, String>): StreamProbeInfo {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", Http.UA)
-            .apply { headers.forEach { (k, v) -> header(k, v) } }
-            .header("Range", "bytes=0-1")
+            .apply { applyStreamHeaders(this, headers, rangeHeader = "bytes=0-1023") }
             .get()
             .build()
-        return runCatching {
+        return try {
             Http.playerClient.newCall(req).execute().use { res ->
-                probeTotalLength(res.code, res.header("Content-Range"), res.header("Content-Length")) ?: -1L
+                val finalUrl = res.request.url.toString()
+                val contentType = res.header("Content-Type").orEmpty().lowercase(Locale.US)
+                val isMpegUrlType = contentType.contains("mpegurl") || contentType.contains("m3u")
+                val prefixBytes = runCatching {
+                    val src = res.body?.source() ?: return@runCatching ByteArray(0)
+                    val buf = okio.Buffer()
+                    src.read(buf, 512L)
+                    buf.readByteArray()
+                }.getOrDefault(ByteArray(0))
+                val prefixText = String(prefixBytes, Charsets.UTF_8)
+                val isPlaylistBody = HlsAudioWindow.looksLikePlaylist(prefixText)
+                val totalLen = probeTotalLength(
+                    res.code,
+                    res.header("Content-Range"),
+                    res.header("Content-Length"),
+                ) ?: -1L
+                val httpErr = if (res.code !in 200..299) "Stream probe HTTP ${res.code}" else null
+                StreamProbeInfo(
+                    finalUrl = finalUrl,
+                    contentLength = totalLen,
+                    isHls = isMpegUrlType || isPlaylistBody || isStrictHlsUrl(finalUrl),
+                    httpError = httpErr,
+                )
             }
-        }.getOrDefault(-1L)
+        } catch (t: Throwable) {
+            StreamProbeInfo(
+                finalUrl = url,
+                contentLength = -1L,
+                isHls = isStrictHlsUrl(url),
+                httpError = t.message?.takeIf { it.isNotBlank() }?.let { "Stream probe failed: $it" },
+            )
+        }
     }
 
     /**
@@ -1273,22 +1544,15 @@ object AutoSubSyncEngine {
             val end = min(totalSize - 1, start + blockSize - 1)
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", Http.UA)
-                .apply { headers.forEach { (k, v) -> header(k, v) } }
-                .header("Range", "bytes=$start-$end")
+                .apply { applyStreamHeaders(this, headers, rangeHeader = "bytes=$start-$end") }
                 .get()
                 .build()
             val bytes = runCatching {
                 Http.playerClient.newCall(req).execute().use { res ->
-                    // Only a validated 206 is a block: a Range-ignoring 200 returns the whole
-                    // file (multi-GB allocation + misaligned later blocks). Fail the block.
                     if (res.code != 206) {
                         null
                     } else {
                         val expected = (end - start + 1).toInt()
-                        // Read at most expected+1 bytes: bytes() would first
-                        // allocate the entire body (a multi-GB 206 from a
-                        // hostile/broken host) and only then check its size.
                         val bodyBytes = res.body?.byteStream()?.use { input ->
                             val out = ByteArrayOutputStream(expected)
                             val tmp = ByteArray(8192)
@@ -1303,7 +1567,8 @@ object AutoSubSyncEngine {
                         }
                         val contentRange = res.header("Content-Range")
                         if (bodyBytes != null &&
-                            (contentRange == null || contentRange.startsWith("bytes $start-"))) {
+                            (contentRange == null || contentRange.startsWith("bytes $start-", ignoreCase = true))
+                        ) {
                             bodyBytes
                         } else {
                             null
