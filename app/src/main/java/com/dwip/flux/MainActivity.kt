@@ -533,15 +533,21 @@ private fun FluxRoot(
                     RootLayer.EMBED -> {
                         val embed = embedSession
                         if (embed != null) {
-                            EmbedPlayerScreen(
-                                session = embed,
-                                backdrop = ambientBackdrop,
-                                onClose = vm::closeEmbedPlayer,
-                                onMediaFound = vm::onEmbedMediaFound,
-                                onNextProvider =
-                                    if (embed.fallbackEmbeds.isNotEmpty()) vm::advanceEmbedProvider else null,
-                                onEmbedFailed = vm::onEmbedLoadFailed,
-                            )
+                            // Keyed on the embed URL: advancing to the next
+                            // provider recreates the whole screen (and its
+                            // WebView) instead of keeping the stale page
+                            // while the capture state resets.
+                            androidx.compose.runtime.key(embed.embedUrl) {
+                                EmbedPlayerScreen(
+                                    session = embed,
+                                    backdrop = ambientBackdrop,
+                                    onClose = vm::closeEmbedPlayer,
+                                    onMediaFound = vm::onEmbedMediaFound,
+                                    onNextProvider =
+                                        if (embed.fallbackEmbeds.isNotEmpty()) vm::advanceEmbedProvider else null,
+                                    onEmbedFailed = vm::onEmbedLoadFailed,
+                                )
+                            }
                         }
                     }
 
