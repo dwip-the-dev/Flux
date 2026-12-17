@@ -7,7 +7,7 @@ import java.net.URLEncoder
  * frameXTV (framextv.fun) as a built-in source.
  *
  * The site is a React SPA over its own JSON API; the public host
- * framextv.fun serves the UI only (`/api/*` there returns index.html), and
+ * framextv.fun serves the UI only (its /api paths return index.html), and
  * the SPA calls `https://api.framextv.tech` (sibling mirrors .xyz/.cc/.pro/
  * .fun exist; .tech is the SPA's own default). Live-verified endpoints
  * (2026-12-17, JSON, no auth):
