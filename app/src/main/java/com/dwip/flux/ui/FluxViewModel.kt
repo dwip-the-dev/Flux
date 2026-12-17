@@ -2476,7 +2476,7 @@ class FluxViewModel : ViewModel() {
                     )
                     detailState = detailState.copy(
                         streamSheetOpen = false,
-                        resolvingFile = file,
+                        resolvingFile = null,
                         resolveLogs = listOf("embed · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
                     )
                 }
@@ -3949,6 +3949,7 @@ class FluxViewModel : ViewModel() {
     /** Leaves the WebView embed player (back to the detail/sheet it came from). */
     fun closeEmbedPlayer() {
         embedSession = null
+        detailState = detailState.copy(resolvingFile = null)
     }
 
     /**
@@ -3975,7 +3976,6 @@ class FluxViewModel : ViewModel() {
             resolveLogs = listOf("embed · next provider · ${next.second}"),
         )
     }
-
     /** Main-frame load failure inside the embed player: auto-advance the queue. */
     fun onEmbedLoadFailed() = advanceEmbedProvider()
 
