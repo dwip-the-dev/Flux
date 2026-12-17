@@ -94,6 +94,24 @@ object EmbedLinkExtractor {
         isPlaylistPath(url.substringBefore('?').substringBefore('#').lowercase())
 
     /**
+     * Playlist detection for an observed request whose URL alone is
+     * ambiguous: JW/hls.js request extensionless master playlists with an
+     * mpegurl Accept header. Segments share those paths but are fetched as
+     * video/MP2T, so the Accept check keeps them out.
+     */
+    fun isPlaylistRequest(url: String, acceptHeader: String?): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        // Segments first: a .ts under /hls/ must never qualify, whatever
+        // Accept the player sends.
+        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".aac")) return false
+        if (isPlaylist(url)) return true
+        val accept = acceptHeader?.lowercase().orEmpty()
+        if (accept.contains("mpegurl") || accept.contains("dash+xml")) return true
+        return !path.endsWith(".mp4") && !path.endsWith(".mkv") && !path.endsWith(".webm") &&
+            (path.contains("/hls/") || path.contains("playlist") || path.contains("/manifest"))
+    }
+
+    /**
      * Loose playlist shape: real embed CDNs serve playlists at extensionless
      * paths (`/hls/<token>/…`, `…/playlist?…`) as often as `.m3u8`. A path
      * merely containing a segment suffix does not qualify — `.ts` segment

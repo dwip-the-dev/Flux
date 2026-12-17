@@ -93,6 +93,33 @@ class EmbedLinkExtractorTest {
     }
 
     @Test
+    fun playlistRequestDetectedByAcceptHeader() {
+        // Extensionless JW/hls.js master playlist: no marker in the path,
+        // recognized by the mpegurl Accept header.
+        assertTrue(
+            EmbedLinkExtractor.isPlaylistRequest(
+                "https://cdn.example.com/stream/9f3token",
+                "application/vnd.apple.mpegurl",
+            ),
+        )
+        assertTrue(
+            EmbedLinkExtractor.isPlaylistRequest(
+                "https://cdn.example.com/manifest",
+                "application/dash+xml",
+            ),
+        )
+        // Segments never qualify, even with an mpegurl Accept header.
+        assertFalse(
+            EmbedLinkExtractor.isPlaylistRequest(
+                "https://cdn.example.com/hls/seg0.ts",
+                "application/vnd.apple.mpegurl",
+            ),
+        )
+        assertFalse(EmbedLinkExtractor.isPlaylistRequest("https://cdn.example.com/movie.mp4", null))
+        assertTrue(EmbedLinkExtractor.isPlaylistRequest("https://cdn.example.com/hls/master", null))
+    }
+
+    @Test
     fun dedupesByPathIgnoringQueryVariants() {
         val html = """
             <script>var a="https://cdn.example.com/hls/master.m3u8?cdn=e1";</script>

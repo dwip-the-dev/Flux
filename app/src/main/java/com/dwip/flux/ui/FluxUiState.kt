@@ -219,6 +219,8 @@ data class EmbedSession(
     val label: String,
     val headers: Map<String, String> = emptyMap(),
     val episodeLabel: String? = null,
+    /** Remaining embed providers for this title, in pick order (url to label). */
+    val fallbackEmbeds: List<Pair<String, String>> = emptyList(),
 )
 
 data class PrefetchedEpisodeStream(

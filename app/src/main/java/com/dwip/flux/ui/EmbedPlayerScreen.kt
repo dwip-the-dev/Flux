@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -89,10 +90,14 @@ fun EmbedPlayerScreen(
     backdrop: Backdrop,
     onClose: () -> Unit,
     onMediaFound: (url: String, headers: Map<String, String>) -> Unit,
+    onNextProvider: (() -> Unit)? = null,
+    onEmbedFailed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val latestOnMediaFound by rememberUpdatedState(onMediaFound)
     val latestOnClose by rememberUpdatedState(onClose)
+    val latestOnEmbedFailed by rememberUpdatedState(onEmbedFailed)
+    val failedOnce = remember(session.embedUrl) { AtomicBoolean(false) }
     var pageLoaded by remember(session.embedUrl) { mutableStateOf(false) }
     val found = remember(session.embedUrl) { AtomicBoolean(false) }
     val seenHosts = remember(session.embedUrl) { ConcurrentHashMap.newKeySet<String>() }
@@ -114,7 +119,13 @@ fun EmbedPlayerScreen(
 
     fun reportMedia(url: String, headers: Map<String, String>, force: Boolean = false) {
         recordCandidate(url)
-        if (!EmbedLinkExtractor.shouldCapture(url)) return
+        // force (Accept-header playlist at intercept time, or the page's
+        // own <video> element source at poll time) bypasses the extension
+        // policy but never the ad/blob guards.
+        val blocked = url.isBlank() || url.startsWith("blob:", ignoreCase = true) ||
+            EmbedLinkExtractor.isAdLikeUrl(url)
+        if (blocked) return
+        if (!force && !EmbedLinkExtractor.shouldCapture(url)) return
         if (!force && !EmbedLinkExtractor.isPlaylist(url)) return
         if (!found.compareAndSet(false, true)) return
         // Some CDNs gate segments on cookies the page earned (clearance /
@@ -153,21 +164,43 @@ fun EmbedPlayerScreen(
 
     BackHandler { latestOnClose() }
 
-    // JS poll (top frame): <video>.currentSrc + resource-timing entries.
+    // JS poll (top frame): <video>.currentSrc + resource timings. A URL
+    // from the page's own <video> element is force-handed off even when it
+    // is a direct file (it IS the playing element's source — an ad's mp4
+    // cannot be the <video> src); resource-timing hits keep playlist-only
+    // auto-handoff. The first poll also taps the player's own play button
+    // once: most embeds ship autoplay=false, and JW/hls.js only fetch the
+    // playlist after that tap, which is what makes capture possible.
     LaunchedEffect(session.embedUrl) {
+        var clickedPlay = false
         while (!found.get()) {
             delay(3_000L)
             val view = webView ?: continue
+            if (!clickedPlay) {
+                clickedPlay = true
+                view.evaluateJavascript(
+                    "(function(){try{var sels=['.jw-display-icon-container','.jw-big-play-button'," +
+                        "'.vjs-big-play-button','.jwplayer .jw-display-controls button'];" +
+                        "for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);" +
+                        "if(b){b.click();return 'clicked';}}" +
+                        "var v=document.querySelector('video');if(v&&v.paused){var p=v.play();" +
+                        "if(p&&p.catch)p.catch(function(){});return 'played';}return '';}" +
+                        "catch(e){return '';}})()",
+                    null,
+                )
+            }
             view.evaluateJavascript(
                 "(function(){var v=document.querySelector('video');" +
                     "if(v){var s=v.currentSrc||v.src||'';" +
-                    "if(s&&s.indexOf('blob:')!==0)return s;}" +
+                    "if(s&&s.indexOf('blob:')!==0)return 'V:'+s;}" +
                     "var e=performance.getEntriesByType('resource');" +
                     "for(var i=e.length-1;i>=0;i--){var n=e[i].name;" +
-                    "if(n.indexOf('m3u8')>=0||n.indexOf('/hls/')>=0)return n;}" +
+                    "if(n.indexOf('m3u8')>=0||n.indexOf('/hls/')>=0||n.indexOf('playlist')>=0||n.indexOf('.mpd')>=0)return n;}" +
                     "return '';})()",
             ) { raw ->
-                val url = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+                val text = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+                val fromVideo = text.startsWith("V:")
+                val url = if (fromVideo) text.substring(2) else text
                 if (url.isNotBlank()) {
                     reportMedia(
                         url,
@@ -176,6 +209,7 @@ fun EmbedPlayerScreen(
                             "Origin" to Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
                                 .find(session.embedUrl)?.value.orEmpty(),
                         ),
+                        force = fromVideo,
                     )
                 }
             }
@@ -223,12 +257,25 @@ fun EmbedPlayerScreen(
                             // are confirmed via the <video> poll so an ad's
                             // mp4 cannot win the race. Returning null lets
                             // the page keep loading/playing regardless.
-                            if (EmbedLinkExtractor.isPlaylist(url) && EmbedLinkExtractor.shouldCapture(url)) {
-                                val headers = request?.requestHeaders.orEmpty().filterKeys { key ->
+                            // Extensionless master playlists (JW/hls.js) are
+                            // recognized by their mpegurl/dash Accept header.
+                            val reqHeaders = request?.requestHeaders.orEmpty()
+                            val accept = reqHeaders.entries
+                                .firstOrNull { it.key.equals("Accept", true) }?.value
+                            if (EmbedLinkExtractor.shouldCapture(url) &&
+                                EmbedLinkExtractor.isPlaylistRequest(url, accept)
+                            ) {
+                                val headers = reqHeaders.filterKeys { key ->
                                     key.equals("Referer", true) || key.equals("Origin", true) ||
                                         key.equals("User-Agent", true)
                                 }
-                                view?.post { reportMedia(url, headers) }
+                                view?.post {
+                                    reportMedia(
+                                        url,
+                                        headers,
+                                        force = !EmbedLinkExtractor.isPlaylist(url),
+                                    )
+                                }
                             }
                             return null
                         }
@@ -256,6 +303,20 @@ fun EmbedPlayerScreen(
                             // user-picked sources. The stream is handed to
                             // the native player (strict TLS) once captured.
                             handler?.proceed()
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: android.webkit.WebResourceError?,
+                        ) {
+                            // Main-frame failure (dead provider): advance to
+                            // the next queued embed instead of a blank page.
+                            if (request?.isForMainFrame == true &&
+                                failedOnce.compareAndSet(false, true)
+                            ) {
+                                view?.post { latestOnEmbedFailed() }
+                            }
                         }
                     }
 
@@ -333,6 +394,15 @@ fun EmbedPlayerScreen(
         ) {
             LiquidGlassOrb(onClick = { latestOnClose() }, backdrop = backdrop, size = 44.dp) {
                 Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            if (session.fallbackEmbeds.isNotEmpty() && onNextProvider != null) {
+                LiquidGlassOrb(
+                    onClick = { onNextProvider.invoke() },
+                    backdrop = backdrop,
+                    size = 44.dp,
+                ) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next provider", tint = Color.White, modifier = Modifier.size(20.dp))
+                }
             }
             LiquidGlassOrb(
                 onClick = {
@@ -459,7 +529,17 @@ private val EMBED_HOOK_JS = """
       if (v && (v.currentSrc || v.src)) send(v.currentSrc || v.src);
     } catch (e) {}
   }
+  function scanHtml() {
+    try {
+      var html = document.documentElement ? document.documentElement.innerHTML : '';
+      if (!html) return;
+      var re = /https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|webm)(?:\?[^\s"'<>\\]*)?/gi;
+      var m; var n = 0;
+      while ((m = re.exec(html)) !== null && n < 8) { send(m[0]); n++; }
+    } catch (e) {}
+  }
   setInterval(scan, 2000);
+  setInterval(scanHtml, 4000);
 })();
 """.trimIndent()
 

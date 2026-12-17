@@ -314,12 +314,12 @@ private fun FluxRoot(
 
         val context = LocalContext.current
         var lastBackPressAt by remember { mutableLongStateOf(0L) }
-        // Netflix-style "F" zoom plays on the first launch only: seeded
-        // from the VM's sync-loaded seenIntro flag (previously the flag was
-        // written but never read, so the ~1.5s overlay replayed on every
-        // cold start). rememberSaveable still survives rotation; process
-        // death mid-intro replays it once.
-        var showIntro by rememberSaveable { mutableStateOf(!vm.introAlreadySeen) }
+        // Netflix-style "F" zoom plays on every cold start (the app's launch
+        // animation). rememberSaveable still survives rotation without
+        // replaying (showIntro=false persists once finished); a fresh
+        // process starts true again. seenIntro is still written on finish
+        // for compatibility but no longer gates the animation.
+        var showIntro by rememberSaveable { mutableStateOf(true) }
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
         // PIN gate — the intro block sits after the PIN gate in this Box,
@@ -538,6 +538,9 @@ private fun FluxRoot(
                                 backdrop = ambientBackdrop,
                                 onClose = vm::closeEmbedPlayer,
                                 onMediaFound = vm::onEmbedMediaFound,
+                                onNextProvider =
+                                    if (embed.fallbackEmbeds.isNotEmpty()) vm::advanceEmbedProvider else null,
+                                onEmbedFailed = vm::onEmbedLoadFailed,
                             )
                         }
                     }

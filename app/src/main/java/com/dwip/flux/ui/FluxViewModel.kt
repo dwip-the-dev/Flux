@@ -89,6 +89,7 @@ import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.CineproSource
 import com.dwip.flux.data.CinextmaSource
+import com.dwip.flux.data.UniversalEmbedResolver
 import com.dwip.flux.data.PersistedStreamRef
 import com.dwip.flux.data.VidSrcMoonGetterSource
 import com.dwip.flux.data.StreambertSource
@@ -2334,10 +2335,12 @@ class FluxViewModel : ViewModel() {
                     }
                 }
 
-                // Autoplay must skip embed/external-only entries (now
-                // displayable in the sheet): a browser-only first entry
-                // must never shadow a playable later one.
+                // Autoplay prefers a directly playable source (instant
+                // native playback); when none exists, an embed pick is
+                // still tried — it now resolves natively first and only
+                // falls back to the in-app WebView embed player.
                 val autoPick = finalFiles.firstOrNull { Util.isPlayableVideoSource(it) }
+                    ?: finalFiles.firstOrNull { ExternalEmbedPolicy.isOpenableExternal(it) }
                 if (autoPlay && !didAutoPlay && autoPick != null) {
                     didAutoPlay = true
                     resolveAndPlay(autoPick, forceChooser = false, episodeLabel = episodeLabel)
@@ -2415,33 +2418,69 @@ class FluxViewModel : ViewModel() {
         }
 
         if (ExternalEmbedPolicy.isOpenableExternal(file)) {
-            // Embed picks play in the in-app WebView embed player instead
-            // of bouncing to a browser: the page runs its own JS and the
-            // captured stream is handed to the native player; if capture
-            // never fires the WebView itself keeps playing ("Open in
-            // browser" stays available inside the embed screen). The pick
-            // wins over any in-flight resolve (mirroring the direct
+            // Universal embed playback: any embed/external page (VidLink,
+            // VidKing, embed.su, VidSrc mirrors, addon externalUrls) first
+            // tries to resolve to a NATIVE stream (static mining + iframe/
+            // data-api follow + MoonGetter host extraction). Only when that
+            // fails does the in-app WebView embed player open, capturing the
+            // playlist the page's own player fetches. The remaining embed
+            // picks for this title ride along as fallbacks so a dead
+            // provider advances to the next instead of dead-ending. The
+            // pick wins over any in-flight resolve (mirroring the direct
             // branch): without the cancel/seq bump, the previous
             // torrent/http resolve still held the current token and its
             // late completion auto-played over this pick.
             resolveJob?.cancel()
-            resolveSeq++
+            val myToken = ++resolveSeq
             val embedUrl = ExternalEmbedPolicy.openableExternalUrl(file) ?: return
-            embedSession = EmbedSession(
-                item = item,
-                embedUrl = embedUrl,
-                label = file.label,
-                headers = file.directHeaders,
-                episodeLabel = episodeLabel,
-            )
+            val fallbacks = detailState.matchedFiles
+                .filter { it !== file && ExternalEmbedPolicy.isOpenableExternal(it) }
+                .mapNotNull { f ->
+                    ExternalEmbedPolicy.openableExternalUrl(f)?.let { it to f.label }
+                }
+                .distinctBy { it.first }
+                .take(8)
             detailState = detailState.copy(
-                streamSheetOpen = false,
+                streamSheetOpen = true,
                 resolvingFile = file,
                 activeEpisodeLabel = episodeLabel,
-                resolveLogs = listOf("embed · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
+                resolveLogs = listOf(
+                    "embed · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}",
+                    "universal · resolving embed to a native stream…",
+                ),
                 resolvedOptions = emptyList(),
                 resolveError = null,
             )
+            resolveJob = viewModelScope.launch {
+                val options = withTimeoutOrNull(25_000L) {
+                    UniversalEmbedResolver.resolveEmbed(embedUrl, file.label, file.directHeaders)
+                }.orEmpty()
+                if (myToken != resolveSeq ||
+                    !StreamFetchGuard.episodeLabelsMatch(episodeLabel, detailState.activeEpisodeLabel)
+                ) return@launch
+                if (options.isNotEmpty()) {
+                    detailState = detailState.copy(
+                        resolvedOptions = options,
+                        resolveError = null,
+                        resolvingFile = null,
+                    )
+                    launchPlayer(item, options, 0, episodeLabel)
+                } else {
+                    embedSession = EmbedSession(
+                        item = item,
+                        embedUrl = embedUrl,
+                        label = file.label,
+                        headers = file.directHeaders,
+                        episodeLabel = episodeLabel,
+                        fallbackEmbeds = fallbacks,
+                    )
+                    detailState = detailState.copy(
+                        streamSheetOpen = false,
+                        resolvingFile = file,
+                        resolveLogs = listOf("embed · ${file.host.ifBlank { file.sourceLabel }} · ${file.label}"),
+                    )
+                }
+            }
             return
         }
 
@@ -3913,6 +3952,34 @@ class FluxViewModel : ViewModel() {
     }
 
     /**
+     * Moves to the next queued embed provider for this title (the current
+     * one failed to load or produced no playable stream). Closing the queue
+     * exits the embed player. Also re-runs the native universal resolution
+     * for the next provider, so a later provider can still land in the
+     * native player without a WebView round-trip.
+     */
+    fun advanceEmbedProvider() {
+        val session = embedSession ?: return
+        val next = session.fallbackEmbeds.firstOrNull()
+        if (next == null) {
+            embedSession = null
+            return
+        }
+        val rest = session.fallbackEmbeds.drop(1)
+        embedSession = session.copy(
+            embedUrl = next.first,
+            label = next.second,
+            fallbackEmbeds = rest,
+        )
+        detailState = detailState.copy(
+            resolveLogs = listOf("embed · next provider · ${next.second}"),
+        )
+    }
+
+    /** Main-frame load failure inside the embed player: auto-advance the queue. */
+    fun onEmbedLoadFailed() = advanceEmbedProvider()
+
+    /**
      * The WebView embed player captured a direct stream URL: swap the embed
      * session for a native playback session on it. Guarded to fire once per
      * embed session (the session is cleared before launching, so a second
@@ -3921,7 +3988,13 @@ class FluxViewModel : ViewModel() {
      */
     fun onEmbedMediaFound(mediaUrl: String, headers: Map<String, String>) {
         val session = embedSession ?: return
-        if (!com.dwip.flux.data.EmbedLinkExtractor.shouldCapture(mediaUrl)) return
+        // The embed screen vetted this URL (playlist policy, Accept-header
+        // detection, or the page's own <video> source); extensionless
+        // playlists legitimately fail shouldCapture's extension test, so
+        // only the hard guards are re-checked here.
+        if (mediaUrl.isBlank() || mediaUrl.startsWith("blob:", ignoreCase = true) ||
+            com.dwip.flux.data.EmbedLinkExtractor.isAdLikeUrl(mediaUrl)
+        ) return
         embedSession = null
         val mergedHeaders = LinkedHashMap<String, String>()
         mergedHeaders.putAll(headers.filterKeys { it.isNotBlank() })
