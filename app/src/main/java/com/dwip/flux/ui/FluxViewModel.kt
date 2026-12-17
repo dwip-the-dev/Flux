@@ -427,6 +427,7 @@ class FluxViewModel : ViewModel() {
             "cinextma" to prefs.cinextmaSourceEnabled,
             "cinepro" to prefs.cineproSourceEnabled,
             "vidsrc" to prefs.vidsrcMoonGetterEnabled,
+            "framextv" to prefs.framextvSourceEnabled,
             "episode_notifs" to prefs.episodeReleaseNotificationsEnabled,
             "app_updates" to prefs.appUpdateEnabled,
             "app_beta" to (prefs.appUpdateChannel == "beta"),
@@ -2293,6 +2294,21 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val fxJob = async {
+                    if (prefs.framextvSourceEnabled) {
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                FrameXtvSource.findForStreams(
+                                    tmdbId = moviedbId,
+                                    isSeries = isSeries,
+                                    season = season,
+                                    episode = episode,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
@@ -2304,6 +2320,7 @@ class FluxViewModel : ViewModel() {
                 cxJob.await()
                 cpJob.await()
                 vmgJob.await()
+                fxJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
@@ -4510,6 +4527,7 @@ class FluxViewModel : ViewModel() {
             "cinextma" -> prefs.cinextmaSourceEnabled = enabled
             "cinepro" -> prefs.cineproSourceEnabled = enabled
             "vidsrc" -> prefs.vidsrcMoonGetterEnabled = enabled
+            "framextv" -> prefs.framextvSourceEnabled = enabled
             "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
             "app_updates" -> updateAppUpdateEnabled(enabled)
             "app_beta" -> updateAppUpdateChannel(if (enabled) "beta" else "stable")

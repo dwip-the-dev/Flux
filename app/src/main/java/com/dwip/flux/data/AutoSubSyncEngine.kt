@@ -723,6 +723,11 @@ object AutoSubSyncEngine {
         audioHint: String? = null,
         onProgress: (String) -> Unit,
     ): List<VadAudioChunk> {
+        // HLS cannot be read by MediaExtractor: fetch each window's segments
+        // (decrypting AES-128) into a temp file and decode that instead.
+        if (isHlsMediaUrl(mediaUrl)) {
+            return extractHlsAudioChunks(context, mediaUrl, headers, durationHintMs, audioHint, onProgress)
+        }
         val extractor = MediaExtractor()
         var rangeSource: HttpRangeMediaDataSource? = null
         try {
@@ -826,6 +831,149 @@ object AutoSubSyncEngine {
             runCatching { extractor.release() }
             runCatching { rangeSource?.close() }
         }
+    }
+
+    private fun isHlsMediaUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return path.contains(".m3u8") || path.contains("/hls/") || path.contains("playlist")
+    }
+
+    /**
+     * HLS variant of [extractAudioChunksActivity]: resolves the media
+     * playlist (following one master -> audio rendition), then for each VAD
+     * window writes init + covering segments (AES-128 decrypted) to a temp
+     * file and decodes it with a fresh extractor/codec. Any per-window
+     * failure just skips that window; a stream with no readable windows
+     * returns empty (caller reports the range-decode error).
+     */
+    private fun extractHlsAudioChunks(
+        context: Context,
+        playlistUrl: String,
+        headers: Map<String, String>,
+        durationHintMs: Long,
+        audioHint: String?,
+        onProgress: (String) -> Unit,
+    ): List<VadAudioChunk> {
+        fun fetchBytes(url: String, cap: Long = 8L * 1024 * 1024): ByteArray? {
+            val req = Request.Builder().url(url).header("User-Agent", Http.UA)
+            headers.forEach { (name, value) ->
+                if (Http.isValidHeader(name, value)) req.header(name, value)
+            }
+            return runCatching {
+                Http.playerClient.newCall(req.build()).execute().use { res ->
+                    if (res.code !in 200..299) return@use null
+                    val source = res.body?.source() ?: return@use null
+                    val sink = okio.Buffer()
+                    var remaining = cap
+                    while (remaining > 0L) {
+                        val n = source.read(sink, minOf(8192L, remaining))
+                        if (n == -1L) break
+                        remaining -= n
+                    }
+                    sink.readByteArray()
+                }
+            }.getOrNull()
+        }
+
+        val playlistText = fetchBytes(playlistUrl)?.toString(Charsets.UTF_8) ?: return emptyList()
+        var playlist = HlsAudioWindow.parse(playlistText, playlistUrl)
+        if (playlist.isMaster) {
+            val audio = playlist.audioRenditionUri ?: return emptyList()
+            val text = fetchBytes(audio)?.toString(Charsets.UTF_8) ?: return emptyList()
+            playlist = HlsAudioWindow.parse(text, audio)
+        }
+        if (playlist.segments.isEmpty()) return emptyList()
+
+        val approxDurationMs = playlist.segments.sumOf { it.durationMs }.takeIf { it > 0L }
+            ?: durationHintMs
+        val targets = chunkTargets(approxDurationMs.coerceAtLeast(300_000L))
+        if (targets.isEmpty()) return emptyList()
+
+        val keyCache = HashMap<String, ByteArray?>()
+        val chunks = mutableListOf<VadAudioChunk>()
+        val sileroEngine = sharedSileroEngine(context)
+        val tmpFile = File(context.cacheDir, "hls_vad_${System.currentTimeMillis()}.bin")
+
+        targets.forEachIndexed { idx, chunkStartMs ->
+            onProgress("Decoding VAD sample ${idx + 1}/${targets.size}…")
+            runCatching {
+                val indices = HlsAudioWindow.windowIndices(playlist.segments, chunkStartMs, CHUNK_DURATION_MS)
+                if (indices.isEmpty()) return@runCatching
+                val out = ByteArrayOutputStream()
+                val first = playlist.segments[indices.first()]
+                // fMP4 init segment once per window.
+                first.mapUri?.let { mapUri ->
+                    fetchBytes(mapUri)?.let { out.write(it) }
+                }
+                for (i in indices) {
+                    if (out.size() > HlsAudioWindow.MAX_WINDOW_BYTES) break
+                    val seg = playlist.segments[i]
+                    val raw = fetchBytes(seg.uri) ?: continue
+                    val data = when {
+                        seg.key == null -> raw
+                        seg.key.method.equals("AES-128", true) -> {
+                            val key = keyCache.getOrPut(seg.key.uri) { fetchBytes(seg.key.uri, cap = 1024) }
+                            if (key == null) null
+                            else HlsAudioWindow.decryptAes128(raw, key, seg.key.ivHex, seg.sequence)
+                        }
+                        else -> null // SAMPLE-AES etc: not decodable here
+                    } ?: continue
+                    out.write(data)
+                }
+                val bytes = out.toByteArray()
+                if (bytes.isEmpty()) return@runCatching
+                tmpFile.writeBytes(bytes)
+
+                val extractor = MediaExtractor()
+                var codec: MediaCodec? = null
+                try {
+                    extractor.setDataSource(tmpFile.absolutePath)
+                    val indices = mutableListOf<Int>()
+                    val formats = mutableListOf<MediaFormat>()
+                    val langs = mutableListOf<String?>()
+                    for (t in 0 until extractor.trackCount) {
+                        val fmt = extractor.getTrackFormat(t)
+                        if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                            indices += t
+                            formats += fmt
+                            langs += fmt.getString(MediaFormat.KEY_LANGUAGE)
+                        }
+                    }
+                    if (indices.isEmpty()) return@runCatching
+                    val picked = pickAudioTrackIndex(langs, audioHint)
+                    extractor.selectTrack(indices[picked])
+                    val audioFormat = formats[picked]
+                    val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@runCatching
+                    val sr = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
+                    } else 44100
+                    val ch = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                    } else 2
+                    val decoder = MediaCodec.createDecoderByType(mime)
+                    codec = decoder
+                    decoder.configure(audioFormat, null, null, 0)
+                    decoder.start()
+                    val decoded = decodeChunkBins(
+                        extractor = extractor,
+                        codec = decoder,
+                        targetStartMs = 0L,
+                        durationMs = CHUNK_DURATION_MS,
+                        initialSampleRate = sr,
+                        initialChannels = ch,
+                        onFormatChanged = { _, _ -> },
+                        sileroEngine = sileroEngine,
+                    )
+                    if (decoded != null) chunks += decoded
+                } finally {
+                    runCatching { codec?.stop() }
+                    runCatching { codec?.release() }
+                    runCatching { extractor.release() }
+                }
+            }
+        }
+        runCatching { tmpFile.delete() }
+        return chunks
     }
 
     private fun decodeChunkBins(

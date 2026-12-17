@@ -179,7 +179,7 @@ internal fun SourcesSection(
     var includeText by remember(streamIncludeText) { mutableStateOf(streamIncludeText) }
     var excludeText by remember(streamExcludeText) { mutableStateOf(streamExcludeText) }
     val preferredSourceOptions = remember(enabledAddonNames) {
-        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben", "Streambert", "Cinextma", "CinePro", "VidSrc · MoonGetter") + enabledAddonNames)
+        (listOf("HDHub4u", "4KHDHub", "YTS", "Knaben", "Streambert", "Cinextma", "CinePro", "frameXTV", "VidSrc · MoonGetter") + enabledAddonNames)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
@@ -299,6 +299,21 @@ internal fun SourcesSection(
                 LiquidGlassToggle(
                     checked = sourceToggles["cinepro"] ?: false,
                     onCheckedChange = { onToggleSource("cinepro", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("frameXTV", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("HLS streams via the frameXTV API keyed by TMDB id (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["framextv"] ?: false,
+                    onCheckedChange = { onToggleSource("framextv", it) },
                     backdrop = backdrop,
                 )
             }

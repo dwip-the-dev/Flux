@@ -1,0 +1,150 @@
+package com.dwip.flux.data
+
+import org.json.JSONObject
+import java.net.URLEncoder
+
+/**
+ * frameXTV (framextv.fun) as a built-in source.
+ *
+ * The site is a React SPA over its own JSON API; the public host
+ * framextv.fun serves the UI only (`/api/*` there returns index.html), and
+ * the SPA calls `https://api.framextv.tech` (sibling mirrors .xyz/.cc/.pro/
+ * .fun exist; .tech is the SPA's own default). Live-verified endpoints
+ * (2026-12-17, JSON, no auth):
+ *  - `/api/home` catalogue rows
+ *  - `/api/search?q=&type=movie|tv`
+ *  - `/api/details?id=&type=`
+ *  - `/api/stream?id=&type=[&season=&episode=]` -> `{sources:[{url,
+ *    quality, type, server}]}` (HLS through their edge proxy)
+ *
+ * Ids are TMDB ids. Catalogue [home]/[search] delegate to [TmdbSource] (the
+ * same catalogue upstream browses), and playback is [findForStreams] keyed
+ * by TMDB id, wired like the other TMDB-keyed sources in the ViewModel.
+ * Off by default ([Prefs.framextvSourceEnabled]). Only use results for
+ * content you have the right to access.
+ */
+object FrameXtvSource : Source {
+    override val id = SourceId.FRAMEXTV
+
+    const val SOURCE_LABEL = "frameXTV"
+    const val API_BASE = "https://api.framextv.tech"
+    private const val ORIGIN = "https://framextv.fun"
+    private const val MAX_LINKS = 20
+    private const val MAX_LABEL_CHARS = 120
+
+    private val NUMERIC_ID_REGEX = Regex("^\\d{1,12}$")
+
+    override suspend fun home(): List<MediaItem> =
+        runCatching { TmdbSource.home() }.getOrDefault(emptyList())
+            .map { it.copy(source = SourceId.FRAMEXTV) }
+
+    override suspend fun search(query: String): List<MediaItem> {
+        if (query.isBlank()) return emptyList()
+        return runCatching { TmdbSource.search(query) }.getOrDefault(emptyList())
+            .map { it.copy(source = SourceId.FRAMEXTV) }
+    }
+
+    override suspend fun detail(item: MediaItem): MediaDetail {
+        // Series need a concrete episode for their stream route: their files
+        // stay empty here and episode playback goes through [findForStreams].
+        val files = if (item.kind == MediaKind.SERIES) {
+            emptyList()
+        } else {
+            findForStreams(tmdbId = tmdbIdOf(item), isSeries = false, season = null, episode = null)
+        }
+        return MediaDetail(
+            item = item.copy(source = SourceId.FRAMEXTV),
+            synopsis = item.overview,
+            backdrop = item.backdrop ?: item.poster,
+            files = files,
+        )
+    }
+
+    // ------------------------------------------------------------ streams
+
+    /**
+     * Direct HLS links for one title/episode. Series require an episode;
+     * a non-positive/unparseable TMDB id fails closed. Headers carry the
+     * site Origin/Referer (their edge proxy is called from the page).
+     */
+    suspend fun findForStreams(
+        tmdbId: String?,
+        isSeries: Boolean,
+        season: Int?,
+        episode: Int?,
+    ): List<FileLink> {
+        val id = normalizeNumericId(tmdbId) ?: return emptyList()
+        if (isSeries && (episode == null || episode < 1)) return emptyList()
+        if (isSeries && season != null && season < 0) return emptyList()
+
+        val url = buildStreamUrl(id, isSeries, season ?: if (isSeries) 1 else null, episode) ?: return emptyList()
+        val res = runCatching { Http.get(url, referer = "$ORIGIN/", acceptJson = true) }.getOrNull()
+            ?: return emptyList()
+        if (res.code !in 200..299 || res.body.isBlank()) return emptyList()
+        return parseStreamsJson(res.body)
+            .take(MAX_LINKS)
+            .map { (label, streamUrl, quality) ->
+                FileLink(
+                    label = label.take(MAX_LABEL_CHARS),
+                    url = streamUrl,
+                    quality = quality,
+                    host = Util.hostOf(streamUrl),
+                    sourceLabel = SOURCE_LABEL,
+                    directUrl = streamUrl,
+                    directHeaders = mapOf("Referer" to "$ORIGIN/", "Origin" to ORIGIN),
+                    directIsHls = streamUrl.contains(".m3u8", ignoreCase = true),
+                )
+            }
+    }
+
+    internal fun buildStreamUrl(id: String, isSeries: Boolean, season: Int?, episode: Int?): String? {
+        val clean = normalizeNumericId(id) ?: return null
+        val type = if (isSeries) "tv" else "movie"
+        return buildString {
+            append(API_BASE).append("/api/stream?id=").append(encode(clean))
+                .append("&type=").append(type)
+            if (isSeries) {
+                val ep = episode?.takeIf { it >= 1 } ?: return null
+                val se = (season ?: 1).takeIf { it >= 0 } ?: return null
+                append("&season=").append(se).append("&episode=").append(ep)
+            }
+        }
+    }
+
+    /**
+     * `{sources:[{url, quality, type, server}]}` -> (label, url, quality)
+     * triples for usable http(s) sources, deduped by URL. Junk entries are
+     * skipped; a malformed payload yields an empty list.
+     */
+    internal fun parseStreamsJson(rawJson: String): List<Triple<String, String, String?>> {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val sources = root.optJSONArray("sources") ?: return emptyList()
+        val seen = HashSet<String>()
+        val out = mutableListOf<Triple<String, String, String?>>()
+        for (i in 0 until minOf(sources.length(), MAX_LINKS * 3)) {
+            val o = sources.optJSONObject(i) ?: continue
+            val url = o.optString("url").trim()
+            if (!Http.isAcceptableContentUrl(url, maxLen = 8192)) continue
+            if (!seen.add(url)) continue
+            val quality = o.optString("quality").trim().takeIf { it.isNotBlank() && !it.equals("auto", true) }
+            val server = o.optString("server").trim().takeIf { it.isNotBlank() }
+            val label = listOfNotNull("frameXTV", server, quality).joinToString(" · ")
+            out += Triple(label, url, quality)
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    internal fun tmdbIdOf(item: MediaItem): String? =
+        normalizeNumericId(item.id.trim().removePrefix("tmdb:").substringBefore(":").trim())
+
+    internal fun normalizeNumericId(raw: String?): String? {
+        val trimmed = raw?.trim()?.removePrefix("tmdb:")?.substringBefore(":")?.trim() ?: return null
+        if (!NUMERIC_ID_REGEX.matches(trimmed)) return null
+        return trimmed.takeIf { (it.toLongOrNull() ?: 0L) > 0L }
+    }
+
+    private fun encode(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+}
