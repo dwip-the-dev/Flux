@@ -136,6 +136,27 @@ document.addEventListener('click', function (e) {
   doRequest({ id: b.getAttribute('data-request-id'), type: b.getAttribute('data-request-type'), title: b.getAttribute('data-request-title'), year: b.getAttribute('data-request-year') }, b.getAttribute('data-episode') || null, b);
 });
 
+/* ---------------- live errors ---------------- */
+/* One visible place for failures (API down, catalogue empty, search
+   failed): previously they only replaced one section's text, so a broken
+   endpoint looked like a blank page. The hub itself auto-updates from the
+   phone's version.json, so fixes reach the PC without reinstalling. */
+function showLiveError(msg) {
+  var box = $('liveError');
+  var txt = $('liveErrorText');
+  if (!box || !txt) return;
+  txt.textContent = msg;
+  box.hidden = false;
+}
+function clearLiveError() {
+  var box = $('liveError');
+  if (box) box.hidden = true;
+}
+document.addEventListener('DOMContentLoaded', function () {
+  var x = $('liveErrorDismiss');
+  if (x) x.addEventListener('click', clearLiveError);
+});
+
 /* ---------------- home ---------------- */
 function cardHtml(item) {
   var art = item.backdrop || item.poster || '';
@@ -244,7 +265,13 @@ function renderHome(data) {
 }
 function loadHome() {
   $('homeStatus').textContent = 'Loading…';
-  api('/api/home').then(renderHome).catch(function () { $('homeStatus').textContent = 'Could not load the catalogue.'; });
+  api('/api/home').then(function (d) {
+    clearLiveError();
+    renderHome(d);
+  }).catch(function (e) {
+    $('homeStatus').textContent = 'Could not load the catalogue.';
+    showLiveError('Could not load the catalogue from the phone (' + (e && e.message ? e.message : 'network error') + '). Check both devices are on the same Wi-Fi.');
+  });
 }
 
 /* ---------------- row scrolling (PC: wheel, drag, arrows, keys) ----------------
@@ -456,8 +483,11 @@ function loadDetails(type, id) {
   $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Loading…</div>';
   showView('details');
   api('/api/title?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(type))
-    .then(renderDetails)
-    .catch(function () { $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this title.</div>'; });
+    .then(function (d) { clearLiveError(); renderDetails(d); })
+    .catch(function (e) {
+      $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this title.</div>';
+      showLiveError('Could not load this title (' + (e && e.message ? e.message : 'network error') + ').');
+    });
 }
 
 /* ---------------- search ---------------- */
@@ -471,7 +501,10 @@ function doSearch(q) {
     var items = (data && data.items) || [];
     $('searchGrid').innerHTML = items.map(function (it) { return cardHtml(it); }).join('');
     $('searchStatus').textContent = items.length ? '' : 'No results found.';
-  }).catch(function () { $('searchStatus').textContent = 'Search failed.'; });
+  }).catch(function (e) {
+    $('searchStatus').textContent = 'Search failed.';
+    showLiveError('Search failed (' + (e && e.message ? e.message : 'network error') + ').');
+  });
 }
 $('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { location.hash = '#/search/' + encodeURIComponent($('searchInput').value.trim()); } });
 
@@ -497,3 +530,11 @@ refreshPairButton();
 route();
 pollNow();
 if (!homeData) loadHome();
+/* Surface uncaught hub errors in the banner instead of dying silently. */
+window.addEventListener('error', function (e) {
+  showLiveError('Hub error: ' + (e && e.message ? e.message : 'unknown') + ' — the phone may have restarted the server.');
+});
+window.addEventListener('unhandledrejection', function (e) {
+  var r = e && e.reason;
+  showLiveError('Hub error: ' + (r && r.message ? r.message : String(r || 'unknown')) + '.');
+});

@@ -541,6 +541,10 @@ class FluxLanServer(
         try {
             client.use { socket ->
                 socket.tcpNoDelay = true
+                // No read timeout after the request head: media bodies are
+                // long-lived and a slow-but-alive upstream must not be
+                // killed mid-stream. Stalled *requests* are still bounded by
+                // the absolute deadline below.
                 socket.soTimeout = 30_000
                 val input = socket.getInputStream().buffered()
                 // Absolute (monotonic) deadline across head + body reads:
@@ -1666,17 +1670,23 @@ class FluxLanServer(
     }
 
     private fun newExecutor() = java.util.concurrent.ThreadPoolExecutor(
-        16,
-        16,
-        0L,
-        java.util.concurrent.TimeUnit.MILLISECONDS,
-        // Bounded queue: a burst of stalled clients gets fast rejections
+        // 64 threads, not 16: ExoPlayer/the PC page open 6+ parallel range
+        // requests per media (video, audio rendition, subtitles, segments),
+        // so a 16-thread pool starved and stalled streams mid-playback
+        // ("it just stops"). Idle threads beyond the core time out.
+        8,
+        64,
+        60L,
+        java.util.concurrent.TimeUnit.SECONDS,
+        // Bounded queue: a burst of stalled clients gets backpressure
         // instead of pinning unbounded handler threads forever.
-        java.util.concurrent.ArrayBlockingQueue(64),
+        java.util.concurrent.ArrayBlockingQueue(256),
         java.util.concurrent.ThreadFactory { r ->
             Thread(r, "FluxLan").apply { isDaemon = true }
         },
-        java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+        // CallerRuns, not Abort: a saturated pool must throttle the accept
+        // loop, never silently drop a stream's connection mid-playback.
+        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy(),
     )
 
     private fun randomToken(): String {

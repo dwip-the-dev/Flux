@@ -151,6 +151,12 @@ button:focus-visible,input:focus-visible,.card:focus-visible{outline:none;box-sh
 #searchView{padding-top:110px}
 #searchView .section-title{margin-left:5%}
 html,body{overflow-x:hidden}
+
+/* ---------- live error banner ---------- */
+.live-error{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:90;display:flex;align-items:center;gap:12px;max-width:min(680px,calc(100vw - 24px));padding:12px 12px 12px 18px;border-radius:16px;background:rgba(60,18,24,.94);border:1px solid rgba(255,120,130,.45);color:#ffd7db;font-size:13px;line-height:1.35;box-shadow:0 12px 40px rgba(0,0,0,.55)}
+.live-error[hidden]{display:none}
+.live-error-x{flex:0 0 auto;width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,.12);color:#ffd7db;font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center}
+.live-error-x:hover{background:rgba(255,255,255,.22)}
 @media (max-width:760px){
   .topbar{left:8px;right:8px;transform:none;width:auto;gap:8px;padding:6px 8px 6px 12px}
   .logo{font-size:19px}
@@ -185,3 +191,29 @@ html,body{overflow-x:hidden}
   .hero-content h1{font-size:34px}
   .details-head h1{font-size:30px}
 }
+
+/* ---------- old-TV / legacy browser fallbacks ----------
+   Older TV browsers (Chrome 60-85 class) lack aspect-ratio, clamp() and
+   flex gap: cards collapse to zero height, text shrinks to nothing and
+   rows lose their spacing, which reads as "doesn't load". Each fallback
+   below only applies when the modern feature is unsupported. */
+@supports not (aspect-ratio: 16 / 9){
+  .card{height:clamp(130px,13.5vw,191px);width:clamp(230px,24vw,340px)}
+  .now-card{height:min(380px,30vw)}
+  .details-poster{height:min(345px,27vw)}
+}
+@supports not (gap: 1px){
+  .row-scroll .card{margin-right:14px}
+  .grid .card{margin:8px}
+}
+@supports not (width: clamp(1px, 1vw, 2px)){
+  .card{width:280px}
+  .hero-content h1{font-size:48px}
+  .section-title{font-size:22px}
+}
+@supports not (backdrop-filter: blur(4px)){
+  .topbar,.backbtn,.row-arrow{background:rgba(22,22,28,.96)}
+  .btn-glass{background:rgba(255,255,255,.22)}
+}
+.hero-dots{flex-wrap:wrap;max-width:40%}
+@media (max-width:760px){ .hero-dots{max-width:60%} }
