@@ -10,8 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Request
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.Charset
+import java.util.zip.ZipInputStream
 import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.math.PI
@@ -160,6 +163,145 @@ object AutoSubSyncEngine {
         }
         return h * 3_600_000L + m * 60_000L + s * 1_000L + ms
     }
+
+    /**
+     * Downloads subtitle TEXT for AI sync with layered fallbacks, returning
+     * (text, errorNote). Single-strategy fetching is what kept failing in
+     * the field: CDNs answer attachment/octet-stream (discarded by the
+     * text-scrape client), some hosts serve ZIP packs (dl.opensubtitles.org,
+     * SubDL packs), and per-host quirks (403 on one client path) sink every
+     * candidate with one generic message. Order:
+     *  1. raw byte fetch via the player client (auto-redirects, zip-aware,
+     *     charset-aware) — handles zip packs and attachment bodies;
+     *  2. [Http.request] text path (manual redirects) as fallback.
+     * A local `file://` path (AI-rewritten tracks) is read directly.
+     */
+    suspend fun downloadSubtitleTextDiag(
+        url: String,
+        referer: String? = null,
+    ): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        val clean = url.trim()
+        if (clean.isBlank()) return@withContext null to "empty subtitle URL"
+        if (clean.startsWith("file://", ignoreCase = true) || clean.startsWith("/")) {
+            val text = runCatching { File(clean.removePrefix("file://")).readText() }.getOrNull()
+            return@withContext text?.takeIf { it.isNotBlank() } to
+                if (text.isNullOrBlank()) "subtitle file not readable" else null
+        }
+        var lastError: String? = null
+        val (bytes, charset, byteError) = fetchSubtitleBytes(clean, referer)
+        if (bytes != null) {
+            val text = extractSubtitleText(bytes, charset)
+            if (text.isNotBlank()) return@withContext text to null
+            lastError = "unreadable subtitle body (${bytes.size} bytes)"
+        } else {
+            lastError = byteError
+        }
+        val res = runCatching {
+            Http.request(clean, headers = referer?.let { mapOf("Referer" to it) }.orEmpty())
+        }.getOrNull()
+        if (res != null && res.code in 200..299 && res.body.isNotBlank()) {
+            return@withContext res.body to null
+        }
+        if (res != null && res.code != 0) lastError = "HTTP ${res.code}"
+        null to (lastError ?: "subtitle download failed")
+    }
+
+    /** Convenience wrapper: just the text (or null). */
+    suspend fun downloadSubtitleText(url: String, referer: String? = null): String? =
+        downloadSubtitleTextDiag(url, referer).first
+
+    private data class SubtitleBytes(
+        val bytes: ByteArray?,
+        val charset: Charset?,
+        val error: String?,
+    )
+
+    private fun fetchSubtitleBytes(url: String, referer: String?): SubtitleBytes {
+        val builder = Request.Builder().url(url).header("User-Agent", Http.UA)
+        if (!referer.isNullOrBlank() && Http.isValidHeaderValue(referer)) {
+            builder.header("Referer", referer)
+        }
+        return runCatching {
+            Http.playerClient.newCall(builder.build()).execute().use { res ->
+                if (res.code !in 200..299) {
+                    return@use SubtitleBytes(null, null, "HTTP ${res.code}")
+                }
+                val charset = res.body?.contentType()?.charset() ?: Charsets.UTF_8
+                val source = res.body?.source()
+                    ?: return@use SubtitleBytes(null, null, "empty response body")
+                val sink = okio.Buffer()
+                var remaining = 8L * 1024 * 1024
+                while (remaining > 0L) {
+                    val read = source.read(sink, minOf(8192L, remaining))
+                    if (read == -1L) break
+                    remaining -= read
+                }
+                SubtitleBytes(sink.readByteArray(), charset, null)
+            }
+        }.getOrDefault(SubtitleBytes(null, null, "subtitle download failed"))
+    }
+
+    /**
+     * Bytes -> subtitle text: ZIP packs (PK signature) are unpacked to their
+     * first .srt/.vtt/.ass entry; a UTF-8 BOM is stripped; decoding uses the
+     * response charset (single-byte charsets keep the ASCII timing markers
+     * intact even when prose mojibakes).
+     */
+    internal fun extractSubtitleText(bytes: ByteArray, charset: Charset? = null): String {
+        if (bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte() &&
+            bytes[2] == 3.toByte() && bytes[3] == 4.toByte()
+        ) {
+            unzipFirstSubtitle(bytes)?.let { return it }
+        }
+        val body = bytes.copyOfRange(
+            if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte()
+            ) 3 else 0,
+            bytes.size,
+        )
+        return runCatching { String(body, charset ?: Charsets.UTF_8) }.getOrDefault("")
+    }
+
+    private fun unzipFirstSubtitle(bytes: ByteArray): String? = runCatching {
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            var entry = zis.nextEntry
+            var fallbackText: String? = null
+            while (entry != null) {
+                val name = entry.name.lowercase(Locale.US)
+                if (name.endsWith(".srt") || name.endsWith(".vtt") ||
+                    name.endsWith(".ass") || name.endsWith(".ssa")
+                ) {
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (total < 8 * 1024 * 1024) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    return@use String(out.toByteArray(), Charsets.UTF_8)
+                        .removePrefix("\uFEFF").takeIf { it.isNotBlank() }
+                }
+                if (fallbackText == null && !entry.isDirectory && entry.name.length < 256) {
+                    // Keep scanning for a subtitle entry; a text entry is last resort.
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (total < 1_000_000) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    fallbackText = String(out.toByteArray(), Charsets.UTF_8)
+                        .removePrefix("\uFEFF").takeIf { it.isNotBlank() }
+                }
+                entry = zis.nextEntry
+            }
+            fallbackText
+        }
+    }.getOrNull()
 
     /**
      * Multi-chunk cross-correlation across [audioChunks] against [cues].

@@ -3613,16 +3613,17 @@ fun PlayerScreen(
                                                 vadSyncMessage = "Starting multi-chunk VAD sync…"
                                                 val syncSourceUrl = currentOption.url
                                                 playerScope.launch {
-                                                    // Download via Http.request, NOT Http.get: subtitle
-                                                    // files are served as attachments/octet-stream,
-                                                    // which Http.get deliberately discards as
-                                                    // "binary" (blank body) — that made AI sync
-                                                    // always fail with "Could not download…".
-                                                    // Try candidates in order until one yields
-                                                    // real subtitle text (a dead first URL must
-                                                    // not sink the whole sync).
+                                                    // Layered download (raw bytes via the player
+                                                    // client first — zip-aware, charset-aware —
+                                                    // then the Http.request text path): subtitle
+                                                    // files arrive as attachments/octet-stream or
+                                                    // ZIP packs, which simpler text fetches
+                                                    // discard or garble. Candidates are tried in
+                                                    // order until one yields real subtitle text
+                                                    // (a dead first URL must not sink the sync),
+                                                    // and the last failure reason is surfaced.
                                                     fun looksLikeSubtitles(body: String): Boolean {
-                                                        val t = body.trimStart()
+                                                        val t = body.trimStart().removePrefix("\uFEFF")
                                                         return t.startsWith("WEBVTT") ||
                                                             body.contains("-->") ||
                                                             body.contains("Dialogue:") ||
@@ -3631,17 +3632,17 @@ fun PlayerScreen(
                                                     }
                                                     var chosenSub = candidates.first()
                                                     var subBody = ""
+                                                    var lastSubError: String? = null
+                                                    val subReferer = currentOption.headers.entries
+                                                        .firstOrNull { it.key.equals("Referer", true) }?.value
                                                     for (candidate in candidates) {
-                                                        val body = withContext(Dispatchers.IO) {
-                                                            val u = candidate.url
-                                                            if (u.startsWith("file://") || u.startsWith("/")) {
-                                                                runCatching { File(u.removePrefix("file://")).readText() }.getOrDefault("")
-                                                            } else {
-                                                                val res = runCatching { Http.request(u) }.getOrNull()
-                                                                if (res != null && res.code in 200..299) res.body else ""
-                                                            }
-                                                        }
-                                                        if (body.isNotBlank() && looksLikeSubtitles(body)) {
+                                                        val (body, err) =
+                                                            AutoSubSyncEngine.downloadSubtitleTextDiag(
+                                                                url = candidate.url,
+                                                                referer = subReferer,
+                                                            )
+                                                        if (!err.isNullOrBlank()) lastSubError = err
+                                                        if (!body.isNullOrBlank() && looksLikeSubtitles(body)) {
                                                             chosenSub = candidate
                                                             subBody = body
                                                             break
@@ -3649,7 +3650,9 @@ fun PlayerScreen(
                                                     }
                                                     if (subBody.isBlank()) {
                                                         vadSyncBusy = false
-                                                        vadSyncMessage = "Could not download subtitle text for AI sync."
+                                                        vadSyncMessage = "Could not download subtitle text for AI sync" +
+                                                            (lastSubError?.let { " ($it)" } ?: "") +
+                                                            ". Try another subtitle track."
                                                         return@launch
                                                     }
                                                     val res = AutoSubSyncEngine.autoSyncFromMedia(
