@@ -3955,9 +3955,10 @@ class FluxViewModel : ViewModel() {
     /**
      * Moves to the next queued embed provider for this title (the current
      * one failed to load or produced no playable stream). Closing the queue
-     * exits the embed player. Also re-runs the native universal resolution
-     * for the next provider, so a later provider can still land in the
-     * native player without a WebView round-trip.
+     * exits the embed player. The next provider is re-run through the native
+     * universal resolver first, so it can still land in the native player
+     * without a WebView round-trip; the WebView session (if any) stays as the
+     * fallback and is swapped only when resolution fails.
      */
     fun advanceEmbedProvider() {
         val session = embedSession ?: return
@@ -3975,6 +3976,20 @@ class FluxViewModel : ViewModel() {
         detailState = detailState.copy(
             resolveLogs = listOf("embed · next provider · ${next.second}"),
         )
+        // Native-first attempt for the next provider; on success the embed
+        // session is replaced by playback (onEmbedMediaFound-like flow).
+        val myToken = ++resolveSeq
+        resolveJob?.cancel()
+        resolveJob = viewModelScope.launch {
+            val options = withTimeoutOrNull(25_000L) {
+                UniversalEmbedResolver.resolveEmbed(next.first, next.second, session.headers)
+            }.orEmpty()
+            if (myToken != resolveSeq || embedSession?.embedUrl != next.first) return@launch
+            if (options.isNotEmpty()) {
+                embedSession = null
+                launchPlayer(session.item, options, 0, session.episodeLabel)
+            }
+        }
     }
     /** Main-frame load failure inside the embed player: auto-advance the queue. */
     fun onEmbedLoadFailed() = advanceEmbedProvider()
