@@ -71,7 +71,7 @@ object BackupRestore {
     // http(s)://, but a restore writes raw values that bypass the setters).
     // Keep in sync with Prefs' KEY_*_BASE / KEY_TORRSERVE_URL constants.
     private val HTTP_URL_KEYS = setOf(
-        "hdhub_base_url", "fourk_base_url", "yts_base_url", "knaben_base_url", "torrserve_url",
+        "hdhub_base_url", "fourk_base_url", "yts_base_url", "knaben_base_url", "framextv_base_url", "torrserve_url",
     )
 
     /** SAF tree URI key: only blank or a content:// URI is meaningful. */
