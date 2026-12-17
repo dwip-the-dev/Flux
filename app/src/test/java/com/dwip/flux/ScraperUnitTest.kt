@@ -740,6 +740,28 @@ class ScraperUnitTest {
     }
 
     @Test
+    fun `extractSubtitleText handles zip packs BOM and plain text`() {
+        val srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+        // Plain UTF-8 with BOM.
+        val bomBytes = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+            srt.toByteArray(Charsets.UTF_8)
+        assertEquals(srt, AutoSubSyncEngine.extractSubtitleText(bomBytes))
+        // ZIP pack (how dl.opensubtitles.org / SubDL packs arrive).
+        val zipOut = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(zipOut).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("movie.srt"))
+            zos.write(srt.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("readme.txt"))
+            zos.write("ignore me".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        assertEquals(srt, AutoSubSyncEngine.extractSubtitleText(zipOut.toByteArray()))
+        // Empty/garbage input stays empty (caller falls to next candidate).
+        assertEquals("", AutoSubSyncEngine.extractSubtitleText(ByteArray(0)))
+    }
+
+    @Test
     fun `household profiles isolate data and enforce parental and addon filters`() {
         val kids = HouseholdProfile(
             id = "kids",
