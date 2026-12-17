@@ -241,11 +241,108 @@ function renderHome(data) {
     html += '</div></section>';
   });
   $('rows').innerHTML = html;
+  enhanceRows($('rows'));
   $('homeStatus').textContent = html ? '' : 'No catalogue loaded — check the phone is online and try again.';
 }
 function loadHome() {
   $('homeStatus').textContent = 'Loading…';
   api('/api/home').then(renderHome).catch(function () { $('homeStatus').textContent = 'Could not load the catalogue.'; });
+}
+
+/* ---------------- row scrolling (PC: wheel, drag, arrows, keys) ----------------
+   Rows are overflow-x:auto with hidden scrollbars. A mouse wheel normally
+   scrolls the PAGE vertically, so without this block a desktop user has no
+   way to move along a category except trackpad swipe. Enhancements:
+   - wheel over a row converts vertical delta to horizontal scroll (only
+     while the row can still move that way; at the edge the page scrolls);
+   - pointer drag with click suppression past a small threshold;
+   - hover chevron buttons scrolling by ~a pageful;
+   - ArrowLeft/ArrowRight while focus is inside a row. */
+function closestRowScroller(target) {
+  return target && target.closest ? target.closest('.row-scroll, .cast-row') : null;
+}
+document.addEventListener('wheel', function (e) {
+  var el = closestRowScroller(e.target);
+  if (!el) return;
+  var dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+  if (!dx) return;
+  var max = el.scrollWidth - el.clientWidth;
+  if (max <= 0) return;
+  var next = el.scrollLeft + dx;
+  if ((dx < 0 && el.scrollLeft <= 0) || (dx > 0 && el.scrollLeft >= max)) return;
+  e.preventDefault();
+  el.scrollLeft = Math.max(0, Math.min(max, next));
+}, { passive: false });
+
+var rowDrag = null;
+var suppressRowClick = false;
+document.addEventListener('pointerdown', function (e) {
+  if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+  if (e.button !== 0) return;
+  var el = closestRowScroller(e.target);
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+  if (e.target.closest && e.target.closest('.row-arrow')) return;
+  rowDrag = { el: el, x: e.clientX, left: el.scrollLeft, moved: false };
+});
+document.addEventListener('pointermove', function (e) {
+  if (!rowDrag) return;
+  var dx = e.clientX - rowDrag.x;
+  if (!rowDrag.moved && Math.abs(dx) > 6) {
+    rowDrag.moved = true;
+    rowDrag.el.classList.add('dragging');
+  }
+  if (rowDrag.moved) rowDrag.el.scrollLeft = rowDrag.left - dx;
+});
+function endRowDrag() {
+  if (!rowDrag) return;
+  if (rowDrag.moved) {
+    suppressRowClick = true;
+    rowDrag.el.classList.remove('dragging');
+    setTimeout(function () { suppressRowClick = false; }, 80);
+  }
+  rowDrag = null;
+}
+document.addEventListener('pointerup', endRowDrag);
+document.addEventListener('pointercancel', endRowDrag);
+document.addEventListener('click', function (e) {
+  if (suppressRowClick) {
+    suppressRowClick = false;
+    e.stopPropagation();
+    e.preventDefault();
+  }
+}, true);
+
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  var el = closestRowScroller(e.target);
+  if (!el) return;
+  var step = Math.max(200, el.clientWidth * 0.8);
+  el.scrollBy({ left: e.key === 'ArrowLeft' ? -step : step, behavior: 'smooth' });
+  e.preventDefault();
+});
+
+function enhanceRows(root) {
+  var scope = root || document;
+  var rows = scope.querySelectorAll('.row');
+  for (var i = 0; i < rows.length; i++) {
+    (function (row) {
+      if (row.querySelector('.row-arrow')) return;
+      var sc = row.querySelector('.row-scroll');
+      if (!sc) return;
+      [['prev', 'Scroll left', '‹'], ['next', 'Scroll right', '›']].forEach(function (cfg) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'row-arrow row-arrow-' + cfg[0];
+        b.setAttribute('aria-label', cfg[1]);
+        b.textContent = cfg[2];
+        b.addEventListener('click', function () {
+          var dir = cfg[0] === 'prev' ? -1 : 1;
+          sc.scrollBy({ left: dir * sc.clientWidth * 0.8, behavior: 'smooth' });
+        });
+        row.appendChild(b);
+      });
+    })(rows[i]);
+  }
 }
 
 /* ---------------- streaming now ---------------- */

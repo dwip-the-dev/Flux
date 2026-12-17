@@ -58,9 +58,20 @@ button:focus-visible,input:focus-visible,.card:focus-visible{outline:none;box-sh
 /* ---------- rows & cards ---------- */
 .section-title{font-size:22px;font-weight:700;margin:0 0 14px 5%}
 #rows{padding:26px 0 10px}
-.row{margin-bottom:30px}
-.row-scroll{display:flex;gap:14px;overflow-x:auto;padding:14px 5% 18px;scroll-snap-type:x proximity;scrollbar-width:none}
+.row{position:relative;margin-bottom:30px}
+.row-scroll{display:flex;gap:14px;overflow-x:auto;padding:14px 5% 18px;scroll-snap-type:x proximity;scrollbar-width:none;cursor:grab}
 .row-scroll::-webkit-scrollbar{display:none}
+.row-scroll.dragging{cursor:grabbing;scroll-snap-type:none;user-select:none;-webkit-user-select:none}
+.row-scroll img{pointer-events:none}
+.row-arrow{position:absolute;top:calc(50% + 14px);transform:translateY(-50%);z-index:6;width:46px;height:46px;border-radius:50%;background:rgba(22,22,28,.8);border:1px solid rgba(255,255,255,.2);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#fff;font-size:26px;line-height:1;display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity .18s,background .18s,color .18s;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+.row:hover .row-arrow,.row:focus-within .row-arrow{opacity:1;pointer-events:auto}
+.row-arrow:hover{background:#fff;color:#111}
+.row-arrow-prev{left:10px}
+.row-arrow-next{right:10px}
+@media (hover:none){.row-arrow{display:none}}
+.cast-row{cursor:grab}
+.cast-row.dragging{cursor:grabbing;user-select:none;-webkit-user-select:none}
+.cast-row img{pointer-events:none}
 .card{position:relative;flex:0 0 auto;width:clamp(230px,24vw,340px);aspect-ratio:16/9;border-radius:16px;overflow:hidden;scroll-snap-align:start;background:linear-gradient(135deg,#23232e,#14141c);text-align:left;padding:0;transition:transform .22s cubic-bezier(.2,.8,.2,1),box-shadow .22s;box-shadow:0 6px 24px rgba(0,0,0,.45)}
 .card img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .card .card-grad{position:absolute;inset:0;background:linear-gradient(0deg,rgba(5,5,8,.92) 0%,rgba(5,5,8,.35) 42%,transparent 68%)}
