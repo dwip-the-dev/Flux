@@ -272,6 +272,15 @@ object VidSrcMoonGetterSource {
     }
 
     /**
+     * Universal entry point used by [UniversalEmbedResolver]: resolve an
+     * arbitrary embed/host page URL (any provider, not just VidSrc mirrors)
+     * to direct streams via MoonGetter. Empty when the host is unknown to
+     * every extractor — callers fall back to the WebView embed player.
+     */
+    internal suspend fun resolveHostUrl(hostUrl: String): List<FileLink> =
+        extractViaMoonGetter(hostUrl)
+
+    /**
      * Maps MoonGetter [Video]s to instant-play [FileLink]s. Only GET videos
      * with usable http(s) URLs survive (the player cannot replay a POST);
      * duplicates collapse by URL and the result is capped at [MAX_LINKS].
