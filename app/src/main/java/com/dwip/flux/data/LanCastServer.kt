@@ -474,13 +474,13 @@ class FluxLanServer(
                 playlistGeneration += 1
                 playlistState = PlaylistState()
             }
+            runCatching { executor.shutdownNow() }
             runCatching { serverSocket?.close() }
             serverSocket = null
             boundIp = null
             port = -1
             synchronized(clients) { clients.toList() }.forEach { runCatching { it.close() } }
             synchronized(activeCalls) { activeCalls.toList() }.forEach { runCatching { it.cancel() } }
-            runCatching { executor.shutdownNow() }
         }
     }
 
@@ -553,6 +553,10 @@ class FluxLanServer(
                 listen.accept()
             } catch (e: Exception) {
                 if (!running.get() || serverSocket !== listen) break else continue
+            }
+            if (!running.get() || serverSocket !== listen) {
+                runCatching { client.close() }
+                break
             }
             clients.add(client)
             try {
@@ -1418,6 +1422,10 @@ class FluxLanServer(
         }
         raf.use {
             val length = it.length()
+            if (length <= 0L) {
+                writeHead(out, 416, "text/plain", null, "bytes */0", null)
+                return
+            }
             var start = 0L
             var end = length - 1
             var code = 200
@@ -1433,9 +1441,9 @@ class FluxLanServer(
                         start = (length - suffix).coerceAtLeast(0L)
                     } else {
                         start = s.toLongOrNull() ?: 0L
-                        if (e.isNotEmpty()) end = e.toLongOrNull() ?: end
+                        if (e.isNotEmpty()) end = (e.toLongOrNull() ?: end).coerceAtMost(length - 1)
                     }
-                    if (start > end || start >= length) {
+                    if (start < 0L || start > end || start >= length) {
                         writeHead(out, 416, "text/plain", null, "bytes */$length", null)
                         return
                     }
@@ -1709,9 +1717,9 @@ class FluxLanServer(
         java.util.concurrent.ThreadFactory { r ->
             Thread(r, "FluxLan").apply { isDaemon = true }
         },
-        // CallerRuns, not Abort: a saturated pool must throttle the accept
-        // loop, never silently drop a stream's connection mid-playback.
-        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy(),
+        // AbortPolicy ensures executor saturation/shutdown throws cleanly so
+        // acceptLoop closes the socket instead of stalling or dropping FDs.
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
     )
 
     private fun randomToken(): String {

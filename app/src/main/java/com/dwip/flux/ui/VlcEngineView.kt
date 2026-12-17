@@ -25,11 +25,16 @@ import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.SubtitleTrack
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
+
+private val vlcTeardownExecutor = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "FluxVlcTeardown").apply { isDaemon = true }
+}
 
 /**
  * libVLC engine view (third engine alongside ExoPlayer and libmpv).
@@ -107,17 +112,30 @@ internal fun VlcEngineView(
     val context = LocalContext.current
     val surfaceView = remember { SurfaceView(context) }
     val libVlc = remember {
-        LibVLC(
-            context,
-            arrayListOf(
-                "--network-caching=1500",
-                "--http-reconnect",
-                "--no-video-title-show",
-                "--no-osd",
-            ),
-        )
+        runCatching {
+            LibVLC(
+                context.applicationContext,
+                arrayListOf(
+                    "--network-caching=1500",
+                    "--http-reconnect",
+                    "--no-video-title-show",
+                    "--no-osd",
+                ),
+            )
+        }.getOrNull()
     }
-    val mediaPlayer = remember { MediaPlayer(libVlc) }
+    val mediaPlayer = remember(libVlc) {
+        libVlc?.let { runCatching { MediaPlayer(it) }.getOrNull() }
+    }
+    val latestOnFatalErrorInit by rememberUpdatedState(onFatalError)
+    if (libVlc == null || mediaPlayer == null) {
+        LaunchedEffect(Unit) {
+            runCatching { mediaPlayer?.release() }
+            runCatching { libVlc?.release() }
+            latestOnFatalErrorInit("libVLC unavailable")
+        }
+        return
+    }
     var seekedInitial by remember(url) { mutableStateOf(false) }
     // Keyed by URL: an unkeyed pending seek from the previous media (e.g.
     // armed by a cast-toggle reload) must never fire into the next
@@ -295,14 +313,24 @@ internal fun VlcEngineView(
         onDispose {
             vlcDisposed.set(true)
             abandonAudioFocus()
+            runCatching { mediaPlayer.setEventListener(null) }
             runCatching { mediaPlayer.vlcVout.detachViews() }
-            runCatching { mediaPlayer.stop() }
-            runCatching { mediaPlayer.release() }
-            // Media belongs to the LibVLC instance: release it before the
-            // instance itself (releasing a Media after its LibVLC is gone
-            // touches freed native state).
-            runCatching { currentMedia?.release() }
-            runCatching { libVlc.release() }
+            val mediaToRelease = currentMedia
+            currentMedia = null
+            // Offload native stop()/release() off the main UI thread: libVLC's
+            // libvlc_media_player_stop() calls vlc_join() and blocks while
+            // tearing down an active HTTP/demuxer input, which previously froze
+            // input and triggered ANRs when cycling away from VLC.
+            runCatching {
+                vlcTeardownExecutor.execute {
+                    runCatching { mediaPlayer.stop() }
+                    runCatching { mediaPlayer.release() }
+                    // Media belongs to the LibVLC instance: release it before
+                    // the instance itself.
+                    runCatching { mediaToRelease?.release() }
+                    runCatching { libVlc.release() }
+                }
+            }
         }
     }
 
@@ -310,59 +338,58 @@ internal fun VlcEngineView(
         val listener = object : MediaPlayer.EventListener {
             override fun onEvent(event: MediaPlayer.Event) {
                 if (vlcDisposed.get()) return
-                when (event.type) {
-                    MediaPlayer.Event.Playing -> {
-                        // The user may have paused while the media was still
-                        // opening (toggle/setPaused clear playIntent and
-                        // expectingPlay synchronously). Respect that instead
-                        // of unconditionally forcing playIntent=true, which
-                        // would report "playing" and resume behind the pause.
-                        val pauseRequestedBeforePlay = !playIntent && !expectingPlay
-                        expectingPlay = false
-                        ended = false
-                        if (pauseRequestedBeforePlay) {
-                            runCatching { mediaPlayer.pause() }
-                        } else {
-                            playIntent = true
-                            requestAudioFocus()
-                        }
-                        if (pendingSeekMs >= 0L) {
-                            val targetMs = pendingSeekMs
-                            pendingSeekMs = -1L
-                            seekedInitial = true
-                            runCatching {
-                                val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
-                                mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(targetMs, durMs))
+                val eventType = event.type
+                vlcScope.launch(Dispatchers.Main) {
+                    if (vlcDisposed.get()) return@launch
+                    when (eventType) {
+                        MediaPlayer.Event.Playing -> {
+                            val pauseRequestedBeforePlay = !playIntent && !expectingPlay
+                            expectingPlay = false
+                            ended = false
+                            if (pauseRequestedBeforePlay) {
+                                runCatching { mediaPlayer.pause() }
+                            } else {
+                                playIntent = true
+                                requestAudioFocus()
                             }
-                        } else if (!seekedInitial && latestResumePositionMs > 5_000L) {
-                            seekedInitial = true
-                            if (!userSeekedBeforePlay) {
+                            if (pendingSeekMs >= 0L) {
+                                val targetMs = pendingSeekMs
+                                pendingSeekMs = -1L
+                                seekedInitial = true
                                 runCatching {
                                     val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
-                                    mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(latestResumePositionMs, durMs))
+                                    mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(targetMs, durMs))
+                                }
+                            } else if (!seekedInitial && latestResumePositionMs > 5_000L) {
+                                seekedInitial = true
+                                if (!userSeekedBeforePlay) {
+                                    runCatching {
+                                        val durMs = runCatching { mediaPlayer.length }.getOrDefault(0L)
+                                        mediaPlayer.setTime(EnginePlaybackPolicy.clampSeekMs(latestResumePositionMs, durMs))
+                                    }
                                 }
                             }
+                            EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safeSpeed ->
+                                runCatching { mediaPlayer.setRate(safeSpeed) }
+                            }
+                            reportVlcState(false)
                         }
-                        EnginePlaybackPolicy.sanitizeSpeed(latestSpeed)?.let { safeSpeed ->
-                            runCatching { mediaPlayer.setRate(safeSpeed) }
+                        MediaPlayer.Event.Paused -> {
+                            if (!expectingPlay) playIntent = false
+                            reportVlcState(false)
                         }
-                        reportVlcState(false)
+                        MediaPlayer.Event.Stopped -> {
+                            if (!expectingPlay) ended = true
+                            reportVlcState(false)
+                        }
+                        MediaPlayer.Event.TimeChanged -> {
+                            reportVlcState(!mediaPlayer.isPlaying)
+                        }
+                        MediaPlayer.Event.EncounteredError -> {
+                            latestOnFatalError("libVLC playback error")
+                        }
+                        else -> Unit
                     }
-                    MediaPlayer.Event.Paused -> {
-                        if (!expectingPlay) playIntent = false
-                        reportVlcState(false)
-                    }
-                    MediaPlayer.Event.Stopped -> {
-                        if (!expectingPlay) ended = true
-                        reportVlcState(false)
-                    }
-                    MediaPlayer.Event.TimeChanged -> {
-                        reportVlcState(!mediaPlayer.isPlaying)
-                    }
-                    MediaPlayer.Event.EncounteredError -> {
-                        latestOnFatalError("libVLC playback error")
-                    }
-                    else -> Unit
                 }
             }
         }
@@ -374,6 +401,7 @@ internal fun VlcEngineView(
     }
 
     LaunchedEffect(url) {
+        if (vlcDisposed.get()) return@LaunchedEffect
         seekedInitial = false
         pendingSeekMs = -1L
         preservedAudioTrackId = null
@@ -386,18 +414,32 @@ internal fun VlcEngineView(
         val media = runCatching {
             val subFile = latestActiveExternalSub?.url ?: subtitles.firstOrNull()?.url
             val m = buildVlcMedia(libVlc, url, headers, subFile, latestAudioOnly)
+            if (vlcDisposed.get()) {
+                runCatching { m.release() }
+                return@LaunchedEffect
+            }
             mediaPlayer.media = m
             m
         }.getOrNull()
-        if (media != null) {
+        if (media != null && !vlcDisposed.get()) {
             currentMedia = media
             runCatching { previousMedia?.release() }
         }
+        if (vlcDisposed.get()) return@LaunchedEffect
         // play() is void in this libVLC binding: a throw is the only
         // synchronous failure signal (there is no Boolean result to
         // check); async start failures still surface via the event
         // listener / stall watchdog.
-        val playThrew = try { mediaPlayer.play(); false } catch (e: Exception) { true }
+        val playThrew = if (latestStartPaused) {
+            false
+        } else {
+            try {
+                mediaPlayer.play()
+                false
+            } catch (_: Exception) {
+                true
+            }
+        }
         val playStarted = latestStartPaused || !playThrew
         if (media == null || !playStarted) {
             latestOnFatalError("libVLC playback error")
@@ -433,8 +475,10 @@ internal fun VlcEngineView(
         }.getOrNull()
         if (media != null) {
             currentMedia = media
+            addedSubUrls = emptySet()
+            expectingPlay = playIntent
             runCatching { previousMedia?.release() }
-            runCatching { mediaPlayer.play() }
+            if (playIntent) runCatching { mediaPlayer.play() }
         }
     }
 

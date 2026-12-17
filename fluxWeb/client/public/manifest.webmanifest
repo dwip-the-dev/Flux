@@ -1,0 +1,17 @@
+{
+  "name": "FluxWeb",
+  "short_name": "FluxWeb",
+  "description": "Local web streaming client for Flux with Stremio addons, direct sources, and Trakt/Simkl/Debrid sync.",
+  "start_url": "/#/home",
+  "display": "standalone",
+  "background_color": "#07070a",
+  "theme_color": "#07070a",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -7,6 +7,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.abs
 
 /**
@@ -144,5 +146,46 @@ class AutoSubSyncHardeningTest {
         }
         val sync = AutoSubSyncEngine.findBestAlignment(chunks, cues, maxOffsetSec = 60.0)
         assertEquals(0f, sync.confidence, 0f)
+    }
+
+    @Test
+    fun `orderedAudioTrackIndices prioritizes matching language and decodable mimes`() {
+        val langs = listOf<String?>("en", "en", "es")
+        val mimes = listOf("audio/eac3", "audio/mp4a-latm", "audio/mp4a-latm")
+        assertEquals(
+            listOf(1, 0, 2),
+            AutoSubSyncEngine.orderedAudioTrackIndices(langs, mimes, "English"),
+        )
+        assertEquals(
+            listOf(1, 2, 0),
+            AutoSubSyncEngine.orderedAudioTrackIndices(listOf(null, null, null), mimes, null),
+        )
+    }
+
+    @Test
+    fun `parseSubtitleCues handles TTML begin and end timestamps`() {
+        val ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml">
+              <body><div>
+                <p begin="00:01:02.500" end="00:01:05.000">Hello there</p>
+                <p begin="00:02:10.000" end="00:02:12.250">General Kenobi</p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val cues = AutoSubSyncEngine.parseSubtitleCues(ttml)
+        assertEquals(2, cues.size)
+        assertEquals(62_500L, cues[0].startMs)
+        assertEquals(65_000L, cues[0].endMs)
+        assertEquals(130_000L, cues[1].startMs)
+        assertEquals(132_250L, cues[1].endMs)
+    }
+
+    @Test
+    fun `extractSubtitleText unpacks gzipped subtitle payloads`() {
+        val srt = "1\n00:00:01,000 --> 00:00:03,000\nLine one\n"
+        val gz = ByteArrayOutputStream().apply {
+            GZIPOutputStream(this).use { it.write(srt.toByteArray(Charsets.UTF_8)) }
+        }.toByteArray()
+        assertEquals(srt, AutoSubSyncEngine.extractSubtitleText(gz))
     }
 }

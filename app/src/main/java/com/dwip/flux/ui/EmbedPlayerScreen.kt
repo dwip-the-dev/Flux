@@ -139,7 +139,7 @@ fun EmbedPlayerScreen(
         }
         // shouldInterceptRequest runs on a background thread; the VM
         // callback must land on the main thread.
-        webView?.post { latestOnMediaFound(url, merged) } ?: latestOnMediaFound(url, merged)
+        webView?.post { latestOnMediaFound(url, merged) }
     }
 
     // JS bridge: the document-start hook (injected into EVERY frame,
@@ -252,7 +252,7 @@ fun EmbedPlayerScreen(
                         ): WebResourceResponse? {
                             val url = request?.url?.toString().orEmpty()
                             Util.hostOf(url).lowercase().takeIf { h -> h.isNotBlank() }?.let(seenHosts::add)
-                            recordCandidate(url)
+                            view?.post { recordCandidate(url) }
                             // Playlists only at intercept time: direct files
                             // are confirmed via the <video> poll so an ad's
                             // mp4 cannot win the race. Returning null lets
@@ -298,11 +298,7 @@ fun EmbedPlayerScreen(
                             handler: SslErrorHandler?,
                             error: SslError?,
                         ) {
-                            // Embed CDNs frequently rotate certs/hosts; the
-                            // alternative is a permanently blank player for
-                            // user-picked sources. The stream is handed to
-                            // the native player (strict TLS) once captured.
-                            handler?.proceed()
+                            handler?.cancel()
                         }
 
                         override fun onReceivedError(
@@ -369,10 +365,14 @@ fun EmbedPlayerScreen(
                 root
             },
             onRelease = { root ->
-                (0 until root.childCount)
+                val webViews = (0 until root.childCount)
                     .map { root.getChildAt(it) }
                     .filterIsInstance<WebView>()
-                    .forEach { it.destroy() }
+                root.removeAllViews()
+                webViews.forEach { wv ->
+                    runCatching { wv.stopLoading() }
+                    runCatching { wv.destroy() }
+                }
             },
         )
 

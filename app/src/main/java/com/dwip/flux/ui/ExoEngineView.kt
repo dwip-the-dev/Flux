@@ -362,14 +362,15 @@ internal fun ExoEngineView(
     // release; every entry point below checks this first so a released
     // player is never touched (Media3 throws IllegalStateException).
     var playerReleased by remember { mutableStateOf(false) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     // Silent-black detection state (see ExoSilentBlackPolicy): a decoder can
     // accept a HEVC10/DV/AV1 track and render nothing while the audio clock
     // advances — no error, STATE_READY, watchdog blind. loadStart is per-url
     // so the first-frame window restarts on every source/episode switch.
-    var firstFrameAtMs by remember(url) { mutableLongStateOf(0L) }
-    var silentBlackLoadStartMs by remember(url) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    var silentBlackHandedOff by remember(url) { mutableStateOf(false) }
+    var firstFrameAtMs by remember(player) { mutableLongStateOf(0L) }
+    var silentBlackLoadStartMs by remember(player) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var silentBlackHandedOff by remember(player) { mutableStateOf(false) }
 
     // Last position this engine actually reached (polls + explicit seeks +
     // the initial resume target). The subtitle-rebuild fallback resumes from
@@ -566,6 +567,9 @@ internal fun ExoEngineView(
 
     LaunchedEffect(url) {
         if (playerReleased) return@LaunchedEffect
+        firstFrameAtMs = 0L
+        silentBlackLoadStartMs = SystemClock.elapsedRealtime()
+        silentBlackHandedOff = false
         // Exactly one User-Agent on the wire: the datasource factory's own
         // (addon-supplied UA wins case-insensitively, else the app UA);
         // default request properties must not carry a second competing
@@ -738,10 +742,13 @@ internal fun ExoEngineView(
         onDispose {
             playerReleased = true
             player.removeListener(listener)
-            // Pause before release so audio stops synchronously on close,
-            // never leaking into the background.
+            // Detach TextureView/SubtitleView from the dying player before
+            // release, and offload or pause immediately so UI teardown stays
+            // responsive on slow codecs.
+            runCatching { playerViewRef?.player = null }
+            playerViewRef = null
             runCatching { player.pause() }
-            player.release()
+            runCatching { player.release() }
         }
     }
 
@@ -795,6 +802,7 @@ internal fun ExoEngineView(
                 isFocusable = false
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 this.player = player
+                playerViewRef = this
             }
         },
         update = { pv ->

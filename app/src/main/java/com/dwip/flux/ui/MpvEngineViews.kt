@@ -223,7 +223,12 @@ internal fun MpvEngineView(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val hostView = remember { FluxMpvHostView(context) }
+    val hostView = remember { runCatching { FluxMpvHostView(context) }.getOrNull() }
+    val latestOnErrorInit by rememberUpdatedState(onError)
+    if (hostView == null) {
+        LaunchedEffect(Unit) { latestOnErrorInit("libmpv unavailable") }
+        return
+    }
     val pendingResumeSec = remember(url) {
         val clampedResumeMs = EnginePlaybackPolicy.clampSeekMs(resumePositionMs, 0L)
         if (clampedResumeMs > 5_000L) clampedResumeMs / 1000.0 else 0.0
@@ -240,9 +245,18 @@ internal fun MpvEngineView(
     val latestPendingResumeSec by rememberUpdatedState(pendingResumeSec)
     val latestSpeed by rememberUpdatedState(speed)
     val latestStartPaused by rememberUpdatedState(startPaused)
-    var seekedInitial by remember { mutableStateOf(false) }
+    var seekedInitial by remember(url) { mutableStateOf(false) }
 
-    LaunchedEffect(url) { seekedInitial = false }
+    class MpvSessionVars(
+        @Volatile var paused: Boolean = false,
+        @Volatile var buffering: Boolean = true,
+        @Volatile var posMs: Long = 0L,
+        @Volatile var durMs: Long = 0L,
+        @Volatile var userSeekedBeforeLoad: Boolean = false,
+    )
+
+    val urlVars = remember(url) { MpvSessionVars(posMs = resumePositionMs) }
+    val latestUrlVars by rememberUpdatedState(urlVars)
 
     val mpvAudioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val legacyFocusListener = remember { AudioManager.OnAudioFocusChangeListener { } }
@@ -281,14 +295,6 @@ internal fun MpvEngineView(
     }
 
     DisposableEffect(hostView) {
-        var paused = false
-        var buffering = true
-        var posMs = resumePositionMs
-        var durMs = 0L
-        // A seek issued before FILE_LOADED (scrub during buffering) must not
-        // be overwritten by the initial resume seek when the file loads.
-        var userSeekedBeforeLoad = false
-
         val observer = object : MPV.EventObserver {
             override fun eventProperty(property: String) {}
             override fun eventProperty(property: String, value: Long) {}
@@ -297,34 +303,37 @@ internal fun MpvEngineView(
 
             override fun eventProperty(property: String, value: Boolean) {
                 if (hostView.isReleased()) return
+                val vars = latestUrlVars
                 when (property) {
-                    "pause" -> paused = value
-                    "paused-for-cache" -> buffering = value
+                    "pause" -> vars.paused = value
+                    "paused-for-cache" -> vars.buffering = value
                 }
                 scope.launch(Dispatchers.Main) {
-                    latestOnStateUpdate(!paused, buffering, posMs, durMs)
+                    latestOnStateUpdate(!vars.paused, vars.buffering, vars.posMs, vars.durMs)
                 }
             }
 
             override fun eventProperty(property: String, value: Double) {
                 if (hostView.isReleased()) return
+                val vars = latestUrlVars
                 when (property) {
-                    "time-pos" -> posMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else posMs
-                    "duration" -> durMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else durMs
+                    "time-pos" -> vars.posMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else vars.posMs
+                    "duration" -> vars.durMs = if (value.isFinite()) EnginePlaybackPolicy.clampReportedMs((value * 1000.0).toLong()) else vars.durMs
                 }
                 scope.launch(Dispatchers.Main) {
-                    latestOnStateUpdate(!paused, buffering, posMs, durMs)
+                    latestOnStateUpdate(!vars.paused, vars.buffering, vars.posMs, vars.durMs)
                 }
             }
 
             override fun event(eventId: Int, data: MPVNode) {
                 if (hostView.isReleased()) return
+                val vars = latestUrlVars
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
-                        buffering = false
-                        if (!paused) requestAudioFocus()
-                        val skipResumeSeek = userSeekedBeforeLoad
-                        userSeekedBeforeLoad = false
+                        vars.buffering = false
+                        if (!vars.paused) requestAudioFocus()
+                        val skipResumeSeek = vars.userSeekedBeforeLoad
+                        vars.userSeekedBeforeLoad = false
                         if (latestPendingResumeSec > 5.0 && !seekedInitial) {
                             seekedInitial = true
                             if (!skipResumeSeek) {
@@ -363,13 +372,13 @@ internal fun MpvEngineView(
                             .getOrDefault(0.0)
                             .let { if (it.isFinite()) it * 1000.0 else 0.0 }
                             .let { EnginePlaybackPolicy.clampReportedMs(it.toLong()) }
-                        if (loadedDurMs > 0L) durMs = loadedDurMs
+                        if (loadedDurMs > 0L) vars.durMs = loadedDurMs
                         val extracted = hostView.readTracks()
-                        val loadedChapters = hostView.readChapters(durMs)
+                        val loadedChapters = hostView.readChapters(vars.durMs)
                         scope.launch(Dispatchers.Main) {
                             latestOnTracksChanged(extracted)
                             latestOnChaptersChanged(loadedChapters)
-                            latestOnStateUpdate(!paused, false, posMs, durMs)
+                            latestOnStateUpdate(!vars.paused, false, vars.posMs, vars.durMs)
                         }
                     }
                     MPV.mpvEvent.MPV_EVENT_END_FILE -> {
@@ -377,7 +386,7 @@ internal fun MpvEngineView(
                         // must not leak into the next file's resume seek
                         // on failover (FILE_LOADED is the only other
                         // consumer, and a failed load never reaches it).
-                        userSeekedBeforeLoad = false
+                        vars.userSeekedBeforeLoad = false
                         // libmpv's event node carries reason as a string
                         // plus "file_error" (error string, only present on
                         // error) — there is no numeric "error" key, so the
@@ -406,7 +415,7 @@ internal fun MpvEngineView(
         latestOnBindControls(
             { hostView.togglePause() },
             { targetMs ->
-                if (!seekedInitial) userSeekedBeforeLoad = true
+                if (!seekedInitial) latestUrlVars.userSeekedBeforeLoad = true
                 hostView.seekSec(EnginePlaybackPolicy.clampSeekMs(targetMs, 0L) / 1000.0)
             },
             { spd -> hostView.setSpeed(spd.toDouble()) },
@@ -503,13 +512,14 @@ internal data class MpvTimingSnapshot(
 )
 
 internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
-    val mpv: MPV = MPV(context)
-    private val dispatcher = Executors.newSingleThreadExecutor { r ->
+    val mpv: MPV = MPV(context.applicationContext)
+    private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FluxMpv").apply { isDaemon = true }
-    }.asCoroutineDispatcher()
-    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    }
+    private val dispatcher = executor.asCoroutineDispatcher()
     private val surfaceReady = CompletableDeferred<Unit>()
     private val released = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
     private var pausedState = false
     private var attachedSurface: Surface? = null
 
@@ -573,32 +583,27 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
                     attachedSurface = null
                     // Returning false transfers SurfaceTexture ownership to us: release it
                     // (and the wrapping Surface) only after the queued detach has run.
-                    // The detach+release must be ordered by the dispatcher queue itself,
-                    // not by a timed delay: with the old postDelayed(150ms) the Surface
-                    // could be released while a busy queue (loadfile/readTracks) still
-                    // had mpv attached to it. Bypass the released gate via a direct
-                    // scope launch so the detach still precedes the release (and the
-                    // close() enqueued by releaseMpv); only if the dispatcher is already
-                    // closed (close has run and detached) fall back to the timed release.
+                    // Submitting directly to the single-thread executor avoids coroutine
+                    // fallback onto DefaultExecutor after executor shutdown, and the
+                    // closed guard ensures we never call into a freed mpv handle.
                     val releaseTextures: () -> Unit = {
                         runCatching { surf?.release() }
                         runCatching { st.release() }
-                        Unit
                     }
-                    try {
-                        scope.launch {
-                            try {
+                    val queued = runCatching {
+                        executor.execute {
+                            if (!closed.get()) {
                                 runCatching {
                                     mpv.setPropertyString("vo", "null")
                                     mpv.setPropertyString("force-window", "no")
                                     mpv.detachSurface()
                                 }
-                            } finally {
-                                Handler(Looper.getMainLooper()).post { releaseTextures() }
                             }
+                            Handler(Looper.getMainLooper()).post { releaseTextures() }
                         }
-                    } catch (dispatchFailure: Exception) {
-                        Handler(Looper.getMainLooper()).postDelayed({ releaseTextures() }, 150L)
+                    }.isSuccess
+                    if (!queued) {
+                        Handler(Looper.getMainLooper()).post { releaseTextures() }
                     }
                     return false
                 }
@@ -610,16 +615,18 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     private fun exec(block: () -> Unit) {
-        if (released.get()) return
+        if (released.get() || closed.get()) return
         runCatching {
-            scope.launch {
-                if (!released.get()) runCatching(block).onFailure { Log.w("FluxMpv", "op failed", it) }
+            executor.execute {
+                if (!released.get() && !closed.get()) {
+                    runCatching(block).onFailure { Log.w("FluxMpv", "op failed", it) }
+                }
             }
         }.onFailure { Log.w("FluxMpv", "exec dispatch failed", it) }
     }
 
     fun readTimingSnapshot(): MpvTimingSnapshot? {
-        if (released.get()) return null
+        if (released.get() || closed.get()) return null
         return runCatching {
             val posSec = mpv.getPropertyDouble("time-pos") ?: return null
             val durSec = mpv.getPropertyDouble("duration") ?: 0.0
@@ -685,7 +692,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun readTracks(): List<PlayerTrackInfo> {
-        if (released.get()) return emptyList()
+        if (released.get() || closed.get()) return emptyList()
         return runCatching {
             val count = (mpv.getPropertyInt("track-list/count") ?: 0).coerceIn(0, 128)
             buildList {
@@ -773,7 +780,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
     }
 
     fun readChapters(durationMs: Long): List<PlayerChapter> {
-        if (released.get()) return emptyList()
+        if (released.get() || closed.get()) return emptyList()
         val raw = mutableListOf<PlayerChapter>()
         runCatching {
             // Cap the claimed count: a malformed container advertising a
@@ -887,20 +894,23 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     fun releaseMpv() {
         if (!released.compareAndSet(false, true)) return
-        // Stop audio immediately on the calling thread: the queued close
-        // below can sit behind a long dispatcher task, and closed-player
-        // audio leaking into the background was reported in the field.
-        // libmpv property writes are thread-safe.
-        runCatching { mpv.setPropertyBoolean("pause", true) }
+        // Quiet audio on the calling thread only if not closed yet, then run all
+        // native stop/detach/close calls serially on the FluxMpv executor so
+        // onSurfaceTextureDestroyed can never race into a freed native handle.
+        runCatching { if (!closed.get()) mpv.setPropertyBoolean("pause", true) }
         surfaceReady.cancel()
         runCatching {
-            scope.launch {
+            executor.execute {
                 try {
-                    runCatching { mpv.command("stop") }
-                    runCatching { mpv.detachSurface() }
-                    runCatching { mpv.close() }
+                    if (closed.compareAndSet(false, true)) {
+                        runCatching { mpv.setPropertyString("vo", "null") }
+                        runCatching { mpv.command("stop") }
+                        runCatching { mpv.detachSurface() }
+                        runCatching { mpv.close() }
+                    }
                 } finally {
-                    dispatcher.close()
+                    runCatching { dispatcher.close() }
+                    runCatching { executor.shutdown() }
                 }
             }
         }

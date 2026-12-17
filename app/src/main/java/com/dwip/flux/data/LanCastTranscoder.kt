@@ -66,6 +66,9 @@ class LanCastTranscoder(
     private var audioExtractor: MediaExtractor? = null
 
     @Volatile
+    private var subtitleExtractor: MediaExtractor? = null
+
+    @Volatile
     private var decoder: MediaCodec? = null
 
     @Volatile
@@ -102,9 +105,11 @@ class LanCastTranscoder(
         running.set(false)
         val exToRelease = extractor
         val audioToRelease = audioExtractor
+        val subToRelease = subtitleExtractor
         // Release off-thread: MediaExtractor.release() can block while a read
         // is in flight on the worker; never stall the caller (UI) on it.
         thread(name = "FluxLanTranscodeStop", isDaemon = true) {
+            runCatching { subToRelease?.release() }
             runCatching { audioToRelease?.release() }
             runCatching { exToRelease?.release() }
         }
@@ -518,7 +523,7 @@ class LanCastTranscoder(
         try {
             dec.configure(fmt, null, null, 0)
             dec.start()
-            val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, channels, rate).apply {
+            val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 131_072)
@@ -609,8 +614,9 @@ class LanCastTranscoder(
     private fun startSubtitleThread(startUs: Long, subtitleTrackIndex: Int) {
         subtitleThread = thread(name = "FluxLanTranscodeSub", isDaemon = true) {
             var lastPts = -1L
+            var ex3: MediaExtractor? = null
             try {
-                val ex3 = MediaExtractor()
+                ex3 = MediaExtractor().also { subtitleExtractor = it }
                 ex3.setDataSource(stream.url, stream.headers)
                 if (subtitleTrackIndex < 0 || subtitleTrackIndex >= ex3.trackCount) return@thread
                 ex3.selectTrack(subtitleTrackIndex)
@@ -626,6 +632,8 @@ class LanCastTranscoder(
             } catch (e: Exception) {
                 // Embedded captions are best-effort; external subs still serve.
             } finally {
+                subtitleExtractor = null
+                runCatching { ex3?.release() }
                 flushPendingCue(lastPts + 3_000_000L)
             }
         }
@@ -863,7 +871,9 @@ class LanCastTranscoder(
             })
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h * 3 / 2)
+            val stride = decOutFmtInt(decOutFormat, "stride").coerceAtLeast(w)
+            val sliceHeight = decOutFmtInt(decOutFormat, "slice-height").coerceAtLeast(h)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h * 3 / 2, stride * sliceHeight * 3 / 2))
             if (decOutFormat.containsKey("stride")) {
                 setInteger("stride", decOutFormat.getInteger("stride"))
             }
