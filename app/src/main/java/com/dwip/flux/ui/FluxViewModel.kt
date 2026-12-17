@@ -88,6 +88,7 @@ import com.dwip.flux.data.TraktTokenPoll
 import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.CineproSource
+import com.dwip.flux.data.FrameXtvSource
 import com.dwip.flux.data.CinextmaSource
 import com.dwip.flux.data.UniversalEmbedResolver
 import com.dwip.flux.data.PersistedStreamRef
