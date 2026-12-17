@@ -32,6 +32,16 @@ object FrameXtvSource : Source {
     private const val MAX_LINKS = 20
     private const val MAX_LABEL_CHARS = 120
 
+    /** User override (Settings → Indexers); blank means the default. */
+    @Volatile
+    private var overrideBase: String = ""
+
+    fun setOverrideBase(url: String) {
+        overrideBase = url.trim().trimEnd('/')
+    }
+
+    private fun apiBase(): String = overrideBase.ifBlank { API_BASE }
+
     private val NUMERIC_ID_REGEX = Regex("^\\d{1,12}$")
 
     override suspend fun home(): List<MediaItem> =
@@ -101,7 +111,7 @@ object FrameXtvSource : Source {
         val clean = normalizeNumericId(id) ?: return null
         val type = if (isSeries) "tv" else "movie"
         return buildString {
-            append(API_BASE).append("/api/stream?id=").append(encode(clean))
+            append(apiBase()).append("/api/stream?id=").append(encode(clean))
                 .append("&type=").append(type)
             if (isSeries) {
                 val ep = episode?.takeIf { it >= 1 } ?: return null

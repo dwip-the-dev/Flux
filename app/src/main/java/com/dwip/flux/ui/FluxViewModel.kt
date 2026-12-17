@@ -659,6 +659,9 @@ class FluxViewModel : ViewModel() {
     var knabenOverride by mutableStateOf("")
         private set
 
+    var framextvOverride by mutableStateOf("")
+        private set
+
     var autoPlayBest by mutableStateOf(true)
         private set
 
@@ -799,6 +802,7 @@ class FluxViewModel : ViewModel() {
         fourKOverride = prefs.fourKBaseUrl
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
+        framextvOverride = prefs.framextvBaseUrl
         autoPlayBest = prefs.autoPlayBest
         autoPlayNextEpisode = prefs.autoPlayNextEpisode
         preferredSourceLabels = prefs.preferredSourceLabels.sorted()
@@ -5330,22 +5334,24 @@ class FluxViewModel : ViewModel() {
         loadHome()
     }
 
-    fun saveBaseUrls(hdhub: String, fourk: String, yts: String = "", knaben: String = "") {
+    fun saveBaseUrls(hdhub: String, fourk: String, yts: String = "", knaben: String = "", framextv: String = "") {
         prefs.hdhubBaseUrl = hdhub
         prefs.fourKBaseUrl = fourk
         prefs.ytsBaseUrl = yts
         prefs.knabenBaseUrl = knaben
+        prefs.framextvBaseUrl = framextv
         hdhubOverride = prefs.hdhubBaseUrl
         fourKOverride = prefs.fourKBaseUrl
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
+        framextvOverride = prefs.framextvBaseUrl
         Hdhub4uSource.clearCache()
         FourKhdhubSource.clearCache()
         YtsSource.clearCache()
         loadHome()
     }
 
-    fun resetBaseUrls() = saveBaseUrls("", "", "", "")
+    fun resetBaseUrls() = saveBaseUrls("", "", "", "", "")
 
     fun setAutoPlay(enabled: Boolean) {
         prefs.autoPlayBest = enabled

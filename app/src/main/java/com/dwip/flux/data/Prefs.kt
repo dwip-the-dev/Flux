@@ -177,6 +177,13 @@ class Prefs(context: Context) {
             KnabenSource.setOverrideBase(normalizeBase(value))
         }
 
+    var framextvBaseUrl: String
+        get() = safeGetString(KEY_FRAMEXTV_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_FRAMEXTV_BASE, normalizeBase(value)).apply()
+            FrameXtvSource.setOverrideBase(normalizeBase(value))
+        }
+
     var autoPlayBest: Boolean
         get() = safeGetBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
@@ -605,6 +612,7 @@ class Prefs(context: Context) {
         FourKhdhubSource.setOverrideBase(fourKBaseUrl)
         YtsSource.setOverrideBase(ytsBaseUrl)
         KnabenSource.setOverrideBase(knabenBaseUrl)
+        FrameXtvSource.setOverrideBase(framextvBaseUrl)
     }
 
     fun getWatchlist(): List<MediaItem> =
@@ -1292,6 +1300,7 @@ class Prefs(context: Context) {
         private const val KEY_FOURK_BASE = "fourk_base_url"
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
+        private const val KEY_FRAMEXTV_BASE = "framextv_base_url"
         private const val KEY_AUTO_PLAY = "auto_play_best"
         private const val KEY_PREFERRED_SOURCE_LABELS = "preferred_source_labels_v1"
         private const val KEY_PREFERRED_SUBTITLE_LANG = "preferred_subtitle_lang_v1"

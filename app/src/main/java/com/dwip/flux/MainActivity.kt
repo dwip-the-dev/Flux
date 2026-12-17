@@ -782,6 +782,7 @@ private fun FluxRoot(
                                             fourKOverride = vm.fourKOverride,
                                             ytsOverride = vm.ytsOverride,
                                             knabenOverride = vm.knabenOverride,
+                                            framextvOverride = vm.framextvOverride,
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,
                                             lanCastAudioPhone = vm.lanCastAudioPhone,

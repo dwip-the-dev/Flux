@@ -153,10 +153,11 @@ internal fun MirrorsPanel(
     fourKOverride: String,
     ytsOverride: String = "",
     knabenOverride: String = "",
+    framextvOverride: String = "",
     diagnosticState: DiagnosticState,
     backdrop: Backdrop,
     onBack: () -> Unit,
-    onSaveUrls: (String, String, String, String) -> Unit,
+    onSaveUrls: (String, String, String, String, String) -> Unit,
     onResetUrls: () -> Unit,
     onRunDiagnostics: () -> Unit,
 ) {
@@ -165,6 +166,7 @@ internal fun MirrorsPanel(
     var fourkText by remember(fourKOverride) { mutableStateOf(fourKOverride) }
     var ytsText by remember(ytsOverride) { mutableStateOf(ytsOverride) }
     var knabenText by remember(knabenOverride) { mutableStateOf(knabenOverride) }
+    var framextvText by remember(framextvOverride) { mutableStateOf(framextvOverride) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
@@ -228,9 +230,18 @@ internal fun MirrorsPanel(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = framextvText,
+                        onValueChange = { framextvText = it },
+                        label = { Text("frameXTV API URL") },
+                        placeholder = { Text("https://api.framextv.tech") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiquidGlassButton(
-                            onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText) },
+                            onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText, framextvText) },
                             backdrop = backdrop,
                             primaryWhite = true,
                             modifier = Modifier.weight(1f),
@@ -243,6 +254,7 @@ internal fun MirrorsPanel(
                                 fourkText = ""
                                 ytsText = ""
                                 knabenText = ""
+                                framextvText = ""
                                 onResetUrls()
                             },
                             backdrop = backdrop,
