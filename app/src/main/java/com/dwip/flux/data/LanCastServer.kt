@@ -155,6 +155,33 @@ class FluxLanServer(
     @Volatile
     private var audioDelayMsValue: Double = -1.0
 
+    /**
+     * Last few raw delay samples. The published estimate is their median:
+     * converges within a handful of samples (unlike the old 20% EMA, which
+     * lagged real drift by seconds after seeks/speed changes) while a single
+     * outlier sample cannot move it at all.
+     */
+    private val audioDelaySamples = ArrayDeque<Long>()
+
+    /** Median window: enough samples to reject outliers, short enough to track drift. */
+    private val AUDIO_DELAY_WINDOW = 9
+
+    private fun pushAudioDelaySample(rawMs: Long): Double {
+        synchronized(audioDelaySamples) {
+            audioDelaySamples.addLast(rawMs)
+            while (audioDelaySamples.size > AUDIO_DELAY_WINDOW) audioDelaySamples.removeFirst()
+            val sorted = audioDelaySamples.sorted()
+            val n = sorted.size
+            return if (n % 2 == 1) sorted[n / 2].toDouble()
+            else (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        }
+    }
+
+    private fun resetAudioDelaySamples() {
+        synchronized(audioDelaySamples) { audioDelaySamples.clear() }
+        audioDelayMsValue = -1.0
+    }
+
     /** Whether the PC page last reported itself buffering (freshness-checked via [pcBufferingNow]). */
     @Volatile
     private var pcBufferingValue: Boolean = false
@@ -345,7 +372,7 @@ class FluxLanServer(
                 this.onPcConnected = onPcConnected
                 connectedFired.set(false)
                 streamSeq = 0
-                audioDelayMsValue = -1.0
+                resetAudioDelaySamples()
                 manualSyncMsValue = 0
                 pcBufferingValue = false
                 synchronized(playlistLock) {
@@ -412,7 +439,7 @@ class FluxLanServer(
                 old.title != stream.title
             if (coreChanged) {
                 streamSeq += 1
-                audioDelayMsValue = -1.0
+                resetAudioDelaySamples()
                 manualSyncMsValue = 0
                 synchronized(playlistLock) {
                     playlistGeneration += 1
@@ -728,7 +755,7 @@ class FluxLanServer(
                             pcBufferingValue = json.optBoolean("buffering", false)
                         }
                         if (!audioToPhone) {
-                            audioDelayMsValue = -1.0
+                            resetAudioDelaySamples()
                         } else if (json.optBoolean("sampled", false) && !phonePausedValue) {
                             // Delay sample: where the PC picture actually is
                             // (source timeline) vs the extrapolated phone
@@ -737,9 +764,7 @@ class FluxLanServer(
                             if (pcVideoPosMs >= 0L) {
                                 val rawDelayMs = extrapolatedPhonePosMs(nowWall) - pcVideoPosMs
                                 if (rawDelayMs in -500L..15_000L) {
-                                    val target = rawDelayMs.coerceAtLeast(0L).toDouble()
-                                    val prev = audioDelayMsValue
-                                    audioDelayMsValue = if (prev < 0.0) target else prev * 0.8 + target * 0.2
+                                    audioDelayMsValue = pushAudioDelaySample(rawDelayMs.coerceAtLeast(0L))
                                 }
                             }
                         }
