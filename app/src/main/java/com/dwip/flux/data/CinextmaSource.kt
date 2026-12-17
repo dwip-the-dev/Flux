@@ -57,6 +57,19 @@ object CinextmaSource : Source {
         val tvUrl: (tmdbId: Int, season: Int, episode: Int) -> String,
     )
 
+    /**
+     * One upstream embed provider: display name plus the movie/TV URL
+     * templates keyed by TMDB id (and season/episode). Templates are
+     * the upstream `players.ts` shapes, reimplemented here.
+     *
+     * Liveness verified 2026-12-17 (curl, embed page for TMDB 603): the
+     * old registry carried hosts that no longer resolve or connect
+     * (vidking, embed.su, filmku, vidsrc.xyz/.to/.icu/.cc, moviesapi.club,
+     * autoembed.cc, multiembed.mov 403s). Dead entries were removed and
+     * live replacements added; a 000 (dead) host here means the user
+     * taps a stream that never loads, which is what "not working" looked
+     * like. Re-probe before adding a provider back.
+     */
     internal val providers: List<EmbedProvider> = listOf(
         EmbedProvider(
             "VidLink", recommended = true,
@@ -64,29 +77,19 @@ object CinextmaSource : Source {
             tvUrl = { id, s, e -> "https://vidlink.pro/tv/$id/$s/$e?player=jw&primaryColor=f5a524&secondaryColor=a2a2a2&iconColor=eefdec&autoplay=false&startAt=" },
         ),
         EmbedProvider(
-            "VidLink 2", recommended = true,
-            movieUrl = { id -> "https://vidlink.pro/movie/$id?primaryColor=006fee&autoplay=false&startAt=" },
-            tvUrl = { id, s, e -> "https://vidlink.pro/tv/$id/$s/$e?primaryColor=f5a524&autoplay=false&startAt=" },
+            "VidFast", recommended = true,
+            movieUrl = { id -> "https://vidfast.vc/movie/$id?autoPlay=true&poster=true&title=true" },
+            tvUrl = { id, s, e -> "https://vidfast.vc/tv/$id/$s/$e?autoPlay=true&poster=true&title=true" },
         ),
         EmbedProvider(
-            "VidKing", recommended = true,
-            movieUrl = { id -> "https://www.vidking.net/embed/movie/$id?color=006fee&autoplay=false" },
-            tvUrl = { id, s, e -> "https://www.vidking.net/embed/tv/$id/$s/$e?color=f5a524&autoplay=false" },
+            "VidNest", recommended = true,
+            movieUrl = { id -> "https://vidnest.fun/movie/$id" },
+            tvUrl = { id, s, e -> "https://vidnest.fun/tv/$id/$s/$e" },
         ),
         EmbedProvider(
-            "<Embed>",
-            movieUrl = { id -> "https://embed.su/embed/movie/$id" },
-            tvUrl = { id, s, e -> "https://embed.su/embed/tv/$id/$s/$e" },
-        ),
-        EmbedProvider(
-            "SuperEmbed",
-            movieUrl = { id -> "https://multiembed.mov/directstream.php?video_id=$id&tmdb=1" },
-            tvUrl = { id, s, e -> "https://multiembed.mov/directstream.php?video_id=$id&tmdb=1&s=$s&e=$e" },
-        ),
-        EmbedProvider(
-            "FilmKu",
-            movieUrl = { id -> "https://filmku.stream/embed/$id" },
-            tvUrl = { id, s, e -> "https://filmku.stream/embed/series?tmdb=$id&sea=$s&epi=$e" },
+            "VideoEasy",
+            movieUrl = { id -> "https://player.videasy.to/movie/$id" },
+            tvUrl = { id, s, e -> "https://player.videasy.to/tv/$id/$s/$e" },
         ),
         EmbedProvider(
             "NontonGo",
@@ -94,49 +97,29 @@ object CinextmaSource : Source {
             tvUrl = { id, s, e -> "https://www.nontongo.win/embed/tv/$id/$s/$e" },
         ),
         EmbedProvider(
-            "AutoEmbed 1",
-            movieUrl = { id -> "https://autoembed.co/movie/tmdb/$id" },
-            tvUrl = { id, s, e -> "https://autoembed.co/tv/tmdb/$id-$s-$e" },
-        ),
-        EmbedProvider(
-            "AutoEmbed 2",
-            movieUrl = { id -> "https://player.autoembed.cc/embed/movie/$id" },
-            tvUrl = { id, s, e -> "https://player.autoembed.cc/embed/tv/$id/$s/$e" },
-        ),
-        EmbedProvider(
             "2Embed",
             movieUrl = { id -> "https://www.2embed.cc/embed/$id" },
             tvUrl = { id, s, e -> "https://www.2embed.cc/embedtv/$id&s=$s&e=$e" },
         ),
         EmbedProvider(
-            "VidSrc 1",
-            movieUrl = { id -> "https://vidsrc.xyz/embed/movie/$id" },
-            tvUrl = { id, s, e -> "https://vidsrc.xyz/embed/tv/$id/$s/$e" },
+            "VidSrc", recommended = true,
+            movieUrl = { id -> "https://vidsrc.sh/embed/movie?tmdb=$id" },
+            tvUrl = { id, s, e -> "https://vidsrc.sh/embed/tv?tmdb=$id&season=$s&episode=$e" },
         ),
         EmbedProvider(
-            "VidSrc 2",
-            movieUrl = { id -> "https://vidsrc.to/embed/movie/$id" },
-            tvUrl = { id, s, e -> "https://vidsrc.to/embed/tv/$id/$s/$e" },
+            "VsEmbed 1",
+            movieUrl = { id -> "https://vsembed.su/embed/movie/$id" },
+            tvUrl = { id, s, e -> "https://vsembed.su/embed/tv/$id/$s/$e" },
         ),
         EmbedProvider(
-            "VidSrc 3",
-            movieUrl = { id -> "https://vidsrc.icu/embed/movie/$id" },
-            tvUrl = { id, s, e -> "https://vidsrc.icu/embed/tv/$id/$s/$e" },
+            "VsEmbed 2",
+            movieUrl = { id -> "https://vsembed.ru/embed/movie/$id" },
+            tvUrl = { id, s, e -> "https://vsembed.ru/embed/tv/$id/$s/$e" },
         ),
         EmbedProvider(
-            "VidSrc 4",
-            movieUrl = { id -> "https://vidsrc.cc/v2/embed/movie/$id?autoPlay=false" },
-            tvUrl = { id, s, e -> "https://vidsrc.cc/v2/embed/tv/$id/$s/$e?autoPlay=false" },
-        ),
-        EmbedProvider(
-            "VidSrc 5", recommended = true,
-            movieUrl = { id -> "https://vidsrc.cc/v3/embed/movie/$id?autoPlay=false" },
-            tvUrl = { id, s, e -> "https://vidsrc.cc/v3/embed/tv/$id/$s/$e?autoPlay=false" },
-        ),
-        EmbedProvider(
-            "MoviesAPI",
-            movieUrl = { id -> "https://moviesapi.club/movie/$id" },
-            tvUrl = { id, s, e -> "https://moviesapi.club/tv/$id-$s-$e" },
+            "AutoEmbed",
+            movieUrl = { id -> "https://autoembed.co/movie/tmdb/$id" },
+            tvUrl = { id, s, e -> "https://autoembed.co/tv/tmdb/$id-$s-$e" },
         ),
     )
 

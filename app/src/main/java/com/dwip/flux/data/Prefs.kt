@@ -583,6 +583,10 @@ class Prefs(context: Context) {
         get() = safeGetBoolean(KEY_VIDSRC_MOONGETTER_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_VIDSRC_MOONGETTER_SOURCE_ENABLED, value).apply()
 
+    var framextvSourceEnabled: Boolean
+        get() = safeGetBoolean(KEY_FRAMEXTV_SOURCE_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_FRAMEXTV_SOURCE_ENABLED, value).apply()
+
     /** First-time hint next to the AI subtitle auto-sync row in the player menu. */
     var aiSubtitleHintSeen: Boolean
         get() = safeGetBoolean(KEY_AI_SUBTITLE_HINT_SEEN, false)
@@ -1370,6 +1374,7 @@ class Prefs(context: Context) {
         private const val KEY_CINEXTMA_SOURCE_ENABLED = "cinextma_source_enabled"
         private const val KEY_CINEPRO_SOURCE_ENABLED = "cinepro_source_enabled"
         private const val KEY_VIDSRC_MOONGETTER_SOURCE_ENABLED = "vidsrc_moonggetter_source_enabled"
+        private const val KEY_FRAMEXTV_SOURCE_ENABLED = "framextv_source_enabled"
         private const val KEY_AI_SUBTITLE_HINT_SEEN = "ai_subtitle_hint_seen"
         private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"

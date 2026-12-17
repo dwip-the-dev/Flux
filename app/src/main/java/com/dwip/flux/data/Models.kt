@@ -13,6 +13,7 @@ enum class SourceId(val key: String, val label: String) {
     ARCHIVE_ORG("archive", "Internet Archive"),
     TMDB("tmdb", "TMDB"),
     CINEXTMA("cinextma", "Cinextma"),
+    FRAMEXTV("framextv", "frameXTV"),
     GENERIC_WP("generic_wp", "Custom Site"),
     PEERTUBE("peertube", "PeerTube"),
     WIKIMEDIA("wikimedia", "Wikimedia Commons"),
