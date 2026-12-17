@@ -22,8 +22,8 @@ android {
         applicationId = "com.dwip.flux"
         minSdk = 24
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.1.0-beta.26"
+        versionCode = 29
+        versionName = "0.1.0-beta.27"
         val traktClientIdValue = providers.gradleProperty("TRAKT_CLIENT_ID").getOrElse("")
             .ifBlank { System.getenv("TRAKT_CLIENT_ID") ?: "" }
         buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientIdValue\"")
