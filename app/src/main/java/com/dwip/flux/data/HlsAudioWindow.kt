@@ -143,7 +143,7 @@ internal object HlsAudioWindow {
     fun decryptAes128(data: ByteArray, key: ByteArray, ivHex: String?, sequence: Long): ByteArray? = runCatching {
         if (key.size != 16) return null
         val iv = if (!ivHex.isNullOrBlank()) {
-            hexToBytes(ivHex)
+            hexToBytes(ivHex) ?: return null
         } else {
             // Sequence number as a 16-byte big-endian IV (RFC 8216 §5.2).
             ByteArray(16) { i ->
