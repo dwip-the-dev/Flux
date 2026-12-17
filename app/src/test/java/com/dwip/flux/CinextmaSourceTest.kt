@@ -66,13 +66,12 @@ class CinextmaSourceTest {
     fun `movie embed links match upstream provider templates in order`() {
         val links = CinextmaSource.buildEmbedLinks(550, season = null, episode = null)
 
-        assertEquals(16, links.size)
+        assertEquals(10, links.size)
         assertEquals(
             listOf(
-                "VidLink · Recommended", "VidLink 2 · Recommended", "VidKing · Recommended",
-                "<Embed>", "SuperEmbed", "FilmKu", "NontonGo", "AutoEmbed 1", "AutoEmbed 2",
-                "2Embed", "VidSrc 1", "VidSrc 2", "VidSrc 3", "VidSrc 4",
-                "VidSrc 5 · Recommended", "MoviesAPI",
+                "VidLink · Recommended", "VidFast · Recommended", "VidNest · Recommended",
+                "VideoEasy", "NontonGo", "2Embed", "VidSrc · Recommended",
+                "VsEmbed 1", "VsEmbed 2", "AutoEmbed",
             ),
             links.map { it.label },
         )
@@ -80,9 +79,13 @@ class CinextmaSourceTest {
             "https://vidlink.pro/movie/550?player=jw&primaryColor=006fee&secondaryColor=a2a2a2&iconColor=eefdec&autoplay=false&startAt=",
             links[0].url,
         )
-        assertEquals("https://multiembed.mov/directstream.php?video_id=550&tmdb=1", links[4].url)
-        assertEquals("https://www.vidking.net/embed/movie/550?color=006fee&autoplay=false", links[2].url)
-        assertEquals("https://moviesapi.club/movie/550", links[15].url)
+        assertEquals(
+            "https://vidfast.vc/movie/550?autoPlay=true&poster=true&title=true",
+            links[1].url,
+        )
+        assertEquals("https://vidnest.fun/movie/550", links[2].url)
+        assertEquals("https://vidsrc.sh/embed/movie?tmdb=550", links[6].url)
+        assertEquals("https://autoembed.co/movie/tmdb/550", links[9].url)
 
         // Embed shape: external-only, no direct file metadata invented.
         val first = links[0]
@@ -101,22 +104,20 @@ class CinextmaSourceTest {
     @Test
     fun `tv embed links thread season and episode through every template shape`() {
         val links = CinextmaSource.buildEmbedLinks(1399, season = 1, episode = 2)
-        assertEquals(16, links.size)
+        assertEquals(10, links.size)
 
         assertEquals(
             "https://vidlink.pro/tv/1399/1/2?player=jw&primaryColor=f5a524&secondaryColor=a2a2a2&iconColor=eefdec&autoplay=false&startAt=",
             links[0].url,
         )
         assertEquals(
-            "https://multiembed.mov/directstream.php?video_id=1399&tmdb=1&s=1&e=2",
-            links[4].url,
+            "https://vidfast.vc/tv/1399/1/2?autoPlay=true&poster=true&title=true",
+            links[1].url,
         )
-        assertEquals("https://filmku.stream/embed/series?tmdb=1399&sea=1&epi=2", links[5].url)
-        assertEquals("https://autoembed.co/tv/tmdb/1399-1-2", links[7].url)
-        // Upstream 2Embed TV quirk: the id and params are `&`-joined.
-        assertEquals("https://www.2embed.cc/embedtv/1399&s=1&e=2", links[9].url)
-        assertEquals("https://moviesapi.club/tv/1399-1-2", links[15].url)
-        assertEquals("https://vidsrc.cc/v3/embed/tv/1399/1/2?autoPlay=false", links[14].url)
+        assertEquals("https://vidnest.fun/tv/1399/1/2", links[2].url)
+        assertEquals("https://www.2embed.cc/embedtv/1399&s=1&e=2", links[5].url)
+        assertEquals("https://vidsrc.sh/embed/tv?tmdb=1399&season=1&episode=2", links[6].url)
+        assertEquals("https://autoembed.co/tv/tmdb/1399-1-2", links[9].url)
         assertEquals(
             links[0].url,
             CinextmaSource.tvEmbedUrl(provider("VidLink"), 1399, 1, 2),
