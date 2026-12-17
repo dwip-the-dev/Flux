@@ -3923,6 +3923,10 @@ class FluxViewModel : ViewModel() {
                         audioToPhone = lanServer.audioToPhone,
                         error = null,
                     )
+                    // Pin the process while serving: backgrounding the app
+                    // otherwise lets Android reclaim it and the PC page's
+                    // connection stops mid-playback.
+                    LanCastKeepAliveService.start(FluxApp.instance.applicationContext)
                     launchLanPoll()
                 }
             }.onFailure { err ->
@@ -3944,6 +3948,7 @@ class FluxViewModel : ViewModel() {
         lanStartJob?.cancel()
         lanStartJob = null
         lanServer.stop()
+        LanCastKeepAliveService.stop(FluxApp.instance.applicationContext)
         lanCastUi = LanCastUiState(audioToPhone = lanServer.audioToPhone)
     }
 

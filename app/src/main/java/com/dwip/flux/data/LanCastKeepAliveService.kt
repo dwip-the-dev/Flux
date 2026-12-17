@@ -1,0 +1,84 @@
+package com.dwip.flux.data
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+
+/**
+ * Keeps the process alive (foreground, dataSync) while the LAN cast / browser
+ * hub server is running. Without it, backgrounding the app let Android
+ * reclaim the process and the PC page's connection "suddenly stopped":
+ * the server lives in the app process, not in a service of its own.
+ *
+ * Started from `FluxViewModel.startLanCast` and stopped from `stopLanCast`;
+ * it holds no work of its own (the server keeps running in the process while
+ * the notification pins it).
+ */
+class LanCastKeepAliveService : Service() {
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannel(this)
+        ServiceCompat.startForeground(
+            this,
+            NOTIF_ID,
+            buildNotification(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("Flux browser hub active")
+            .setContentText("Serving your library and playback to the PC browser")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
+    companion object {
+        private const val CHANNEL_ID = "flux_lancast"
+        private const val NOTIF_ID = 4103
+
+        fun start(context: Context) {
+            runCatching {
+                val intent = Intent(context, LanCastKeepAliveService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun stop(context: Context) {
+            runCatching { context.stopService(Intent(context, LanCastKeepAliveService::class.java)) }
+        }
+
+        private fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
+                    mgr.createNotificationChannel(
+                        NotificationChannel(CHANNEL_ID, "Browser Hub", NotificationManager.IMPORTANCE_LOW),
+                    )
+                }
+            }
+        }
+    }
+}
