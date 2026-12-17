@@ -184,6 +184,11 @@ class Prefs(context: Context) {
             FrameXtvSource.setOverrideBase(normalizeBase(value))
         }
 
+    /** One-time marker: the prebuilt WordPress sites have been seeded. */
+    var prebuiltSitesSeeded: Boolean
+        get() = safeGetBoolean(KEY_PREBUILT_SITES_SEEDED, false)
+        set(value) = prefs.edit().putBoolean(KEY_PREBUILT_SITES_SEEDED, value).apply()
+
     var autoPlayBest: Boolean
         get() = safeGetBoolean(KEY_AUTO_PLAY, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_PLAY, value).apply()
@@ -1301,6 +1306,7 @@ class Prefs(context: Context) {
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
         private const val KEY_FRAMEXTV_BASE = "framextv_base_url"
+        private const val KEY_PREBUILT_SITES_SEEDED = "prebuilt_sites_seeded_v1"
         private const val KEY_AUTO_PLAY = "auto_play_best"
         private const val KEY_PREFERRED_SOURCE_LABELS = "preferred_source_labels_v1"
         private const val KEY_PREFERRED_SUBTITLE_LANG = "preferred_subtitle_lang_v1"
