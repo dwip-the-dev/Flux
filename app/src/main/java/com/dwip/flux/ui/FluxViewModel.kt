@@ -913,7 +913,7 @@ class FluxViewModel : ViewModel() {
             customLists = snapshot.customLists
             smartPlaylists = snapshot.smartPlaylists
             localTorrents = snapshot.localTorrents
-            genericSites = snapshot.genericSites
+            genericSites = seedPrebuiltGenericSites(snapshot.genericSites)
             shuffleSeriesKeys = snapshot.shuffleSeriesKeys
             profiles = snapshot.profiles
             activeProfile = profiles.firstOrNull { it.id == prefs.activeProfileId } ?: profiles.first()
@@ -4597,6 +4597,24 @@ class FluxViewModel : ViewModel() {
             )
         }
         prefs.genericSitesJson = arr.toString()
+    }
+
+    /**
+     * One-time seed of the prebuilt WordPress sites. Runs only when the
+     * seed marker is absent, so a user who removes the prebuilt entry does
+     * not get it re-added on the next launch.
+     */
+    private fun seedPrebuiltGenericSites(loaded: List<Pair<String, String>>): List<Pair<String, String>> {
+        if (prefs.prebuiltSitesSeeded) return loaded
+        prefs.prebuiltSitesSeeded = true
+        val seeds = listOf("ApexMovies" to "https://apexmovies.net")
+        var merged = loaded
+        for (seed in seeds) {
+            if (merged.none { it.second.equals(seed.second, ignoreCase = true) }) merged = merged + seed
+        }
+        genericSites = merged
+        persistGenericSites()
+        return merged
     }
 
     private fun localTorrentPrefs() = FluxApp.instance.applicationContext.getSharedPreferences(
