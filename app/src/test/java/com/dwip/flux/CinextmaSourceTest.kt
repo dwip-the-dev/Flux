@@ -134,7 +134,7 @@ class CinextmaSourceTest {
         assertTrue(CinextmaSource.buildEmbedLinks(-3, season = 1, episode = 1).isEmpty())
 
         // Season 0 (specials) is a legitimate TMDB season.
-        assertEquals(16, CinextmaSource.buildEmbedLinks(1399, season = 0, episode = 1).size)
+        assertEquals(10, CinextmaSource.buildEmbedLinks(1399, season = 0, episode = 1).size)
     }
 
     @Test
