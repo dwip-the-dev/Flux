@@ -189,12 +189,19 @@ object SubdlSubsSource {
         season: Int?,
         episode: Int?,
     ): Boolean {
-        if (season != null && file.has("season") && file.optInt("season", 0) != season) {
-            return false
+        // optInt does not coerce numeric strings and returns 0 for JSON null
+        // on Android: parse tolerantly and treat null/garbage as "unknown"
+        // (keep, per SubDL's docs) instead of silently dropping the track.
+        fun intField(key: String): Int? {
+            if (!file.has(key) || file.isNull(key)) return null
+            return when (val v = file.opt(key)) {
+                is Number -> v.toInt()
+                is String -> v.trim().toIntOrNull()
+                else -> null
+            }
         }
-        if (episode != null && file.has("episode") && file.optInt("episode", 0) != episode) {
-            return false
-        }
+        if (season != null && intField("season")?.let { it != season } == true) return false
+        if (episode != null && intField("episode")?.let { it != episode } == true) return false
         return true
     }
 

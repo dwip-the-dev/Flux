@@ -824,7 +824,16 @@ object StremioCoreSync {
     private fun numberToString(value: Number): String = when (value) {
         is Double, is Float -> {
             val d = value.toDouble()
-            if (d.isFinite() && d % 1.0 == 0.0) d.toLong().toString() else value.toString()
+            // d.toLong() saturates to Long.MAX_VALUE outside the exact Long
+            // range, so only take it when d is provably representable:
+            // [Long.MIN, 2^63) (Long.MAX.toDouble() rounds up to 2^63).
+            if (d.isFinite() && d % 1.0 == 0.0 &&
+                d >= -9223372036854775808.0 && d < 9223372036854775808.0
+            ) {
+                d.toLong().toString()
+            } else {
+                value.toString()
+            }
         }
         else -> value.toString()
     }

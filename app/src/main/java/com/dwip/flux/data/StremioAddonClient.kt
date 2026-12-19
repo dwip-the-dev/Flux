@@ -337,7 +337,7 @@ object StremioAddonClient {
         }
 
         val norm = normalizeAddonUrl(trimmedRaw) ?: error("Invalid addon URL")
-        val targetManifest = if (trimmedRaw.endsWith(".json", ignoreCase = true)) {
+        val targetManifest = if (trimmedRaw.substringBefore('#').substringBefore('?').endsWith(".json", ignoreCase = true)) {
             // Custom .json manifests (e.g. Nuvio repos) keep their exact
             // path, but still get the public http->https upgrade and
             // fragment drop that normalizeAddonUrl applies.
@@ -772,7 +772,7 @@ object StremioAddonClient {
                     overview = overview,
                     imdbId = imdb,
                     addonName = addon.name,
-                    addonBaseUrl = if (addon.supportsMeta) addon.baseUrl else CINEMETA_META,
+                    addonBaseUrl = if (addon.supportsMeta) addon.buildEndpointUrl("/manifest.json") else CINEMETA_META,
                     rawType = typeStr,
                     trailerYtId = trailer,
                     runtime = runtimeStr,
@@ -1288,14 +1288,14 @@ object StremioAddonClient {
                     for (k in o.keys()) {
                         if (headers.size >= MAX_HEADERS) break
                         val key = k.trim().take(128)
-                        if (key.isBlank() || key.any { it.isISOControl() || it == ' ' || it == ':' }) continue
+                        if (key.isBlank()) continue
                         // Case-insensitive dedupe + denylist: Host/CL/TE/
                         // Connection/Range would let an addon reshape the
                         // request or proxy semantics of the player call.
-                        if (headers.keys.any { it.equals(key, ignoreCase = true) }) continue
+                        headers.keys.firstOrNull { it.equals(key, ignoreCase = true) }?.let { headers.remove(it) }
                         if (key.lowercase() in DROPPED_STREAM_HEADERS) continue
                         val v = (o.opt(k) as? String)?.take(8192) ?: continue
-                        if (v.isBlank() || v.any { it == '\r' || it == '\n' || it.isISOControl() }) continue
+                        if (!Http.isValidHeader(key, v)) continue
                         headers[key] = v
                     }
                 }

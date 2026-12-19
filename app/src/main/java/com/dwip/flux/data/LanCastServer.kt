@@ -661,6 +661,7 @@ class FluxLanServer(
             path == "/api/home" -> serveHome(out)
             path == "/api/title" -> serveTitle(out, query)
             path == "/api/search" -> serveSearch(out, query)
+            path == "/api/person" -> servePerson(out, query)
             path == "/api/now" -> serveNow(out, snap)
             path == "/img" -> serveImage(out, query)
             path == "/api/request" && method == "POST" -> serveShowRequest(out, body)
@@ -821,6 +822,7 @@ class FluxLanServer(
         path == "/api/home" ||
         path == "/api/title" ||
         path == "/api/search" ||
+        path == "/api/person" ||
         path == "/api/now" ||
         path == "/img" ||
         path.startsWith("/fluxStream/")
@@ -1034,6 +1036,55 @@ class FluxLanServer(
         val arr = JSONArray()
         items.take(40).forEach { arr.put(hubItemJson(it)) }
         writeText(out, 200, "application/json", JSONObject().put("items", arr).toString())
+    }
+
+    /**
+     * GET /api/person?name=: actor profile + filmography for the hub person
+     * page. Uses the same TmdbPersonClient as the app (TMDB key when set,
+     * otherwise the zero-key Wikipedia/TVMaze fallback). Artwork is proxied
+     * through /img so the PC never mixes content or leaks the viewer IP.
+     */
+    private fun servePerson(out: OutputStream, query: Map<String, String>) {
+        val name = decodedQuery(query, "name").trim()
+        if (name.isBlank() || name.length > 200) {
+            writeJsonError(out, 400, "invalid name")
+            return
+        }
+        val detail = runCatching {
+            runBlocking {
+                TmdbPersonClient.fetchPersonDetail(
+                    name = name,
+                    tmdbApiKey = "",
+                    addons = emptyList(),
+                )
+            }
+        }.getOrNull()
+        if (detail == null) {
+            writeJsonError(out, 502, "person fetch failed")
+            return
+        }
+        fun creditsArray(credits: List<PersonCreditItem>): JSONArray {
+            val arr = JSONArray()
+            credits.take(24).forEach { c ->
+                val obj = hubItemJson(c.mediaItem)
+                putNullableString(obj, "character", c.characterOrJob)
+                arr.put(obj)
+            }
+            return arr
+        }
+        val json = JSONObject()
+            .put("name", detail.name)
+            .apply {
+                putNullableString(this, "photo", detail.photo?.let { imageProxyUrl(it) })
+                putNullableString(this, "birthdayLine", detail.birthdayLine)
+                putNullableString(this, "birthPlace", detail.birthPlace)
+                putNullableString(this, "knownFor", detail.knownFor)
+                putNullableString(this, "biography", detail.biography)
+                put("allCreditsCount", detail.allCreditsCount)
+                put("popularCredits", creditsArray(detail.popularCredits))
+                put("latestCredits", creditsArray(detail.latestCredits))
+            }
+        writeText(out, 200, "application/json", json.toString())
     }
 
     /**

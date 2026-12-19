@@ -162,7 +162,11 @@ object NuvioPluginEngine {
                     val ctxId = (args.getOrNull(0) as? Number)?.toInt() ?: return@function "[]"
                     val filterSel = args.getOrNull(1)?.toString()?.trim().orEmpty()
                     val el = elements[ctxId] ?: return@function "[]"
-                    val kids = if (filterSel.isBlank()) el.children() else el.children().select(filterSel)
+                    // Same tolerance as the other selector sites: a jQuery-only
+                    // or malformed filter selector must yield no children, not
+                    // throw a SelectorParseException out of the JS host call.
+                    val kids = if (filterSel.isBlank()) el.children()
+                        else runCatching { el.children().select(filterSel) }.getOrNull() ?: return@function "[]"
                     val arr = JSONArray()
                     for (k in kids) {
                         val id = registerElement(k)
@@ -415,7 +419,8 @@ object NuvioPluginEngine {
             if (base && !/^https?:\/\//i.test(full)) {
               const b = String(base);
               const m = b.match(/^(https?:\/\/[^\/]+)/i);
-              if (full.startsWith("/")) full = (m ? m[1] : "") + full;
+              if (full.startsWith("//")) full = (m ? m[1].split(":")[0] : "https") + ":" + full;
+              else if (full.startsWith("/")) full = (m ? m[1] : "") + full;
               else full = b.replace(/\/[^\/]*$/, "/") + full;
             }
             this.href = full;

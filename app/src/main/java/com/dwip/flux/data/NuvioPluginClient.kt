@@ -261,7 +261,10 @@ object NuvioPluginClient {
         // UNKNOWN; without a TMDB id, resolve from IMDb/title like the other
         // TMDB-keyed sources instead of silently skipping every plugin.
         val mediaType = if (kind == MediaKind.SERIES || season != null) "tv" else "movie"
-        val numericTmdb = tmdbId?.removePrefix("tmdb:")?.trim()?.takeIf { it.isNotBlank() }
+        // "tmdb:550:movie" style ids must yield "550": the colon tail is a
+        // kind suffix, and forwarding "550:movie" to JS plugins breaks them.
+        val numericTmdb = tmdbId?.removePrefix("tmdb:")?.substringBefore(':')?.trim()
+            ?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
             ?: VidSrcMoonGetterSource.resolveTmdbId(null, imdbId, title, year, mediaType == "tv")?.toString()
             ?: return@coroutineScope
         val active = plugins.filter { plugin ->

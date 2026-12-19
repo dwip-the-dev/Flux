@@ -116,11 +116,15 @@ object TraktClient {
     // instead of being handed the same stale access token forever), and failures
     // suppress immediate re-attempts with the same token so a burst of parallel
     // 401s cannot stampede the token endpoint when the first refresh fails.
-    private var lastRefreshAttemptToken: String? = null
-    private var lastRefreshedTokens: TraktRefreshedTokens? = null
-    private var lastRefreshAttemptAtMs = 0L
-    private var lastRefreshFailedToken: String? = null
-    private var lastRefreshFailedAtMs = 0L
+    @Volatile private var lastRefreshAttemptToken: String? = null
+    @Volatile private var lastRefreshedTokens: TraktRefreshedTokens? = null
+    @Volatile private var lastRefreshAttemptAtMs = 0L
+    @Volatile private var lastRefreshFailedToken: String? = null
+    @Volatile private var lastRefreshFailedAtMs = 0L
+    // Token-refresh cache generation: clearRefreshCache() bumps it, and a
+    // refresh that was in flight across the clear discards its result
+    // instead of caching profile A's tokens for profile B.
+    private val refreshCacheGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     /**
      * Drops the process-wide refresh single-flight cache. Call on disconnect
@@ -128,6 +132,7 @@ object TraktClient {
      * never be handed to profile B's sync.
      */
     fun clearRefreshCache() {
+        refreshCacheGeneration.incrementAndGet()
         lastRefreshAttemptToken = null
         lastRefreshedTokens = null
         lastRefreshAttemptAtMs = 0L
@@ -267,6 +272,7 @@ object TraktClient {
     ): TraktRefreshedTokens? {
         if (clientId.isBlank() || refreshToken.isBlank()) return null
         return tokenRefreshMutex.withLock {
+            val generationAtEntry = refreshCacheGeneration.get()
             val trimmedRefresh = refreshToken.trim()
             val now = System.currentTimeMillis()
             // Another caller already refreshed with this exact token: reuse its
@@ -302,18 +308,26 @@ object TraktClient {
             for (candidate in candidates) {
                 when (val outcome = refreshWithRedirect(clientId, clientSecret, refreshToken, candidate)) {
                     is RefreshOutcome.Success -> {
-                        lastRefreshAttemptToken = trimmedRefresh
-                        lastRefreshedTokens = outcome.tokens
-                        lastRefreshAttemptAtMs = System.currentTimeMillis()
-                        lastRefreshFailedToken = null
+                        // A clear (disconnect/profile switch) landed while
+                        // this refresh was in flight: return the tokens to
+                        // the caller that asked, but never cache them for
+                        // the next profile.
+                        if (generationAtEntry == refreshCacheGeneration.get()) {
+                            lastRefreshAttemptToken = trimmedRefresh
+                            lastRefreshedTokens = outcome.tokens
+                            lastRefreshAttemptAtMs = System.currentTimeMillis()
+                            lastRefreshFailedToken = null
+                        }
                         return@withLock outcome.tokens
                     }
                     RefreshOutcome.Transient -> break
                     RefreshOutcome.Rejected -> Unit
                 }
             }
-            lastRefreshFailedToken = trimmedRefresh
-            lastRefreshFailedAtMs = System.currentTimeMillis()
+            if (generationAtEntry == refreshCacheGeneration.get()) {
+                lastRefreshFailedToken = trimmedRefresh
+                lastRefreshFailedAtMs = System.currentTimeMillis()
+            }
             null
         }
     }
@@ -1051,7 +1065,7 @@ object TraktClient {
 
     private fun buildTraktIdsObject(item: MediaItem): JSONObject? {
         val imdb = item.imdbId?.takeIf { it.startsWith("tt") } ?: item.id.takeIf { it.startsWith("tt") }
-        val tmdb = item.id.removePrefix("tmdb:").toIntOrNull()?.takeIf { item.id.startsWith("tmdb:") || it > 0 && !item.id.startsWith("tt") }
+        val tmdb = item.id.removePrefix("tmdb:").substringBefore(':').toIntOrNull()?.takeIf { it > 0 }
         val traktId = item.id.removePrefix("trakt:").toIntOrNull()?.takeIf { item.id.startsWith("trakt:") }
         if (imdb == null && tmdb == null && traktId == null) return null
         return JSONObject().apply {

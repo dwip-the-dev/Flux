@@ -60,6 +60,7 @@ object TorrentStreamEngine {
         ThreadPoolExecutor.AbortPolicy(),
     )
     private val sessionSeq = AtomicInteger(0)
+    private val stateLock = Any()
     private val pieceLock = java.util.concurrent.locks.ReentrantLock()
     private val pieceCondition = pieceLock.newCondition()
 
@@ -301,12 +302,15 @@ object TorrentStreamEngine {
         hintPrefersMpv: Boolean = false,
         onLog: (String) -> Unit = {},
     ): ResolveResult = withContext(Dispatchers.IO) {
-        val token = sessionSeq.incrementAndGet()
-        // Capture the outgoing torrent's hash before stopActiveOnly clears
-        // it: libtorrent processes remove_torrent on its network thread, so
-        // the dying torrent can still be findable below (see removal poll).
-        val prevHash = runCatching { activeStream?.handle?.infoHash() }.getOrNull()
-        stopActiveOnly()
+        val (token, prevHash) = synchronized(stateLock) {
+            val t = sessionSeq.incrementAndGet()
+            // Capture the outgoing torrent's hash before stopActiveOnly clears
+            // it: libtorrent processes remove_torrent on its network thread, so
+            // the dying torrent can still be findable below (see removal poll).
+            val prev = runCatching { activeStream?.handle?.infoHash() }.getOrNull()
+            stopActiveOnlyLocked()
+            t to prev
+        }
 
         val root = cacheRoot ?: File(System.getProperty("java.io.tmpdir"), "flux_torrent_stream").apply { mkdirs() }
         val (session, port) = ensureSessionAndServer()
@@ -314,7 +318,13 @@ object TorrentStreamEngine {
         if (!session.isDhtRunning) session.startDht()
 
         val torrentDir = File(root, "stream_$token").apply { mkdirs() }
-        activeDir = torrentDir
+        synchronized(stateLock) {
+            if (token != sessionSeq.get()) {
+                cleanupOwned(token, null, torrentDir, null)
+                return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
+            }
+            activeDir = torrentDir
+        }
 
         _statsFlow.value = TorrentStats("Searching peers…", title)
         onLog("p2p · aggressive swarm connect (500 peers · DHT/LSD/trackers)…")
@@ -507,19 +517,6 @@ object TorrentStreamEngine {
         // Re-check ownership before publishing shared state: stop()/a newer stream may
         // have claimed the engine while metadata was in flight. cleanupOwned only
         // touches this invocation's own handle/dir, never the newer session's.
-        if (token != sessionSeq.get()) {
-            cleanupOwned(token, handle, torrentDir, null)
-            return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
-        }
-        // Caller cancellation (not stop()) does not move sessionSeq: without
-        // this check a coroutine cancelled during the blocking metadata fetch
-        // could still publish activeStream + stats job below and leak a
-        // downloading torrent with no owner, because the polling loop's
-        // delay() is the first suspension point that would notice.
-        if (!isActive) {
-            cleanupOwned(token, handle, torrentDir, null)
-            throw CancellationException("Torrent stream cancelled.")
-        }
         // Re-validate confinement immediately before publishing: download()
         // has run since the pre-download check, so a symlink swapped in
         // under torrentDir in the meantime must still not be served.
@@ -531,20 +528,36 @@ object TorrentStreamEngine {
             )
         }
         val streamToken = java.util.UUID.randomUUID().toString()
-        activeStream = ActiveStream(
-            handle = handle,
-            file = videoFile,
-            torrentDir = torrentDir,
-            fileSize = fileSize,
-            fileOffset = fileOffset,
-            pieceLen = pieceLen,
-            firstPiece = firstPiece,
-            lastPiece = lastPiece,
-            mime = TorrentHttpRange.mimeFor(selectedPath),
-            token = streamToken,
-        )
-
-        val attachedStatsJob = startStatsLoop(token, title, handle)
+        val (publishStatus, attachedStatsJob) = synchronized(stateLock) {
+            when {
+                token != sessionSeq.get() -> 1 to null
+                !isActive -> 2 to null
+                else -> {
+                    activeDir = torrentDir
+                    activeStream = ActiveStream(
+                        handle = handle,
+                        file = videoFile,
+                        torrentDir = torrentDir,
+                        fileSize = fileSize,
+                        fileOffset = fileOffset,
+                        pieceLen = pieceLen,
+                        firstPiece = firstPiece,
+                        lastPiece = lastPiece,
+                        mime = TorrentHttpRange.mimeFor(selectedPath),
+                        token = streamToken,
+                    )
+                    0 to startStatsLoopLocked(token, title, handle)
+                }
+            }
+        }
+        if (publishStatus == 1) {
+            cleanupOwned(token, handle, torrentDir, null)
+            return@withContext ResolveResult.Failure("Torrent cancelled.", emptyList())
+        }
+        if (publishStatus == 2) {
+            cleanupOwned(token, handle, torrentDir, null)
+            throw CancellationException("Torrent stream cancelled.")
+        }
 
         onLog("p2p · fast-start ${selectedPath.substringAfterLast('/')} (${Util.formatBytes(fileSize).orEmpty()})")
 
@@ -655,7 +668,13 @@ object TorrentStreamEngine {
         )
     }
 
-    private fun startStatsLoop(token: Int, title: String, handle: TorrentHandle): Job? {
+    private fun startStatsLoop(token: Int, title: String, handle: TorrentHandle): Job? =
+        synchronized(stateLock) { startStatsLoopLocked(token, title, handle) }
+
+    // Caller must hold stateLock: publication and stats-loop ownership are one
+    // atomic step with the session token check, so a stop()/newer startStream
+    // can never interleave between them.
+    private fun startStatsLoopLocked(token: Int, title: String, handle: TorrentHandle): Job? {
         // A stale invocation must not cancel the current session's stats loop and
         // replace it with a stillborn one (its loop exits on the token check).
         if (token != sessionSeq.get()) return null
@@ -697,9 +716,11 @@ object TorrentStreamEngine {
     }
 
     fun stop() {
-        sessionSeq.incrementAndGet()
-        signalPiecesChanged()
-        stopActiveOnly()
+        synchronized(stateLock) {
+            sessionSeq.incrementAndGet()
+            signalPiecesChanged()
+            stopActiveOnlyLocked()
+        }
     }
 
     /**
@@ -709,6 +730,14 @@ object TorrentStreamEngine {
      * never clear — or schedule deletion of — a newer session's state.
      */
     private fun cleanupOwned(token: Int, handle: TorrentHandle?, dir: File, ownedStatsJob: Job?) {
+        val handleRemoved = synchronized(stateLock) { cleanupOwnedLocked(token, handle, dir, ownedStatsJob) }
+        if (handleRemoved) {
+            scope.launch { runCatching { dir.deleteRecursively() } }
+        }
+    }
+
+    /** Returns true when the caller should delete [dir] (torrent actually removed). */
+    private fun cleanupOwnedLocked(token: Int, handle: TorrentHandle?, dir: File, ownedStatsJob: Job?): Boolean {
         ownedStatsJob?.cancel()
         if (ownedStatsJob != null && statsJob === ownedStatsJob) statsJob = null
         // Only delete the dir once its torrent is actually out of the session.
@@ -743,12 +772,17 @@ object TorrentStreamEngine {
             _statsFlow.value = null
         }
         signalPiecesChanged()
-        if (handleRemoved) {
-            scope.launch { runCatching { dir.deleteRecursively() } }
-        }
+        return handleRemoved
     }
 
     private fun stopActiveOnly() {
+        synchronized(stateLock) { stopActiveOnlyLocked() }
+    }
+
+    // Caller must hold stateLock (see stop()): clearing the shared fields and
+    // removing the session torrent as one step means a concurrent publish can
+    // never leave an unowned, still-downloading torrent behind.
+    private fun stopActiveOnlyLocked() {
         statsJob?.cancel()
         statsJob = null
         _statsFlow.value = null
@@ -980,7 +1014,11 @@ object TorrentStreamEngine {
                 if (activeStream !== stream || !handle.isValid) break
 
                 // From here the watchdog may reclaim this socket if the
-                // peer stops reading (see WriteGuard).
+                // peer stops reading (see WriteGuard). Refresh the timestamp
+                // first: the piece wait above can exceed the stall window,
+                // and a stale lastWriteMs would close a live socket before
+                // the first write below gets a chance to note progress.
+                guard.noteWrite()
                 guard.writing = true
                 val pieceEndInFile = ((pieceIdx + 1).toLong() * pieceLen) - fileOffset
                 val maxReadable = (pieceEndInFile - cursor).coerceAtMost(end - cursor + 1L)

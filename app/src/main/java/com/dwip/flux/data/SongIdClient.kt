@@ -59,7 +59,10 @@ object SongIdClient {
                     .build()
 
                 val auddSong = runCatching {
-                    Http.playerClient.newCall(req).execute().use { res ->
+                    // Bounded client: a trickling AudD connection must not hang
+                    // the identify flow forever (playerClient has no call timeout).
+                    Http.requestClient.newCall(req).execute().use { res ->
+                        if (!res.isSuccessful) return@use null
                         val json = res.body?.string().orEmpty()
                         parseAudDResponse(json)
                     }
@@ -263,15 +266,29 @@ object SongIdClient {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", Http.UA)
-            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .apply { Http.cleanRequestHeaders(headers).forEach { (k, v) -> header(k, v) } }
             .header("Range", "bytes=0-1")
             .get()
             .build()
         return runCatching {
             Http.playerClient.newCall(req).execute().use { res ->
-                res.header("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull()
-                    ?: res.header("Content-Length")?.toLongOrNull()
-                    ?: -1L
+                // Only a real 206 carries a trustworthy total in Content-Range,
+                // and only a 200 carries the full length in Content-Length:
+                // an error page's Content-Length (or a 206 with an unknown
+                // total "bytes 0-1/*") must not masquerade as the file size.
+                when {
+                    res.code == 206 -> res.header("Content-Range")
+                        ?.substringAfter('/', "")
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                        ?: -1L
+                    res.code == 200 -> res.header("Content-Length")
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                        ?: -1L
+                    else -> -1L
+                }
             }
         }.getOrDefault(-1L)
     }
@@ -291,8 +308,9 @@ object SongIdClient {
 
         @Synchronized
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (position >= totalSize || size <= 0) return -1
+            if (position < 0L || position >= totalSize || size <= 0) return -1
             val toRead = min(size.toLong(), totalSize - position).toInt()
+            if (toRead <= 0) return -1
             var copied = 0
             while (copied < toRead) {
                 val cur = position + copied
@@ -304,7 +322,7 @@ object SongIdClient {
                     val req = Request.Builder()
                         .url(url)
                         .header("User-Agent", Http.UA)
-                        .apply { headers.forEach { (k, v) -> header(k, v) } }
+                        .apply { Http.cleanRequestHeaders(headers).forEach { (k, v) -> header(k, v) } }
                         .header("Range", "bytes=$s-$e")
                         .get()
                         .build()

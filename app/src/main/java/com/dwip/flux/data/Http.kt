@@ -193,7 +193,7 @@ object Http {
     /**
      * Validates a content URL (media/stream/subtitle/poster) that an addon or
      * source hands us to fetch or play. http(s)-only, host required, no
-     * userinfo/backslash, length cap, and literal private/link-local/metadata
+     * userinfo/backslash, length cap, and literal loopback/metadata/link-local
      * hosts rejected. RFC1918 LAN hosts (TorrServe, local debrid) pass by
      * design; DNS-rebinding is out of scope for this literal check.
      */
@@ -206,7 +206,47 @@ object Http {
         val parsed = url.toHttpUrlOrNull() ?: return false
         return parsed.host.isNotBlank() &&
             parsed.username.isEmpty() &&
-            !isNonPublicHost(parsed.host)
+            !isUnsafeContentHost(parsed.host)
+    }
+
+    /**
+     * Like [isNonPublicHost] but allows RFC1918/ULA LAN addresses: content URLs
+     * legitimately point at the user's own TorrServe / local debrid / NAS, while
+     * loopback (the app's own torrent server), link-local, metadata, and
+     * multicast targets stay rejected.
+     */
+    private fun isUnsafeContentHost(host: String): Boolean {
+        val h = host.lowercase().removeSuffix(".")
+        if (h.isEmpty()) return true
+        if (h == "localhost" || h.endsWith(".localhost")) return true
+        if (h == "metadata.google.internal" || h == "metadata.google.com" ||
+            h == "instance-data" || h.endsWith(".metadata.oraclecloud.com")
+        ) {
+            return true
+        }
+        if (h.contains(':')) {
+            val bytes = runCatching { InetAddress.getByName(h).address }.getOrNull() ?: return true
+            if (bytes.size != 16) return isNonPublicIpv6(h)
+            fun u(i: Int) = bytes[i].toInt() and 0xFF
+            // Loopback/link-local/metadata/multicast still unsafe; ULA (fc00::/7)
+            // and other routable/LAN v6 are acceptable.
+            if ((0 until 15).all { u(it) == 0 } && u(15) == 1) return true
+            if ((0 until 16).all { u(it) == 0 }) return true
+            if ((u(0) and 0xFE) == 0xFC) return false
+            return isNonPublicIpv6(h)
+        }
+        val v4 = parseIpv4Literal(h) ?: return false
+        val a = v4[0]
+        val second = v4[1]
+        val third = v4[2]
+        return a == 0 || a == 127 ||
+            (a == 100 && second in 64..127) ||
+            (a == 169 && second == 254) ||
+            (a == 192 && second == 0 && (third == 0 || third == 2)) ||
+            (a == 198 && second in 18..19) ||
+            (a == 198 && second == 51 && third == 100) ||
+            (a == 203 && second == 0 && third == 113) ||
+            a >= 224
     }
 
     internal fun isPublicSuffixDomain(domain: String): Boolean {
@@ -271,18 +311,22 @@ object Http {
                 if (host != domain && !host.endsWith(".$domain")) continue
                 if (!cookie.hostOnly && !isIpLiteral(domain) && isPublicSuffixDomain(domain)) continue
                 val list = cookieStore.computeIfAbsent(domain) { mutableListOf<Cookie>() }
-                // Global domain-key cap: evict the least-recently-expiring
-                // domain when a hostile host mints endless distinct domains.
-                // Never evict the domain being written.
-                while (cookieStore.size > MAX_COOKIE_DOMAINS) {
-                    val oldest = cookieStore.entries
-                        .filter { it.key != domain }
-                        .minByOrNull { (_, l) ->
-                            synchronized(l) { l.minOfOrNull { c -> c.expiresAt } ?: Long.MIN_VALUE }
-                        }?.key ?: break
-                    cookieStore.remove(oldest)
-                }
+                // Hold the per-domain list lock across the global cap check:
+                // otherwise a concurrent writer could see this brand-new list
+                // still empty, pick it as "oldest" (Long.MIN_VALUE) and evict
+                // the domain entry, orphaning the list this thread then fills.
                 synchronized(list) {
+                    // Global domain-key cap: evict the least-recently-expiring
+                    // domain when a hostile host mints endless distinct domains.
+                    // Never evict the domain being written.
+                    while (cookieStore.size > MAX_COOKIE_DOMAINS) {
+                        val oldest = cookieStore.entries
+                            .filter { it.key != domain }
+                            .minByOrNull { (_, l) ->
+                                synchronized(l) { l.minOfOrNull { c -> c.expiresAt } ?: Long.MIN_VALUE }
+                            }?.key ?: break
+                        cookieStore.remove(oldest)
+                    }
                     list.removeAll { it.name == cookie.name && it.path == cookie.path }
                     if (cookie.expiresAt > now) {
                         list.add(cookie)
@@ -304,6 +348,9 @@ object Http {
                     synchronized(list) {
                         list.removeAll { it.expiresAt < now }
                         matched.addAll(list.filter { it.matches(url) })
+                        // Drop domains whose cookies all expired, or a hostile
+                        // host's dead domains pin slots in the global cap.
+                        if (list.isEmpty()) cookieStore.remove(domain, list)
                     }
                 }
             }

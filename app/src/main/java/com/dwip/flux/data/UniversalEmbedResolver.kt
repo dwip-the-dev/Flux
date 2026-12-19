@@ -46,18 +46,22 @@ object UniversalEmbedResolver {
 
         val page = guarded { Http.get(url, referer = referer) } ?: return emptyList()
         if (page.code !in 200..299 || page.body.isBlank()) return emptyList()
+        // Mine against the FINAL (post-redirect) URL: a mirror redirect
+        // (frembed.uno -> frembed.rest) otherwise resolves relative paths
+        // against the dead domain and sends the wrong Referer.
+        val pageUrl = page.url.ifBlank { url }
         currentCoroutineContext().ensureActive()
 
         // 1) Static mining of the embed page itself.
-        val direct = EmbedLinkExtractor.extract(page.body, url)
-        directOptions(direct, url, label, headers).takeIf { it.isNotEmpty() }?.let { return it }
+        val direct = EmbedLinkExtractor.extract(page.body, pageUrl)
+        directOptions(direct, pageUrl, label, headers).takeIf { it.isNotEmpty() }?.let { return it }
 
         // 2) Follow one level of indirection.
         val hostCandidates = mutableListOf<String>()
-        VidSrcMoonGetterSource.extractIframeSrc(page.body, url)?.let { hostCandidates += it }
-        val dataApi = VidSrcMoonGetterSource.extractDataApiUrl(page.body, url)
+        VidSrcMoonGetterSource.extractIframeSrc(page.body, pageUrl)?.let { hostCandidates += it }
+        val dataApi = VidSrcMoonGetterSource.extractDataApiUrl(page.body, pageUrl)
         if (dataApi != null) {
-            val gate = guarded { Http.get(dataApi, referer = url, acceptJson = true) }
+            val gate = guarded { Http.get(dataApi, referer = pageUrl, acceptJson = true) }
             if (gate != null && gate.code in 200..299 && gate.body.isNotBlank()) {
                 CineproSource.VidApi.parseVsSrcJson(gate.body)?.let { hostCandidates += it }
             }
@@ -66,10 +70,11 @@ object UniversalEmbedResolver {
         for (candidate in hostCandidates.distinct().take(MAX_CANDIDATES)) {
             currentCoroutineContext().ensureActive()
             // 2a) Static mining of the host page.
-            val hostPage = guarded { Http.get(candidate, referer = url) }
+            val hostPage = guarded { Http.get(candidate, referer = pageUrl) }
             if (hostPage != null && hostPage.code in 200..299 && hostPage.body.isNotBlank()) {
-                val mined = EmbedLinkExtractor.extract(hostPage.body, candidate)
-                directOptions(mined, candidate, label, headers).takeIf { it.isNotEmpty() }
+                val hostUrl = hostPage.url.ifBlank { candidate }
+                val mined = EmbedLinkExtractor.extract(hostPage.body, hostUrl)
+                directOptions(mined, hostUrl, label, headers).takeIf { it.isNotEmpty() }
                     ?.let { return it }
             }
             // 2b) MoonGetter host extraction.

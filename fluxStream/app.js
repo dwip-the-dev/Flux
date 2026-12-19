@@ -26,7 +26,11 @@ var homeData = null;
 var ICON = {
   star: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7L12 17.3 5.8 20.9l1.6-7L2 9.2l7.1-.6z"/></svg>',
   check: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.2l-3.5-3.5L4 14.2l5 5 11-11-1.4-1.4z"/></svg>',
-  back: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg>'
+  back: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg>',
+  play: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+  calendar: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 3h-1V1h-2v2H8V1H6v2H5a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 18H5V9h14z"/></svg>',
+  pin: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 14.5 9 2.5 2.5 0 0 1 12 11.5z"/></svg>',
+  person: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a5 5 0 1 0-5-5 5 5 0 0 0 5 5zm0 2c-4 0-8 2-8 5v3h16v-3c0-3-4-5-8-5z"/></svg>'
 };
 
 function $(id) { return document.getElementById(id); }
@@ -42,6 +46,14 @@ function api(path, opts) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   });
+}
+
+/* Image src for hub JSON: already /img-proxied when the phone rewrote it;
+   keep absolute/relative server paths, blank otherwise. */
+function imgSrc(u) {
+  if (!u) return '';
+  var s = String(u);
+  return /^(https?:)?\/\//i.test(s) || s.charAt(0) === '/' ? s : '';
 }
 function fmtTime(ms) {
   if (!isFinite(ms) || ms < 0) ms = 0;
@@ -396,34 +408,61 @@ setInterval(pollNow, 5000);
 function showView(which) {
   $('homeView').hidden = which !== 'home';
   $('detailsView').hidden = which !== 'details';
+  $('personView').hidden = which !== 'person';
   $('searchView').hidden = which !== 'search';
   if (which === 'home') { $('navHome').classList.add('active'); } else { $('navHome').classList.remove('active'); }
 }
+function initialsOf(name) {
+  return String(name || '')
+    .split(/\s+/).filter(Boolean).slice(0, 2)
+    .map(function (p) { return p.charAt(0).toUpperCase(); })
+    .join('');
+}
 function episodeRowHtml(item, ep) {
   var label = 'S' + ep.season + ' E' + ep.episode;
-  var thumb = ep.thumbnail ? '<img loading="lazy" src="' + esc(ep.thumbnail) + '" alt="" onerror="this.style.display=\'none\'">' : '';
+  var thumb = ep.thumbnail
+    ? '<div class="ep-thumb-wrap"><img loading="lazy" src="' + esc(ep.thumbnail) + '" alt=""></div>'
+    : '';
   return '<div class="ep-row">' + thumb +
-    '<div class="ep-num">' + ep.episode + '</div>' +
+    '<span class="ep-num">' + esc(ep.episode) + '</span>' +
     '<div class="ep-info"><div class="ep-title">' + esc(ep.title) + '</div>' +
     (ep.overview ? '<div class="ep-overview">' + esc(ep.overview) + '</div>' : '') +
     '<div class="ep-overview">' + esc(label) + (ep.released ? ' · ' + esc(ep.released) : '') + '</div></div>' +
     requestButton(item, label, 'Request') + '</div>';
 }
+function castCardHtml(c) {
+  var photo = c.photo
+    ? '<img loading="lazy" src="' + esc(c.photo) + '" alt="" onerror="this.parentNode.innerHTML=\'<span class=&quot;cast-initials&quot;>' + esc(initialsOf(c.name)) + '</span>\'">'
+    : '<span class="cast-initials">' + esc(initialsOf(c.name)) + '</span>';
+  return '<button type="button" class="cast-card" data-person="' + esc(c.name) + '">' +
+    '<div class="cast-avatar">' + photo + '</div>' +
+    '<div class="cast-name">' + esc(c.name) + '</div>' +
+    (c.role ? '<div class="cast-role">' + esc(c.role) + '</div>' : '') +
+    '</button>';
+}
 function renderDetails(d) {
   var item = { id: d.id, type: d.type, title: d.title, year: d.year };
   var meta = '';
+  if (d.type) meta += '<span class="badge">' + esc(String(d.type).toUpperCase()) + '</span>';
   if (d.year) meta += '<span>' + esc(d.year) + '</span>';
   if (d.runtime) meta += '<span>' + esc(d.runtime) + '</span>';
-  if (d.rating) meta += '<span>' + ICON.star + ' ' + esc(d.rating) + '</span>';
+  if (d.rating) meta += '<span class="star">' + ICON.star + ' ' + esc(d.rating) + '</span>';
   if (d.ageRating) meta += '<span class="badge">' + esc(d.ageRating) + '</span>';
   var genres = (d.genres || []).map(function (g) { return '<span class="genre-chip">' + esc(g) + '</span>'; }).join('');
-  var cast = (d.cast || []).slice(0, 24).map(function (c) {
-    var photo = c.photo ? '<img loading="lazy" src="' + esc(c.photo) + '" alt="">' : '<div class="cast-initials">' + esc((c.name || '?').charAt(0)) + '</div>';
-    return '<div class="cast-chip">' + photo + '<div class="cast-name">' + esc(c.name) + '</div>' + (c.role ? '<div class="cast-role">' + esc(c.role) + '</div>' : '') + '</div>';
-  }).join('');
+  var cast = (d.cast || []).slice(0, 24).map(castCardHtml).join('');
   var crew = [];
   if ((d.directors || []).length) crew.push('Director: ' + d.directors.join(', '));
   if ((d.writers || []).length) crew.push('Writers: ' + d.writers.join(', '));
+
+  var facts = '';
+  function fact(label, value, mono) {
+    if (!value) return;
+    facts += '<div class="fact-pill"><span class="muted">' + esc(label) + '</span><strong' + (mono ? ' class="mono"' : '') + '>' + esc(value) + '</strong></div>';
+  }
+  fact('Director', (d.directors || []).join(', '));
+  fact('Runtime', d.runtime);
+  fact('Released', d.year);
+  fact('IMDb', /^tt\d+$/.test(d.id || '') ? d.id : null, true);
 
   var epsBySeason = {};
   (d.episodes || []).forEach(function (ep) { (epsBySeason[ep.season] = epsBySeason[ep.season] || []).push(ep); });
@@ -432,32 +471,43 @@ function renderDetails(d) {
   if (seasons.length) {
     var selSeason = seasons[0];
     var pills = seasons.map(function (s) {
-      return '<button class="season-pill' + (s === selSeason ? ' active' : '') + '" data-season="' + s + '">Season ' + s + '</button>';
+      return '<button class="season-pill' + (s === selSeason ? ' active' : '') + '" data-season="' + s + '">' + (s === 0 ? 'Specials' : 'Season ' + s) + '</button>';
     }).join('');
     var list = epsBySeason[selSeason].map(function (ep) { return episodeRowHtml(item, ep); }).join('');
-    epsHtml = '<h3>Episodes</h3><div class="season-select" id="seasonPills">' + pills + '</div><div id="episodeList">' + list + '</div>';
+    epsHtml = '<div class="details-section"><h3>Episodes</h3><div class="season-select" id="seasonPills">' + pills + '</div><div id="episodeList">' + list + '</div></div>';
   }
 
   var key = d.id + '|';
   var reqDone = !!requested[key];
+  var logo = imgSrc(d.logo);
   $('detailsView').innerHTML =
     '<button class="backbtn" id="backBtn" aria-label="Back">' + ICON.back + '</button>' +
     '<section class="details-hero">' +
       (d.backdrop ? '<img class="bg" src="' + esc(d.backdrop) + '" alt="">' : '') +
       '<div class="scrim"></div>' +
       '<div class="details-inner">' +
-        (d.poster ? '<img class="details-poster" src="' + esc(d.poster) + '" alt="">' : '') +
-        '<div class="details-head">' + (d.logo
-          ? '<img class="details-logo" src="' + esc(d.logo) + '" alt="' + esc(d.title) + '" onerror="this.style.display=\'none\'"><h1 hidden>' + esc(d.title) + '</h1>'
-          : '<h1>' + esc(d.title) + '</h1>') +
-        '<div class="meta-line">' + meta + '</div>' +
-        (genres ? '<div class="genres">' + genres + '</div>' : '') +
-        (d.overview ? '<p class="overview">' + esc(d.overview) + '</p>' : '') +
-        '<button id="detailsRequest" class="btn-primary' + (reqDone ? '' : '') + '"' + (reqDone ? ' disabled' : '') + '>' + (reqDone ? (ICON.check + ' Requested') : 'Request this show') + '</button>' +
-        '</div></div></section>' +
+        (d.poster ? '<div class="details-poster-wrap"><img class="details-poster" src="' + esc(d.poster) + '" alt=""></div>' : '') +
+        '<div class="details-head">' +
+          (logo
+            ? '<img class="details-logo" src="' + esc(logo) + '" alt="' + esc(d.title) + '" onerror="this.style.display=\'none\';var t=document.getElementById(\'detailsTitle\');if(t)t.hidden=false"><h1 id="detailsTitle" hidden>' + esc(d.title) + '</h1>'
+            : '<h1 id="detailsTitle">' + esc(d.title) + '</h1>') +
+          '<div class="meta-line">' + meta + '</div>' +
+          (genres ? '<div class="genres">' + genres + '</div>' : '') +
+          (d.overview ? '<p class="overview" style="-webkit-line-clamp:5">' + esc(d.overview) + '</p>' : '') +
+          '<div class="hero-actions">' +
+            '<button id="detailsRequest" class="btn-primary"' + (reqDone ? ' disabled' : '') + '>' + (reqDone ? (ICON.check + ' Requested') : 'Request this show') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</section>' +
     '<section class="details-body">' +
-      (cast ? '<h3>Cast</h3><div class="cast-row">' + cast + '</div>' : '') +
-      (crew.length ? '<h3>Crew</h3><p class="overview">' + esc(crew.join(' · ')) + '</p>' : '') +
+      (facts ? '<div class="details-section details-facts">' + facts + '</div>' : '') +
+      (cast ? '<div class="details-section"><h3>Cast &amp; Crew</h3><div class="cast-wrap">' +
+          '<button type="button" class="row-arrow row-arrow-prev" aria-label="Scroll cast left">‹</button>' +
+          '<div class="cast-row" id="castRow">' + cast + '</div>' +
+          '<button type="button" class="row-arrow row-arrow-next" aria-label="Scroll cast right">›</button>' +
+          '</div></div>' : '') +
+      (crew.length ? '<div class="details-section"><h3>Crew</h3><p class="overview">' + esc(crew.join(' · ')) + '</p></div>' : '') +
       epsHtml +
     '</section>';
   showView('details');
@@ -490,6 +540,83 @@ function loadDetails(type, id) {
     });
 }
 
+/* ---------------- person (actor) ---------------- */
+function renderPerson(p) {
+  var personTab = 'popular';
+  var popular = p.popularCredits || [];
+  var latest = p.latestCredits || [];
+  function cardsFor(credits) {
+    return credits.map(function (c) {
+      return '<button class="card" data-open="' + esc(c.type || 'movie') + '/' + esc(c.id) + '" aria-label="' + esc(c.title) + '">' +
+        (c.poster ? '<img loading="lazy" src="' + esc(c.poster) + '" alt="" onerror="this.style.display=\'none\'">' : '') +
+        '<span class="card-grad"></span>' +
+        '<span class="card-info"><span class="card-title">' + esc(c.title) + '</span>' +
+        '<span class="card-meta">' + esc(c.character || (c.type === 'series' ? 'Series' : 'Movie')) + (c.year ? ' · ' + esc(c.year) : '') + '</span></span></button>';
+    }).join('');
+  }
+  function filmographyHtml() {
+    var credits = personTab === 'popular' ? popular : latest;
+    return '<div class="hero-actions" style="justify-content:space-between;margin-bottom:14px">' +
+        '<h2 class="person-film-head">Filmography (' + credits.length + ')</h2>' +
+        '<div class="chip-row">' +
+          '<button type="button" class="chip' + (personTab === 'popular' ? ' active' : '') + '" data-ptab="popular">Popular</button>' +
+          '<button type="button" class="chip' + (personTab === 'latest' ? ' active' : '') + '" data-ptab="latest">Latest</button>' +
+        '</div></div>' +
+      (credits.length ? '<div class="grid">' + cardsFor(credits) + '</div>' :
+        '<div class="glass-card muted">No credits found for ' + esc(p.name) + '.</div>');
+  }
+  $('personView').innerHTML =
+    '<div class="person-shell">' +
+      '<div class="person-topline"><button class="iconpill" id="personBack" aria-label="Back">' + ICON.back + '</button>' +
+      '<span class="muted small">Cast &amp; Filmography</span></div>' +
+      '<section class="glass-card person-header">' +
+        '<div class="person-avatar">' + (p.photo
+          ? '<img loading="lazy" src="' + esc(p.photo) + '" alt="" onerror="this.parentNode.innerHTML=\'<span class=&quot;cast-initials&quot;>' + esc(initialsOf(p.name)) + '</span>\'">'
+          : '<span class="cast-initials">' + esc(initialsOf(p.name)) + '</span>') + '</div>' +
+        '<div class="person-head-info">' +
+          '<div class="person-name-line"><h1>' + esc(p.name) + '</h1>' + (p.knownFor ? '<span class="badge badge-accent">' + esc(p.knownFor) + '</span>' : '') + '</div>' +
+          '<div class="hero-meta person-meta">' +
+            (p.birthdayLine ? '<span>' + ICON.calendar + ' ' + esc(p.birthdayLine) + '</span>' : '') +
+            (p.birthPlace ? '<span>' + ICON.pin + ' ' + esc(p.birthPlace) + '</span>' : '') +
+          '</div>' +
+          (p.biography
+            ? '<p class="muted bio clamped" id="personBio">' + esc(p.biography) + '</p>' +
+              (p.biography.length > 220 ? '<button class="readmore" id="bioMore">Read more</button>' : '')
+            : '') +
+        '</div>' +
+      '</section>' +
+      '<div id="personFilmography">' + filmographyHtml() + '</div>' +
+    '</div>';
+  showView('person');
+  window.scrollTo(0, 0);
+  var pb = $('personBack');
+  if (pb) pb.addEventListener('click', function () { history.back(); });
+  var bm = $('bioMore');
+  if (bm) bm.addEventListener('click', function () {
+    var bio = $('personBio');
+    if (!bio) return;
+    var expanded = bio.classList.toggle('expanded');
+    bm.textContent = expanded ? 'Show less' : 'Read more';
+  });
+  var filmEl = $('personFilmography');
+  if (filmEl) filmEl.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('[data-ptab]') : null;
+    if (!b) return;
+    personTab = b.getAttribute('data-ptab');
+    filmEl.innerHTML = filmographyHtml();
+  });
+}
+function loadPerson(name) {
+  $('personView').innerHTML = '<div class="status-line" style="padding-top:140px">Loading…</div>';
+  showView('person');
+  api('/api/person?name=' + encodeURIComponent(name))
+    .then(function (p) { clearLiveError(); renderPerson(p); })
+    .catch(function (e) {
+      $('personView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this person.</div>';
+      showLiveError('Could not load this person (' + (e && e.message ? e.message : 'network error') + ').');
+    });
+}
+
 /* ---------------- search ---------------- */
 function doSearch(q) {
   if (!q.trim()) { showView('home'); return; }
@@ -514,6 +641,8 @@ function route() {
   var h = location.hash || '';
   var m = h.match(/^#\/title\/([^\/]+)\/(.+)$/);
   if (m) { loadDetails(decodeSafe(m[1]), decodeSafe(m[2])); return; }
+  m = h.match(/^#\/person\/(.+)$/);
+  if (m) { loadPerson(decodeSafe(m[1])); return; }
   m = h.match(/^#\/search\/(.*)$/);
   if (m) { doSearch(decodeSafe(m[1])); return; }
   showView('home');
@@ -521,6 +650,16 @@ function route() {
 document.addEventListener('click', function (e) {
   var c = e.target && e.target.closest ? e.target.closest('[data-open]') : null;
   if (c) { location.hash = '#/title/' + c.getAttribute('data-open'); }
+  var p = e.target && e.target.closest ? e.target.closest('[data-person]') : null;
+  if (p) { location.hash = '#/person/' + encodeURIComponent(p.getAttribute('data-person')); }
+  var ca = e.target && e.target.closest ? e.target.closest('.cast-wrap .row-arrow') : null;
+  if (ca) {
+    var rowEl = ca.parentNode ? ca.parentNode.querySelector('.cast-row') : null;
+    if (rowEl) {
+      var dir = ca.classList.contains('row-arrow-prev') ? -1 : 1;
+      rowEl.scrollBy({ left: dir * Math.max(280, rowEl.clientWidth * 0.72), behavior: 'smooth' });
+    }
+  }
 });
 $('logoBtn').addEventListener('click', function () { location.hash = '#/'; showView('home'); });
 $('navHome').addEventListener('click', function () { location.hash = '#/'; showView('home'); });
