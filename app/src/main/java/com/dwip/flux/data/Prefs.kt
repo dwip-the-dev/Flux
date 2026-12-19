@@ -32,6 +32,10 @@ private class ParsedJsonListCache<T>(private val parse: (String?) -> List<T>) {
 class Prefs(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
+    // Serializes read-modify-write list/map updates (watchlist, history,
+    // watched ids/episodes, ratings, pins): sync workers and UI threads
+    // otherwise interleave read and write and silently drop updates.
+    private val rwLock = Any()
 
     // Parsed-list memos for the hot read-modify-write paths (watchlist
     // toggles, playback history saves, watched-record upserts): without
@@ -395,6 +399,7 @@ class Prefs(context: Context) {
 
     fun getProfiles(): List<HouseholdProfile> =
         HouseholdProfile.listFromJson(safeGetString(KEY_PROFILES, null))
+            .ifEmpty { HouseholdProfile.defaultProfiles() }
 
     fun saveProfiles(list: List<HouseholdProfile>) {
         val nonEmpty = list.ifEmpty { HouseholdProfile.defaultProfiles() }
@@ -545,18 +550,25 @@ class Prefs(context: Context) {
     // the write persist the OLD profile's mutated list under the NEW
     // profile's key (cross-profile corruption). Capturing first makes the
     // pair land entirely in the profile it started under.
+    // They also hold rwLock: sync workers (Trakt/Simkl/Stremio) and the UI
+    // mutate the same lists concurrently, and an unguarded read-modify-write
+    // silently drops one side's update.
     fun upsertWatchedRecord(record: WatchedMediaRecord): List<WatchedMediaRecord> {
         val scopedKey = pKey(KEY_WATCHED_RECORDS)
-        val key = record.item.imdbId ?: record.item.id
-        val current = getWatchedRecordsForKey(scopedKey).filterNot { (it.item.imdbId ?: it.item.id) == key }.toMutableList()
-        current.add(0, record)
-        return saveWatchedRecordsForKey(scopedKey, current)
+        synchronized(rwLock) {
+            val key = record.item.imdbId ?: record.item.id
+            val current = getWatchedRecordsForKey(scopedKey).filterNot { (it.item.imdbId ?: it.item.id) == key }.toMutableList()
+            current.add(0, record)
+            return saveWatchedRecordsForKey(scopedKey, current)
+        }
     }
 
     fun removeWatchedRecord(id: String): List<WatchedMediaRecord> {
         val scopedKey = pKey(KEY_WATCHED_RECORDS)
-        val updated = getWatchedRecordsForKey(scopedKey).filterNot { it.item.id == id || it.item.imdbId == id }
-        return saveWatchedRecordsForKey(scopedKey, updated)
+        synchronized(rwLock) {
+            val updated = getWatchedRecordsForKey(scopedKey).filterNot { it.item.id == id || it.item.imdbId == id }
+            return saveWatchedRecordsForKey(scopedKey, updated)
+        }
     }
 
     var tmdbApiKey: String
@@ -623,7 +635,7 @@ class Prefs(context: Context) {
     fun getWatchlist(): List<MediaItem> =
         watchlistCache.get(safeGetString(pKey(KEY_WATCHLIST), null))
 
-    fun toggleWatchlist(item: MediaItem): List<MediaItem> {
+    fun toggleWatchlist(item: MediaItem): List<MediaItem> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_WATCHLIST)
         val current = watchlistCache.get(safeGetString(scopedKey, null)).toMutableList()
         val existingIdx = current.indexOfFirst { it.id == item.id }
@@ -634,7 +646,7 @@ class Prefs(context: Context) {
         }
         val trimmed = current.take(100)
         prefs.edit().putString(scopedKey, MediaItem.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
     fun replaceWatchlist(items: List<MediaItem>): List<MediaItem> {
@@ -655,12 +667,12 @@ class Prefs(context: Context) {
         return trimmed
     }
 
-    fun toggleFavoritePin(pin: FavoritePin): List<FavoritePin> {
+    fun toggleFavoritePin(pin: FavoritePin): List<FavoritePin> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_FAVORITE_PINS)
         val current = favoritePinsCache.get(safeGetString(scopedKey, null))
         val next = FavoritePinPolicy.toggled(current, pin)
         prefs.edit().putString(scopedKey, FavoritePin.listToJson(next)).apply()
-        return next
+        next
     }
 
     fun clearFavoritePins(): List<FavoritePin> {
@@ -725,12 +737,12 @@ class Prefs(context: Context) {
     private fun getWatchedIdsForKey(key: String): Set<String> =
         safeGetStringSet(key, emptySet())?.toSet() ?: emptySet()
 
-    fun setWatchedId(id: String, watched: Boolean): Set<String> {
+    fun setWatchedId(id: String, watched: Boolean): Set<String> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_WATCHED_IDS)
         val next = getWatchedIdsForKey(scopedKey).toMutableSet()
         if (watched) next.add(id) else next.remove(id)
         prefs.edit().putStringSet(scopedKey, next).apply()
-        return next
+        next
     }
 
     fun replaceWatchedIds(ids: Set<String>): Set<String> {
@@ -771,7 +783,7 @@ class Prefs(context: Context) {
         }.getOrDefault(emptyMap())
     }
 
-    fun setEpisodeWatched(seriesId: String, epKey: String, watched: Boolean): Map<String, Set<String>> {
+    fun setEpisodeWatched(seriesId: String, epKey: String, watched: Boolean): Map<String, Set<String>> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_WATCHED_EPISODES)
         val next = getWatchedEpisodesForKey(scopedKey).mapValues { it.value.toMutableSet() }.toMutableMap()
         val set = next.getOrPut(seriesId) { mutableSetOf() }
@@ -779,7 +791,7 @@ class Prefs(context: Context) {
         if (set.isEmpty()) next.remove(seriesId)
         val out = next.mapValues { it.value.toSet() }
         saveWatchedEpisodesForKey(scopedKey, out)
-        return out
+        out
     }
 
     fun saveWatchedEpisodes(map: Map<String, Set<String>>) {
@@ -807,12 +819,12 @@ class Prefs(context: Context) {
         }.getOrDefault(emptyMap())
     }
 
-    fun setUserRating(id: String, rating10: Int): Map<String, Int> {
+    fun setUserRating(id: String, rating10: Int): Map<String, Int> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_USER_RATINGS)
         val next = getUserRatingsForKey(scopedKey).toMutableMap()
         if (rating10 <= 0) next.remove(id) else next[id] = rating10.coerceIn(1, 10)
         saveUserRatingsForKey(scopedKey, next)
-        return next
+        next
     }
 
     fun saveUserRatings(map: Map<String, Int>) {
@@ -831,14 +843,14 @@ class Prefs(context: Context) {
         historyCache.get(safeGetString(scopedKey, null))
             .sortedByDescending { it.updatedAt }
 
-    fun saveHistoryEntry(entry: HistoryEntry): List<HistoryEntry> {
+    fun saveHistoryEntry(entry: HistoryEntry): List<HistoryEntry> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_HISTORY)
         val current = getHistoryForKey(scopedKey).toMutableList()
         current.removeAll { it.item.id == entry.item.id }
         current.add(0, entry)
         val trimmed = current.take(50)
         prefs.edit().putString(scopedKey, HistoryEntry.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
     fun replaceHistory(items: List<HistoryEntry>): List<HistoryEntry> {
@@ -852,7 +864,7 @@ class Prefs(context: Context) {
         positionMs: Long,
         durationMs: Long,
         episodeLabel: String? = null,
-    ): List<HistoryEntry> {
+    ): List<HistoryEntry> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_HISTORY)
         if (positionMs < 5_000L && durationMs <= 0L) return getHistoryForKey(scopedKey)
         val current = getHistoryForKey(scopedKey).toMutableList()
@@ -869,14 +881,14 @@ class Prefs(context: Context) {
         )
         val trimmed = current.take(50)
         prefs.edit().putString(scopedKey, HistoryEntry.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
-    fun removeHistory(itemId: String): List<HistoryEntry> {
+    fun removeHistory(itemId: String): List<HistoryEntry> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_HISTORY)
         val updated = getHistoryForKey(scopedKey).filterNot { it.item.id == itemId }
         prefs.edit().putString(scopedKey, HistoryEntry.listToJson(updated)).apply()
-        return updated
+        updated
     }
 
     /**
@@ -884,7 +896,7 @@ class Prefs(context: Context) {
      * [keys]. Used by hide-history so an item stored under a different id
      * shape still gets removed.
      */
-    fun removeHistoryForKeys(keys: Set<String>): List<HistoryEntry> {
+    fun removeHistoryForKeys(keys: Set<String>): List<HistoryEntry> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_HISTORY)
         val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
         if (clean.isEmpty()) return getHistoryForKey(scopedKey)
@@ -893,7 +905,7 @@ class Prefs(context: Context) {
             entry.item.id in clean || entryKey in clean
         }
         prefs.edit().putString(scopedKey, HistoryEntry.listToJson(updated)).apply()
-        return updated
+        updated
     }
 
     /**
@@ -914,12 +926,12 @@ class Prefs(context: Context) {
             .apply()
 
     fun clearHistory(): List<HistoryEntry> {
-        prefs.edit().remove(pKey(KEY_HISTORY)).apply()
+        synchronized(rwLock) { prefs.edit().remove(pKey(KEY_HISTORY)).apply() }
         return emptyList()
     }
 
     fun clearWatchlist(): List<MediaItem> {
-        prefs.edit().remove(pKey(KEY_WATCHLIST)).apply()
+        synchronized(rwLock) { prefs.edit().remove(pKey(KEY_WATCHLIST)).apply() }
         return emptyList()
     }
 
@@ -1293,11 +1305,14 @@ class Prefs(context: Context) {
     private fun normalizeBase(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isBlank()) return ""
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            trimmed
-        } else {
-            "https://$trimmed"
+        val schemeEnd = trimmed.indexOf("://")
+        if (schemeEnd > 0) {
+            val scheme = trimmed.substring(0, schemeEnd).lowercase()
+            if (scheme == "http" || scheme == "https") {
+                return scheme + trimmed.substring(schemeEnd)
+            }
         }
+        return "https://$trimmed"
     }
 
     companion object {

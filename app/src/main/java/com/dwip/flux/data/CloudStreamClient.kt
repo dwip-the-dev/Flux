@@ -139,15 +139,17 @@ object CloudStreamClient {
             "Invalid CloudStream repo URL"
         }
 
-        if (cleanUrl.endsWith(".cs3", true)) {
-            val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Plugin" }
+        val pathless = cleanUrl.substringBefore('?').substringBefore('#')
+        if (pathless.endsWith(".cs3", true)) {
+            val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').substringBefore('#').ifBlank { "Plugin" }
+            val stem = fileName.substring(0, fileName.length - 4) // drop ".cs3"/".CS3"
             val cfg = CloudStreamPluginConfig(
                 id = pluginCacheKey(cleanUrl),
-                name = fileName.removeSuffix(".cs3"),
+                name = stem,
                 repoName = cleanUrl.toHttpUrlOrNull()?.host ?: "Direct .cs3",
                 repoUrl = cleanUrl,
                 pluginUrl = cleanUrl,
-                internalName = fileName.removeSuffix(".cs3"),
+                internalName = stem,
                 enabled = false,
             )
             return@runCatching cfg.repoName to listOf(cfg)

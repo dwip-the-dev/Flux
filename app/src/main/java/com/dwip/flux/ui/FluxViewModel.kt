@@ -1969,8 +1969,14 @@ class FluxViewModel : ViewModel() {
                 detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = null)
             } else {
                 val pick = detailState.matchedFiles.firstOrNull { Util.isPlayableVideoSource(it) }
-                    ?: detailState.matchedFiles.first()
-                resolveAndPlay(pick, forceChooser = false, episodeLabel = null)
+                if (pick != null) {
+                    resolveAndPlay(pick, forceChooser = false, episodeLabel = null)
+                } else {
+                    // All entries are non-video (subtitle/archive links): the
+                    // old first() fallback handed one to the resolver as if it
+                    // were playable; open the sheet so the user can pick.
+                    detailState = detailState.copy(streamSheetOpen = true, activeEpisodeLabel = null)
+                }
             }
             return
         }
@@ -3725,8 +3731,9 @@ class FluxViewModel : ViewModel() {
         if (!NextUpAdvancePolicy.shouldAdvance(currentEntry, season, episode, nextEpisodeFound = nextEp != null)) {
             return
         }
-        val targetSeason = nextEp!!.season
-        val targetEp = nextEp.episode
+        val target = nextEp ?: return
+        val targetSeason = target.season
+        val targetEp = target.episode
 
         val nextUpEntry = HistoryEntry(
             item = item,

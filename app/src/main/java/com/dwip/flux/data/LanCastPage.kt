@@ -199,7 +199,9 @@ __HLS_SCRIPT__
     }
     expectPlayUntil = Date.now() + 1500;
     var p = v.play();
-    if (p && p.catch) { p.catch(function(){ showBanner('Tap play to start'); }); }
+    // A rejected autoplay is expected on strict browsers: the user's first
+    // pointer/key gesture (noteGesture above) retries playback. No banner.
+    if (p && p.catch) { p.catch(function(){}); }
   }
   function parseTime(s){
     s = s.trim().replace(',', '.');

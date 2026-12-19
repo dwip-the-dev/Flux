@@ -380,16 +380,19 @@ object SimklAndListsClient {
     ): Result<List<MediaItem>> = runCatching {
         val cid = clientId.trim().ifBlank { error("Connect Trakt or set Trakt Client ID in Settings first.") }
         val raw = urlOrSlug.trim().removeSuffix("/")
+        val clean = raw.substringBefore('#').substringBefore('?')
         val endpoint = when {
-            raw.equals("watchlist", true) -> "https://api.trakt.tv/users/me/watchlist"
-            raw.contains("trakt.tv/users/", true) -> {
-                val path = raw.substringAfter("trakt.tv/")
+            clean.equals("watchlist", true) -> "https://api.trakt.tv/users/me/watchlist"
+            clean.contains("trakt.tv/users/", true) -> {
+                val idx = clean.indexOf("trakt.tv/", ignoreCase = true)
+                val trailer = "trakt.tv/".length
+                val path = clean.substring(idx + trailer).trimStart('/')
                 "https://api.trakt.tv/$path/items"
             }
-            raw.contains("/lists/", true) -> "https://api.trakt.tv/${raw.trimStart('/')}/items"
-            raw.startsWith("trending/shows", true) -> "https://api.trakt.tv/shows/trending?limit=25"
-            raw.startsWith("trending", true) -> "https://api.trakt.tv/movies/trending?limit=25"
-            else -> "https://api.trakt.tv/users/me/lists/${raw.trimStart('/')}/items"
+            clean.contains("/lists/", true) -> "https://api.trakt.tv/${clean.trimStart('/')}/items"
+            clean.startsWith("trending/shows", true) -> "https://api.trakt.tv/shows/trending?limit=25"
+            clean.startsWith("trending", true) -> "https://api.trakt.tv/movies/trending?limit=25"
+            else -> "https://api.trakt.tv/users/me/lists/${clean.trimStart('/')}/items"
         }
         val headers = buildMap {
             put("trakt-api-version", "2")

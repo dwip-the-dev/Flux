@@ -299,7 +299,7 @@ object StreambertSource : Source {
             mediaUrl.contains(".mpd", ignoreCase = true) -> "DASH"
             else -> "Direct"
         }
-        val quality = Util.qualityOf("$cleanTitle $provider.label $mediaUrl")
+        val quality = Util.qualityOf("$cleanTitle ${provider.label} $mediaUrl")
         val label = listOf(cleanTitle, provider.label, quality, format)
             .filter { !it.isNullOrBlank() }
             .joinToString(" · ")

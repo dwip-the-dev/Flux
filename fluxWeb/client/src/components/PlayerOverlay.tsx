@@ -893,7 +893,7 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
                     Resume
                   </button>
                   <span className="muted" style={{ fontSize: 13 }}>
-                    Paused at {formatTime(currentTime)} · Tap anywhere for controls
+                    Paused at {formatTime(currentTime)}
                   </span>
                 </div>
               </motion.div>
