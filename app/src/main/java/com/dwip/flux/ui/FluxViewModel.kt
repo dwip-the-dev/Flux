@@ -2371,7 +2371,7 @@ class FluxViewModel : ViewModel() {
                 }
                 val providerJob = async {
                     if (!safeMode) {
-                        withTimeoutOrNull(addonTimeoutMs) {
+                        val providerBatch = withTimeoutOrNull(addonTimeoutMs) {
                             val batch = mutableListOf<FileLink>()
                             // MovieBox: public web API returns full-length streams
                             // (the mobile API only serves a 23s placeholder).
@@ -2384,7 +2384,7 @@ class FluxViewModel : ViewModel() {
                             }.getOrDefault(emptyList())
                             batch
                         }.orEmpty()
-                        publishBatch(batch)
+                        publishBatch(providerBatch)
                     }
                 }
                 aJob.await()
