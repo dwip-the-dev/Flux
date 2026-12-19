@@ -102,6 +102,7 @@ fun EmbedPlayerScreen(
     val found = remember(session.embedUrl) { AtomicBoolean(false) }
     val seenHosts = remember(session.embedUrl) { ConcurrentHashMap.newKeySet<String>() }
     val initialHost = remember(session.embedUrl) { Util.hostOf(session.embedUrl).lowercase() }
+    var pendingPromotion by remember(session.embedUrl) { mutableStateOf<String?>(null) }
     var webView by remember(session.embedUrl) { mutableStateOf<WebView?>(null) }
     var customView by remember(session.embedUrl) { mutableStateOf<View?>(null) }
     var customViewCallback by remember(session.embedUrl) { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
@@ -158,6 +159,21 @@ fun EmbedPlayerScreen(
                         reportMedia(clean, emptyMap())
                     }
                 }
+            }
+
+            /**
+             * Android WebView exposes JS interfaces only to the main frame, so
+             * a VidSrc-style player living in a cross-origin iframe can never
+             * reach the bridge. Promote that iframe to a main-frame navigation
+             * (allowed once below) so the document-start hook runs where the
+             * bridge exists — otherwise the WebView just keeps playing with no
+             * handoff and the user is stuck in the embed player.
+             */
+            @JavascriptInterface
+            fun promote(url: String?) {
+                val clean = url?.trim().orEmpty()
+                if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return
+                webView?.post { pendingPromotion = clean }
             }
         }
     }
@@ -282,7 +298,12 @@ fun EmbedPlayerScreen(
 
                         @Deprecated("Deprecated in Java")
                         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                            return decideNavigation(url.orEmpty(), initialHost, seenHosts)
+                            val target = url.orEmpty()
+                            if (pendingPromotion == target) {
+                                pendingPromotion = null
+                                return false
+                            }
+                            return decideNavigation(target, initialHost, seenHosts)
                         }
 
                         override fun shouldOverrideUrlLoading(
@@ -290,7 +311,12 @@ fun EmbedPlayerScreen(
                             request: WebResourceRequest?,
                         ): Boolean {
                             if (request?.isForMainFrame != true) return false
-                            return decideNavigation(request.url?.toString().orEmpty(), initialHost, seenHosts)
+                            val target = request.url?.toString().orEmpty()
+                            if (pendingPromotion == target) {
+                                pendingPromotion = null
+                                return false
+                            }
+                            return decideNavigation(target, initialHost, seenHosts)
                         }
 
                         override fun onReceivedSslError(
@@ -503,43 +529,177 @@ private val EMBED_HOOK_JS = """
 (function () {
   if (window.__fluxEmbedHook) return;
   window.__fluxEmbedHook = true;
-  function send(u) {
+  var found = false;
+  function post(kind, url) {
     try {
-      if (u && window.FluxEmbedBridge) window.FluxEmbedBridge.capture(String(u));
+      if (!window.FluxEmbedBridge) return;
+      if (kind === 'p') window.FluxEmbedBridge.promote(String(url));
+      else window.FluxEmbedBridge.capture(String(url));
     } catch (e) {}
   }
+  function isHttp(u) {
+    return typeof u === 'string' && /^https?:\/\//i.test(u);
+  }
+  var SKIP_RE = /\.(jpe?g|png|gif|webp|svg|ico|css|woff2?|js|vtt|srt|ts|m4s|aac)($|\?)/i;
+  var VIDEO_RE = /\.(m3u8|mpd|mp4|webm|mkv)($|\?)/i;
+  var HINT_RE = /m3u8|mpegurl|\.mpd($|\?)/i;
+  var AD_RE = /doubleclick|googlesyndication|googleadservices|preroll|adservice|adsterra|exoclick|popads/i;
+  function looksLikeStream(u) {
+    return VIDEO_RE.test(u) || HINT_RE.test(u) || /\/hls\//i.test(u) || /playlist/i.test(u);
+  }
+  function emit(u, source) {
+    if (found || !isHttp(u) || SKIP_RE.test(u) || AD_RE.test(u) || !looksLikeStream(u)) return;
+    found = true;
+    post('c', u);
+  }
+  function inspect(text, base) {
+    if (found || !text || typeof text !== 'string') return;
+    if (text.indexOf('#EXTM3U') >= 0) { emit(base, 'm3u-body'); return; }
+    var n = 0, m;
+    var re = /https?:\/\/[^"'<>\s\\]+?\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?[^"'<>\s\\]*)?/gi;
+    while ((m = re.exec(text)) !== null && n < 6) {
+      emit(m[0].replace(/\\\//g, '/'), 'body'); n++;
+    }
+    // VidLink / Vidstack / JW hand the real stream inside a JSON response
+    // (playlist, url, file, source, hls) instead of on the request URL.
+    var fre = /"(?:playlist|url|file|source|hls|link)"\s*:\s*"([^"]+)"/gi;
+    while (!found && (m = fre.exec(text)) !== null && n < 10) {
+      emit(String(m[1]).replace(/\\\//g, '/').replace(/\\u002F/gi, '/'), 'json'); n++;
+    }
+  }
+
+  // XHR / fetch: inspect BOTH the request URL and the response body.
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function () {
+    this.addEventListener('load', function () {
+      try {
+        var ru = this.responseURL || '';
+        emit(ru, 'xhr');
+        inspect(typeof this.responseText === 'string' ? this.responseText : '', ru);
+      } catch (e) {}
+    });
+    return oo.apply(this, arguments);
+  };
   var of = window.fetch;
   if (of) {
     window.fetch = function () {
-      try {
-        var a0 = arguments[0];
-        send(a0 && a0.url ? a0.url : a0);
-      } catch (e) {}
-      return of.apply(this, arguments);
+      var a0 = arguments[0];
+      var reqUrl = typeof a0 === 'string' ? a0 : (a0 && a0.url);
+      return of.apply(this, arguments).then(function (res) {
+        try {
+          var finalUrl = (res && res.url) || reqUrl || '';
+          emit(finalUrl, 'fetch');
+          if (!found && res && res.clone && res.text) {
+            res.clone().text().then(function (t) { inspect(t, finalUrl); }).catch(function () {});
+          }
+        } catch (e) {}
+        return res;
+      });
     };
   }
-  var oo = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (m, u) {
-    try { send(u); } catch (e) {}
-    return oo.apply(this, arguments);
-  };
-  function scan() {
+
+  // <video>.src setter / setAttribute (MSE blob URLs are filtered app-side).
+  try {
+    var mp = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    if (mp) {
+      var d = Object.getOwnPropertyDescriptor(mp, 'src');
+      if (d && d.set) {
+        Object.defineProperty(mp, 'src', {
+          configurable: true, enumerable: d.enumerable,
+          get: function () { return d.get.call(this); },
+          set: function (v) { emit(String(v || ''), 'video.src'); d.set.call(this, v); },
+        });
+      }
+      var sa = mp.setAttribute;
+      mp.setAttribute = function (name, value) {
+        if (String(name).toLowerCase() === 'src') emit(String(value || ''), 'video.attr');
+        return sa.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
+  // ScreenScape/video.js sets player.src([{src,type}]) instead of <video>.src;
+  // the MIME tells us an extensionless URL is really HLS/MP4.
+  function hookVideoJs() {
     try {
-      var v = document.querySelector('video');
-      if (v && (v.currentSrc || v.src)) send(v.currentSrc || v.src);
+      var vjs = window.videojs;
+      if (!vjs || vjs.__fluxVjsHooked) return;
+      var P = vjs.getComponent && vjs.getComponent('Player');
+      if (!P || !P.prototype || typeof P.prototype.src !== 'function') return;
+      vjs.__fluxVjsHooked = true;
+      var orig = P.prototype.src;
+      P.prototype.src = function (s) {
+        var list = Array.isArray(s) ? s : [s];
+        for (var i = 0; i < list.length; i++) {
+          var it = list[i];
+          var u = typeof it === 'string' ? it : (it && (it.src || it.url));
+          var mime = (it && typeof it === 'object') ? String(it.type || '') : '';
+          if (!u) continue;
+          emit(String(u), 'videojs.src');
+          if (!found && isHttp(String(u)) && !SKIP_RE.test(String(u)) && /mpegurl|m3u8|mp4|dash|mpd/i.test(mime)) {
+            found = true;
+            post('c', String(u));
+          }
+        }
+        return orig.apply(this, arguments);
+      };
     } catch (e) {}
   }
-  function scanHtml() {
-    try {
-      var html = document.documentElement ? document.documentElement.innerHTML : '';
-      if (!html) return;
-      var re = /https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|webm)(?:\?[^\s"'<>\\]*)?/gi;
-      var m; var n = 0;
-      while ((m = re.exec(html)) !== null && n < 8) { send(m[0]); n++; }
-    } catch (e) {}
+
+  // Cross-origin iframes cannot reach the JS bridge. Promote the real player
+  // iframe to a main-frame navigation so the hook + bridge work there.
+  var PLAYER_RE = /\/embed|\/player|\/watch|\/tv\/|\/movie\/|nxsha|videasy|vidfast|vidsrc|cinesrc|screenscape|vidlink|jwplayer/i;
+  function promoteIframe() {
+    if (found) return;
+    var count = 0;
+    try { count = parseInt(window.name, 10) || 0; } catch (e) {}
+    if (count >= 3) return;
+    var frames = document.querySelectorAll('iframe');
+    var best = null, bestScore = 0;
+    for (var i = 0; i < frames.length; i++) {
+      var f = frames[i];
+      var src = f.src || f.getAttribute('src') || '';
+      if (!src || src === 'about:blank') continue;
+      try { src = new URL(src, location.href).href; } catch (e) { continue; }
+      var score = PLAYER_RE.test(src) ? 10 : 0;
+      var area = (f.offsetWidth || 0) * (f.offsetHeight || 0);
+      if (area > 40000) score += 2;
+      if (score > bestScore) { bestScore = score; best = src; }
+    }
+    if (best && bestScore >= 10 && best !== location.href) {
+      count++;
+      try { window.name = String(count); } catch (e) {}
+      post('p', best);
+    }
   }
-  setInterval(scan, 2000);
-  setInterval(scanHtml, 4000);
+
+  function tapPlay() {
+    if (found) return;
+    var sels = ['.jw-display-icon-container', '.jw-big-play-button', '.vjs-big-play-button',
+      '.jwplayer .jw-display-controls button', 'button[aria-label="Play"]'];
+    for (var i = 0; i < sels.length; i++) {
+      var b = document.querySelector(sels[i]);
+      if (b) { try { b.click(); } catch (e) {} return; }
+    }
+    var v = document.querySelector('video');
+    if (v && v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
+    try {
+      if (window.videojs && typeof window.videojs.getPlayers === 'function') {
+        var players = window.videojs.getPlayers();
+        for (var k in players) { if (players[k] && players[k].play) players[k].play(); }
+      }
+    } catch (e) {}
+    try { if (typeof window.jwplayer === 'function') { var jw = window.jwplayer(); if (jw && jw.play) jw.play(); } } catch (e) {}
+  }
+
+  hookVideoJs();
+  setTimeout(function () { tapPlay(); promoteIframe(); }, 2500);
+  setInterval(function () {
+    if (found) return;
+    hookVideoJs();
+    tapPlay();
+    promoteIframe();
+  }, 3000);
 })();
 """.trimIndent()
 
