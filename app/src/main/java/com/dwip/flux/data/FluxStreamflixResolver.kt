@@ -100,12 +100,12 @@ object FluxStreamflixResolver {
     private fun isHttp(url: String?): Boolean =
         !url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))
 
-    private fun getText(url: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
+    private suspend fun getText(url: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
         val res = Http.request(url, headers = headers)
         if (res.code in 200..299) res.body.takeIf { it.isNotBlank() } else null
     }.getOrNull()
 
-    private fun getJson(url: String, headers: Map<String, String> = emptyMap()): JSONObject? =
+    private suspend fun getJson(url: String, headers: Map<String, String> = emptyMap()): JSONObject? =
         getText(url, headers)?.let { runCatching { JSONObject(it) }.getOrNull() }
 
     private fun link(
@@ -129,7 +129,7 @@ object FluxStreamflixResolver {
 
     // ----------------------------------------------------------------- Vidrock
 
-    private fun vidrock(id: String, isTv: Boolean, season: Int?, episode: Int?): List<FileLink> {
+    private suspend fun vidrock(id: String, isTv: Boolean, season: Int?, episode: Int?): List<FileLink> {
         val url = if (isTv && season != null && episode != null) {
             "$VIDROCK/api/tv/$id/$season/$episode"
         } else {
@@ -169,7 +169,7 @@ object FluxStreamflixResolver {
 
     // ----------------------------------------------------------------- Videasy
 
-    private fun videasy(
+    private suspend fun videasy(
         id: String, isTv: Boolean, season: Int?, episode: Int?,
         title: String, year: String?, imdbId: String?,
     ): List<FileLink> {
@@ -226,7 +226,7 @@ object FluxStreamflixResolver {
 
     // ------------------------------------------------------------------ Vidzee
 
-    private fun masterKey(): String? {
+    private suspend fun masterKey(): String? {
         vidzeeMasterKey?.let { return it }
         val raw = getText("$VIDZEE_CORE/api-key", mapOf("Origin" to VIDZEE_PLAYER, "Referer" to "$VIDZEE_PLAYER/")) ?: return null
         val data = b64(raw.trim())
@@ -238,7 +238,7 @@ object FluxStreamflixResolver {
         return decrypted
     }
 
-    private fun vidzee(id: String, isTv: Boolean, season: Int?, episode: Int?): List<FileLink> {
+    private suspend fun vidzee(id: String, isTv: Boolean, season: Int?, episode: Int?): List<FileLink> {
         val key = masterKey() ?: return emptyList()
         val base = if (isTv && season != null && episode != null) {
             "$VIDZEE_PLAYER/api/server?id=$id&ss=$season&ep=$episode"
