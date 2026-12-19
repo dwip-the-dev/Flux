@@ -45,7 +45,7 @@ internal object HlsAudioWindow {
     }
 
     fun looksLikePlaylist(text: String): Boolean =
-        text.trimStart().removePrefix("\uFEFF").startsWith("#EXTM3U", ignoreCase = true)
+        text.trimStart().removePrefix("\uFEFF").trimStart().startsWith("#EXTM3U", ignoreCase = true)
 
     private val KEY_ATTR = Regex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)")
 

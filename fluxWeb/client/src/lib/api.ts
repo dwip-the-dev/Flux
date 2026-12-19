@@ -637,6 +637,60 @@ export async function stopFfmpegHls(sessionId: string): Promise<void> {
 
 // ---------- Integrations: Trakt, Simkl, AniList, MDBList, Debrid Cloud ----------
 
+export async function resolveStreamflixNative(params: {
+  tmdbId?: string;
+  type: MediaKind;
+  season?: number;
+  episode?: number;
+  title?: string;
+  year?: string;
+  imdbId?: string;
+  sourceId?: string;
+}): Promise<{
+  id: string; name: string; kind: string; url: string;
+  headers?: Record<string, string>;
+  subtitles?: Array<{ label: string; file: string }>;
+} | null> {
+  try {
+    const res = await fetchJson<{ stream?: {
+      id: string; name: string; kind: string; url: string;
+      headers?: Record<string, string>;
+      subtitles?: Array<{ label: string; file: string }>;
+    } }>('/api/streamflix/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    return res.stream || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listEmbedServers(): Promise<Array<{ id: string; name: string; url: string }>> {
+  try {
+    const res = await fetchJson<{ servers: Array<{ id: string; name: string; url: string }> }>('/api/servers');
+    return res.servers || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function buildServerEmbedUrl(serverId: string, params: {
+  type: MediaKind; tmdbId: string; imdbId?: string; season?: number; episode?: number; title?: string;
+}): Promise<string | null> {
+  try {
+    const res = await fetchJson<{ url?: string }>('/api/servers/embed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...params, serverId }),
+    });
+    return res.url || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function traktStartDeviceAuth(clientId: string): Promise<{
   device_code: string;
   user_code: string;

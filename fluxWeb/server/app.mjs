@@ -22,6 +22,8 @@ import {
   traktScrobble,
 } from './integrations.mjs';
 import { enrichCastMembers, fetchPersonDetail } from './person.mjs';
+import { buildEmbedUrl, getServer, listServers } from './servers.mjs';
+import { resolveStreamflix, listStreamflixSources } from './streamflix.mjs';
 import { MAX_TRANSFER_BYTES, TransferStore } from './transferStore.mjs';
 import { sanitizeForwardHeaders, validateHttpUrl } from './urlSafety.mjs';
 
@@ -436,6 +438,30 @@ export function createFluxServer({
         const body = await readJsonBody(req, 32 * 1024);
         const streams = await fetchDirectSources(body || {});
         return sendJson(res, 200, { streams });
+      }
+
+      // Shared embed-server catalog (same as the Android app's FluxServerCatalog).
+      if (pathname === '/api/servers' && req.method === 'GET') {
+        return sendJson(res, 200, { servers: listServers() });
+      }
+      if (pathname === '/api/servers/embed' && req.method === 'POST') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const server = getServer(body?.serverId);
+        if (!server) return sendJson(res, 404, { error: 'Unknown server' });
+        return sendJson(res, 200, { url: buildEmbedUrl(server, body || {}) });
+      }
+
+      // Direct-API resolvers: return a native HLS/MP4 URL, no embed WebView.
+      if (pathname === '/api/streamflix/list' && req.method === 'POST') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const sources = await listStreamflixSources(body || {});
+        return sendJson(res, 200, { sources });
+      }
+      if (pathname === '/api/streamflix/resolve' && req.method === 'POST') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const stream = await resolveStreamflix(body || {}, String(body?.sourceId || ''));
+        if (!stream) return sendJson(res, 404, { error: 'No playable stream' });
+        return sendJson(res, 200, { stream });
       }
 
       if (pathname === '/api/introskip' && req.method === 'GET') {

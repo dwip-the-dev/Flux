@@ -2324,6 +2324,47 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val srvJob = async {
+                    // Built-in embed servers (same catalog as fluxWeb). Each is
+                    // offered as an external source: resolveAndPlay always tries
+                    // UniversalEmbedResolver first, so a static/native stream is
+                    // handed to the player engine instead of the WebView.
+                    val urls = FluxServerCatalog.embedUrlsFor(
+                        tmdbId = moviedbId ?: item.id,
+                        type = item.kind.name.lowercase(),
+                        imdbId = item.imdbId,
+                        season = capturedSeason,
+                        episode = capturedEpisode,
+                        title = item.title,
+                    )
+                    publishBatch(urls.map { (server, url) ->
+                        FileLink(
+                            label = server.name,
+                            url = url,
+                            host = Util.hostOf(url),
+                            sourceLabel = "Flux Servers",
+                            externalUrl = url,
+                        )
+                    })
+                }
+                val sfxJob = async {
+                    if (!safeMode && moviedbId != null) {
+                        val res = withTimeoutOrNull(addonTimeoutMs) {
+                            runCatching {
+                                FluxStreamflixResolver.resolve(
+                                    tmdbId = moviedbId,
+                                    type = item.kind.name.lowercase(),
+                                    season = capturedSeason,
+                                    episode = capturedEpisode,
+                                    title = item.title,
+                                    year = item.year,
+                                    imdbId = item.imdbId,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
@@ -2336,6 +2377,8 @@ class FluxViewModel : ViewModel() {
                 cpJob.await()
                 vmgJob.await()
                 fxJob.await()
+                srvJob.await()
+                sfxJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
