@@ -45,6 +45,8 @@ import com.dwip.flux.data.GenericWordPressSource
 import com.dwip.flux.data.Hdhub4uSource
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
+import com.dwip.flux.data.FluxAniFamResolver
+import com.dwip.flux.data.FluxMovieBoxResolver
 import com.dwip.flux.data.FluxServerCatalog
 import com.dwip.flux.data.FluxStreamflixResolver
 import com.dwip.flux.data.Http

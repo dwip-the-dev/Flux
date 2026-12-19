@@ -45,7 +45,7 @@ object FluxAniFamResolver {
 
         val epJson = getJson("$API/anime/$animeId/episodes") ?: return@withContext emptyList()
         val epRoot = epJson.optJSONObject("data") ?: epJson
-        val eps = epRoot.optJSONArray("data") ?: epRoot.optJSONArray("episodes") ?: emptyListJSON()
+        val eps = epRoot.optJSONArray("data") ?: epRoot.optJSONArray("episodes") ?: emptyJSON()
         var epId = 0
         if (episode != null && episode > 0) {
             for (i in 0 until eps.length()) {
