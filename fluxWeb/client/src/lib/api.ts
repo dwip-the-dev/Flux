@@ -667,6 +667,27 @@ export async function resolveStreamflixNative(params: {
   }
 }
 
+export async function resolveProviderStreams(provider: string, params: {
+  title?: string; year?: string; season?: number; episode?: number;
+}): Promise<Array<{
+  name: string; url: string; kind: string; headers?: Record<string, string>;
+  subtitles?: Array<{ label: string; file: string }>;
+}>> {
+  try {
+    const res = await fetchJson<{ streams?: Array<{
+      name: string; url: string; kind: string; headers?: Record<string, string>;
+      subtitles?: Array<{ label: string; file: string }>;
+    }> }>('/api/providers/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...params, provider }),
+    });
+    return Array.isArray(res.streams) ? res.streams : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function listEmbedServers(): Promise<Array<{ id: string; name: string; url: string }>> {
   try {
     const res = await fetchJson<{ servers: Array<{ id: string; name: string; url: string }> }>('/api/servers');
