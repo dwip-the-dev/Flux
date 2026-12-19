@@ -22,6 +22,7 @@ import {
   traktScrobble,
 } from './integrations.mjs';
 import { enrichCastMembers, fetchPersonDetail } from './person.mjs';
+import { resolveProvider } from './providers.mjs';
 import { buildEmbedUrl, getServer, listServers } from './servers.mjs';
 import { resolveStreamflix, listStreamflixSources } from './streamflix.mjs';
 import { MAX_TRANSFER_BYTES, TransferStore } from './transferStore.mjs';
@@ -437,6 +438,14 @@ export function createFluxServer({
       if (pathname === '/api/direct/streams' && req.method === 'POST') {
         const body = await readJsonBody(req, 32 * 1024);
         const streams = await fetchDirectSources(body || {});
+        return sendJson(res, 200, { streams });
+      }
+
+      // External catalog resolvers (MovieBox / AniFam): native URLs, no WebView.
+      if (pathname === '/api/providers/resolve' && req.method === 'POST') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const provider = String(body?.provider || '');
+        const streams = await resolveProvider(provider, body || {});
         return sendJson(res, 200, { streams });
       }
 

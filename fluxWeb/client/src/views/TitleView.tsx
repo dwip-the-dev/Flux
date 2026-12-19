@@ -9,6 +9,7 @@ import {
   fetchStreams,
   fetchSubtitles,
   resolveDebridTorrent,
+  resolveProviderStreams,
   resolveStreamflixNative,
 } from '../lib/api';
 import { useFluxStore } from '../store/fluxStore';
@@ -150,7 +151,7 @@ export const TitleView: React.FC<TitleViewProps> = ({
   const loadStreams = async (streamId: string, curDetail: MediaDetail, ep: EpisodeItem | null) => {
     setLoadingStreams(true);
     try {
-      const [addonRes, directStreams, streamflix] = await Promise.all([
+      const [addonRes, directStreams, streamflix, providerStreams] = await Promise.all([
         fetchStreams(state.addons, type, streamId).catch(() => ({ streams: [], errors: [] })),
         fetchDirectStreams({
           imdbId: curDetail.imdbId || (curDetail.id.startsWith('tt') ? curDetail.id : undefined),
@@ -168,6 +169,12 @@ export const TitleView: React.FC<TitleViewProps> = ({
           year: curDetail.year,
           imdbId: curDetail.imdbId,
         }).catch(() => null),
+        Promise.all(['moviebox', 'anifam'].map((p) =>
+          resolveProviderStreams(p, {
+            title: curDetail.title, year: curDetail.year,
+            season: ep?.season, episode: ep?.episode,
+          }).catch(() => []),
+        )).then((lists) => lists.flat()).catch(() => []),
       ]);
       // Put direct playable streams (Vidrift HLS, VidLink, VidFast...) cleanly alongside addon streams
       const directHttp = addonRes.streams.filter((s) => Boolean(s.url));
@@ -181,7 +188,13 @@ export const TitleView: React.FC<TitleViewProps> = ({
         url: streamflix.url,
         behaviorHints: { proxyHeaders: { request: streamflix.headers || {} } },
       }] : [];
-      setStreams([...directHttp, ...debridOnly, ...directStreams, ...streamflixNative]);
+      const providerCandidates: StreamCandidate[] = providerStreams.filter((s) => /^https?:\/\//i.test(s.url)).map((s) => ({
+        name: s.name,
+        title: s.name,
+        url: s.url,
+        behaviorHints: { proxyHeaders: { request: s.headers || {} } },
+      }));
+      setStreams([...directHttp, ...debridOnly, ...directStreams, ...streamflixNative, ...providerCandidates]);
       setStreamErrors(addonRes.errors);
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : 'Failed to fetch streams');

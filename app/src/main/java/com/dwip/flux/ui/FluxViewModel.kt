@@ -2367,6 +2367,24 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val providerJob = async {
+                    if (!safeMode) {
+                        withTimeoutOrNull(addonTimeoutMs) {
+                            val batch = mutableListOf<FileLink>()
+                            // MovieBox: public web API returns full-length streams
+                            // (the mobile API only serves a 23s placeholder).
+                            batch += runCatching {
+                                FluxMovieBoxResolver.resolve(item.title, item.year, capturedSeason, capturedEpisode)
+                            }.getOrDefault(emptyList())
+                            // AniFam: anime episodes via /play and /resolve.
+                            batch += runCatching {
+                                FluxAniFamResolver.resolve(item.title, capturedSeason, capturedEpisode)
+                            }.getOrDefault(emptyList())
+                            batch
+                        }.orEmpty()
+                        publishBatch(batch)
+                    }
+                }
                 aJob.await()
                 nJob.await()
                 csJob.await()
@@ -2381,6 +2399,7 @@ class FluxViewModel : ViewModel() {
                 fxJob.await()
                 srvJob.await()
                 sfxJob.await()
+                providerJob.await()
             }
 
             val finalFiles = mergeMutex.withLock {
