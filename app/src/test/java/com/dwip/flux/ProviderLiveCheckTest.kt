@@ -47,7 +47,7 @@ class ProviderLiveCheckTest {
             println("LIVE_RESOLVER $name: ${links.size} streams in ${System.currentTimeMillis() - t0}ms " +
                 "(first=${links.firstOrNull()?.url?.take(90) ?: "-"}) err=${result.exceptionOrNull()?.message ?: "-"}")
         }
-        check("moviebox") { FluxMovieBoxResolver.resolve("The Matrix", "1999", 1, 1) }
+        check("moviebox") { FluxMovieBoxResolver.resolve("The Matrix", "1999", 0, 0) }
         check("anifam") { FluxAniFamResolver.resolve("Naruto", 1, 1) }
         check("castle") { FluxCastleResolver.resolve("The Matrix", 1, 1) }
         check("pikashow") { FluxPikaShowResolver.resolve("The Matrix", 1, 1) }
