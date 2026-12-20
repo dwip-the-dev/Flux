@@ -47,6 +47,7 @@ import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
 import com.dwip.flux.data.FluxAniFamResolver
 import com.dwip.flux.data.FluxCastleResolver
+import com.dwip.flux.data.FluxMetadataEnricher
 import com.dwip.flux.data.FluxMovieBoxResolver
 import com.dwip.flux.data.FluxMxPlayerResolver
 import com.dwip.flux.data.FluxPikaShowResolver
@@ -1650,12 +1651,20 @@ class FluxViewModel : ViewModel() {
         detailFetchJob = viewModelScope.launch {
             try {
                 if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
+                    // Zero-key cast/overview runs concurrently with the detail
+                    // fetch: previously the Cast row waited for Cinemeta first,
+                    // then fetched again, which made details load in 4-5s.
+                    val enrichDeferred = async(Dispatchers.IO) {
+                        FluxMetadataEnricher.enrich(item.title, item.year, item.imdbId, item.kind)
+                    }
                     val fetched = StremioAddonClient.fetchDetail(item)
+                    val enriched = enrichDeferred.await()
                     val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
                         TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
                     } else emptyList()
                     val detail = fetched.copy(
-                        castMembers = tmdbCast.ifEmpty { fetched.castMembers },
+                        castMembers = tmdbCast.ifEmpty { enriched.cast.ifEmpty { fetched.castMembers } },
+                        synopsis = fetched.synopsis?.takeIf { it.isNotBlank() } ?: enriched.overview,
                         similar = buildSimilar(fetched.item),
                     )
                     detailCache[cacheKey] = detail
@@ -1782,12 +1791,20 @@ class FluxViewModel : ViewModel() {
         manualStreamJob = viewModelScope.launch {
             try {
                 if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
+                    // Zero-key cast/overview runs concurrently with the detail
+                    // fetch: previously the Cast row waited for Cinemeta first,
+                    // then fetched again, which made details load in 4-5s.
+                    val enrichDeferred = async(Dispatchers.IO) {
+                        FluxMetadataEnricher.enrich(item.title, item.year, item.imdbId, item.kind)
+                    }
                     val fetched = StremioAddonClient.fetchDetail(item)
+                    val enriched = enrichDeferred.await()
                     val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
                         TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
                     } else emptyList()
                     val detail = fetched.copy(
-                        castMembers = tmdbCast.ifEmpty { fetched.castMembers },
+                        castMembers = tmdbCast.ifEmpty { enriched.cast.ifEmpty { fetched.castMembers } },
+                        synopsis = fetched.synopsis?.takeIf { it.isNotBlank() } ?: enriched.overview,
                         similar = buildSimilar(fetched.item),
                     )
                     detailCache[cacheKey] = detail
