@@ -1,0 +1,42 @@
+name: Provider Live Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Run inbuilt providers against live sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FLUX_LIVE_TESTS: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run live provider checks
+        run: ./gradlew testDebugUnitTest --tests "com.dwip.flux.ProviderLiveCheckTest" --info --stacktrace
+
+      - name: Collect results
+        if: always()
+        run: |
+          echo "=== LIVE PROVIDER RESULTS ==="
+          grep -rh "LIVE_" app/build/test-results/testDebugUnitTest/ 2>/dev/null || true
