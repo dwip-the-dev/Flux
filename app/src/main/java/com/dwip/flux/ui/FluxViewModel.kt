@@ -154,6 +154,8 @@ class FluxViewModel : ViewModel() {
     // for the SAME query must not publish over a newer same-query search
     // (the query-equality check alone passes for both).
     private var searchSeq = 0
+    private var lastSearchedQuery: String? = null
+    private var lastSearchedMode: SearchMode? = null
     // Tracked full-sync jobs (cancel-and-replace): overlapping Trakt/Simkl
     // syncs otherwise race their whole-library replaces and busy flags.
     private var traktSyncJob: Job? = null
@@ -1228,14 +1230,22 @@ class FluxViewModel : ViewModel() {
             searchSeq++
             searchExecJob?.cancel()
             searchPaginationJob?.cancel()
+            lastSearchedQuery = null
+            lastSearchedMode = null
             searchState = SearchUiState(query = q, mode = searchState.mode)
             return
         }
+        val sameSearchedQuery =
+            trimmed == lastSearchedQuery &&
+                searchState.mode == lastSearchedMode &&
+                searchState.searched &&
+                searchState.error == null
         searchState = searchState.copy(query = q)
+        if (sameSearchedQuery) return
         if (trimmed.length >= 2) {
             searchDebounceJob = viewModelScope.launch {
                 delay(360L)
-                runSearch(explicitQuery = q)
+                runSearch()
             }
         }
     }
@@ -1249,15 +1259,18 @@ class FluxViewModel : ViewModel() {
     }
 
     fun runSearch(explicitQuery: String? = null) {
-        val q = (explicitQuery ?: searchState.query).trim()
+        val displayQuery = explicitQuery ?: searchState.query
+        val q = displayQuery.trim()
         if (q.isBlank()) return
         searchDebounceJob?.cancel()
         searchExecJob?.cancel()
         searchPaginationJob?.cancel()
         val mySearchSeq = ++searchSeq
         val myProfileGen = profileGeneration
+        lastSearchedQuery = q
+        lastSearchedMode = searchState.mode
         searchState = searchState.copy(
-            query = q,
+            query = displayQuery,
             items = emptyList(),
             loading = true,
             loadingMore = true,
