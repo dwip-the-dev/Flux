@@ -131,7 +131,7 @@ object FluxMovieBoxResolver {
         for (term in searchTerms) {
             val body = JSONObject().put("keyword", term).put("page", 1).put("perPage", 24).put("subjectType", 0).toString()
             val root = webJson("/wefeed-h5api-bff/subject/search", postBody = body)
-            dbg("search=${term.take(30)} root=${root?.take(80)}")
+            dbg("search=${term.take(30)} root=${root?.toString()?.take(80)}")
             if (root == null) continue
             val data = root.optJSONObject("data") ?: root
             val items = data.optJSONArray("items") ?: data.optJSONArray("list") ?: continue
@@ -162,7 +162,7 @@ object FluxMovieBoxResolver {
         val path = "/wefeed-h5api-bff/subject/play?subjectId=${enc(subjectId)}&se=$se&ep=$ep" +
             "&detailPath=${enc(detailPath)}&streamSignType=1"
         val playRoot = webJson(path, detailPath.ifBlank { null })
-        dbg("playRoot=${playRoot?.take(100)}")
+        dbg("playRoot=${playRoot?.toString()?.take(100)}")
         val data = playRoot?.optJSONObject("data") ?: playRoot ?: run {
             dbg("no play data"); return@withContext emptyList()
         }
