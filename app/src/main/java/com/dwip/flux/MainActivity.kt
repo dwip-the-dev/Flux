@@ -876,6 +876,8 @@ private fun FluxRoot(
                                             stremioLinkCode = vm.stremioLinkCode,
                                             stremioCoreConnected = vm.stremioCoreConnected,
                                             stremioCoreEmail = vm.stremioCoreEmail,
+                                            stremioCoreBusy = vm.stremioCoreBusy,
+                                            onSyncStremioNow = { vm.syncStremioFull(silent = false) },
                                             onDisconnectStremioCore = vm::disconnectStremioCore,
                                             appUpdateMessage = vm.appUpdateMessage,
                                             appUpdateChecking = vm.appUpdateChecking,

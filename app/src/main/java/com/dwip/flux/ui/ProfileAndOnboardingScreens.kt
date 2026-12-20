@@ -269,29 +269,14 @@ fun ProfileScreen(
         }
     }
 
-    // Genre Taste DNA computation
-    val tasteStats = remember(watchedRecords, watchlist, history) {
-        val counts = linkedMapOf<String, Int>()
-        val sourceItems = (watchedRecords.map { it.item } + watchlist + history.map { it.item }).distinctBy { it.imdbId ?: it.id }
-        for (mi in sourceItems) {
-            mi.genres.forEach { rawG ->
-                val g = rawG.trim().replaceFirstChar(Char::uppercase)
-                if (g.isNotBlank()) counts[g] = (counts[g] ?: 0) + 1
-            }
-        }
-        val total = counts.values.sum().coerceAtLeast(1)
-        val sorted = counts.entries.sortedByDescending { it.value }
-        val top7 = sorted.take(7)
-        val othersCount = sorted.drop(7).sumOf { it.value }
-        val slices = buildList {
-            top7.forEachIndexed { idx, e ->
-                add(Triple(e.key, (e.value * 100f / total), GENRE_PALETTE[idx % GENRE_PALETTE.size]))
-            }
-            if (othersCount > 0) {
-                add(Triple("Others", (othersCount * 100f / total), GENRE_PALETTE.last()))
-            }
-        }
-        slices
+    // Genre Taste DNA computation (counts each watched/tracked episode as an object for series)
+    val tasteStats = remember(watchedRecords, watchedEpisodes, watchlist, history) {
+        computeTasteDnaStats(
+            watchedRecords = watchedRecords,
+            watchedEpisodes = watchedEpisodes,
+            watchlist = watchlist,
+            history = history,
+        )
     }
     val movieSeriesRatio = remember(watchedRecords, moviesWatchedCount, completedCount, ongoingCount) {
         val m = moviesWatchedCount.toFloat()
@@ -489,7 +474,7 @@ fun ProfileScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "Based on genres & titles you have watched or saved",
+                                text = "Based on movies, watched episodes & saved titles",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.textMuted,
                             )
@@ -807,6 +792,70 @@ fun ProfileScreen(
                 },
                 onDismiss = { editOpen = false },
             )
+        }
+    }
+}
+
+internal fun computeTasteDnaStats(
+    watchedRecords: List<WatchedMediaRecord>,
+    watchedEpisodes: Map<String, Set<String>>,
+    watchlist: List<MediaItem>,
+    history: List<HistoryEntry>,
+): List<Triple<String, Float, Color>> {
+    val seriesMap = watchedRecords
+        .filter { it.item.kind == MediaKind.SERIES }
+        .associateBy { it.item.imdbId ?: it.item.id }
+    val histSeriesKeys = history
+        .filter { it.item.kind == MediaKind.SERIES || it.season != null || it.episode != null }
+        .map { it.item.imdbId ?: it.item.id }
+        .toSet()
+    val counts = linkedMapOf<String, Int>()
+    val sourceItems = (watchedRecords.map { it.item } + watchlist + history.map { it.item })
+        .distinctBy { it.imdbId ?: it.id }
+
+    for (mi in sourceItems) {
+        if (mi.genres.isEmpty()) continue
+        val key = mi.imdbId ?: mi.id
+        val isSeries = mi.kind == MediaKind.SERIES ||
+            key in seriesMap ||
+            key in watchedEpisodes ||
+            key in histSeriesKeys
+        val weight = if (isSeries) {
+            val rec = seriesMap[key]
+            val recEps = maxOf(rec?.watchedEpisodesCount ?: 0, rec?.plays ?: 0)
+            val combinedEpisodeKeys = linkedSetOf<String>().apply {
+                watchedEpisodes[key]?.let(::addAll)
+                history
+                    .filter { (it.item.imdbId ?: it.item.id) == key && !it.isNextUp }
+                    .forEach { h ->
+                        val epKey = if (h.season != null && h.episode != null) {
+                            com.dwip.flux.data.TraktClient.formatEpisodeKey(h.season, h.episode)
+                        } else {
+                            h.episodeLabel ?: h.item.id
+                        }
+                        add(epKey)
+                    }
+            }
+            maxOf(recEps, combinedEpisodeKeys.size, 1)
+        } else {
+            1
+        }
+        mi.genres.forEach { rawG ->
+            val g = rawG.trim().replaceFirstChar(Char::uppercase)
+            if (g.isNotBlank()) counts[g] = (counts[g] ?: 0) + weight
+        }
+    }
+    if (counts.isEmpty()) return emptyList()
+    val total = counts.values.sum().coerceAtLeast(1)
+    val sorted = counts.entries.sortedByDescending { it.value }
+    val top7 = sorted.take(7)
+    val othersCount = sorted.drop(7).sumOf { it.value }
+    return buildList {
+        top7.forEachIndexed { idx, e ->
+            add(Triple(e.key, (e.value * 100f / total), GENRE_PALETTE[idx % GENRE_PALETTE.size]))
+        }
+        if (othersCount > 0) {
+            add(Triple("Others", (othersCount * 100f / total), GENRE_PALETTE.last()))
         }
     }
 }

@@ -448,6 +448,123 @@ object StremioCoreSync {
         put("authKey", authKey.trim())
     }.toString()
 
+    /** Body for `POST {API_BASE}/addonCollectionSet`. */
+    fun addonCollectionSetPayload(authKey: String, addonsArray: JSONArray): String = JSONObject().apply {
+        put("authKey", authKey.trim())
+        put("addons", addonsArray)
+    }.toString()
+
+    /**
+     * Merges Stremio's raw `addonCollectionGet` array with any newly added local
+     * non-builtIn addons not yet present in Stremio (matched by normalized base URL).
+     * Returns the resulting JSONArray plus how many local addons were added for push.
+     */
+    fun mergeAddonCollectionForPush(
+        rawCollectionJson: String?,
+        localAddons: List<StremioAddonConfig>,
+        fetchedManifestsByKey: Map<String, JSONObject> = emptyMap(),
+    ): Pair<JSONArray, Int> {
+        fun normKey(rawUrl: String): String {
+            val norm = StremioAddonClient.normalizeAddonUrl(rawUrl)?.baseUrl
+                ?: stripManifestJsonSuffixes(rawUrl.substringBefore('#').substringBefore('?'))
+            return norm.trimEnd('/').lowercase()
+        }
+
+        val merged = JSONArray()
+        val existingKeys = mutableSetOf<String>()
+        if (!rawCollectionJson.isNullOrBlank() && !hasExcessiveJsonDepth(rawCollectionJson)) {
+            runCatching {
+                val root = JSONObject(rawCollectionJson)
+                val rawArr = (root.optJSONObject("result") ?: root).optJSONArray("addons")
+                if (rawArr != null) {
+                    for (i in 0 until minOf(rawArr.length(), MAX_COLLECTION_ADDONS)) {
+                        val obj = rawArr.optJSONObject(i) ?: continue
+                        val url = flexibleString(obj, "transportUrl") ?: continue
+                        val key = normKey(url)
+                        if (key.isNotBlank() && existingKeys.add(key)) {
+                            merged.put(obj)
+                        }
+                    }
+                }
+            }
+        }
+
+        var pushed = 0
+        for (addon in localAddons) {
+            if (addon.builtIn || !addon.enabled) continue
+            val manifestUrl = addon.manifestUrl
+            val key = normKey(manifestUrl)
+            if (key.isBlank() || !existingKeys.add(key)) continue
+            val manifestObj = fetchedManifestsByKey[key] ?: buildManifestFallback(addon)
+            merged.put(
+                JSONObject().apply {
+                    put("transportUrl", manifestUrl)
+                    put("transportName", "")
+                    put("manifest", manifestObj)
+                },
+            )
+            pushed++
+        }
+        return merged to pushed
+    }
+
+    private fun buildManifestFallback(addon: StremioAddonConfig): JSONObject {
+        val types = addon.streamTypes.ifEmpty {
+            addon.catalogs.map { it.type }.distinct()
+        }.ifEmpty { listOf("movie", "series") }
+        val resources = JSONArray().apply {
+            if (addon.supportsMeta) put("meta")
+            if (addon.supportsStreams) {
+                put(
+                    JSONObject().apply {
+                        put("name", "stream")
+                        put("types", JSONArray(types))
+                        if (addon.streamIdPrefixes.isNotEmpty()) {
+                            put("idPrefixes", JSONArray(addon.streamIdPrefixes))
+                        }
+                    },
+                )
+            }
+            if (addon.supportsSubtitles) put("subtitles")
+            if (addon.catalogs.isNotEmpty()) put("catalog")
+        }
+        val catalogs = JSONArray().apply {
+            addon.catalogs.forEach { cat ->
+                put(
+                    JSONObject().apply {
+                        put("type", cat.type)
+                        put("id", cat.id)
+                        put("name", cat.name)
+                        if (cat.supportsSearch) {
+                            put(
+                                "extra",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("name", "search")
+                                        put("isRequired", false)
+                                    },
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+        return JSONObject().apply {
+            put("id", addon.id)
+            put("version", "1.0.0")
+            put("name", addon.name)
+            put("description", addon.description)
+            addon.logo?.let { put("logo", it) }
+            put("resources", resources)
+            put("types", JSONArray(types))
+            if (addon.streamIdPrefixes.isNotEmpty()) {
+                put("idPrefixes", JSONArray(addon.streamIdPrefixes))
+            }
+            put("catalogs", catalogs)
+        }
+    }
+
     /**
      * Parses an `addonCollectionGet` response
      * (`{"result": {"addons": [{transportUrl, transportName, manifest, flags}], "lastModified": ...}}`)
@@ -624,6 +741,51 @@ object StremioCoreSync {
     // Datastore payloads
     // ------------------------------------------------------------------
 
+    fun datastoreMetaPayload(
+        authKey: String,
+        collection: String = LIBRARY_COLLECTION,
+    ): String = JSONObject().apply {
+        authKey.trim().takeIf { it.isNotBlank() }?.let { put("authKey", it) }
+        put("collection", collection.trim().ifBlank { LIBRARY_COLLECTION })
+    }.toString()
+
+    /**
+     * Parses `datastoreMeta` response (`{"result": [["tt0111161", 1700000000], ...]}`)
+     * into distinct non-blank item IDs.
+     */
+    fun parseDatastoreMetaIds(json: String?): List<String> = try {
+        val trimmed = json?.trim().orEmpty()
+        if (trimmed.isEmpty() || hasExcessiveJsonDepth(trimmed)) {
+            emptyList()
+        } else {
+            val arr: JSONArray? = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                JSONObject(trimmed).opt("result") as? JSONArray
+            }
+            if (arr == null) {
+                emptyList()
+            } else {
+                val out = linkedSetOf<String>()
+                for (i in 0 until minOf(arr.length(), MAX_LIBRARY_ITEMS)) {
+                    val entry = arr.opt(i)
+                    val id = when (entry) {
+                        is JSONArray -> (entry.opt(0) as? String)?.trim()
+                        is JSONObject -> flexibleString(entry, "_id") ?: flexibleString(entry, "id")
+                        is String -> entry.trim()
+                        else -> null
+                    }
+                    if (!id.isNullOrBlank() && !id.equals("null", ignoreCase = true)) {
+                        out += id
+                    }
+                }
+                out.toList()
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     /**
      * Body for `datastoreGet` (`POST {API_BASE}/datastoreGet`):
      * `{authKey?, collection, ids}`. The authKey is merged into the
@@ -643,17 +805,16 @@ object StremioCoreSync {
         }.toString()
 
     /**
-     * Body for a datastore `put` (`datastorePut`). Each change is serialized minimally
-     * as `{_id, removed, state:{timeOffset, duration, lastWatched}}`:
-     * null state fields are omitted, the `state` object itself is omitted
-     * when every state field is null, `lastWatched` is written in epoch
-     * seconds, and items with a blank id are skipped. Other model fields
-     * (name, poster, videoId, ...) are intentionally not sent.
+     * Body for a datastore `put` (`datastorePut`). By default writes minimal
+     * `{_id, removed, state:{timeOffset, duration, lastWatched}}`; pass
+     * [includeMetadata] = true when pushing Flux items to Stremio so titles,
+     * posters, years and episode `video_id` render cleanly on Stremio clients.
      */
     fun datastorePutPayload(
         authKey: String,
         collection: String,
         changes: List<CoreLibraryItem>,
+        includeMetadata: Boolean = false,
     ): String {
         val changesArr = JSONArray()
         // Collapse duplicate ids (last change wins) so one put cannot
@@ -671,10 +832,19 @@ object StremioCoreSync {
             val change = JSONObject().apply {
                 put("_id", id)
                 put("removed", item.removed)
+                if (includeMetadata) {
+                    item.name?.trim()?.takeIf { it.isNotBlank() }?.let { put("name", it) }
+                    item.type?.trim()?.takeIf { it.isNotBlank() }?.let { put("type", it) }
+                    item.poster?.trim()?.takeIf { it.isNotBlank() }?.let { put("poster", it) }
+                    item.year?.trim()?.takeIf { it.isNotBlank() }?.let { put("year", it) }
+                }
                 val state = JSONObject().apply {
                     item.progressMs?.takeIf { it in 0L..MAX_STATE_TIME_MS }?.let { put("timeOffset", it) }
                     item.durationMs?.takeIf { it in 0L..MAX_STATE_TIME_MS }?.let { put("duration", it) }
                     item.lastWatchedMs?.takeIf { it in 1L..MAX_EPOCH_MS }?.let { put("lastWatched", it / 1000L) }
+                    if (includeMetadata) {
+                        item.videoId?.trim()?.takeIf { it.isNotBlank() }?.let { put("video_id", it) }
+                    }
                 }
                 if (state.length() > 0) put("state", state)
             }
@@ -685,6 +855,206 @@ object StremioCoreSync {
             put("collection", collection.trim().ifBlank { LIBRARY_COLLECTION })
             put("changes", changesArr)
         }.toString()
+    }
+
+    data class TwoWayLibrarySyncPlan(
+        val mergedWatchlist: List<MediaItem>,
+        val mergedHistory: List<HistoryEntry>,
+        val mergedWatchedIds: Set<String>,
+        val mergedWatchedEpisodes: Map<String, Set<String>>,
+        val pulledCount: Int,
+        val toPush: List<CoreLibraryItem>,
+    )
+
+    internal fun parseVideoIdSeasonEpisode(videoId: String?, baseId: String): Pair<Int, Int>? {
+        val raw = videoId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val match = Regex("""^(.+?):(\d+):(\d+)$""").find(raw) ?: return null
+        val season = match.groupValues[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val episode = match.groupValues[3].toIntOrNull()?.takeIf { it >= 1 } ?: return null
+        // Verify prefix matches item or is numeric/id-based (e.g. tt123:1:2 or kitsu:123:5)
+        if (match.groupValues[1].isBlank() && baseId.isBlank()) return null
+        return season to episode
+    }
+
+    /**
+     * Plans a 2-way merge between local Flux library state and remote Stremio
+     * `libraryItem` datastore entries:
+     * - Pulls new non-removed Stremio items into Flux's watchlist / history /
+     *   watched markers.
+     * - Pushes new or newer local items back to Stremio's datastore.
+     */
+    fun planTwoWayLibrarySync(
+        localWatchlist: List<MediaItem>,
+        localHistory: List<HistoryEntry>,
+        localWatchedIds: Set<String>,
+        localWatchedEpisodes: Map<String, Set<String>>,
+        remoteItems: List<CoreLibraryItem>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): TwoWayLibrarySyncPlan {
+        fun keyOf(item: MediaItem): String = (item.imdbId ?: item.id).trim()
+
+        val remoteByKey = LinkedHashMap<String, CoreLibraryItem>()
+        remoteItems.forEach { r ->
+            val k = r.id.trim()
+            if (k.isNotBlank()) remoteByKey[k] = r
+        }
+
+        val localItemByKey = LinkedHashMap<String, MediaItem>()
+        localWatchlist.forEach { localItemByKey.putIfAbsent(keyOf(it), it) }
+        localHistory.forEach { localItemByKey.putIfAbsent(keyOf(it.item), it.item) }
+
+        val pulledWatchlistItems = mutableListOf<MediaItem>()
+        val pulledHistoryEntries = mutableListOf<HistoryEntry>()
+        val pulledWatchedIds = mutableSetOf<String>()
+        val pulledWatchedEpisodes = linkedMapOf<String, MutableSet<String>>()
+        var pulledCount = 0
+
+        val localWatchlistKeys = localWatchlist.mapTo(HashSet()) { keyOf(it) }
+        val localHistByKey = localHistory.groupBy { keyOf(it.item) }
+
+        for (remote in remoteByKey.values) {
+            if (remote.removed) continue
+            val isSeries = remote.type.equals("series", ignoreCase = true) ||
+                remote.type.equals("anime", ignoreCase = true) ||
+                parseVideoIdSeasonEpisode(remote.videoId, remote.id) != null
+            val se = parseVideoIdSeasonEpisode(remote.videoId, remote.id)
+            val existingMedia = localItemByKey[remote.id]
+            val media = existingMedia ?: MediaItem(
+                id = remote.id,
+                imdbId = remote.id.takeIf { it.startsWith("tt") },
+                title = remote.name ?: remote.id,
+                kind = if (isSeries) MediaKind.SERIES else MediaKind.MOVIE,
+                poster = remote.poster,
+                year = remote.year,
+                source = SourceId.STREMIO_ADDON,
+            )
+
+            if (remote.id !in localWatchlistKeys && remote.name != null) {
+                pulledWatchlistItems += media
+                pulledCount++
+            }
+
+            val dur = remote.durationMs ?: 0L
+            val pos = remote.progressMs ?: 0L
+            val ratio = if (dur > 0L) pos.toFloat() / dur.toFloat() else 0f
+            val remoteTs = remote.lastWatchedMs ?: 0L
+
+            if (dur > 60_000L && ratio >= 0.88f) {
+                if (se != null) {
+                    val epKey = TraktClient.formatEpisodeKey(se.first, se.second)
+                    if (localWatchedEpisodes[remote.id]?.contains(epKey) != true) {
+                        pulledWatchedEpisodes.getOrPut(remote.id) { linkedSetOf() }.add(epKey)
+                        pulledCount++
+                    }
+                } else if (remote.id !in localWatchedIds) {
+                    pulledWatchedIds += remote.id
+                    pulledCount++
+                }
+            } else if (pos > 5_000L || se != null) {
+                val existingLocalMaxTs = localHistByKey[remote.id].orEmpty().maxOfOrNull { it.updatedAt } ?: 0L
+                if (localHistByKey[remote.id].isNullOrEmpty() || remoteTs > existingLocalMaxTs + 1_000L) {
+                    pulledHistoryEntries += HistoryEntry(
+                        item = media,
+                        positionMs = pos,
+                        durationMs = dur,
+                        updatedAt = remoteTs.takeIf { it > 0L } ?: nowMs,
+                        episodeLabel = se?.let { "S${it.first} E${it.second}" },
+                        isNextUp = false,
+                        season = se?.first,
+                        episode = se?.second,
+                    )
+                    if (localHistByKey[remote.id].isNullOrEmpty()) pulledCount++
+                }
+            }
+        }
+
+        val mergedWatchlist = if (pulledWatchlistItems.isEmpty()) {
+            localWatchlist
+        } else {
+            LibraryMergePolicy.mergeWatchlist(localWatchlist, pulledWatchlistItems)
+        }
+        val mergedHistory = if (pulledHistoryEntries.isEmpty()) {
+            localHistory
+        } else {
+            LibraryMergePolicy.mergeHistory(localHistory, pulledHistoryEntries)
+        }
+        val mergedWatchedIds = if (pulledWatchedIds.isEmpty()) {
+            localWatchedIds
+        } else {
+            LibraryMergePolicy.unionIds(localWatchedIds, pulledWatchedIds)
+        }
+        val mergedWatchedEpisodes = if (pulledWatchedEpisodes.isEmpty()) {
+            localWatchedEpisodes
+        } else {
+            LibraryMergePolicy.unionEpisodes(localWatchedEpisodes, pulledWatchedEpisodes)
+        }
+
+        // Compute items to push to Stremio (present locally but missing or older remotely)
+        val toPush = mutableListOf<CoreLibraryItem>()
+        val candidatePushKeys = linkedSetOf<String>().apply {
+            localWatchlist.forEach { add(keyOf(it)) }
+            localHistory.filterNot { it.isNextUp }.forEach { add(keyOf(it.item)) }
+        }
+        for (key in candidatePushKeys) {
+            if (key.isBlank()) continue
+            val item = localItemByKey[key] ?: continue
+            val latestHist = localHistByKey[key].orEmpty()
+                .filterNot { it.isNextUp }
+                .maxByOrNull { it.updatedAt }
+            val isWatched = key in localWatchedIds
+            val remote = remoteByKey[key]
+            val remoteActive = remote != null && !remote.removed
+            val remoteTs = remote?.lastWatchedMs ?: 0L
+            val localTs = latestHist?.updatedAt ?: 0L
+
+            val needsPush = !remoteActive ||
+                (localTs > remoteTs + 1_000L && (latestHist?.positionMs ?: 0L) > 5_000L) ||
+                (isWatched && remoteActive && ((remote?.durationMs ?: 0L) <= 0L || ((remote?.progressMs ?: 0L).toFloat() / (remote?.durationMs ?: 1L).toFloat()) < 0.85f))
+
+            if (needsPush) {
+                val dur = when {
+                    latestHist != null && latestHist.durationMs > 0L -> latestHist.durationMs
+                    isWatched -> 5_400_000L
+                    else -> remote?.durationMs
+                }
+                val pos = when {
+                    latestHist != null -> latestHist.positionMs.coerceAtLeast(0L)
+                    isWatched -> dur
+                    else -> remote?.progressMs
+                }
+                val ts = when {
+                    localTs > 0L -> localTs
+                    isWatched -> nowMs
+                    else -> remote?.lastWatchedMs
+                }
+                val vid = if (latestHist?.season != null && latestHist.episode != null) {
+                    "$key:${latestHist.season}:${latestHist.episode}"
+                } else {
+                    remote?.videoId ?: key
+                }
+                toPush += CoreLibraryItem(
+                    id = key,
+                    removed = false,
+                    name = item.title,
+                    type = if (item.kind == MediaKind.SERIES) "series" else "movie",
+                    poster = item.poster,
+                    year = item.year,
+                    lastWatchedMs = ts,
+                    progressMs = pos,
+                    durationMs = dur,
+                    videoId = vid,
+                )
+            }
+        }
+
+        return TwoWayLibrarySyncPlan(
+            mergedWatchlist = mergedWatchlist,
+            mergedHistory = mergedHistory,
+            mergedWatchedIds = mergedWatchedIds,
+            mergedWatchedEpisodes = mergedWatchedEpisodes,
+            pulledCount = pulledCount,
+            toPush = toPush,
+        )
     }
 
     // ------------------------------------------------------------------
