@@ -11,6 +11,18 @@ export default defineConfig({
         target: 'http://127.0.0.1:3200',
         changeOrigin: true,
       },
+      '/tv': {
+        target: 'http://127.0.0.1:3200',
+        changeOrigin: true,
+      },
+      '/legacy': {
+        target: 'http://127.0.0.1:3200',
+        changeOrigin: true,
+      },
+      '/lite': {
+        target: 'http://127.0.0.1:3200',
+        changeOrigin: true,
+      },
     },
   },
   build: {

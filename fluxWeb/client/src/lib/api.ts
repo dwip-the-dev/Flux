@@ -19,6 +19,7 @@ export interface ServerInfo {
   port: number;
   lanIps: string[];
   urls: string[];
+  tvUrls?: string[];
   ffmpegAvailable: boolean;
 }
 

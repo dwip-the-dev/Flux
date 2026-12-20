@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#08080c">
+<title>FluxWeb TV</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/tv/style.css">
+</head>
+<body>
+<div id="tvApp" class="tv-app">
+  <div id="tvTopbar" class="tv-topbar">
+    <div class="tv-brand">
+      <span class="tv-logo">Flux</span>
+      <span class="tv-tag">TV</span>
+    </div>
+    <div id="tvNav" class="tv-nav">
+      <button type="button" class="tv-btn tv-nav-btn tv-focusable active" data-route="home">Home</button>
+      <button type="button" class="tv-btn tv-nav-btn tv-focusable" data-route="search">Search</button>
+      <button type="button" class="tv-btn tv-nav-btn tv-focusable" data-route="library">Library</button>
+      <button type="button" class="tv-btn tv-nav-btn tv-focusable" data-route="addons">Addons</button>
+      <button type="button" class="tv-btn tv-nav-btn tv-focusable" data-route="settings">Settings</button>
+    </div>
+    <div class="tv-top-right">
+      <button type="button" id="tvPairBtn" class="tv-btn tv-btn-small tv-btn-primary tv-focusable" style="margin-right:8px">Pair Phone</button>
+      <a class="tv-btn tv-link-btn tv-focusable" href="/?modern=1">Modern UI</a>
+    </div>
+  </div>
+
+  <div id="tvStatus" class="tv-status" style="display:none"></div>
+
+  <div id="tvHomeView" class="tv-view">
+    <div id="tvHero" class="tv-hero" style="display:none">
+      <img id="tvHeroImg" class="tv-hero-img" alt="" src="">
+      <div class="tv-hero-scrim"></div>
+      <div class="tv-hero-body">
+        <div id="tvHeroKicker" class="tv-hero-kicker"></div>
+        <img id="tvHeroLogo" class="tv-hero-logo" alt="" style="display:none">
+        <div id="tvHeroTitle" class="tv-hero-title"></div>
+        <div id="tvHeroMeta" class="tv-hero-meta"></div>
+        <div id="tvHeroOverview" class="tv-hero-overview"></div>
+        <div class="tv-hero-actions">
+          <button type="button" id="tvHeroWatch" class="tv-btn tv-btn-primary tv-focusable">Watch &amp; Sources</button>
+          <button type="button" id="tvHeroLib" class="tv-btn tv-btn-glass tv-focusable">Add to Library</button>
+          <button type="button" id="tvHeroDetails" class="tv-btn tv-btn-glass tv-focusable">Details</button>
+        </div>
+      </div>
+      <div id="tvHeroDots" class="tv-hero-dots"></div>
+    </div>
+    <div id="tvHomeRows" class="tv-rows"></div>
+    <div id="tvHomeHint" class="tv-hint"></div>
+  </div>
+
+  <div id="tvSearchView" class="tv-view tv-pad" style="display:none">
+    <div class="tv-page-title">Search</div>
+    <div class="tv-search-bar">
+      <input id="tvSearchInput" class="tv-input tv-focusable" type="text" placeholder="Search movies, series, anime...">
+      <button type="button" id="tvSearchGo" class="tv-btn tv-btn-primary tv-focusable">Search</button>
+      <button type="button" id="tvSearchOsk" class="tv-btn tv-btn-glass tv-focusable">Keyboard</button>
+      <button type="button" id="tvSearchClear" class="tv-btn tv-btn-glass tv-focusable">Clear</button>
+    </div>
+    <div id="tvSearchStatus" class="tv-hint"></div>
+    <div id="tvSearchGrid" class="tv-grid"></div>
+  </div>
+
+  <div id="tvTitleView" class="tv-view" style="display:none"></div>
+
+  <div id="tvPersonView" class="tv-view tv-pad" style="display:none"></div>
+
+  <div id="tvLibraryView" class="tv-view tv-pad" style="display:none"></div>
+
+  <div id="tvAddonsView" class="tv-view tv-pad" style="display:none"></div>
+
+  <div id="tvSettingsView" class="tv-view tv-pad" style="display:none"></div>
+</div>
+
+<div id="tvStreamModal" class="tv-modal" style="display:none">
+  <div class="tv-modal-box">
+    <div class="tv-modal-head">
+      <div class="tv-modal-title-wrap">
+        <div id="tvStreamModalTitle" class="tv-modal-title">Select Stream</div>
+        <div id="tvStreamModalSub" class="tv-modal-sub"></div>
+      </div>
+      <button type="button" id="tvStreamClose" class="tv-btn tv-btn-glass tv-focusable">Close</button>
+    </div>
+    <div id="tvStreamFilters" class="tv-chip-bar"></div>
+    <div id="tvStreamNote" class="tv-hint"></div>
+    <div id="tvStreamList" class="tv-stream-list"></div>
+  </div>
+</div>
+
+<div id="tvQrModal" class="tv-modal" style="display:none">
+  <div class="tv-modal-box tv-qr-box">
+    <div class="tv-modal-head">
+      <div class="tv-modal-title-wrap">
+        <div class="tv-modal-title">Pair from Flux Phone</div>
+        <div class="tv-modal-sub">One-time full sync of addons, plugins, accounts, lists &amp; history</div>
+      </div>
+      <button type="button" id="tvQrClose" class="tv-btn tv-btn-glass tv-focusable">Close</button>
+    </div>
+    <div class="tv-qr-content">
+      <div id="tvQrFrame" class="tv-qr-frame">
+        <img id="tvQrImg" class="tv-qr-img" alt="FluxWeb setup QR code" width="260" height="260" style="display:none">
+        <div id="tvQrPlaceholder" class="tv-qr-placeholder">Generating QR...</div>
+      </div>
+      <div id="tvQrState" class="tv-qr-state">Preparing transfer session...</div>
+      <div class="tv-qr-steps">Open Flux on your phone &rarr; <strong>Settings &rarr; Trakt, Simkl &amp; Lists &rarr; Scan FluxWeb QR</strong></div>
+      <div id="tvQrUrls" class="tv-chip-bar" style="margin-top:12px"></div>
+      <div id="tvQrSummary" class="tv-qr-summary" style="display:none"></div>
+      <div class="tv-qr-actions">
+        <button type="button" id="tvQrNew" class="tv-btn tv-btn-glass tv-focusable">New QR</button>
+        <button type="button" id="tvQrDone" class="tv-btn tv-btn-primary tv-focusable">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="tvOskModal" class="tv-modal" style="display:none">
+  <div class="tv-modal-box tv-osk-box">
+    <div class="tv-modal-head">
+      <div class="tv-modal-title-wrap">
+        <div id="tvOskTitle" class="tv-modal-title">On-Screen Keyboard</div>
+        <div class="tv-modal-sub">Use TV arrows + OK, or Back to close</div>
+      </div>
+      <button type="button" id="tvOskCancel" class="tv-btn tv-btn-glass tv-focusable">Close</button>
+    </div>
+    <div id="tvOskPreview" class="tv-osk-preview"></div>
+    <div id="tvOskKeys" class="tv-osk-keys"></div>
+  </div>
+</div>
+
+<div id="tvPlayer" class="tv-player" style="display:none">
+  <video id="tvVideo" class="tv-video" playsinline webkit-playsinline preload="auto"></video>
+  <div id="tvPauseCard" class="tv-pause-card" style="display:none">
+    <div class="tv-pause-kicker">YOU ARE WATCHING</div>
+    <div id="tvPauseTitle" class="tv-pause-title"></div>
+    <div id="tvPauseSub" class="tv-pause-sub"></div>
+    <div id="tvPauseDesc" class="tv-pause-desc"></div>
+    <div id="tvPauseProgress" class="tv-pause-progress"></div>
+  </div>
+  <div id="tvPlayerMsg" class="tv-player-msg" style="display:none"></div>
+  <div id="tvPlayerHud" class="tv-player-hud">
+    <div class="tv-player-top">
+      <div class="tv-player-titles">
+        <div id="tvPlayerTitle" class="tv-player-title"></div>
+        <div id="tvPlayerEp" class="tv-player-ep"></div>
+      </div>
+      <button type="button" id="tvPlayerBack" class="tv-btn tv-btn-glass tv-focusable">Back</button>
+    </div>
+    <div class="tv-player-bottom">
+      <div class="tv-progress-track">
+        <div id="tvProgressFill" class="tv-progress-fill"></div>
+      </div>
+      <div class="tv-player-times">
+        <span id="tvTimeCur">0:00</span>
+        <span class="tv-time-sep"> / </span>
+        <span id="tvTimeDur">0:00</span>
+      </div>
+      <div class="tv-player-controls">
+        <button type="button" id="tvBtnRew" class="tv-btn tv-btn-glass tv-focusable">-10s</button>
+        <button type="button" id="tvBtnPlay" class="tv-btn tv-btn-primary tv-focusable">Pause</button>
+        <button type="button" id="tvBtnFwd" class="tv-btn tv-btn-glass tv-focusable">+30s</button>
+        <button type="button" id="tvBtnRestart" class="tv-btn tv-btn-glass tv-focusable">Restart</button>
+        <button type="button" id="tvBtnTranscode" class="tv-btn tv-btn-glass tv-focusable">Compat Stream</button>
+        <button type="button" id="tvBtnSwitchStream" class="tv-btn tv-btn-glass tv-focusable">Sources</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/tv/app.js"></script>
+</body>
+</html>

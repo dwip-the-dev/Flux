@@ -217,10 +217,10 @@ internal fun SettingsHubPanel(
                     iconTint = Color(0xFFFF4F6D),
                     title = "Trakt, Simkl & Lists",
                     subtitle = when {
-                        traktConnected && simklConnected -> "Trakt (@${traktUsername.ifBlank { "user" }}) + Simkl + ${customLists.size} lists"
-                        traktConnected -> "Trakt synced · add Simkl or Letterboxd lists"
-                        simklConnected -> "Simkl synced · add Trakt or Letterboxd lists"
-                        else -> "Optional Trakt/Simkl sync & Home custom lists (${customLists.size})"
+                        traktConnected && simklConnected -> "Trakt (@${traktUsername.ifBlank { "user" }}) + Simkl + FluxWeb QR"
+                        traktConnected -> "Trakt synced · Simkl, lists & FluxWeb QR"
+                        simklConnected -> "Simkl synced · Trakt, lists & FluxWeb QR"
+                        else -> "Trakt/Simkl sync, custom lists (${customLists.size}) & FluxWeb QR"
                     },
                     badge = if (traktConnected || simklConnected) "Synced" else "${customLists.size} Lists",
                     onClick = { onOpen(SettingsDestination.TRAKT) },

@@ -160,6 +160,10 @@ data class WebSetupTransferRequest(
     val hostDisplay: String,
     val addonCount: Int,
     val pluginCount: Int,
+    val customListCount: Int = 0,
+    val watchedCount: Int = 0,
+    val watchlistCount: Int = 0,
+    val historyCount: Int = 0,
 )
 
 enum class SearchMode(val label: String) {

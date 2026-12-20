@@ -8,7 +8,17 @@ interface AddonsViewProps {
 }
 
 export const AddonsView: React.FC<AddonsViewProps> = ({ onOpenQr }) => {
-  const { state, addAddon, toggleAddon, removeAddon, moveAddon, restoreDefaultAddons, setLiveError } = useFluxStore();
+  const {
+    state,
+    addAddon,
+    toggleAddon,
+    removeAddon,
+    moveAddon,
+    restoreDefaultAddons,
+    togglePlugin,
+    removePlugin,
+    setLiveError,
+  } = useFluxStore();
   const [manifestInput, setManifestInput] = useState('');
   const [adding, setAdding] = useState(false);
 
@@ -151,14 +161,53 @@ export const AddonsView: React.FC<AddonsViewProps> = ({ onOpenQr }) => {
             Imported Flux Plugins ({state.plugins.length})
           </h2>
           {state.plugins.map((p) => (
-            <div key={p.id + p.url} className="glass-card" style={{ padding: '14px 18px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Puzzle size={15} color="#9ad1ff" />
-                <strong>{p.name}</strong>
-                <span className="badge badge-accent">{p.kind}</span>
+            <div
+              key={p.id + p.url}
+              className="glass-card"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 14,
+                padding: '14px 18px',
+                opacity: p.enabled ? 1 : 0.6,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Puzzle size={15} color="#9ad1ff" />
+                  <strong>{p.name}</strong>
+                  <span className="badge badge-accent">{p.kind}</span>
+                  {p.repoName && <span className="badge">{p.repoName}</span>}
+                  <span className={`badge ${p.enabled ? 'badge-success' : ''}`}>
+                    {p.enabled ? 'Enabled' : 'Disabled'}
+                  </span>
+                </div>
+                {p.description && (
+                  <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+                    {p.description}
+                  </div>
+                )}
+                <div className="muted mono" style={{ fontSize: 11.5, marginTop: 4, wordBreak: 'break-all' }}>
+                  {p.url}
+                </div>
               </div>
-              <div className="muted mono" style={{ fontSize: 11.5, marginTop: 4, wordBreak: 'break-all' }}>
-                {p.url}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-glass btn-sm"
+                  onClick={() => togglePlugin(p.id)}
+                >
+                  {p.enabled ? 'Disable' : 'Enable'}
+                </button>
+                <button
+                  type="button"
+                  className="iconpill btn-danger"
+                  aria-label={`Remove ${p.name}`}
+                  onClick={() => removePlugin(p.id)}
+                >
+                  <Trash2 size={15} />
+                </button>
               </div>
             </div>
           ))}

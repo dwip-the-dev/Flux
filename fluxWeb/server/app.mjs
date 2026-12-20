@@ -3,6 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import QRCode from 'qrcode';
 import { fetchDebridCloudFiles, resolveTorrentStream, unrestrictDebridCloudItem } from './debrid.mjs';
 import { fetchDirectSources, probeHttpStreamReachable } from './directSources.mjs';
 import { FfmpegHlsManager } from './ffmpegHls.mjs';
@@ -250,8 +251,30 @@ async function fetchJsonWithTimeout(url, timeoutMs = 6_500, { cache = true } = {
   return task;
 }
 
+export function isLegacyTvUserAgent(ua) {
+  if (!ua || typeof ua !== 'string') return false;
+  const s = ua.toLowerCase();
+  // Clearly legacy Smart TV / console engines that lack ES modules or modern CSS
+  if (/(netcast|maple|opera tv|operatv|hbbtv|viera|smart-tv|smarttv|aquos|bravia|philipstv|hisense|vidaa|playstation 3|playstation 4|nintendo wii|xbox 360|webos\/[1-4]\.|tizen\s*[1-5]\.)/.test(s)) {
+    // Allow newer Chromium >= 90 on TVs to stay on modern UI unless explicitly old
+    const modernChrome = s.match(/(?:chrome|chromium)\/(\d+)/);
+    if (modernChrome && Number(modernChrome[1]) >= 90 && !/(netcast|maple|opera tv|operatv|hbbtv|viera)/.test(s)) {
+      return false;
+    }
+    return true;
+  }
+  // Old Chromium-based WebOS/Tizen/Android TV/generic browsers (< Chrome 87 lacks Vite module target support)
+  const chromeMatch = s.match(/(?:chrome|chromium)\/(\d+)/);
+  if (chromeMatch) {
+    const major = Number(chromeMatch[1]);
+    if (major > 0 && major < 87) return true;
+  }
+  return false;
+}
+
 export function createFluxServer({
   distDir = path.resolve(import.meta.dirname, '../client/dist'),
+  tvDir = path.resolve(import.meta.dirname, './tv'),
   transferStore = new TransferStore(),
   hlsManager = new FfmpegHlsManager(),
   imageCache = new ImageCache(),
@@ -281,11 +304,33 @@ export function createFluxServer({
           port: activePort,
           lanIps,
           urls: lanIps.map((ip) => `http://${ip}:${activePort}`),
+          tvUrls: lanIps.map((ip) => `http://${ip}:${activePort}/tv`),
           ffmpegAvailable: hlsManager.isAvailable(),
         });
       }
 
       // ---------- 1-way, 1-time QR transfer ----------
+      if (pathname === '/api/qr.png' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const data = (reqUrl.searchParams.get('data') || '').trim();
+        if (!data || data.length > 1024) {
+          return sendText(res, 400, 'Invalid QR data');
+        }
+        const png = await QRCode.toBuffer(data, {
+          type: 'png',
+          width: 280,
+          margin: 2,
+          color: { dark: '#08080c', light: '#ffffff' },
+        });
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(png.length),
+          'Cache-Control': 'no-store',
+        });
+        if (req.method === 'HEAD') { res.end(); return; }
+        res.end(png);
+        return;
+      }
+
       if (pathname === '/api/transfer/init' && req.method === 'POST') {
         const session = transferStore.createSession();
         return sendJson(res, 201, session);
@@ -687,6 +732,66 @@ export function createFluxServer({
 
       if (pathname.startsWith('/api/')) {
         return sendJson(res, 404, { error: 'Not found' });
+      }
+
+      // ---------- Dedicated ES5 TV / Legacy Mode ----------
+      if (
+        (pathname === '/tv' ||
+          pathname === '/tv/' ||
+          pathname === '/legacy' ||
+          pathname === '/legacy/' ||
+          pathname === '/lite' ||
+          pathname === '/lite/') &&
+        (req.method === 'GET' || req.method === 'HEAD')
+      ) {
+        const tvIndex = path.join(tvDir, 'index.html');
+        if (!fs.existsSync(tvIndex)) return sendText(res, 404, 'TV mode assets missing');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'Set-Cookie': 'fluxweb_ui=tv; Path=/; Max-Age=2592000; SameSite=Lax',
+        });
+        if (req.method === 'HEAD') { res.end(); return; }
+        fs.createReadStream(tvIndex).pipe(res);
+        return;
+      }
+
+      if (pathname.startsWith('/tv/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const tvRel = path.normalize(decodeURIComponent(pathname.slice(4))).replace(/^(\.\.[/\\])+/, '');
+        const tvFile = path.join(tvDir, tvRel);
+        if (!tvFile.startsWith(tvDir) || !fs.existsSync(tvFile) || fs.statSync(tvFile).isDirectory()) {
+          return sendText(res, 404, 'Not found');
+        }
+        const tvExt = path.extname(tvFile).toLowerCase();
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[tvExt] || 'application/octet-stream',
+          'Cache-Control': 'no-cache',
+        });
+        if (req.method === 'HEAD') { res.end(); return; }
+        fs.createReadStream(tvFile).pipe(res);
+        return;
+      }
+
+      // Root UI preference / automatic legacy-TV redirect
+      if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+        if (reqUrl.searchParams.get('tv') === '1') {
+          res.writeHead(302, {
+            Location: '/tv',
+            'Set-Cookie': 'fluxweb_ui=; Path=/; Max-Age=0',
+          });
+          res.end();
+          return;
+        }
+        const forceModern = reqUrl.searchParams.get('modern') === '1';
+        const cookies = String(req.headers.cookie || '');
+        const prefersModernCookie = /(?:^|;\s*)fluxweb_ui=modern(?:;|$)/.test(cookies);
+        if (forceModern) {
+          res.setHeader('Set-Cookie', 'fluxweb_ui=modern; Path=/; Max-Age=2592000; SameSite=Lax');
+        } else if (!prefersModernCookie && isLegacyTvUserAgent(req.headers['user-agent'] || '')) {
+          res.writeHead(302, { Location: '/tv' });
+          res.end();
+          return;
+        }
       }
 
       // ---------- Static SPA serving ----------

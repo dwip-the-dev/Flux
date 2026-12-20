@@ -148,6 +148,17 @@ __HLS_SCRIPT__
   var lastManualMs = 0;
   var lastStateOkWall = Date.now();
   var pcBufferingLatched = false;
+  var smoothedDriftMs = 0;
+  var rateAdjustActive = false;
+  var healthInFlight = false;
+  var lastHealthSentWall = 0;
+  var lastHealthKey = '';
+  var lastSubEtag = '';
+  var lastSubText = null;
+  var cueMaxEnd = [];
+  var subRafId = 0;
+  var pollTimer = 0;
+  var pollInFlight = false;
   var mySeq = __STREAMSEQ__;
   var v = document.getElementById('v');
   var subs = document.getElementById('subs');
@@ -268,25 +279,59 @@ __HLS_SCRIPT__
   var subGen = 0;
   function loadSubtitle(){
     var gen = ++subGen;
-    fetch('/subtitle?t=' + token).then(function(r){
+    var opts = lastSubEtag ? { headers: { 'If-None-Match': lastSubEtag } } : undefined;
+    fetch('/subtitle?t=' + token, opts).then(function(r){
+      if (r.status === 304) return null;
       // 404 means "no subtitle selected" — clear stale cues. Other
       // failures are transient and keep what's on screen.
-      if (!r.ok) return r.status === 404 ? '' : null;
-      return r.text();
-    }).then(function(txt){
-      if (txt === null || gen !== subGen) return;
-      cues = parseCues(txt);
+      if (!r.ok) return r.status === 404 ? { text: '', etag: '' } : null;
+      var etag = r.headers && r.headers.get ? (r.headers.get('ETag') || '') : '';
+      return r.text().then(function(txt){ return { text: txt, etag: etag }; });
+    }).then(function(res){
+      if (!res || gen !== subGen) return;
+      lastSubEtag = res.etag || '';
+      if (res.text === lastSubText) return;
+      lastSubText = res.text;
+      var parsed = parseCues(res.text);
+      parsed.sort(function(a, b){ return a.s - b.s; });
+      var maxEnds = new Array(parsed.length);
+      var running = -1;
+      for (var i = 0; i < parsed.length; i++){
+        if (parsed[i].e > running) running = parsed[i].e;
+        maxEnds[i] = running;
+      }
+      cues = parsed;
+      cueMaxEnd = maxEnds;
       lastSubSig = '';
+      renderSubs();
+      syncSubLoop();
     }).catch(function(){});
   }
   var lastSubSig = '';
   function renderSubs(){
-    var t = v.currentTime + subOffsetMs / 1000;
-    var active = [];
-    var sig = '';
-    for (var i = 0; i < cues.length; i++){
-      if (t >= cues[i].s && t <= cues[i].e) { active.push(cues[i]); sig += i + ','; }
+    if (!cues.length) {
+      if (lastSubSig !== '') { lastSubSig = ''; subs.textContent = ''; }
+      return;
     }
+    var t = v.currentTime + subOffsetMs / 1000;
+    // Binary search for the rightmost cue with start <= t, then walk
+    // backward only while cueMaxEnd[j] >= t (exact even with overlaps).
+    var lo = 0;
+    var hi = cues.length - 1;
+    var idx = -1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (cues[mid].s <= t) { idx = mid; lo = mid + 1; }
+      else { hi = mid - 1; }
+    }
+    var active = [];
+    for (var j = idx; j >= 0; j--) {
+      if (cueMaxEnd[j] < t) break;
+      if (t <= cues[j].e) active.push(cues[j]);
+    }
+    active.reverse();
+    var sig = '';
+    for (var s = 0; s < active.length; s++) sig += active[s].s + ':' + active[s].e + '|';
     if (sig === lastSubSig) return;
     lastSubSig = sig;
     subs.textContent = '';
@@ -300,18 +345,51 @@ __HLS_SCRIPT__
       if (a < active.length - 1) subs.appendChild(document.createElement('br'));
     }
   }
-  setInterval(renderSubs, 200);
+  function stopSubLoop(){
+    if (subRafId) {
+      try { cancelAnimationFrame(subRafId); } catch (e) {}
+      subRafId = 0;
+    }
+  }
+  function subTick(){
+    subRafId = 0;
+    if (v.paused || !cues.length || document.hidden) return;
+    renderSubs();
+    try { subRafId = requestAnimationFrame(subTick); } catch (e) {}
+  }
+  function syncSubLoop(){
+    if (!v.paused && cues.length && !document.hidden) {
+      if (!subRafId) {
+        try { subRafId = requestAnimationFrame(subTick); } catch (e) {}
+      }
+    } else {
+      stopSubLoop();
+    }
+  }
   v.addEventListener('timeupdate', renderSubs);
   v.addEventListener('seeked', renderSubs);
+  v.addEventListener('play', syncSubLoop);
+  v.addEventListener('pause', stopSubLoop);
+  v.addEventListener('ended', stopSubLoop);
+  document.addEventListener('visibilitychange', syncSubLoop);
 
   // Mirror mode: the phone timeline is master; this page follows it.
-  function applyMirror(st){
+  function applyMirror(st, rttMs){
     if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
     if (typeof st.phoneStateSeq === 'number') {
       if (st.phoneStateSeq < lastStateSeq) return;
       lastStateSeq = st.phoneStateSeq;
     }
     lastStateOkWall = Date.now();
+    if (banner && banner.textContent.indexOf('phone') >= 0) showBanner('');
+    var amEl = document.getElementById('am');
+    if (amEl) {
+      amEl.textContent = st.transcodeError
+        ? ('Transcode failed: ' + st.transcodeError)
+        : (st.transcodeAudioNote
+          ? ('Audio: ' + st.transcodeAudioNote)
+          : (st.audioToPhone ? 'Sound: this phone' : 'Sound: this device'));
+    }
     if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
     // If the page loaded in phone-audio mode, the server stripped the
     // separate audio renditions from the master it fetched — switching
@@ -337,9 +415,10 @@ __HLS_SCRIPT__
     if (typeof st.phonePosMs === 'undefined') return;
     var baseRate = (typeof st.phoneSpeed === 'number' && isFinite(st.phoneSpeed) && st.phoneSpeed > 0) ? st.phoneSpeed : 1;
     var nowWall = Date.now();
-    var predictedMs = lastPhonePosMs >= 0
-      ? (lastPhonePaused ? lastPhonePosMs : lastPhonePosMs + (nowWall - lastPhoneWall) * lastPhoneSpeed)
-      : st.phonePosMs;
+    // Compensate for half the HTTP round-trip so Wi-Fi latency spikes don't
+    // appear as fake backward jumps in the phone timeline.
+    var halfRtt = (typeof rttMs === 'number' && isFinite(rttMs)) ? Math.min(250, Math.max(0, rttMs / 2)) : 0;
+    var predictedMs = st.phonePaused ? st.phonePosMs : (st.phonePosMs + halfRtt * baseRate);
     lastPhonePosMs = st.phonePosMs;
     lastPhoneWall = nowWall;
     lastPhoneSpeed = baseRate;
@@ -355,7 +434,7 @@ __HLS_SCRIPT__
     else if (v.readyState >= 3) pcBufferingLatched = false;
     var pcBuffering = pcBufferingLatched;
     var pcSampled = !v.paused && v.readyState >= 3 && !v.seeking;
-    postPcHealth(pcBuffering, pcSampled ? Math.round(v.currentTime * 1000) + Math.round(subOffsetMs) : 0, pcSampled);
+    maybePostPcHealth(pcBuffering, pcSampled ? Math.round(v.currentTime * 1000) + Math.round(subOffsetMs) : 0, pcSampled);
     // Phone-audio lag estimate from the server: used ONLY to boost the
     // catch-up rate below. The target stays the raw phone timeline —
     // subtracting the lag would aim at the already-behind browser
@@ -467,20 +546,33 @@ __HLS_SCRIPT__
       }
     }
     var drift = v.currentTime * 1000 - targetMs;
-    if (drift > 2000 || drift < -2000) {
+    if (!wasPrimed) {
+      smoothedDriftMs = 0;
+      rateAdjustActive = false;
+    } else {
+      smoothedDriftMs = smoothedDriftMs * 0.65 + drift * 0.35;
+    }
+    if (drift > 2500 || drift < -2500) {
       armSeekSuppress(targetMs);
       try { v.currentTime = targetMs / 1000; } catch (e) {}
       v.playbackRate = baseRate;
-    } else if (drift > 120) {
-      v.playbackRate = Math.max(baseRate * 0.97, baseRate * (1 - drift / 10000));
-    } else if (drift < -120) {
-      // Catch up toward the phone timeline; a measured phone-audio lag
-      // raises the cap a little so startup/buffer lags close faster.
-      var capRate = baseRate * 1.03;
-      if (delayMs > 300) capRate = baseRate * (1.03 + Math.min(0.05, delayMs / 30000));
-      v.playbackRate = Math.min(capRate, baseRate * (1 - drift / 10000));
-    } else if (v.playbackRate !== baseRate) {
-      v.playbackRate = baseRate;
+      smoothedDriftMs = 0;
+      rateAdjustActive = false;
+    } else {
+      var absSmooth = Math.abs(smoothedDriftMs);
+      if (rateAdjustActive && absSmooth < 80) rateAdjustActive = false;
+      else if (!rateAdjustActive && absSmooth > 180) rateAdjustActive = true;
+      if (rateAdjustActive) {
+        if (smoothedDriftMs > 0) {
+          v.playbackRate = Math.max(baseRate * 0.98, baseRate * (1 - smoothedDriftMs / 12000));
+        } else {
+          var capRate = baseRate * 1.02;
+          if (delayMs > 400) capRate = baseRate * (1.02 + Math.min(0.04, delayMs / 30000));
+          v.playbackRate = Math.min(capRate, baseRate * (1 - smoothedDriftMs / 12000));
+        }
+      } else if (v.playbackRate !== baseRate) {
+        v.playbackRate = baseRate;
+      }
     }
   }
   // Canonical language for track matching: names ("English"), 639-1
@@ -503,9 +595,18 @@ __HLS_SCRIPT__
   }
   // PC-side transport controls post back to the phone (bidirectional mirror);
   // mirror-applied changes are suppressed above so they don't echo back.
-  function postPcHealth(buffering, sampledPosMs, sampled){
+  function maybePostPcHealth(buffering, sampledPosMs, sampled){
+    var key = (v.paused ? '0' : '1') + (buffering ? '1' : '0');
+    var now = Date.now();
+    if (healthInFlight) return;
+    if (key === lastHealthKey && now - lastHealthSentWall < 1000) return;
+    lastHealthKey = key;
+    lastHealthSentWall = now;
+    healthInFlight = true;
     var body = JSON.stringify({ action: 'pcState', playing: !v.paused, posMs: sampledPosMs, buffering: !!buffering, sampled: !!sampled });
-    fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function(){});
+    fetch('/control?t=' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body })
+      .catch(function(){})
+      .then(function(){ healthInFlight = false; }, function(){ healthInFlight = false; });
   }
   function postControl(action, posMs, playing){
     var bodyObj = { action: action, posMs: posMs };
@@ -543,26 +644,58 @@ __HLS_SCRIPT__
     intentSeekUntil = Date.now() + 2000;
     postControl('seek', posMs);
   });
-  setInterval(function(){
-    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(applyMirror).catch(function(){
+  function nextPollDelayMs(){
+    if (document.hidden) return 2500;
+    if (lastPhonePaused || v.paused) return 1500;
+    return 600;
+  }
+  function scheduleStatePoll(delayMs){
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+    pollTimer = setTimeout(pollStateOnce, delayMs);
+  }
+  function pollStateOnce(){
+    pollTimer = 0;
+    if (pollInFlight) return;
+    pollInFlight = true;
+    var reqStart = Date.now();
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var abortTimer = ctrl ? setTimeout(function(){ try { ctrl.abort(); } catch (e) {} }, 4000) : 0;
+    var opts = ctrl ? { signal: ctrl.signal } : undefined;
+    fetch('/state?t=' + token, opts).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(st){
+      if (abortTimer) clearTimeout(abortTimer);
+      pollInFlight = false;
+      applyMirror(st, Date.now() - reqStart);
+      scheduleStatePoll(nextPollDelayMs());
+    }).catch(function(){
+      if (abortTimer) clearTimeout(abortTimer);
+      pollInFlight = false;
       if (Date.now() - lastStateOkWall > 5000) showBanner('Connection to phone lost — retrying…');
+      scheduleStatePoll(Math.min(2500, nextPollDelayMs() + 500));
     });
-  }, 500);
-
-  setInterval(function(){
-    fetch('/state?t=' + token).then(function(r){ return r.json(); }).then(function(st){
-      if (typeof st.subOffsetMs !== 'undefined') subOffsetMs = st.subOffsetMs;
-      if (typeof st.streamSeq !== 'undefined' && st.streamSeq !== mySeq) { location.reload(); return; }
-      applyAudioRouting(st);
-      if (banner && banner.textContent.indexOf('phone') >= 0 &&
-          Date.now() - lastStateOkWall < 5000) showBanner('');
-      var el = document.getElementById('am');
-      if (el) el.textContent = st.transcodeError ? ('Transcode failed: ' + st.transcodeError) : (st.transcodeAudioNote ? ('Audio: ' + st.transcodeAudioNote) : (st.audioToPhone ? 'Sound: this phone' : 'Sound: this device'));
-    }).catch(function(){});
-  }, 2000);
+  }
+  document.addEventListener('visibilitychange', function(){
+    if (!document.hidden && !pollInFlight) scheduleStatePoll(100);
+  });
+  scheduleStatePoll(50);
 
   function initHls(){
-    var cfg = { maxBufferLength: 180, maxMaxBufferLength: 240, maxBufferSize: 268435456, backBufferLength: 120, capLevelToPlayerSize: false };
+    var cfg = {
+      enableWorker: true,
+      lowLatencyMode: false,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      maxBufferSize: 67108864,
+      backBufferLength: 30,
+      startFragPrefetch: true,
+      fragLoadingMaxRetry: 4,
+      fragLoadingRetryDelay: 300,
+      manifestLoadingRetryDelay: 300,
+      levelLoadingRetryDelay: 300,
+      capLevelToPlayerSize: false
+    };
     if (audioLangHint) cfg.audioPreference = { lang: canonLang(audioLangHint) || audioLangHint };
     h = new Hls(cfg);
     h.loadSource('/hls/master.m3u8?t=' + token);

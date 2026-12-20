@@ -12,9 +12,46 @@
     <link rel="apple-touch-icon" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>FluxWeb</title>
+    <script>
+      (function () {
+        var search = (window.location && window.location.search) || '';
+        var forceModern = search.indexOf('modern=1') >= 0;
+        var hasModernJs = false;
+        try {
+          hasModernJs = typeof Promise === 'function' &&
+            typeof fetch === 'function' &&
+            typeof Map === 'function' &&
+            'noModule' in document.createElement('script') &&
+            new Function('var o={a:1}; return (o?.a ?? 0) === 1;')();
+        } catch (e) {
+          hasModernJs = false;
+        }
+        if (!forceModern && !hasModernJs) {
+          window.location.replace('/tv' + (window.location.hash || ''));
+          return;
+        }
+        window.setTimeout(function () {
+          if (window.__FLUXWEB_BOOTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.innerHTML) return;
+          root.innerHTML =
+            '<div style="background:#08080c;color:#f5f5f7;font-family:Arial,sans-serif;min-height:100vh;padding:48px 24px;text-align:center;">' +
+              '<h1 style="font-size:28px;margin:0 0 12px 0;">FluxWeb is taking too long to start</h1>' +
+              '<p style="color:#a6adc2;font-size:16px;margin:0 0 24px 0;">If you are on an older Smart TV browser, switch to TV / Legacy Mode for instant ES5 loading and remote navigation.</p>' +
+              '<a href="/tv" style="display:inline-block;padding:12px 24px;margin:0 8px 12px 8px;border-radius:24px;background:#ffffff;color:#08080c;font-weight:bold;text-decoration:none;">Open TV / Legacy Mode</a>' +
+              '<a href="/?modern=1" style="display:inline-block;padding:12px 24px;margin:0 8px 12px 8px;border-radius:24px;background:#1d2130;color:#f5f5f7;border:2px solid #3b425b;font-weight:bold;text-decoration:none;">Retry Modern UI</a>' +
+            '</div>';
+        }, 5000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <div style="background:#08080c;color:#f5f5f7;font-family:Arial,sans-serif;padding:40px;text-align:center;">
+        <p>JavaScript is required. <a href="/tv" style="color:#9ad1ff;">Try FluxWeb TV Mode</a></p>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -178,6 +178,11 @@ dependencies {
     // Document-start JS + WebMessage-era WebView APIs for the embed player
     // capture hook (fetch/XHR interception in every frame, incl. cross-origin).
     implementation("androidx.webkit:webkit:1.10.0")
+    // QR scanner for pairing with a local FluxWeb server (Settings → Mirrors).
+    implementation("androidx.camera:camera-camera2:1.4.0")
+    implementation("androidx.camera:camera-lifecycle:1.4.0")
+    implementation("androidx.camera:camera-view:1.4.0")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     implementation("io.coil-kt:coil-compose:2.7.0")
     // Artwork tint extraction (androidx.palette Palette); not managed by the

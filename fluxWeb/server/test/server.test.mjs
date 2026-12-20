@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildAddonEndpoint, createFluxServer, filterLiveHttpAddonStreams, rewriteM3u8Playlist } from '../app.mjs';
+import {
+  buildAddonEndpoint,
+  createFluxServer,
+  filterLiveHttpAddonStreams,
+  isLegacyTvUserAgent,
+  rewriteM3u8Playlist,
+} from '../app.mjs';
 import {
   checkEmbedFrameHeaders,
   extractDirectMediaUrlsFromHtml,
@@ -192,4 +198,101 @@ test('filterLiveHttpAddonStreams drops dead HTTP URLs while preserving torrents 
     out.map((s) => s.name),
     ['Live HLS', 'Torrent 4K']
   );
+});
+
+test('isLegacyTvUserAgent catches old TV engines and spares modern browsers', () => {
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.34 Safari/537.36 WebAppManager'),
+    true
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (SMART-TV; Linux; Tizen 4.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/2.1 TV Safari/537.36'),
+    true
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (Unknown; Linux armv7l) AppleWebKit/537.1+ (KHTML, like Gecko) Safari/537.1+ LG Browser/6.00.00(+mouse+3D+SCREEN+TUNER; LGE; NetCast; TV)'),
+    true
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.136 Safari/537.36'),
+    true
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+    false
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'),
+    false
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'),
+    false
+  );
+  assert.equal(
+    isLegacyTvUserAgent('Mozilla/5.0 (SMART-TV; Linux; Tizen 8.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 TV Safari/537.36'),
+    false
+  );
+});
+
+test('HTTP integration: /tv serves ES5 TV mode and legacy UA redirects with ?modern=1 override', async () => {
+  const server = createFluxServer({
+    hlsManager: {
+      isAvailable: () => false,
+      stopAll: () => {},
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+
+    const tvRes = await fetch(`${base}/tv`);
+    assert.equal(tvRes.status, 200);
+    assert.match(tvRes.headers.get('content-type') || '', /text\/html/);
+    const tvHtml = await tvRes.text();
+    assert.match(tvHtml, /\/tv\/app\.js/);
+    assert.doesNotMatch(tvHtml, /type="module"/);
+
+    const jsRes = await fetch(`${base}/tv/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get('content-type') || '', /javascript/);
+
+    const cssRes = await fetch(`${base}/tv/style.css`);
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
+
+    const legacyRes = await fetch(`${base}/legacy`);
+    assert.equal(legacyRes.status, 200);
+
+    const qrRes = await fetch(`${base}/api/qr.png?data=${encodeURIComponent('flux://web-setup?id=abc123')}`);
+    assert.equal(qrRes.status, 200);
+    assert.match(qrRes.headers.get('content-type') || '', /image\/png/);
+    const qrBuf = new Uint8Array(await qrRes.arrayBuffer());
+    // PNG magic header: 0x89 0x50 0x4E 0x47
+    assert.equal(qrBuf[0], 0x89);
+    assert.equal(qrBuf[1], 0x50);
+    assert.equal(qrBuf[2], 0x4e);
+    assert.equal(qrBuf[3], 0x47);
+
+    const badQrRes = await fetch(`${base}/api/qr.png`);
+    assert.equal(badQrRes.status, 400);
+
+    const oldTvUa = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/53.0.2785.34 Safari/537.36';
+    const redirRes = await fetch(`${base}/`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': oldTvUa },
+    });
+    assert.equal(redirRes.status, 302);
+    assert.equal(redirRes.headers.get('location'), '/tv');
+
+    const modernBypass = await fetch(`${base}/?modern=1`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': oldTvUa },
+    });
+    assert.notEqual(modernBypass.status, 302);
+    assert.match(modernBypass.headers.get('set-cookie') || '', /fluxweb_ui=modern/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
