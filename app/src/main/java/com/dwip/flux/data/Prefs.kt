@@ -1003,6 +1003,10 @@ class Prefs(context: Context) {
         }
     }
 
+    fun clearHomeCache() {
+        runCatching { prefs.edit().remove(pKey(KEY_HOME_CACHE)).apply() }
+    }
+
     fun getHomeCache(): CachedHome? {
         val raw = safeGetString(pKey(KEY_HOME_CACHE), null) ?: return null
         return runCatching {

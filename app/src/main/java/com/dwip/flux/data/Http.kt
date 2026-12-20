@@ -1,5 +1,8 @@
 package com.dwip.flux.data
 
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
@@ -33,6 +36,14 @@ object Http {
         "host", "content-length", "connection", "transfer-encoding", "keep-alive",
         "proxy-connection", "te", "trailer", "upgrade",
     )
+
+    /**
+     * Coroutine context marker that instructs [get] and [request] to send
+     * HTTP cache-bypass headers (used by manual hard refresh).
+     */
+    object NoCacheContext : AbstractCoroutineContextElement(Key) {
+        object Key : CoroutineContext.Key<NoCacheContext>
+    }
 
     private fun Char.isTokenChar(): Boolean {
         val c = code
@@ -465,7 +476,9 @@ object Http {
         cookie: String? = null,
         acceptJson: Boolean = false,
         totalTimeoutMs: Long = SCRAPE_TOTAL_TIMEOUT_MS,
+        noCache: Boolean = false,
     ): Page = withContext(Dispatchers.IO) {
+        val forceNoCache = noCache || coroutineContext[NoCacheContext] != null
         var current = url.trim().replace(" ", "%20")
         var ref = referer?.takeIf { isValidHeaderValue(it) }
         var lastCode = 0
@@ -496,6 +509,10 @@ object Http {
                 .header("Sec-Fetch-Site", "cross-site")
                 .header("Upgrade-Insecure-Requests", "1")
                 .apply {
+                    if (forceNoCache) {
+                        header("Cache-Control", "no-cache, no-store, max-age=0")
+                        header("Pragma", "no-cache")
+                    }
                     ref?.let { header("Referer", it) }
                     // Explicit Cookie/Origin are credentials for the initial
                     // host only: never re-send them on cross-host hops or an
@@ -658,6 +675,7 @@ object Http {
         body: String? = null,
         contentType: String = "application/x-www-form-urlencoded",
     ): ApiResponse = withContext(Dispatchers.IO) {
+        val forceNoCache = coroutineContext[NoCacheContext] != null
         val parsed = parseUrlInput(url) ?: return@withContext ApiResponse(0, url, "")
         var currentMethod = method.trim().uppercase().ifBlank { "GET" }
         if (!isValidMethod(currentMethod)) return@withContext ApiResponse(0, url, "")
@@ -683,6 +701,11 @@ object Http {
                 .url(currentUrl)
                 .header("User-Agent", UA)
                 .header("Accept", "*/*")
+            if (forceNoCache && (currentMethod == "GET" || currentMethod == "HEAD")) {
+                reqBuilder
+                    .header("Cache-Control", "no-cache, no-store, max-age=0")
+                    .header("Pragma", "no-cache")
+            }
             for ((k, v) in carried) {
                 reqBuilder.header(k, v)
             }

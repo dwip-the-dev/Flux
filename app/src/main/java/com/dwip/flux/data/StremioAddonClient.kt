@@ -1163,6 +1163,10 @@ object StremioAddonClient {
 
     private val advisoryCache = java.util.concurrent.ConcurrentHashMap<String, List<ContentAdvisory>>()
 
+    fun clearCache() {
+        advisoryCache.clear()
+    }
+
     suspend fun fetchContentAdvisories(imdbId: String): List<ContentAdvisory> {
         advisoryCache[imdbId]?.let { if (it.isNotEmpty()) return it }
         val res = runCatching {
