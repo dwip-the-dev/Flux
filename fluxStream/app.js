@@ -41,10 +41,38 @@ function authed(path) {
   if (!token) return path;
   return path + (path.indexOf('?') >= 0 ? '&' : '?') + 't=' + encodeURIComponent(token);
 }
+var apiCache = {};
+var apiCacheOrder = [];
+var API_CACHE_MAX = 80;
+function apiCacheGet(key, ttlMs) {
+  var entry = apiCache[key];
+  if (!entry) return null;
+  if (Date.now() - entry.at >= ttlMs) {
+    delete apiCache[key];
+    return null;
+  }
+  return entry.data;
+}
+function apiCacheSet(key, data) {
+  if (!apiCache[key]) apiCacheOrder.push(key);
+  apiCache[key] = { data: data, at: Date.now() };
+  while (apiCacheOrder.length > API_CACHE_MAX) {
+    var oldKey = apiCacheOrder.shift();
+    delete apiCache[oldKey];
+  }
+}
 function api(path, opts) {
   return fetch(authed(path), opts).then(function (r) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
+  });
+}
+function apiCached(path, ttlMs) {
+  var hit = apiCacheGet(path, ttlMs);
+  if (hit !== null) return Promise.resolve(hit);
+  return api(path).then(function (data) {
+    apiCacheSet(path, data);
+    return data;
   });
 }
 
@@ -184,16 +212,46 @@ function cardHtml(item) {
 var heroItems = [];
 var heroIdx = 0;
 var heroHover = false;
+var heroReqGen = 0;
+var heroPreloadMap = {};
+function preloadImg(url) {
+  if (!url || heroPreloadMap[url]) return;
+  heroPreloadMap[url] = true;
+  var p = new Image();
+  p.src = url;
+}
 function setHeroItem(idx) {
   if (!heroItems.length) return;
   heroIdx = ((idx % heroItems.length) + heroItems.length) % heroItems.length;
   var item = heroItems[heroIdx];
+  var gen = ++heroReqGen;
   var img = $('heroImg');
-  img.style.opacity = '0';
-  setTimeout(function () {
-    img.src = item.backdrop || item.poster || '';
+  var nextSrc = item.backdrop || item.poster || '';
+  if (nextSrc && img.getAttribute('src') !== nextSrc) {
+    var loader = new Image();
+    loader.onload = function () {
+      if (gen !== heroReqGen) return;
+      img.src = nextSrc;
+      img.style.opacity = '1';
+    };
+    loader.onerror = function () {
+      if (gen !== heroReqGen) return;
+      img.style.opacity = '0.35';
+    };
+    loader.src = nextSrc;
+    // If already decoded in cache, swap right away with no fade gap.
+    if (loader.complete) {
+      img.src = nextSrc;
+      img.style.opacity = '1';
+    }
+  } else if (nextSrc) {
     img.style.opacity = '1';
-  }, 260);
+  }
+  // Silently preload the next slide so auto-advance is instant.
+  if (heroItems.length > 1) {
+    var upcoming = heroItems[(heroIdx + 1) % heroItems.length];
+    preloadImg(upcoming.backdrop || upcoming.poster || '');
+  }
   $('heroKicker').textContent = (item.type === 'series' ? 'Series' : 'Film') + (item.year ? ' · ' + item.year : '');
   var logoEl = $('heroLogo');
   var titleEl = $('heroTitle');
@@ -277,7 +335,7 @@ function renderHome(data) {
 }
 function loadHome() {
   $('homeStatus').textContent = 'Loading…';
-  api('/api/home').then(function (d) {
+  apiCached('/api/home', 300000).then(function (d) {
     clearLiveError();
     renderHome(d);
   }).catch(function (e) {
@@ -312,6 +370,8 @@ document.addEventListener('wheel', function (e) {
 }, { passive: false });
 
 var rowDrag = null;
+var rowDragRaf = 0;
+var rowDragTargetLeft = 0;
 var suppressRowClick = false;
 document.addEventListener('pointerdown', function (e) {
   if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
@@ -328,9 +388,21 @@ document.addEventListener('pointermove', function (e) {
     rowDrag.moved = true;
     rowDrag.el.classList.add('dragging');
   }
-  if (rowDrag.moved) rowDrag.el.scrollLeft = rowDrag.left - dx;
+  if (rowDrag.moved) {
+    rowDragTargetLeft = rowDrag.left - dx;
+    if (!rowDragRaf) {
+      rowDragRaf = requestAnimationFrame(function () {
+        rowDragRaf = 0;
+        if (rowDrag && rowDrag.moved) rowDrag.el.scrollLeft = rowDragTargetLeft;
+      });
+    }
+  }
 });
 function endRowDrag() {
+  if (rowDragRaf) {
+    try { cancelAnimationFrame(rowDragRaf); } catch (e) {}
+    rowDragRaf = 0;
+  }
   if (!rowDrag) return;
   if (rowDrag.moved) {
     suppressRowClick = true;
@@ -383,26 +455,43 @@ function enhanceRows(root) {
 }
 
 /* ---------------- streaming now ---------------- */
+var nowInFlight = false;
+var nowTimer = 0;
+function schedulePollNow(delayMs) {
+  if (nowTimer) { clearTimeout(nowTimer); nowTimer = 0; }
+  nowTimer = setTimeout(pollNow, delayMs);
+}
 function pollNow() {
+  nowTimer = 0;
+  if (document.hidden || nowInFlight) { schedulePollNow(5000); return; }
+  nowInFlight = true;
   fetch('/api/now').then(function (r) { return r.json(); }).then(function (st) {
+    nowInFlight = false;
     var sec = $('nowSection');
-    if (!st || !st.playing) { sec.hidden = true; $('navNow').hidden = true; return; }
+    if (!st || !st.playing) { sec.hidden = true; $('navNow').hidden = true; schedulePollNow(5000); return; }
     sec.hidden = false; $('navNow').hidden = false;
     var art = st.backdrop || st.poster || '';
-    $('nowImg').src = art;
-    $('nowImg').style.display = art ? 'block' : 'none';
+    var nowImg = $('nowImg');
+    if (nowImg.getAttribute('src') !== art) nowImg.src = art;
+    nowImg.style.display = art ? 'block' : 'none';
     $('nowTitle').textContent = st.title || 'Now playing';
     var remain = (st.durationMs > 0) ? (st.durationMs - st.positionMs) : 0;
     $('nowSub').textContent = fmtTime(st.positionMs) + ' of ' + fmtTime(st.durationMs) + (remain > 0 ? ' · ' + fmtTime(remain) + ' left' : '');
     $('nowBar').style.width = Math.round((st.progress || 0) * 100) + '%';
-  }).catch(function () { /* hub stays usable offline */ });
+    schedulePollNow(4000);
+  }).catch(function () {
+    nowInFlight = false;
+    schedulePollNow(6000);
+  });
 }
 function goWatch() {
   requirePair(function () { location.href = authed('/watch'); });
 }
 $('nowCard').addEventListener('click', goWatch);
 $('navNow').addEventListener('click', goWatch);
-setInterval(pollNow, 5000);
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && !nowInFlight) schedulePollNow(150);
+});
 
 /* ---------------- details ---------------- */
 function showView(which) {
@@ -529,12 +618,18 @@ function renderDetails(d) {
     });
   }
 }
+var detailsReqGen = 0;
 function loadDetails(type, id) {
+  var gen = ++detailsReqGen;
+  var path = '/api/title?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(type);
+  var cached = apiCacheGet(path, 300000);
+  if (cached) { clearLiveError(); renderDetails(cached); return; }
   $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Loading…</div>';
   showView('details');
-  api('/api/title?id=' + encodeURIComponent(id) + '&type=' + encodeURIComponent(type))
-    .then(function (d) { clearLiveError(); renderDetails(d); })
+  apiCached(path, 300000)
+    .then(function (d) { if (gen !== detailsReqGen) return; clearLiveError(); renderDetails(d); })
     .catch(function (e) {
+      if (gen !== detailsReqGen) return;
       $('detailsView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this title.</div>';
       showLiveError('Could not load this title (' + (e && e.message ? e.message : 'network error') + ').');
     });
@@ -606,34 +701,73 @@ function renderPerson(p) {
     filmEl.innerHTML = filmographyHtml();
   });
 }
+var personReqGen = 0;
 function loadPerson(name) {
+  var gen = ++personReqGen;
+  var path = '/api/person?name=' + encodeURIComponent(name);
+  var cached = apiCacheGet(path, 300000);
+  if (cached) { clearLiveError(); renderPerson(cached); return; }
   $('personView').innerHTML = '<div class="status-line" style="padding-top:140px">Loading…</div>';
   showView('person');
-  api('/api/person?name=' + encodeURIComponent(name))
-    .then(function (p) { clearLiveError(); renderPerson(p); })
+  apiCached(path, 300000)
+    .then(function (p) { if (gen !== personReqGen) return; clearLiveError(); renderPerson(p); })
     .catch(function (e) {
+      if (gen !== personReqGen) return;
       $('personView').innerHTML = '<div class="status-line" style="padding-top:140px">Could not load this person.</div>';
       showLiveError('Could not load this person (' + (e && e.message ? e.message : 'network error') + ').');
     });
 }
 
 /* ---------------- search ---------------- */
+var searchReqGen = 0;
+var searchDebounceTimer = 0;
 function doSearch(q) {
-  if (!q.trim()) { showView('home'); return; }
+  var trimmed = q.trim();
+  if (!trimmed) { showView('home'); return; }
+  var gen = ++searchReqGen;
+  var path = '/api/search?q=' + encodeURIComponent(trimmed);
   showView('search');
-  $('searchTitle').textContent = 'Results for “' + q + '”';
+  $('searchTitle').textContent = 'Results for “' + trimmed + '”';
+  var cached = apiCacheGet(path, 120000);
+  if (cached) {
+    var cachedItems = (cached && cached.items) || [];
+    $('searchGrid').innerHTML = cachedItems.map(function (it) { return cardHtml(it); }).join('');
+    $('searchStatus').textContent = cachedItems.length ? '' : 'No results found.';
+    return;
+  }
   $('searchStatus').textContent = 'Searching…';
   $('searchGrid').innerHTML = '';
-  api('/api/search?q=' + encodeURIComponent(q)).then(function (data) {
+  apiCached(path, 120000).then(function (data) {
+    if (gen !== searchReqGen) return;
     var items = (data && data.items) || [];
     $('searchGrid').innerHTML = items.map(function (it) { return cardHtml(it); }).join('');
     $('searchStatus').textContent = items.length ? '' : 'No results found.';
   }).catch(function (e) {
+    if (gen !== searchReqGen) return;
     $('searchStatus').textContent = 'Search failed.';
     showLiveError('Search failed (' + (e && e.message ? e.message : 'network error') + ').');
   });
 }
-$('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { location.hash = '#/search/' + encodeURIComponent($('searchInput').value.trim()); } });
+$('searchInput').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') {
+    if (searchDebounceTimer) { clearTimeout(searchDebounceTimer); searchDebounceTimer = 0; }
+    location.hash = '#/search/' + encodeURIComponent($('searchInput').value.trim());
+  }
+});
+$('searchInput').addEventListener('input', function () {
+  var val = $('searchInput').value.trim();
+  if (searchDebounceTimer) { clearTimeout(searchDebounceTimer); searchDebounceTimer = 0; }
+  if (!val) {
+    if (location.hash.indexOf('#/search/') === 0) location.hash = '#/';
+    return;
+  }
+  if (val.length < 2) return;
+  searchDebounceTimer = setTimeout(function () {
+    searchDebounceTimer = 0;
+    var targetHash = '#/search/' + encodeURIComponent(val);
+    if (location.hash !== targetHash) location.hash = targetHash;
+  }, 280);
+});
 
 /* ---------------- routing ---------------- */
 function decodeSafe(s) { try { return decodeURIComponent(s); } catch (e) { return s; } }

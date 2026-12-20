@@ -2806,6 +2806,10 @@ class FluxViewModel : ViewModel() {
                 hostDisplay = webSetup.hostDisplay,
                 addonCount = addons.size,
                 pluginCount = nuvioPlugins.size + cloudStreamPlugins.size,
+                customListCount = customLists.size + smartPlaylists.size,
+                watchedCount = watchedRecords.size.coerceAtLeast(watchedIds.size),
+                watchlistCount = watchlist.size,
+                historyCount = history.size,
             )
             return
         }
@@ -2846,7 +2850,7 @@ class FluxViewModel : ViewModel() {
     fun confirmPendingWebSetupTransfer() {
         val pending = pendingWebSetupTransfer ?: return
         pendingWebSetupTransfer = null
-        deepLinkBanner = "Sending setup to FluxWeb (${pending.hostDisplay})…"
+        deepLinkBanner = "Sending full setup to FluxWeb (${pending.hostDisplay})…"
         viewModelScope.launch {
             val payload = com.dwip.flux.data.WebSetupTransfer.buildPayloadJson(
                 addons = addons,
@@ -2860,6 +2864,7 @@ class FluxViewModel : ViewModel() {
                     torrServeUrl = prefs.torrServeUrl,
                     tmdbApiKey = prefs.tmdbApiKey,
                     subdlApiKey = prefs.subdlApiKey,
+                    auddApiToken = prefs.auddApiToken,
                     traktUsername = prefs.traktUsername,
                     traktAccessToken = prefs.traktAccessToken,
                     traktRefreshToken = prefs.traktRefreshToken,
@@ -2868,21 +2873,62 @@ class FluxViewModel : ViewModel() {
                     simklClientId = prefs.simklClientId,
                     simklAccessToken = prefs.simklAccessToken,
                     anilistAccessToken = prefs.anilistAccessToken,
+                    stremioCoreAuthKey = prefs.stremioCoreAuthKey,
+                    stremioCoreEmail = prefs.stremioCoreEmail,
                 ),
                 settings = com.dwip.flux.data.WebSetupTransfer.SettingsSnapshot(
                     subtitleLang = prefs.preferredSubtitleLanguage,
                     subtitleFontSizePx = (prefs.subtitleStyle.fontSizeSp * 1.2f).toInt(),
                     autoplay = prefs.autoPlayBest,
+                    autoPlayNextEpisode = prefs.autoPlayNextEpisode,
                     streamIncludeText = prefs.streamIncludeText,
                     streamExcludeText = prefs.streamExcludeText,
                     defaultLanguage = prefs.defaultLanguage,
+                    engineMode = prefs.engineMode.name,
+                    themePreset = prefs.themePreset.name,
+                    safeModeEnabled = prefs.safeModeEnabled,
+                    nuvioPluginsEnabled = prefs.nuvioPluginsEnabled,
+                    nuvioGroupByRepo = prefs.nuvioGroupByRepo,
+                    cloudStreamEnabled = prefs.cloudStreamEnabled,
+                    playerDefaultAudioLangHint = prefs.playerDefaultAudioLangHint,
+                    playerDefaultSubLangHint = prefs.playerDefaultSubLangHint,
+                    playerDefaultSubDelaySec = prefs.playerDefaultSubDelaySec,
+                    playerDefaultAudioDelayMs = prefs.playerDefaultAudioDelayMs,
+                    preferredSourceLabels = prefs.preferredSourceLabels,
+                    sourceToggles = sourceToggles,
+                    subtitleStyle = prefs.subtitleStyle,
+                    playerAudioConfig = prefs.playerAudioConfig,
                 ),
                 watchlist = watchlist,
                 history = history,
+                providerUrls = com.dwip.flux.data.WebSetupTransfer.ProviderUrlsSnapshot(
+                    hdhub = prefs.hdhubBaseUrl,
+                    fourK = prefs.fourKBaseUrl,
+                    yts = prefs.ytsBaseUrl,
+                    knaben = prefs.knabenBaseUrl,
+                    framextv = prefs.framextvBaseUrl,
+                    moviebox = prefs.movieboxBaseUrl,
+                    castle = prefs.castleBaseUrl,
+                    anifam = prefs.anifamBaseUrl,
+                    pikashow = prefs.pikashowBaseUrl,
+                    mxplayer = prefs.mxplayerBaseUrl,
+                    embedServers = prefs.embedServersUrl,
+                ),
+                genericSites = genericSites,
+                customLists = customLists,
+                smartPlaylists = smartPlaylists,
+                favoritePins = prefs.getFavoritePins(),
+                subscribedSeriesKeys = prefs.subscribedSeriesKeys,
+                shuffleSeriesKeys = prefs.shuffleSeriesKeys,
+                dismissedContinueWatchingKeys = prefs.dismissedContinueWatchingKeys,
+                watchedIds = watchedIds,
+                watchedEpisodes = watchedEpisodes,
+                watchedRecords = watchedRecords,
+                userRatings = userRatings,
             )
             val result = com.dwip.flux.data.WebSetupTransfer.postPayload(pending.targetUrl, payload)
             deepLinkBanner = result.fold(
-                onSuccess = { "Setup sent to FluxWeb (${pending.hostDisplay})." },
+                onSuccess = { "Full setup sent to FluxWeb (${pending.hostDisplay})." },
                 onFailure = { err -> err.message ?: "Failed to send setup to FluxWeb." },
             )
         }

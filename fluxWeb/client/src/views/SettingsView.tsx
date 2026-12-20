@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Server,
   Trash2,
+  Tv,
   Upload,
 } from 'lucide-react';
 import {
@@ -34,6 +35,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
     state,
     updateAccounts,
     updateSettings,
+    updateProviderUrls,
     mergeSyncedLists,
     applyTransferPayload,
     exportAllJson,
@@ -226,8 +228,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const { importedAddons, importedPlugins } = applyTransferPayload(parsed);
-      setNotice(`Imported ${importedAddons} addon(s) and ${importedPlugins} plugin(s).`);
+      const {
+        importedAddons,
+        importedPlugins,
+        importedWatched,
+        importedWatchlist,
+        importedHistory,
+        importedCustomLists,
+      } = applyTransferPayload(parsed);
+      setNotice(
+        `Imported ${importedAddons} addon(s), ${importedPlugins} plugin(s), ${importedCustomLists} list(s), ${importedWatchlist} watchlist, ${importedWatched} watched, and ${importedHistory} history entries.`
+      );
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : 'Invalid backup file');
     } finally {
@@ -308,6 +319,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
             <span className="muted">Checking local server…</span>
           )}
         </div>
+      </section>
+
+      {/* TV / Legacy Browser Mode */}
+      <section className="glass-card stack">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Tv size={20} color="#9ad1ff" />
+            <h2 style={{ margin: 0, fontSize: 18 }}>TV / Legacy Browser Mode</h2>
+          </div>
+          <a href="/tv" className="btn-primary btn-sm" style={{ textDecoration: 'none' }}>
+            <Tv size={15} />
+            Open TV Mode
+          </a>
+        </div>
+        <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>
+          Zero-dependency ES5 interface with legacy-safe CSS, 10-foot D-pad remote navigation (Samsung Tizen, LG webOS, Android TV, older Chromium/WebKit), shared localStorage state, and FFmpeg compatibility streaming fallback. Older Smart TV browsers are automatically redirected to <span className="mono">/tv</span> (override anytime with <span className="mono">/?modern=1</span>).
+        </p>
+        {serverInfo?.tvUrls && serverInfo.tvUrls.length > 0 && (
+          <div className="muted mono" style={{ fontSize: 12 }}>
+            TV Mode LAN URL: {serverInfo.tvUrls.join(', ')}
+          </div>
+        )}
       </section>
 
       {/* Trakt Integration */}
@@ -590,6 +623,115 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
               className="input mono"
               value={state.accounts.tmdbApiKey}
               onChange={(e) => updateAccounts({ tmdbApiKey: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="subdlKey">SubDL API Key</label>
+            <input
+              id="subdlKey"
+              type="password"
+              className="input mono"
+              value={state.accounts.subdlApiKey}
+              onChange={(e) => updateAccounts({ subdlApiKey: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="auddKey">AudD API Token (Song ID)</label>
+            <input
+              id="auddKey"
+              type="password"
+              className="input mono"
+              value={state.accounts.auddApiToken}
+              onChange={(e) => updateAccounts({ auddApiToken: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="stremioEmail">Stremio Core Account</label>
+            <input
+              id="stremioEmail"
+              type="text"
+              className="input mono"
+              placeholder="Synced from phone"
+              value={state.accounts.stremioCoreEmail}
+              onChange={(e) => updateAccounts({ stremioCoreEmail: e.target.value })}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Synced Provider URLs & Phone State Summary */}
+      <section className="glass-card stack">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 18 }}>Provider URLs &amp; Synced State</h2>
+          <span className="badge badge-accent">
+            {state.watchedRecords.length || state.watchedIds.length} watched · {Object.keys(state.userRatings).length} ratings · {state.customLists.length} lists · {state.favoritePins.length} pins
+          </span>
+        </div>
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="urlMoviebox">MovieBox Web API</label>
+            <input
+              id="urlMoviebox"
+              type="url"
+              className="input mono"
+              placeholder="https://h5-api.aoneroom.com"
+              value={state.providerUrls.moviebox || ''}
+              onChange={(e) => updateProviderUrls({ moviebox: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="urlCastle">Castle API Host</label>
+            <input
+              id="urlCastle"
+              type="url"
+              className="input mono"
+              placeholder="https://api.hwnou.com"
+              value={state.providerUrls.castle || ''}
+              onChange={(e) => updateProviderUrls({ castle: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="urlAnifam">AniFam Host</label>
+            <input
+              id="urlAnifam"
+              type="url"
+              className="input mono"
+              placeholder="https://anifam.net"
+              value={state.providerUrls.anifam || ''}
+              onChange={(e) => updateProviderUrls({ anifam: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="urlPikashow">PikaShow Host</label>
+            <input
+              id="urlPikashow"
+              type="url"
+              className="input mono"
+              placeholder="https://manoda.co"
+              value={state.providerUrls.pikashow || ''}
+              onChange={(e) => updateProviderUrls({ pikashow: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="urlYts">YTS Base URL</label>
+            <input
+              id="urlYts"
+              type="url"
+              className="input mono"
+              placeholder="https://yts.pw"
+              value={state.providerUrls.yts || ''}
+              onChange={(e) => updateProviderUrls({ yts: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="urlEmbedServers">Embed Servers List URL</label>
+            <input
+              id="urlEmbedServers"
+              type="url"
+              className="input mono"
+              placeholder="https://…/servers/list.json"
+              value={state.providerUrls.embedServers || ''}
+              onChange={(e) => updateProviderUrls({ embedServers: e.target.value })}
             />
           </div>
         </div>

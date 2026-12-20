@@ -1,19 +1,24 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { DEFAULT_FLUX_ADDONS, traktSyncWatchlistItem } from '../lib/api';
 import type {
+  CustomListConfig,
   EpisodeItem,
+  FavoritePin,
   FluxAccounts,
   FluxSettings,
   FluxStoreState,
+  GenericSiteEntry,
   HistoryEntry,
   ImportedPluginConfig,
   LibraryEntry,
   MediaSummary,
+  ProviderUrlsConfig,
   StremioAddonConfig,
   TransferPayload,
+  WatchedRecord,
 } from '../types/flux';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const MAX_HISTORY = 500;
 
 const KEYS = {
@@ -23,6 +28,7 @@ const KEYS = {
   plugins: 'fluxweb.plugins',
   accounts: 'fluxweb.accounts',
   settings: 'fluxweb.settings',
+  extras: 'fluxweb.extras',
   library: 'fluxweb.library',
   watchlist: 'fluxweb.watchlist',
   history: 'fluxweb.history',
@@ -36,6 +42,7 @@ export const DEFAULT_ACCOUNTS: FluxAccounts = {
   torrServeUrl: '',
   tmdbApiKey: '',
   subdlApiKey: '',
+  auddApiToken: '',
   mdblistApiKey: '',
   traktUsername: '',
   traktAccessToken: '',
@@ -45,7 +52,24 @@ export const DEFAULT_ACCOUNTS: FluxAccounts = {
   simklClientId: '',
   simklAccessToken: '',
   anilistAccessToken: '',
+  stremioCoreAuthKey: '',
+  stremioCoreEmail: '',
 };
+
+interface SyncedExtrasBlob {
+  providerUrls?: ProviderUrlsConfig;
+  genericSites?: GenericSiteEntry[];
+  customLists?: CustomListConfig[];
+  smartPlaylists?: Array<Record<string, unknown>>;
+  favoritePins?: FavoritePin[];
+  subscribedSeriesKeys?: string[];
+  shuffleSeriesKeys?: string[];
+  dismissedContinueWatchingKeys?: string[];
+  watchedIds?: string[];
+  watchedEpisodes?: Record<string, string[]>;
+  watchedRecords?: WatchedRecord[];
+  userRatings?: Record<string, number>;
+}
 
 export const DEFAULT_SETTINGS: FluxSettings = {
   subtitleLang: 'en',
@@ -91,12 +115,29 @@ function loadStateFromStorage(): FluxStoreState {
     }
   }
 
+  const extras = readJsonKey<SyncedExtrasBlob>(KEYS.extras, {});
+
   return {
     schema,
     addons,
     plugins: readJsonKey<ImportedPluginConfig[]>(KEYS.plugins, []),
     accounts: { ...DEFAULT_ACCOUNTS, ...readJsonKey<Partial<FluxAccounts>>(KEYS.accounts, {}) },
     settings: { ...DEFAULT_SETTINGS, ...readJsonKey<Partial<FluxSettings>>(KEYS.settings, {}) },
+    providerUrls: extras.providerUrls || {},
+    genericSites: Array.isArray(extras.genericSites) ? extras.genericSites : [],
+    customLists: Array.isArray(extras.customLists) ? extras.customLists : [],
+    smartPlaylists: Array.isArray(extras.smartPlaylists) ? extras.smartPlaylists : [],
+    favoritePins: Array.isArray(extras.favoritePins) ? extras.favoritePins : [],
+    subscribedSeriesKeys: Array.isArray(extras.subscribedSeriesKeys) ? extras.subscribedSeriesKeys : [],
+    shuffleSeriesKeys: Array.isArray(extras.shuffleSeriesKeys) ? extras.shuffleSeriesKeys : [],
+    dismissedContinueWatchingKeys: Array.isArray(extras.dismissedContinueWatchingKeys)
+      ? extras.dismissedContinueWatchingKeys
+      : [],
+    watchedIds: Array.isArray(extras.watchedIds) ? extras.watchedIds : [],
+    watchedEpisodes:
+      extras.watchedEpisodes && typeof extras.watchedEpisodes === 'object' ? extras.watchedEpisodes : {},
+    watchedRecords: Array.isArray(extras.watchedRecords) ? extras.watchedRecords : [],
+    userRatings: extras.userRatings && typeof extras.userRatings === 'object' ? extras.userRatings : {},
     library: readJsonKey<LibraryEntry[]>(KEYS.library, []),
     watchlist: readJsonKey<MediaSummary[]>(KEYS.watchlist, []),
     history: readJsonKey<HistoryEntry[]>(KEYS.history, []),
@@ -130,6 +171,24 @@ function persistAll(state: FluxStoreState, onError?: (msg: string) => void) {
   writeKeyWithQuotaGuard(KEYS.plugins, state.plugins, onError);
   writeKeyWithQuotaGuard(KEYS.accounts, state.accounts, onError);
   writeKeyWithQuotaGuard(KEYS.settings, state.settings, onError);
+  writeKeyWithQuotaGuard(
+    KEYS.extras,
+    {
+      providerUrls: state.providerUrls,
+      genericSites: state.genericSites,
+      customLists: state.customLists,
+      smartPlaylists: state.smartPlaylists,
+      favoritePins: state.favoritePins,
+      subscribedSeriesKeys: state.subscribedSeriesKeys,
+      shuffleSeriesKeys: state.shuffleSeriesKeys,
+      dismissedContinueWatchingKeys: state.dismissedContinueWatchingKeys,
+      watchedIds: state.watchedIds,
+      watchedEpisodes: state.watchedEpisodes,
+      watchedRecords: state.watchedRecords,
+      userRatings: state.userRatings,
+    } satisfies SyncedExtrasBlob,
+    onError
+  );
   writeKeyWithQuotaGuard(KEYS.library, state.library, onError);
   writeKeyWithQuotaGuard(KEYS.watchlist, state.watchlist, onError);
   writeKeyWithQuotaGuard(KEYS.history, state.history.slice(0, MAX_HISTORY), onError);
@@ -184,23 +243,44 @@ export function parseAnyImportPayload(raw: unknown): TransferPayload {
       : [];
 
     const nuvioRaw = parseJsonStr('nuvio_plugins_v1');
-    const plugins: ImportedPluginConfig[] = Array.isArray(nuvioRaw)
-      ? nuvioRaw
-          .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-          .map((p) => ({
-            id: String(p.id || p.scriptUrl || ''),
-            name: String(p.name || 'Plugin'),
-            kind: 'nuvio' as const,
-            repoName: typeof p.repoName === 'string' ? p.repoName : undefined,
-            url: String(p.scriptUrl || ''),
-            enabled: Boolean(p.enabled),
-            description: typeof p.description === 'string' ? p.description : '',
-          }))
-          .filter((p) => p.url)
-      : [];
+    const csRaw = parseJsonStr('cloudstream_plugins_v1');
+    const plugins: ImportedPluginConfig[] = [
+      ...(Array.isArray(nuvioRaw)
+        ? nuvioRaw
+            .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+            .map((p) => ({
+              id: String(p.id || p.scriptUrl || ''),
+              name: String(p.name || 'Plugin'),
+              kind: 'nuvio' as const,
+              repoName: typeof p.repoName === 'string' ? p.repoName : undefined,
+              repoUrl: typeof p.repoUrl === 'string' ? p.repoUrl : undefined,
+              url: String(p.scriptUrl || ''),
+              enabled: Boolean(p.enabled),
+              description: typeof p.description === 'string' ? p.description : '',
+            }))
+            .filter((p) => p.url)
+        : []),
+      ...(Array.isArray(csRaw)
+        ? csRaw
+            .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+            .map((p) => ({
+              id: String(p.id || p.pluginUrl || ''),
+              name: String(p.name || 'Plugin'),
+              kind: 'cloudstream' as const,
+              repoName: typeof p.repoName === 'string' ? p.repoName : undefined,
+              repoUrl: typeof p.repoUrl === 'string' ? p.repoUrl : undefined,
+              url: String(p.pluginUrl || ''),
+              enabled: Boolean(p.enabled),
+              description: '',
+              internalName: typeof p.internalName === 'string' ? p.internalName : undefined,
+              language: typeof p.language === 'string' ? p.language : undefined,
+            }))
+            .filter((p) => p.url)
+        : []),
+    ];
 
     return {
-      v: 1,
+      v: 2,
       addons,
       plugins,
       accounts: {
@@ -209,7 +289,9 @@ export function parseAnyImportPayload(raw: unknown): TransferPayload {
         allDebridKey: String(map.get('alldebrid_api_key') || ''),
         premiumizeKey: String(map.get('premiumize_api_key') || ''),
         torrServeUrl: String(map.get('torrserve_url') || ''),
+        tmdbApiKey: String(map.get('tmdb_api_key_v1') || ''),
         subdlApiKey: String(map.get('subdl_api_key') || ''),
+        auddApiToken: String(map.get('audd_api_token_v1') || ''),
         traktUsername: String(map.get('trakt_username') || ''),
         traktAccessToken: String(map.get('trakt_access_token') || ''),
         traktRefreshToken: String(map.get('trakt_refresh_token') || ''),
@@ -218,13 +300,20 @@ export function parseAnyImportPayload(raw: unknown): TransferPayload {
         simklClientId: String(map.get('simkl_client_id') || ''),
         simklAccessToken: String(map.get('simkl_access_token') || ''),
         anilistAccessToken: String(map.get('anilist_access_token') || ''),
+        stremioCoreAuthKey: String(map.get('stremio_core_auth_key') || ''),
+        stremioCoreEmail: String(map.get('stremio_core_email') || ''),
       },
       settings: {
         subtitleLang: String(map.get('preferred_subtitle_lang_v1') || 'en'),
         autoplay: map.get('auto_play_best') !== false,
+        autoPlayNextEpisode: Boolean(map.get('auto_play_next_episode_v1')),
         streamIncludeText: String(map.get('stream_include_text_v1') || ''),
         streamExcludeText: String(map.get('stream_exclude_text_v1') || ''),
         defaultLanguage: String(map.get('default_language_v1') || 'en'),
+        safeModeEnabled: Boolean(map.get('safe_mode_enabled_v1')),
+        nuvioPluginsEnabled: map.get('nuvio_plugins_enabled') !== false,
+        nuvioGroupByRepo: Boolean(map.get('nuvio_group_by_repo')),
+        cloudStreamEnabled: Boolean(map.get('cloudstream_enabled')),
       },
     };
   }
@@ -241,8 +330,11 @@ interface FluxStoreContextValue {
   removeAddon: (id: string) => void;
   moveAddon: (id: string, dir: -1 | 1) => void;
   restoreDefaultAddons: () => void;
+  togglePlugin: (id: string) => void;
+  removePlugin: (id: string) => void;
   updateAccounts: (patch: Partial<FluxAccounts>) => void;
   updateSettings: (patch: Partial<FluxSettings>) => void;
+  updateProviderUrls: (patch: Partial<ProviderUrlsConfig>) => void;
   toggleLibrary: (item: MediaSummary) => void;
   isInLibrary: (id: string) => boolean;
   toggleWatchlist: (item: MediaSummary) => void;
@@ -251,7 +343,14 @@ interface FluxStoreContextValue {
   advanceNextUp: (item: MediaSummary, season: number, episode: number, episodes: EpisodeItem[]) => void;
   removeHistory: (id: string, episodeId?: string) => void;
   mergeSyncedLists: (data: { watchlist?: MediaSummary[]; history?: HistoryEntry[] }) => void;
-  applyTransferPayload: (payload: TransferPayload) => { importedAddons: number; importedPlugins: number };
+  applyTransferPayload: (payload: TransferPayload) => {
+    importedAddons: number;
+    importedPlugins: number;
+    importedWatched: number;
+    importedWatchlist: number;
+    importedHistory: number;
+    importedCustomLists: number;
+  };
   exportAllJson: () => string;
   clearAllData: () => void;
 }
@@ -343,6 +442,36 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return { ...prev, addons: [...prev.addons, ...added] };
     });
   }, [updateState]);
+
+  const togglePlugin = useCallback(
+    (id: string) => {
+      updateState((prev) => ({
+        ...prev,
+        plugins: prev.plugins.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)),
+      }));
+    },
+    [updateState]
+  );
+
+  const removePlugin = useCallback(
+    (id: string) => {
+      updateState((prev) => ({
+        ...prev,
+        plugins: prev.plugins.filter((p) => p.id !== id),
+      }));
+    },
+    [updateState]
+  );
+
+  const updateProviderUrls = useCallback(
+    (patch: Partial<ProviderUrlsConfig>) => {
+      updateState((prev) => ({
+        ...prev,
+        providerUrls: { ...prev.providerUrls, ...patch },
+      }));
+    },
+    [updateState]
+  );
 
   const updateAccounts = useCallback(
     (patch: Partial<FluxAccounts>) => {
@@ -506,6 +635,10 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const payload = parseAnyImportPayload(rawPayload);
       let importedAddons = 0;
       let importedPlugins = 0;
+      let importedWatched = 0;
+      let importedWatchlist = 0;
+      let importedHistory = 0;
+      let importedCustomLists = 0;
 
       updateState((prev) => {
         // Merge addons without duplicates
@@ -517,7 +650,9 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               const key = a.manifestUrl || a.baseUrl;
               addonMap.set(key, {
                 ...a,
-                manifestUrl: a.manifestUrl || `${a.baseUrl.replace(/\/+$/, '')}/manifest.json`,
+                manifestUrl:
+                  a.manifestUrl ||
+                  `${a.baseUrl.replace(/\/+$/, '')}/manifest.json${typeof a.querySuffix === 'string' ? a.querySuffix : ''}`,
                 enabled: a.enabled !== false,
               });
               importedAddons++;
@@ -550,6 +685,113 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(payload.settings && typeof payload.settings === 'object' ? payload.settings : {}),
         };
 
+        const nextProviderUrls: ProviderUrlsConfig = { ...prev.providerUrls };
+        if (payload.providerUrls && typeof payload.providerUrls === 'object') {
+          for (const [k, v] of Object.entries(payload.providerUrls)) {
+            if (typeof v === 'string' && v.trim() !== '') {
+              (nextProviderUrls as Record<string, string>)[k] = v.trim();
+            }
+          }
+        }
+
+        const siteMap = new Map<string, GenericSiteEntry>();
+        for (const s of prev.genericSites) siteMap.set(s.url, s);
+        if (Array.isArray(payload.genericSites)) {
+          for (const s of payload.genericSites) {
+            if (s && typeof s.url === 'string' && s.url.trim()) {
+              siteMap.set(s.url.trim(), { name: String(s.name || s.url), url: s.url.trim() });
+            }
+          }
+        }
+
+        const customListMap = new Map<string, CustomListConfig>();
+        for (const c of prev.customLists) customListMap.set(c.id || c.urlOrSlug, c);
+        if (Array.isArray(payload.customLists)) {
+          for (const c of payload.customLists) {
+            if (c && c.urlOrSlug) {
+              customListMap.set(c.id || c.urlOrSlug, c);
+              importedCustomLists++;
+            }
+          }
+        }
+
+        const smartMap = new Map<string, Record<string, unknown>>();
+        for (const sp of prev.smartPlaylists) smartMap.set(String(sp.name || ''), sp);
+        if (Array.isArray(payload.smartPlaylists)) {
+          for (const sp of payload.smartPlaylists) {
+            if (sp && typeof sp === 'object' && typeof sp.name === 'string' && sp.name.trim()) {
+              smartMap.set(sp.name.trim(), sp);
+              importedCustomLists++;
+            }
+          }
+        }
+
+        const pinMap = new Map<string, FavoritePin>();
+        for (const pin of prev.favoritePins) pinMap.set(`${pin.type}:${pin.value}`, pin);
+        if (Array.isArray(payload.favoritePins)) {
+          for (const pin of payload.favoritePins) {
+            if (pin && pin.type && pin.value) pinMap.set(`${pin.type}:${pin.value}`, pin);
+          }
+        }
+
+        const subscribed = new Set<string>(prev.subscribedSeriesKeys);
+        if (Array.isArray(payload.subscribedSeriesKeys)) {
+          for (const k of payload.subscribedSeriesKeys) if (typeof k === 'string' && k) subscribed.add(k);
+        }
+        const shuffled = new Set<string>(prev.shuffleSeriesKeys);
+        if (Array.isArray(payload.shuffleSeriesKeys)) {
+          for (const k of payload.shuffleSeriesKeys) if (typeof k === 'string' && k) shuffled.add(k);
+        }
+        const dismissedCw = new Set<string>(prev.dismissedContinueWatchingKeys);
+        if (Array.isArray(payload.dismissedContinueWatchingKeys)) {
+          for (const k of payload.dismissedContinueWatchingKeys) if (typeof k === 'string' && k) dismissedCw.add(k);
+        }
+
+        const watchedIdSet = new Set<string>(prev.watchedIds);
+        if (Array.isArray(payload.watchedIds)) {
+          for (const id of payload.watchedIds) {
+            if (typeof id === 'string' && id) {
+              watchedIdSet.add(id);
+              importedWatched++;
+            }
+          }
+        }
+
+        const nextWatchedEpisodes: Record<string, string[]> = { ...prev.watchedEpisodes };
+        if (payload.watchedEpisodes && typeof payload.watchedEpisodes === 'object') {
+          for (const [seriesId, eps] of Object.entries(payload.watchedEpisodes)) {
+            if (!Array.isArray(eps)) continue;
+            const merged = new Set<string>([...(nextWatchedEpisodes[seriesId] || []), ...eps.filter((x) => typeof x === 'string')]);
+            nextWatchedEpisodes[seriesId] = [...merged];
+          }
+        }
+
+        const watchedRecMap = new Map<string, WatchedRecord>();
+        for (const r of prev.watchedRecords) {
+          const key = r.item?.imdbId || r.item?.id;
+          if (key) watchedRecMap.set(key, r);
+        }
+        if (Array.isArray(payload.watchedRecords)) {
+          for (const r of payload.watchedRecords) {
+            const key = r?.item?.imdbId || r?.item?.id;
+            if (key && r.item?.title) {
+              watchedRecMap.set(key, r);
+            }
+          }
+        }
+        if (watchedRecMap.size > 0 && importedWatched === 0) {
+          importedWatched = watchedRecMap.size;
+        }
+
+        const nextRatings: Record<string, number> = { ...prev.userRatings };
+        if (payload.userRatings && typeof payload.userRatings === 'object') {
+          for (const [k, v] of Object.entries(payload.userRatings)) {
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+              nextRatings[k] = v;
+            }
+          }
+        }
+
         const libMap = new Map<string, LibraryEntry>();
         for (const l of prev.library) libMap.set(l.id, l);
         if (Array.isArray(payload.library)) {
@@ -562,7 +804,10 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         for (const w of prev.watchlist) watchMap.set(w.id, w);
         if (Array.isArray(payload.watchlist)) {
           for (const w of payload.watchlist) {
-            if (w && typeof w === 'object' && w.id && w.title) watchMap.set(w.id, w);
+            if (w && typeof w === 'object' && w.id && w.title) {
+              watchMap.set(w.id, w);
+              importedWatchlist++;
+            }
           }
         }
 
@@ -572,6 +817,7 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           for (const h of payload.history) {
             if (h && h.id && h.title) {
               histMap.set(`${h.id}|${h.episodeId || ''}`, h);
+              importedHistory++;
             }
           }
         }
@@ -585,13 +831,32 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           plugins: [...pluginMap.values()],
           accounts: nextAccounts,
           settings: nextSettings,
+          providerUrls: nextProviderUrls,
+          genericSites: [...siteMap.values()],
+          customLists: [...customListMap.values()],
+          smartPlaylists: [...smartMap.values()],
+          favoritePins: [...pinMap.values()],
+          subscribedSeriesKeys: [...subscribed],
+          shuffleSeriesKeys: [...shuffled],
+          dismissedContinueWatchingKeys: [...dismissedCw],
+          watchedIds: [...watchedIdSet],
+          watchedEpisodes: nextWatchedEpisodes,
+          watchedRecords: [...watchedRecMap.values()],
+          userRatings: nextRatings,
           library: [...libMap.values()],
           watchlist: [...watchMap.values()],
           history: mergedHistory,
         };
       });
 
-      return { importedAddons, importedPlugins };
+      return {
+        importedAddons,
+        importedPlugins,
+        importedWatched,
+        importedWatchlist,
+        importedHistory,
+        importedCustomLists,
+      };
     },
     [updateState]
   );
@@ -619,6 +884,18 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       plugins: [],
       accounts: { ...DEFAULT_ACCOUNTS },
       settings: { ...DEFAULT_SETTINGS },
+      providerUrls: {},
+      genericSites: [],
+      customLists: [],
+      smartPlaylists: [],
+      favoritePins: [],
+      subscribedSeriesKeys: [],
+      shuffleSeriesKeys: [],
+      dismissedContinueWatchingKeys: [],
+      watchedIds: [],
+      watchedEpisodes: {},
+      watchedRecords: [],
+      userRatings: {},
       library: [],
       watchlist: [],
       history: [],
@@ -636,8 +913,11 @@ export const FluxStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         removeAddon,
         moveAddon,
         restoreDefaultAddons,
+        togglePlugin,
+        removePlugin,
         updateAccounts,
         updateSettings,
+        updateProviderUrls,
         toggleLibrary,
         isInLibrary,
         toggleWatchlist,

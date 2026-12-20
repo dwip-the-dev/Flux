@@ -19,6 +19,9 @@ export interface StremioAddonConfig {
   supportsMeta?: boolean;
   supportsStreams?: boolean;
   supportsSubtitles?: boolean;
+  querySuffix?: string;
+  streamTypes?: string[];
+  streamIdPrefixes?: string[];
   catalogs?: StremioCatalogRef[];
 }
 
@@ -27,9 +30,15 @@ export interface ImportedPluginConfig {
   name: string;
   kind: 'nuvio' | 'cloudstream';
   repoName?: string;
+  repoUrl?: string;
   url: string;
   enabled: boolean;
   description?: string;
+  supportedTypes?: string[];
+  internalName?: string;
+  language?: string;
+  version?: number;
+  logo?: string;
 }
 
 export interface FluxAccounts {
@@ -40,6 +49,7 @@ export interface FluxAccounts {
   torrServeUrl: string;
   tmdbApiKey: string;
   subdlApiKey: string;
+  auddApiToken: string;
   mdblistApiKey: string;
   traktUsername: string;
   traktAccessToken: string;
@@ -49,16 +59,89 @@ export interface FluxAccounts {
   simklClientId: string;
   simklAccessToken: string;
   anilistAccessToken: string;
+  stremioCoreAuthKey: string;
+  stremioCoreEmail: string;
+}
+
+export interface SubtitleStyleConfig {
+  fontSizeSp?: number;
+  textColorHex?: number;
+  backgroundOpacity?: number;
+  edgeStyle?: string;
+  fontStyle?: string;
+  bottomPaddingDp?: number;
+  bold?: boolean;
+}
+
+export interface PlayerAudioConfig {
+  delayMs?: number;
+  nightMode?: boolean;
+}
+
+export interface ProviderUrlsConfig {
+  hdhub?: string;
+  fourK?: string;
+  yts?: string;
+  knaben?: string;
+  framextv?: string;
+  moviebox?: string;
+  castle?: string;
+  anifam?: string;
+  pikashow?: string;
+  mxplayer?: string;
+  embedServers?: string;
+}
+
+export interface CustomListConfig {
+  id: string;
+  title: string;
+  urlOrSlug: string;
+  provider: string;
+  enabled?: boolean;
+}
+
+export interface FavoritePin {
+  type: string;
+  value: string;
+}
+
+export interface GenericSiteEntry {
+  name: string;
+  url: string;
+}
+
+export interface WatchedRecord {
+  item: MediaSummary;
+  plays?: number;
+  watchedEpisodesCount?: number;
+  totalEpisodesCount?: number;
+  runtimeMinutes?: number;
+  lastWatchedAtMs?: number;
 }
 
 export interface FluxSettings {
   subtitleLang: string;
   subtitleFontSizePx: number;
   autoplay: boolean;
+  autoPlayNextEpisode?: boolean;
   preferFfmpegTranscode: boolean;
   streamIncludeText: string;
   streamExcludeText: string;
   defaultLanguage: string;
+  engineMode?: string;
+  themePreset?: string;
+  safeModeEnabled?: boolean;
+  nuvioPluginsEnabled?: boolean;
+  nuvioGroupByRepo?: boolean;
+  cloudStreamEnabled?: boolean;
+  playerDefaultAudioLangHint?: string;
+  playerDefaultSubLangHint?: string;
+  playerDefaultSubDelaySec?: number;
+  playerDefaultAudioDelayMs?: number;
+  preferredSourceLabels?: string[];
+  sourceToggles?: Record<string, boolean>;
+  subtitleStyle?: SubtitleStyleConfig;
+  playerAudioConfig?: PlayerAudioConfig;
 }
 
 export interface MediaSummary {
@@ -218,6 +301,18 @@ export interface TransferPayload {
   plugins?: ImportedPluginConfig[];
   accounts?: Partial<FluxAccounts>;
   settings?: Partial<FluxSettings>;
+  providerUrls?: ProviderUrlsConfig;
+  genericSites?: GenericSiteEntry[];
+  customLists?: CustomListConfig[];
+  smartPlaylists?: Array<Record<string, unknown>>;
+  favoritePins?: FavoritePin[];
+  subscribedSeriesKeys?: string[];
+  shuffleSeriesKeys?: string[];
+  dismissedContinueWatchingKeys?: string[];
+  watchedIds?: string[];
+  watchedEpisodes?: Record<string, string[]>;
+  watchedRecords?: WatchedRecord[];
+  userRatings?: Record<string, number>;
   library?: LibraryEntry[];
   watchlist?: MediaSummary[];
   history?: HistoryEntry[];
@@ -229,6 +324,18 @@ export interface FluxStoreState {
   plugins: ImportedPluginConfig[];
   accounts: FluxAccounts;
   settings: FluxSettings;
+  providerUrls: ProviderUrlsConfig;
+  genericSites: GenericSiteEntry[];
+  customLists: CustomListConfig[];
+  smartPlaylists: Array<Record<string, unknown>>;
+  favoritePins: FavoritePin[];
+  subscribedSeriesKeys: string[];
+  shuffleSeriesKeys: string[];
+  dismissedContinueWatchingKeys: string[];
+  watchedIds: string[];
+  watchedEpisodes: Record<string, string[]>;
+  watchedRecords: WatchedRecord[];
+  userRatings: Record<string, number>;
   library: LibraryEntry[];
   watchlist: MediaSummary[];
   history: HistoryEntry[];

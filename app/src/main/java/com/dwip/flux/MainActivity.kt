@@ -321,6 +321,7 @@ private fun FluxRoot(
         // process starts true again. seenIntro is still written on finish
         // for compatibility but no longer gates the animation.
         var showIntro by rememberSaveable { mutableStateOf(true) }
+        var qrScannerOpen by remember { mutableStateOf(false) }
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
         // PIN gate — the intro block sits after the PIN gate in this Box,
@@ -908,6 +909,7 @@ private fun FluxRoot(
                                             onLanCastStartServer = vm::startLanCastServerOnly,
                                             onLanCastStopServer = vm::stopLanCast,
                                             onLanCastAutoOnPlayChange = vm::updateLanCastAutoOnPlay,
+                                            onOpenQrScanner = { qrScannerOpen = true },
                                             onDefaultLanguageChange = vm::updateDefaultLanguage,
                                             onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                                             onResetSubtitleStyle = vm::resetSubtitleStyle,
@@ -1279,7 +1281,7 @@ private fun FluxRoot(
                                 modifier = Modifier.padding(bottom = 8.dp),
                             )
                             Text(
-                                text = "• ${pending.addonCount} Stremio add-on(s) & ${pending.pluginCount} plugin(s)\n• Debrid keys, Trakt/Simkl/AniList logins & settings\n• Watchlist & continue-watching history",
+                                text = "• ${pending.addonCount} Stremio add-on(s) & ${pending.pluginCount} plugin(s)\n• Trakt, Simkl, AniList, Stremio Core, Debrid & API keys\n• Provider URLs, source toggles, ${pending.customListCount} list(s) & settings\n• ${pending.watchlistCount} watchlist, ${pending.watchedCount} watched, ${pending.historyCount} history",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.85f),
                                 modifier = Modifier.padding(bottom = 16.dp),
@@ -1316,6 +1318,16 @@ private fun FluxRoot(
                         }
                     }
                 }
+            }
+            if (qrScannerOpen && vm.lockedProfileKey == null) {
+                BackHandler { qrScannerOpen = false }
+                QrScannerScreen(
+                    onResult = { scanned ->
+                        qrScannerOpen = false
+                        vm.handleInstallDeepLink(scanned)
+                    },
+                    onClose = { qrScannerOpen = false },
+                )
             }
             if (showIntro && !startupPinHold && vm.lockedProfileKey == null) {
                 BackHandler {}

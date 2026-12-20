@@ -8,3 +8,5 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     <App />
   </React.StrictMode>
 );
+
+(window as { __FLUXWEB_BOOTED__?: boolean }).__FLUXWEB_BOOTED__ = true;

@@ -5,10 +5,12 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import com.dwip.flux.ui.LanCastPolicy
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -231,6 +233,9 @@ class LanCastTranscoder(
 
     fun openSegmentDurationSec(): Double = writer?.openSegmentDurationSec() ?: 0.0
 
+    /** True once [name] (e.g. `seg_00001.ts`) has been finalized and will never grow again. */
+    fun isSegmentClosed(name: String): Boolean = writer?.isSegmentClosed(name) == true
+
     private fun fail(message: String) {
         failure = message
     }
@@ -407,14 +412,14 @@ class LanCastTranscoder(
             val pts = ex.sampleTime
             // Bit 0 of sampleFlags is SAMPLE_FLAG_SYNC_FRAME.
             val isKey = (ex.sampleFlags and 1) != 0
-            val data = scratch.copyOf(size)
             if (track == videoTrack) {
-                writer.writeVideoSample(avccToAnnexB(data, sps, pps, isKey), pts, isKey)
+                writer.writeVideoSample(avccToAnnexB(scratch, size, sps, pps, isKey), pts, isKey)
                 noteVideoProgress(pts)
             } else if (track == subtitleTrack && subtitleTrack >= 0) {
                 lastSubPtsUs = pts
-                addSubtitleSample(data, pts)
+                addSubtitleSample(scratch.copyOf(size), pts)
             } else if (track == audioTrack) {
+                val data = scratch.copyOf(size)
                 if (aMime == MediaFormat.MIMETYPE_AUDIO_AAC) {
                     writer.writeAudioSampleAac(data, pts)
                 } else {
@@ -676,8 +681,9 @@ class LanCastTranscoder(
         val info = MediaCodec.BufferInfo()
 
         while (running.get()) {
-            if (!inputEos && pendingFrames.size < 8) {
-                val inIdx = dec.dequeueInputBuffer(5_000)
+            var progressed = false
+            if (!inputEos && pendingFrames.size < 6) {
+                val inIdx = dec.dequeueInputBuffer(if (pendingFrames.isEmpty()) 2_000 else 0)
                 if (inIdx >= 0) {
                     val inBuf = dec.getInputBuffer(inIdx)!!
                     val size = ex.readSampleData(inBuf, 0)
@@ -688,12 +694,14 @@ class LanCastTranscoder(
                         dec.queueInputBuffer(inIdx, 0, size, ex.sampleTime, 0)
                         ex.advance()
                     }
+                    progressed = true
                 }
             }
 
-            if (pendingFrames.size < 8) {
-                var decIdx = dec.dequeueOutputBuffer(info, 5_000)
+            if (pendingFrames.size < 6) {
+                var decIdx = dec.dequeueOutputBuffer(info, if (pendingFrames.isEmpty()) 2_000 else 0)
                 while (decIdx >= 0) {
+                    progressed = true
                     val flags = info.flags
                     if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
                         val outBuf = dec.getOutputBuffer(decIdx)!!
@@ -705,18 +713,19 @@ class LanCastTranscoder(
                     }
                     dec.releaseOutputBuffer(decIdx, false)
                     if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) decoderEos = true
-                    if (pendingFrames.size >= 8) break
+                    if (pendingFrames.size >= 6) break
                     decIdx = dec.dequeueOutputBuffer(info, 0)
                 }
                 if (decIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !encoderReady) {
                     configureEncoder(enc, dec.outputFormat, encCaps, srcBitrate)
                     encoderReady = true
+                    progressed = true
                 }
             }
 
             val head = pendingFrames.firstOrNull()
             if (encoderReady && head != null) {
-                val encInIdx = enc.dequeueInputBuffer(5_000)
+                val encInIdx = enc.dequeueInputBuffer(0)
                 if (encInIdx >= 0) {
                     val encIn = enc.getInputBuffer(encInIdx)!!
                     encIn.clear()
@@ -728,6 +737,7 @@ class LanCastTranscoder(
                     enc.queueInputBuffer(encInIdx, 0, frameBytes.size, head.second, 0)
                     pendingFrames.removeFirst()
                     lastProgressWallMs = System.currentTimeMillis()
+                    progressed = true
                 }
             }
 
@@ -744,15 +754,16 @@ class LanCastTranscoder(
             }
 
             if (decoderEos && !encoderEosQueued && encoderReady && pendingFrames.isEmpty()) {
-                val encInIdx = enc.dequeueInputBuffer(5_000)
+                val encInIdx = enc.dequeueInputBuffer(2_000)
                 if (encInIdx >= 0) {
                     enc.queueInputBuffer(encInIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     encoderEosQueued = true
+                    progressed = true
                 }
             }
 
             if (encoderReady) {
-                var encIdx = enc.dequeueOutputBuffer(info, 5_000)
+                var encIdx = enc.dequeueOutputBuffer(info, if (progressed) 0 else 2_000)
                 if (encIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && encoderHeaders == null) {
                     // Fallback header source: some encoders only expose
                     // SPS/PPS via the output format's csd buffers.
@@ -764,6 +775,7 @@ class LanCastTranscoder(
                     }
                 }
                 while (encIdx >= 0) {
+                    progressed = true
                     val flags = info.flags
                     if (info.size > 0) {
                         val outBuf = enc.getOutputBuffer(encIdx)!!
@@ -795,8 +807,8 @@ class LanCastTranscoder(
                 }
             }
 
-            if (!inputEos && pendingFrames.isNotEmpty()) {
-                Thread.sleep(2)
+            if (!progressed && !inputEos && pendingFrames.isNotEmpty()) {
+                Thread.sleep(1)
             }
         }
     }
@@ -864,10 +876,10 @@ class LanCastTranscoder(
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, chosen)
             setInteger(MediaFormat.KEY_BIT_RATE, when {
-                srcBitrate > 0 -> srcBitrate.coerceIn(6_000_000, 30_000_000)
-                h > 1000 -> 20_000_000
-                h > 700 -> 14_000_000
-                else -> 10_000_000
+                srcBitrate > 0 -> srcBitrate.coerceIn(3_000_000, 14_000_000)
+                h > 1000 -> 10_000_000
+                h > 700 -> 6_000_000
+                else -> 3_500_000
             })
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
@@ -983,8 +995,14 @@ internal fun subtitleSampleTimingUs(bytes: ByteArray): Pair<Long, Long>? {
 }
 
 /** Converts AVCC (length-prefixed) H.264 samples to Annex-B for TS carriage. */
-private fun avccToAnnexB(data: ByteArray, sps: ByteArray?, pps: ByteArray?, insertHeaders: Boolean): ByteArray {
-    val out = java.io.ByteArrayOutputStream(data.size + 64)
+private fun avccToAnnexB(
+    data: ByteArray,
+    length: Int,
+    sps: ByteArray?,
+    pps: ByteArray?,
+    insertHeaders: Boolean,
+): ByteArray {
+    val out = java.io.ByteArrayOutputStream(length + 64)
     fun startCode() {
         out.write(0)
         out.write(0)
@@ -999,21 +1017,21 @@ private fun avccToAnnexB(data: ByteArray, sps: ByteArray?, pps: ByteArray?, inse
     }
     // Samples from TS-family sources are already Annex-B: pass them
     // through untouched instead of misreading start codes as AVCC lengths.
-    val alreadyAnnexB = (data.size >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
+    val alreadyAnnexB = (length >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
         data[2] == 0.toByte() && data[3] == 1.toByte()) ||
-        (data.size >= 3 && data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte())
+        (length >= 3 && data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte())
     if (alreadyAnnexB) {
-        out.write(data)
+        out.write(data, 0, length)
         return out.toByteArray()
     }
     var offset = 0
-    while (offset + 4 <= data.size) {
+    while (offset + 4 <= length) {
         val len = ((data[offset].toInt() and 0xFF) shl 24) or
             ((data[offset + 1].toInt() and 0xFF) shl 16) or
             ((data[offset + 2].toInt() and 0xFF) shl 8) or
             (data[offset + 3].toInt() and 0xFF)
         offset += 4
-        if (len <= 0 || offset + len > data.size) break
+        if (len <= 0 || offset + len > length) break
         startCode()
         out.write(data, offset, len)
         offset += len
@@ -1048,7 +1066,10 @@ internal class TsSegmentWriter(
         const val AUDIO_PID = 0x102
         const val PMT_PID = 0x100
         const val SEGMENT_SECONDS_US = 2_000_000L
-        const val REORDER_WINDOW = 12
+        const val REORDER_WINDOW = 8
+        const val OUTPUT_BUFFER_BYTES = 64 * 1024
+        const val FLUSH_BYTE_THRESHOLD = 128 * 1024
+        const val FLUSH_INTERVAL_NS = 250_000_000L
     }
 
     private class PendingVideo(val data: ByteArray, val ptsUs: Long, val isKey: Boolean)
@@ -1065,7 +1086,12 @@ internal class TsSegmentWriter(
     // audio extractor thread normally wins that race at stream start.
     private val pendingAudio = ArrayDeque<PendingAudio>()
 
-    private var out: FileOutputStream? = null
+    private var out: BufferedOutputStream? = null
+    private var bytesSinceFlush = 0
+    private var lastFlushNs = 0L
+    private val packetBuf = ByteArray(188)
+    private val pesHeaderBuf = ByteArray(19)
+    private val pcrBuf = ByteArray(6)
     private var segmentIndex = 0
     private var baseUs: Long = initialBaseUs
     private val baseSeeded: Boolean = initialBaseUs >= 0L
@@ -1096,6 +1122,13 @@ internal class TsSegmentWriter(
     private var finishedFlag = false
 
     fun isFinished(): Boolean = finishedFlag
+
+    @Synchronized
+    fun isSegmentClosed(name: String): Boolean {
+        if (!name.startsWith("seg_") || !name.endsWith(".ts")) return false
+        val idx = name.removePrefix("seg_").removeSuffix(".ts").toIntOrNull() ?: return false
+        return idx >= baseIndexValue && idx < segmentIndex
+    }
 
     @Synchronized
     fun segmentDurations(): List<Double> = durations.toList()
@@ -1150,6 +1183,7 @@ internal class TsSegmentWriter(
         if (sample.isKey) maybeRotate(sample.ptsUs)
         if (needsTables(sample.ptsUs)) writeTables(sample.ptsUs)
         writePes(VIDEO_PID, true, sample.data, sample.ptsUs + ptsDelayUs, dtsUs)
+        if (sample.isKey) flushOutputLocked(force = true) else flushOutputLocked(force = false)
         segmentMaxPtsUs = maxOf(segmentMaxPtsUs, sample.ptsUs)
         segmentSampleCount += 1
         lastPtsUs = sample.ptsUs
@@ -1253,8 +1287,10 @@ internal class TsSegmentWriter(
             durations += maxOf(0.1, (segmentMaxPtsUs - segmentStartUs) / 1_000_000.0)
             segmentStartsUs += segmentStartUs
         }
+        runCatching { o.flush() }
         runCatching { o.close() }
         out = null
+        bytesSinceFlush = 0
     }
 
     private fun ensureStarted(ptsUs: Long) {
@@ -1265,11 +1301,23 @@ internal class TsSegmentWriter(
     private fun openSegmentLocked(ptsUs: Long) {
         segmentDir.mkdirs()
         val file = File(segmentDir, "seg_${segmentIndex.toString().padStart(5, '0')}.ts")
-        out = FileOutputStream(file)
+        out = BufferedOutputStream(FileOutputStream(file), OUTPUT_BUFFER_BYTES)
+        bytesSinceFlush = 0
+        lastFlushNs = System.nanoTime()
         segmentStartUs = ptsUs
         segmentMaxPtsUs = -1L
         segmentSampleCount = 0
         lastTablesUs = -1L
+    }
+
+    private fun flushOutputLocked(force: Boolean) {
+        val streamOut = out ?: return
+        val nowNs = System.nanoTime()
+        if (force || bytesSinceFlush >= FLUSH_BYTE_THRESHOLD || nowNs - lastFlushNs >= FLUSH_INTERVAL_NS) {
+            streamOut.flush()
+            bytesSinceFlush = 0
+            lastFlushNs = nowNs
+        }
     }
 
     private fun maybeRotate(ptsUs: Long) {
@@ -1287,8 +1335,10 @@ internal class TsSegmentWriter(
             durations += maxOf(0.1, (boundaryUs - segmentStartUs) / 1_000_000.0)
             segmentStartsUs += segmentStartUs
         }
+        runCatching { o.flush() }
         runCatching { o.close() }
         out = null
+        bytesSinceFlush = 0
         segmentIndex += 1
         openSegmentLocked(ptsUs)
     }
@@ -1367,39 +1417,37 @@ internal class TsSegmentWriter(
         val base = if (baseUs >= 0) baseUs else 0L
         val pts90 = (((ptsUs - base).coerceAtLeast(0L)) * 9 / 100)
         val dts90 = (((dtsUs - base).coerceAtLeast(0L)) * 9 / 100)
-        val headerData = ByteArrayOutputStream(14 + payload.size)
-        headerData.write(0)
-        headerData.write(0)
-        headerData.write(1)
-        headerData.write(if (isVideo) 0xE0 else 0xC0)
         val pesLength = if (isVideo) 0 else (3 + 10 + payload.size).coerceAtMost(0xFFFF)
-        headerData.write((pesLength shr 8) and 0xFF)
-        headerData.write(pesLength and 0xFF)
-        headerData.write(0x80)
-        headerData.write(0xC0)
-        headerData.write(10)
-        headerData.write(encodePts(0x3, pts90))
-        headerData.write(encodePts(0x1, dts90))
-        headerData.write(payload)
-        packetize(pid, headerData.toByteArray(), dts90, withPcr = isVideo)
+        pesHeaderBuf[0] = 0
+        pesHeaderBuf[1] = 0
+        pesHeaderBuf[2] = 1
+        pesHeaderBuf[3] = (if (isVideo) 0xE0 else 0xC0).toByte()
+        pesHeaderBuf[4] = ((pesLength shr 8) and 0xFF).toByte()
+        pesHeaderBuf[5] = (pesLength and 0xFF).toByte()
+        pesHeaderBuf[6] = 0x80.toByte()
+        pesHeaderBuf[7] = 0xC0.toByte()
+        pesHeaderBuf[8] = 10
+        encodePtsInto(pesHeaderBuf, 9, 0x3, pts90)
+        encodePtsInto(pesHeaderBuf, 14, 0x1, dts90)
+        packetizeTwo(pid, pesHeaderBuf, pesHeaderBuf.size, payload, dts90, withPcr = isVideo)
     }
 
-    private fun encodePts(prefix: Int, pts: Long): ByteArray = byteArrayOf(
-        (((prefix and 0xF) shl 4) or ((((pts shr 30) and 0x7).toInt()) shl 1) or 1).toByte(),
-        ((pts shr 22) and 0xFF).toByte(),
-        ((((pts shr 15) and 0x7F).toInt() shl 1) or 1).toByte(),
-        ((pts shr 7) and 0xFF).toByte(),
-        (((pts and 0x7F).toInt() shl 1) or 1).toByte(),
-    )
+    private fun encodePtsInto(dst: ByteArray, offset: Int, prefix: Int, pts: Long) {
+        dst[offset] = (((prefix and 0xF) shl 4) or ((((pts shr 30) and 0x7).toInt()) shl 1) or 1).toByte()
+        dst[offset + 1] = ((pts shr 22) and 0xFF).toByte()
+        dst[offset + 2] = ((((pts shr 15) and 0x7F).toInt() shl 1) or 1).toByte()
+        dst[offset + 3] = ((pts shr 7) and 0xFF).toByte()
+        dst[offset + 4] = (((pts and 0x7F).toInt() shl 1) or 1).toByte()
+    }
 
-    private fun encodePcr(pts90: Long): ByteArray = byteArrayOf(
-        ((pts90 shr 25) and 0xFF).toByte(),
-        ((pts90 shr 17) and 0xFF).toByte(),
-        ((pts90 shr 9) and 0xFF).toByte(),
-        ((pts90 shr 1) and 0xFF).toByte(),
-        ((((pts90 and 0x1).toInt()) shl 7) or 0x7E).toByte(),
-        0,
-    )
+    private fun encodePcrInto(dst: ByteArray, pts90: Long) {
+        dst[0] = ((pts90 shr 25) and 0xFF).toByte()
+        dst[1] = ((pts90 shr 17) and 0xFF).toByte()
+        dst[2] = ((pts90 shr 9) and 0xFF).toByte()
+        dst[3] = ((pts90 shr 1) and 0xFF).toByte()
+        dst[4] = ((((pts90 and 0x1).toInt()) shl 7) or 0x7E).toByte()
+        dst[5] = 0
+    }
 
     private fun nextCc(pid: Int): Int {
         val value = when (pid) {
@@ -1419,28 +1467,42 @@ internal class TsSegmentWriter(
     }
 
     private fun packetize(pid: Int, payload: ByteArray, pts90: Long, withPcr: Boolean) {
+        packetizeTwo(pid, payload, payload.size, null, pts90, withPcr)
+    }
+
+    private fun packetizeTwo(
+        pid: Int,
+        head: ByteArray,
+        headLen: Int,
+        tail: ByteArray?,
+        pts90: Long,
+        withPcr: Boolean,
+    ) {
         val streamOut = out ?: return
+        val totalLen = headLen + (tail?.size ?: 0)
         var offset = 0
         var first = true
-        while (offset < payload.size) {
-            val remaining = payload.size - offset
-            val pcr = if (first && withPcr) encodePcr(pts90) else null
-            var adaptationControl: Int
-            var adaptationLength = 0
-            var payloadCap: Int
-            if (pcr != null) {
+        val packet = packetBuf
+        while (offset < totalLen) {
+            val remaining = totalLen - offset
+            val hasPcr = first && withPcr
+            val adaptationControl: Int
+            val adaptationLength: Int
+            val payloadCap: Int
+            if (hasPcr) {
+                encodePcrInto(pcrBuf, pts90)
                 adaptationControl = 3
                 adaptationLength = maxOf(7, 183 - remaining)
                 payloadCap = minOf(176, remaining)
             } else if (remaining >= 184) {
                 adaptationControl = 1
+                adaptationLength = 0
                 payloadCap = 184
             } else {
                 adaptationControl = 3
                 adaptationLength = 183 - remaining
                 payloadCap = remaining
             }
-            val packet = ByteArray(188)
             packet[0] = 0x47
             packet[1] = (((if (first) 0x40 else 0x00) or ((pid shr 8) and 0x1F))).toByte()
             packet[2] = (pid and 0xFF).toByte()
@@ -1449,19 +1511,35 @@ internal class TsSegmentWriter(
             if (adaptationControl == 3) {
                 packet[pos] = adaptationLength.toByte()
                 pos += 1
-                if (pcr != null) {
-                    pcr.copyInto(packet, pos)
-                    pos += 6
+                val stuffEnd = 4 + 1 + adaptationLength
+                if (adaptationLength > 0) {
+                    packet[pos] = if (hasPcr) 0x10 else 0x00
+                    pos += 1
+                    if (hasPcr) {
+                        System.arraycopy(pcrBuf, 0, packet, pos, 6)
+                        pos += 6
+                    }
+                    if (pos < stuffEnd) Arrays.fill(packet, pos, stuffEnd, 0xFF.toByte())
                 }
-                pos = 4 + 1 + adaptationLength
+                pos = stuffEnd
             }
             val n = minOf(payloadCap, remaining)
-            System.arraycopy(payload, offset, packet, pos, n)
-            streamOut.write(packet)
+            var copied = 0
+            if (offset < headLen) {
+                val takeHead = minOf(n, headLen - offset)
+                System.arraycopy(head, offset, packet, pos, takeHead)
+                copied += takeHead
+            }
+            if (copied < n && tail != null) {
+                val tailOffset = maxOf(0, offset - headLen)
+                System.arraycopy(tail, tailOffset, packet, pos + copied, n - copied)
+            }
+            streamOut.write(packet, 0, 188)
+            bytesSinceFlush += 188
             offset += n
             first = false
         }
-        streamOut.flush()
+        flushOutputLocked(force = false)
     }
 
     private fun adtsFrame(raw: ByteArray): ByteArray {

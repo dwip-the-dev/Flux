@@ -293,6 +293,7 @@ fun SettingsScreen(
     onLanCastStartServer: () -> Unit = {},
     onLanCastStopServer: () -> Unit = {},
     onLanCastAutoOnPlayChange: (Boolean) -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     defaultLanguage: String = "",
     onDefaultLanguageChange: (String) -> Unit = {},
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
@@ -507,6 +508,7 @@ fun SettingsScreen(
                 genericSites = genericSites,
                 onAddGenericSite = onAddGenericSite,
                 onRemoveGenericSite = onRemoveGenericSite,
+                onOpenQrScanner = onOpenQrScanner,
             )
 
             SettingsDestination.DOWNLOADS -> DownloadsSettingsPanel(

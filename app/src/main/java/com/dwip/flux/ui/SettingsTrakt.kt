@@ -232,6 +232,7 @@ internal fun TraktPanel(
     genericSites: List<Pair<String, String>> = emptyList(),
     onAddGenericSite: (String, String) -> Unit = { _, _ -> },
     onRemoveGenericSite: (String) -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val palette = LocalFluxPalette.current
@@ -894,6 +895,49 @@ internal fun TraktPanel(
                                 Text(if (metaSavedHint) "Keys Saved ✓" else "Save API Keys", color = Color.Black, fontWeight = FontWeight.Bold)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Card 5: FluxWeb (PC) QR Sync Scanner
+        item {
+            LiquidGlassCard(
+                backdrop = backdrop,
+                cornerRadius = 22.dp,
+                lightweight = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "FluxWeb (PC) QR Sync",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        "Scan the QR code in FluxWeb to send a one-time full sync of everything: addons, Nuvio & CloudStream plugins, Trakt, Simkl, AniList, Stremio Core, Debrid & API keys, provider URLs, watchlist, watched history, ratings, playlists, and settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                    )
+                    LiquidGlassButton(
+                        onClick = onOpenQrScanner,
+                        backdrop = backdrop,
+                        primaryWhite = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "Scan FluxWeb QR",
+                            color = Color(0xFF07070A),
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }

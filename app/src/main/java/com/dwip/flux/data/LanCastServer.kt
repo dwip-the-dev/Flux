@@ -27,9 +27,11 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.CRC32
 import kotlin.concurrent.thread
 
 /** Snapshot of the stream the LAN server currently serves to the PC page. */
@@ -258,9 +260,27 @@ class FluxLanServer(
     private val playlistLock = Any()
     private val lifecycleLock = Any()
 
-    /** Subtitle cache as one immutable (url, text) pair — never torn reads. */
+    /** Subtitle cache as one immutable (url, text, etag) triple — never torn reads. */
     @Volatile
-    private var subtitleCache: Pair<String, String>? = null
+    private var subtitleCache: Triple<String, String, String>? = null
+
+    /** Bounded access-ordered LRU cache for /img proxy responses (avoids re-fetching artwork). */
+    private data class CachedImage(val bytes: ByteArray, val contentType: String, val etag: String)
+    private val imageCache = LinkedHashMap<String, CachedImage>(64, 0.75f, true)
+    private var imageCacheBytes: Long = 0L
+    private val imageCacheMaxBytes: Long = 24L * 1024L * 1024L
+    private val imageCacheMaxEntries: Int = 256
+
+    /** Bounded TTL cache for /api/title, /api/search, /api/person JSON responses. */
+    private data class CachedJson(val json: String, val atMs: Long)
+    private val apiCache = LinkedHashMap<String, CachedJson>(32, 0.75f, true)
+    private val apiCacheTtlMs: Long = 5 * 60 * 1000L
+    private val apiCacheMaxEntries: Int = 96
+
+    /** Per-request keep-alive state for the HTTP/1.1 connection loop in [handle]. */
+    private val keepAliveFlag = ThreadLocal<Boolean>()
+    private val maxKeepAliveRequests = 200
+    private val keepAliveIdleTimeoutMs = 15_000
 
     @Volatile
     private var onPcConnected: (() -> Unit)? = null
@@ -572,51 +592,72 @@ class FluxLanServer(
         try {
             client.use { socket ->
                 socket.tcpNoDelay = true
-                // No read timeout after the request head: media bodies are
-                // long-lived and a slow-but-alive upstream must not be
-                // killed mid-stream. Stalled *requests* are still bounded by
-                // the absolute deadline below.
-                socket.soTimeout = 30_000
-                val input = socket.getInputStream().buffered()
-                // Absolute (monotonic) deadline across head + body reads:
-                // per-read socket timeouts alone let a slow-loris client
-                // trickle bytes indefinitely, each read resetting its own
-                // timeout. ~10s total for the request to arrive.
-                val deadlineNs = System.nanoTime() + 10_000_000_000L
-                socket.soTimeout = 10_000
-                val head = readRequestHead(input, deadlineNs) ?: return
-                val parts = head.first.split(" ").filter { it.isNotEmpty() }
-                if (parts.size < 2) return
-                val method = parts[0].uppercase()
-                val target = parts[1]
-                val headers = head.second
-                // Authenticate from the request line BEFORE consuming the
-                // body: a token mismatch on a non-public route gets an
-                // immediate 403 without reading (or waiting for) a
-                // potentially stalled body. Public hub/browse paths (see
-                // isPublicHubPath) skip the check; route() re-checks the
-                // token as a backstop.
-                val requestPath = target.substringBefore('?')
-                if (!isPublicHubPath(requestPath) &&
-                    parseQuery(target.substringAfter('?', ""))["t"] != token
-                ) {
-                    writeText(socket.getOutputStream(), 403, "text/plain", "Forbidden")
-                    return
+                socket.receiveBufferSize = 64 * 1024
+                socket.sendBufferSize = 128 * 1024
+                val input = socket.getInputStream().buffered(8192)
+                val out = socket.getOutputStream()
+                var served = 0
+                while (running.get() && served < maxKeepAliveRequests) {
+                    // First request gets the 10s slow-loris bound; subsequent
+                    // idle keep-alive requests wait up to 15s and exit cleanly
+                    // on timeout/EOF.
+                    val idleMs = if (served == 0) 10_000 else keepAliveIdleTimeoutMs
+                    socket.soTimeout = idleMs
+                    val deadlineNs = System.nanoTime() + idleMs * 1_000_000L
+                    val head = try {
+                        readRequestHead(input, deadlineNs)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        return
+                    } ?: return
+                    val parts = head.first.split(" ").filter { it.isNotEmpty() }
+                    if (parts.size < 2) return
+                    val method = parts[0].uppercase(Locale.US)
+                    val target = parts[1]
+                    val httpVersion = parts.getOrNull(2)?.uppercase(Locale.US) ?: "HTTP/1.0"
+                    val headers = head.second
+                    val connHeader = headers["connection"]?.lowercase(Locale.US)
+                    val clientKeepAlive = when {
+                        connHeader != null && connHeader.contains("close") -> false
+                        httpVersion == "HTTP/1.1" -> true
+                        connHeader != null && connHeader.contains("keep-alive") -> true
+                        else -> false
+                    } && served + 1 < maxKeepAliveRequests
+                    keepAliveFlag.set(clientKeepAlive)
+                    // Authenticate from the request line BEFORE consuming the
+                    // body: a token mismatch on a non-public route gets an
+                    // immediate 403 without reading (or waiting for) a
+                    // potentially stalled body. Public hub/browse paths (see
+                    // isPublicHubPath) skip the check; route() re-checks the
+                    // token as a backstop.
+                    val requestPath = target.substringBefore('?')
+                    if (!isPublicHubPath(requestPath) &&
+                        parseQuery(target.substringAfter('?', ""))["t"] != token
+                    ) {
+                        keepAliveFlag.set(false)
+                        writeText(out, 403, "text/plain", "Forbidden")
+                        return
+                    }
+                    // Bound the body read by the time actually remaining.
+                    val bodyDeadlineNs = System.nanoTime() + 10_000_000_000L
+                    val remainingMs = ((bodyDeadlineNs - System.nanoTime()) / 1_000_000L)
+                        .coerceIn(1L, 10_000L)
+                    socket.soTimeout = remainingMs.toInt()
+                    val body = readBody(
+                        input,
+                        headers["content-length"]?.toIntOrNull() ?: 0,
+                        bodyDeadlineNs,
+                    ) ?: return
+                    // Clear read timeout while writing/proxying long responses.
+                    socket.soTimeout = 30_000
+                    route(out, method, target, headers, body)
+                    served += 1
+                    if (keepAliveFlag.get() != true) return
                 }
-                // Bound the body read by the time actually remaining.
-                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L)
-                    .coerceIn(1L, 10_000L)
-                socket.soTimeout = remainingMs.toInt()
-                val body = readBody(
-                    input,
-                    headers["content-length"]?.toIntOrNull() ?: 0,
-                    deadlineNs,
-                ) ?: return
-                route(socket.getOutputStream(), method, target, headers, body)
             }
         } catch (e: Exception) {
             // Client went away mid-response, or we were stopped: nothing to do.
         } finally {
+            keepAliveFlag.remove()
             clients.remove(client)
         }
     }
@@ -663,7 +704,7 @@ class FluxLanServer(
             path == "/api/search" -> serveSearch(out, query)
             path == "/api/person" -> servePerson(out, query)
             path == "/api/now" -> serveNow(out, snap)
-            path == "/img" -> serveImage(out, query)
+            path == "/img" -> serveImage(out, query, headers["if-none-match"])
             path == "/api/request" && method == "POST" -> serveShowRequest(out, body)
             path == "/watch" -> {
                 if (snap == null) {
@@ -745,9 +786,9 @@ class FluxLanServer(
                 val idx = parts.last().toIntOrNull()
                 val url = idx?.let { list?.getOrNull(it) }
                 if (url == null) { writeText(out, 404, "text/plain", "Unknown segment"); return }
-                proxy(out, url, snap?.headers.orEmpty(), headers["range"])
+                proxy(out, url, snap?.headers.orEmpty(), headers["range"], cacheControl = "private, max-age=60")
             }
-            path == "/subtitle" -> serveSubtitle(out, snap)
+            path == "/subtitle" -> serveSubtitle(out, snap, headers["if-none-match"])
             path == "/control" && method == "POST" -> {
                 val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
                 if (json != null) {
@@ -783,17 +824,19 @@ class FluxLanServer(
                 writeText(out, 200, "application/json", "{}")
             }
             path == "/state" -> {
-                lastPcPollMs = SystemClock.elapsedRealtime()
+                val nowWall = SystemClock.elapsedRealtime()
+                lastPcPollMs = nowWall
                 markConnected()
                 val json = JSONObject()
                     .put("audioToPhone", audioToPhone)
                     .put("streamSeq", streamSeq)
                     .put("title", snap?.title.orEmpty())
-                    .put("phonePosMs", phonePosMsValue)
+                    .put("phonePosMs", extrapolatedPhonePosMs(nowWall))
                     .put("phonePaused", phonePausedValue)
                     .put("phoneDurationMs", phoneDurationMsValue)
                     .put("phoneSpeed", phoneSpeedValue.toDouble())
                     .put("phoneStateSeq", phoneStateSeq.get())
+                    .put("serverNowMs", System.currentTimeMillis())
                     .put("audioLangHint", audioLangValue ?: "")
                     .put("subtitleLangHint", subtitleLangValue ?: "")
                     .put("subtitleOverlay", snap?.subtitleUrl != null)
@@ -878,6 +921,35 @@ class FluxLanServer(
         writeText(out, code, "application/json", JSONObject().put("error", message).toString())
     }
 
+    private fun getCachedApiJson(key: String): String? = synchronized(apiCache) {
+        val entry = apiCache[key] ?: return null
+        if (SystemClock.elapsedRealtime() - entry.atMs >= apiCacheTtlMs) {
+            apiCache.remove(key)
+            return null
+        }
+        entry.json
+    }
+
+    private fun putCachedApiJson(key: String, json: String) = synchronized(apiCache) {
+        apiCache[key] = CachedJson(json, SystemClock.elapsedRealtime())
+        while (apiCache.size > apiCacheMaxEntries) {
+            val eldest = apiCache.entries.iterator().next().key
+            apiCache.remove(eldest)
+        }
+    }
+
+    private fun etagForBytes(prefix: String, bytes: ByteArray): String {
+        val crc = CRC32()
+        crc.update(bytes)
+        return "\"$prefix-${bytes.size}-${crc.value.toString(16)}\""
+    }
+
+    private fun etagMatches(headerValue: String?, etag: String): Boolean {
+        val raw = headerValue?.trim() ?: return false
+        if (raw == "*") return true
+        return raw.split(',').any { it.trim() == etag }
+    }
+
     /**
      * GET /api/home: the four Cinemeta lists as hub rows, cached for five
      * minutes (double-checked under [homeCacheLock]). Each list degrades
@@ -960,6 +1032,11 @@ class FluxLanServer(
             writeJsonError(out, 400, "invalid type")
             return
         }
+        val cacheKey = "t:$type:$id"
+        getCachedApiJson(cacheKey)?.let { cached ->
+            writeText(out, 200, "application/json", cached, cacheControl = "private, max-age=120")
+            return
+        }
         val probe = MediaItem(
             id = id,
             title = "",
@@ -1021,7 +1098,9 @@ class FluxLanServer(
                 putNullableString(this, "poster", imageProxyUrl(item.poster))
                 putNullableString(this, "logo", imageProxyUrl(item.logo))
             }
-        writeText(out, 200, "application/json", json.toString())
+        val payload = json.toString()
+        putCachedApiJson(cacheKey, payload)
+        writeText(out, 200, "application/json", payload, cacheControl = "private, max-age=120")
     }
 
     /** GET /api/search?q=: Cinemeta search capped at 40 items (blank q -> empty). */
@@ -1031,11 +1110,18 @@ class FluxLanServer(
             writeText(out, 200, "application/json", JSONObject().put("items", JSONArray()).toString())
             return
         }
+        val cacheKey = "s:${q.lowercase(Locale.US)}"
+        getCachedApiJson(cacheKey)?.let { cached ->
+            writeText(out, 200, "application/json", cached, cacheControl = "private, max-age=60")
+            return
+        }
         val items = runCatching { runBlocking { CinemetaSource.search(q) } }
             .getOrDefault(emptyList())
         val arr = JSONArray()
         items.take(40).forEach { arr.put(hubItemJson(it)) }
-        writeText(out, 200, "application/json", JSONObject().put("items", arr).toString())
+        val payload = JSONObject().put("items", arr).toString()
+        if (items.isNotEmpty()) putCachedApiJson(cacheKey, payload)
+        writeText(out, 200, "application/json", payload, cacheControl = "private, max-age=60")
     }
 
     /**
@@ -1048,6 +1134,11 @@ class FluxLanServer(
         val name = decodedQuery(query, "name").trim()
         if (name.isBlank() || name.length > 200) {
             writeJsonError(out, 400, "invalid name")
+            return
+        }
+        val cacheKey = "p:${name.lowercase(Locale.US)}"
+        getCachedApiJson(cacheKey)?.let { cached ->
+            writeText(out, 200, "application/json", cached, cacheControl = "private, max-age=180")
             return
         }
         val detail = runCatching {
@@ -1084,11 +1175,10 @@ class FluxLanServer(
                 put("popularCredits", creditsArray(detail.popularCredits))
                 put("latestCredits", creditsArray(detail.latestCredits))
             }
-        writeText(out, 200, "application/json", json.toString())
+        val payload = json.toString()
+        putCachedApiJson(cacheKey, payload)
+        writeText(out, 200, "application/json", payload, cacheControl = "private, max-age=180")
     }
-
-    /**
-     * GET /api/now: what the phone is playing right now (hub "Streaming
      * now" card). playing = a stream is selected and the phone has
      * started (position > 0) or is not paused. Artwork fields are null
      * today - LanStream carries no poster/backdrop; the hub falls back
@@ -1123,7 +1213,7 @@ class FluxLanServer(
      * same block plus the https-downgrade ban to every redirect hop).
      * Bodies are capped at 5 MB and served publicly cacheable for a day.
      */
-    private fun serveImage(out: OutputStream, query: Map<String, String>) {
+    private fun serveImage(out: OutputStream, query: Map<String, String>, ifNoneMatch: String?) {
         val rawUrl = decodedQuery(query, "u").trim()
         val targetUrl = rawUrl.toHttpUrlOrNull()
         if (targetUrl == null || (targetUrl.scheme != "http" && targetUrl.scheme != "https")) {
@@ -1132,6 +1222,35 @@ class FluxLanServer(
         }
         if (Http.isNonPublicHost(targetUrl.host)) {
             writeJsonError(out, 403, "forbidden host")
+            return
+        }
+        val cached = synchronized(imageCache) { imageCache[rawUrl] }
+        if (cached != null) {
+            if (etagMatches(ifNoneMatch, cached.etag)) {
+                writeHead(
+                    out,
+                    code = 304,
+                    contentType = null,
+                    contentLength = null,
+                    contentRange = null,
+                    acceptRanges = null,
+                    cacheControl = "public, max-age=86400, immutable",
+                    etag = cached.etag,
+                )
+                return
+            }
+            writeHead(
+                out,
+                code = 200,
+                contentType = cached.contentType,
+                contentLength = cached.bytes.size.toString(),
+                contentRange = null,
+                acceptRanges = null,
+                cacheControl = "public, max-age=86400, immutable",
+                etag = cached.etag,
+            )
+            out.write(cached.bytes)
+            out.flush()
             return
         }
         var imageBytes: ByteArray? = null
@@ -1149,7 +1268,7 @@ class FluxLanServer(
                         if (input != null) {
                             input.use { streamIn ->
                                 val acc = ByteArrayOutputStream()
-                                val buffer = ByteArray(8192)
+                                val buffer = ByteArray(16384)
                                 var total = 0
                                 var overCap = false
                                 while (true) {
@@ -1178,6 +1297,32 @@ class FluxLanServer(
             writeText(out, 502, "text/plain", "Image fetch failed")
             return
         }
+        val etag = etagForBytes("img", bytes)
+        synchronized(imageCache) {
+            val prev = imageCache.put(rawUrl, CachedImage(bytes, imageContentType, etag))
+            if (prev != null) imageCacheBytes -= prev.bytes.size
+            imageCacheBytes += bytes.size
+            while (imageCache.size > imageCacheMaxEntries || imageCacheBytes > imageCacheMaxBytes) {
+                val it = imageCache.entries.iterator()
+                if (!it.hasNext()) break
+                val evicted = it.next().value
+                it.remove()
+                imageCacheBytes -= evicted.bytes.size
+            }
+        }
+        if (etagMatches(ifNoneMatch, etag)) {
+            writeHead(
+                out,
+                code = 304,
+                contentType = null,
+                contentLength = null,
+                contentRange = null,
+                acceptRanges = null,
+                cacheControl = "public, max-age=86400, immutable",
+                etag = etag,
+            )
+            return
+        }
         writeHead(
             out,
             code = 200,
@@ -1185,7 +1330,8 @@ class FluxLanServer(
             contentLength = bytes.size.toString(),
             contentRange = null,
             acceptRanges = null,
-            cacheControl = "public, max-age=86400",
+            cacheControl = "public, max-age=86400, immutable",
+            etag = etag,
         )
         out.write(bytes)
         out.flush()
@@ -1349,7 +1495,13 @@ class FluxLanServer(
         throw IOException("upstream redirect rejected")
     }
 
-    private fun proxy(out: OutputStream, url: String, headers: Map<String, String>, range: String?) {
+    private fun proxy(
+        out: OutputStream,
+        url: String,
+        headers: Map<String, String>,
+        range: String?,
+        cacheControl: String = "no-store",
+    ) {
         var headersSent = false
         try {
             val targetUrl = url.toHttpUrlOrNull() ?: throw IOException("bad upstream url")
@@ -1377,6 +1529,10 @@ class FluxLanServer(
                     writeText(out, 502, "text/plain", "Upstream empty response")
                     return
                 }
+                val expectedLen = resp.header("Content-Length")?.toLongOrNull()
+                if (expectedLen == null || expectedLen < 0L) {
+                    keepAliveFlag.set(false)
+                }
                 bodyStream.use { input ->
                     writeHead(
                         out,
@@ -1385,21 +1541,28 @@ class FluxLanServer(
                         contentLength = resp.header("Content-Length"),
                         contentRange = resp.header("Content-Range"),
                         acceptRanges = resp.header("Accept-Ranges"),
+                        cacheControl = cacheControl,
                     )
                     headersSent = true
-                    val buffer = ByteArray(256 * 1024)
+                    val buffer = ByteArray(128 * 1024)
+                    var sent = 0L
                     while (true) {
                         val n = input.read(buffer)
                         if (n == -1) break
                         out.write(buffer, 0, n)
+                        sent += n
                     }
                     out.flush()
+                    if (expectedLen != null && sent != expectedLen) {
+                        keepAliveFlag.set(false)
+                    }
                 }
             }
             } finally {
                 activeCalls.remove(upstreamCall)
             }
         } catch (e: Exception) {
+            keepAliveFlag.set(false)
             // Once upstream headers are relayed, a 502 status page would
             // corrupt the media body; just truncate the connection.
             if (!headersSent) {
@@ -1428,12 +1591,12 @@ class FluxLanServer(
         val snapshot = tc.generatedSnapshot(thresholdUs)
         val seqBase = snapshot?.baseIndex ?: 0
         val durations = snapshot?.durations?.toMutableList() ?: mutableListOf()
-        // Include the still-open segment once it holds >=1s of media: with
+        // Include the still-open segment once it holds >=0.5s of media: with
         // long-GOP sources the first rotation can be many seconds away, and
-        // listing the growing file (always packet-aligned) starts playback
-        // almost immediately instead of after the first full segment.
+        // listing the growing file (always packet-aligned and flushed on
+        // keyframes/128KB/250ms) starts playback quickly.
         val openDur = snapshot?.openDurationSec ?: 0.0
-        if (openDur >= 1.0) durations += openDur
+        if (openDur >= 0.5) durations += openDur
         val target = maxOf(1, kotlin.math.ceil(durations.maxOrNull() ?: 2.0).toInt())
         val sb = StringBuilder()
         sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(target).append('\n')
@@ -1458,10 +1621,21 @@ class FluxLanServer(
             writeText(out, 404, "text/plain", "Unknown segment")
             return
         }
-        serveFileRange(out, file, rangeHeader)
+        val closed = tc.isSegmentClosed(name)
+        serveFileRange(
+            out,
+            file,
+            rangeHeader,
+            cacheControl = if (closed) "private, max-age=300, immutable" else "no-store",
+        )
     }
 
-    private fun serveFileRange(out: OutputStream, file: File, rangeHeader: String?) {
+    private fun serveFileRange(
+        out: OutputStream,
+        file: File,
+        rangeHeader: String?,
+        cacheControl: String = "no-store",
+    ) {
         // Open before writing headers: pruning may delete the file between
         // the exists() check and here, and promising a Content-Length for
         // a file we cannot open corrupts the response.
@@ -1508,6 +1682,7 @@ class FluxLanServer(
                 (end - start + 1).toString(),
                 if (code == 206) "bytes $start-$end/$length" else null,
                 "bytes",
+                cacheControl = cacheControl,
             )
             it.seek(start)
             var remaining = end - start + 1
@@ -1669,7 +1844,7 @@ class FluxLanServer(
             "${i + 1}\n${srtTimestamp(cue.startUs)} --> ${srtTimestamp(cue.endUs)}\n${cue.text}\n"
         }.joinToString("\n")
 
-    private fun serveSubtitle(out: OutputStream, snap: LanStream?) {
+    private fun serveSubtitle(out: OutputStream, snap: LanStream?, ifNoneMatch: String?) {
         val subUrl = snap?.subtitleUrl
         if (subUrl.isNullOrBlank()) {
             // Embedded text track extracted by the transcoder (MKV subs etc.).
@@ -1678,12 +1853,29 @@ class FluxLanServer(
                 writeText(out, 404, "text/plain", "No subtitle")
                 return
             }
-            writeText(out, 200, "text/plain; charset=utf-8", cuesToSrt(cues))
+            val srt = cuesToSrt(cues)
+            val bytes = srt.toByteArray(Charsets.UTF_8)
+            val etag = etagForBytes("sub", bytes)
+            if (etagMatches(ifNoneMatch, etag)) {
+                writeHead(out, 304, null, null, null, null, cacheControl = "private, no-cache", etag = etag)
+                return
+            }
+            writeHead(out, 200, "text/plain; charset=utf-8", bytes.size.toString(), null, null, cacheControl = "private, no-cache", etag = etag)
+            out.write(bytes)
+            out.flush()
             return
         }
         val cached = subtitleCache
         if (cached != null && cached.first == subUrl && cached.second.isNotEmpty()) {
-            writeText(out, 200, "text/plain; charset=utf-8", cached.second)
+            val etag = cached.third
+            if (etagMatches(ifNoneMatch, etag)) {
+                writeHead(out, 304, null, null, null, null, cacheControl = "private, no-cache", etag = etag)
+                return
+            }
+            val bytes = cached.second.toByteArray(Charsets.UTF_8)
+            writeHead(out, 200, "text/plain; charset=utf-8", bytes.size.toString(), null, null, cacheControl = "private, no-cache", etag = etag)
+            out.write(bytes)
+            out.flush()
             return
         }
         val text = fetchBytesCapped(subUrl, snap?.headers.orEmpty(), 4_000_000)
@@ -1692,8 +1884,12 @@ class FluxLanServer(
             writeText(out, 502, "text/plain", "Subtitle fetch failed")
             return
         }
-        subtitleCache = subUrl to text
-        writeText(out, 200, "text/plain; charset=utf-8", text)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val etag = etagForBytes("sub", bytes)
+        subtitleCache = Triple(subUrl, text, etag)
+        writeHead(out, 200, "text/plain; charset=utf-8", bytes.size.toString(), null, null, cacheControl = "private, no-cache", etag = etag)
+        out.write(bytes)
+        out.flush()
     }
 
     /** Blocking upstream GET with a hard size cap; null on any failure. */
@@ -1991,10 +2187,12 @@ class FluxLanServer(
         contentRange: String?,
         acceptRanges: String?,
         cacheControl: String = "no-store",
+        etag: String? = null,
     ) {
         val reason = when (code) {
             200 -> "OK"
             206 -> "Partial Content"
+            304 -> "Not Modified"
             400 -> "Bad Request"
             403 -> "Forbidden"
             404 -> "Not Found"
@@ -2003,15 +2201,25 @@ class FluxLanServer(
             502 -> "Bad Gateway"
             else -> ""
         }
+        // Only keep the socket open when framing is unambiguous (known
+        // Content-Length or bodiless 304).
+        val allowKeepAlive = keepAliveFlag.get() == true && (contentLength != null || code == 304)
+        if (!allowKeepAlive) keepAliveFlag.set(false)
         val sb = StringBuilder("HTTP/1.1 $code $reason\r\n")
         contentType?.let { sb.append("Content-Type: ").append(it).append("\r\n") }
         contentLength?.let { sb.append("Content-Length: ").append(it).append("\r\n") }
         contentRange?.let { sb.append("Content-Range: ").append(it).append("\r\n") }
         acceptRanges?.let { sb.append("Accept-Ranges: ").append(it).append("\r\n") }
+        etag?.let { sb.append("ETag: ").append(it).append("\r\n") }
         sb.append("Cache-Control: ").append(cacheControl).append("\r\n")
         sb.append("X-Content-Type-Options: nosniff\r\n")
         sb.append("Referrer-Policy: no-referrer\r\n")
-        sb.append("Connection: close\r\n")
+        if (allowKeepAlive) {
+            sb.append("Connection: keep-alive\r\n")
+            sb.append("Keep-Alive: timeout=15, max=").append(maxKeepAliveRequests).append("\r\n")
+        } else {
+            sb.append("Connection: close\r\n")
+        }
         sb.append("\r\n")
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
         out.flush()

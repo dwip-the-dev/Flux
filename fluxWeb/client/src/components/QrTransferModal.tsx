@@ -71,10 +71,17 @@ export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose 
         const res = await pollTransferSession(sessionId);
         if (res.status === 'ready' && res.payload) {
           window.clearInterval(timer);
-          const { importedAddons, importedPlugins } = applyTransferPayload(res.payload);
+          const {
+            importedAddons,
+            importedPlugins,
+            importedWatched,
+            importedWatchlist,
+            importedHistory,
+            importedCustomLists,
+          } = applyTransferPayload(res.payload);
           setStatus('imported');
           setSummary(
-            `One-time transfer complete: ${importedAddons} addon(s), ${importedPlugins} plugin(s), accounts, and settings imported.`
+            `Full transfer complete: ${importedAddons} addon(s), ${importedPlugins} plugin(s), ${importedCustomLists} list(s), ${importedWatchlist} watchlist, ${importedWatched} watched, ${importedHistory} history, plus all accounts, provider URLs, and settings.`
           );
         } else if (res.status === 'expired' || res.status === 'invalid') {
           window.clearInterval(timer);
@@ -92,9 +99,18 @@ export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose 
   const handleManualImport = () => {
     try {
       const parsed = JSON.parse(pasteJson);
-      const { importedAddons, importedPlugins } = applyTransferPayload(parsed);
+      const {
+        importedAddons,
+        importedPlugins,
+        importedWatched,
+        importedWatchlist,
+        importedHistory,
+        importedCustomLists,
+      } = applyTransferPayload(parsed);
       setStatus('imported');
-      setSummary(`Imported ${importedAddons} addon(s) and ${importedPlugins} plugin(s) from JSON.`);
+      setSummary(
+        `Imported ${importedAddons} addon(s), ${importedPlugins} plugin(s), ${importedCustomLists} list(s), ${importedWatchlist} watchlist, ${importedWatched} watched, and ${importedHistory} history entries from JSON.`
+      );
       setPasteJson('');
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : 'Invalid JSON');
@@ -117,8 +133,9 @@ export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose 
         </div>
 
         <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>
-          One-way, one-time transfer: scan this QR code with your phone to open Flux and send your
-          addons, plugins, logins, debrid keys, and settings straight to this browser.
+          One-way, one-time full sync: scan this QR code inside Flux (Settings → Trakt, Simkl &amp;
+          Lists → Scan FluxWeb QR) to transfer addons, plugins, Trakt, Simkl, AniList, Stremio Core,
+          debrid &amp; API keys, provider URLs, watchlist, watched history, ratings, lists, and settings.
         </p>
 
         {status === 'imported' ? (

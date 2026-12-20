@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { Bookmark, Home, Puzzle, QrCode, Search, Settings } from 'lucide-react';
+import { Bookmark, Home, Puzzle, QrCode, Search, Settings, Tv } from 'lucide-react';
 
 export type RouteName = 'home' | 'search' | 'library' | 'addons' | 'settings' | 'title';
 
@@ -87,6 +87,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
             />
           </div>
+
+          <a
+            href="/tv"
+            className="iconpill"
+            title="Switch to TV / Legacy Browser Mode"
+            aria-label="Switch to TV / Legacy Browser Mode"
+          >
+            <Tv size={15} />
+          </a>
 
           <button
             type="button"
