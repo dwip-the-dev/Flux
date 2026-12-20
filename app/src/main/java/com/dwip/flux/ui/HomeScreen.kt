@@ -364,9 +364,28 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // No pull-to-refresh in the app yet; refresh orb is the explicit affordance.
+            // No pull-to-refresh in the app yet; refresh orb is the explicit hard-refresh affordance.
+            val orbSpinAngle = if (state.loading) {
+                val spinTransition = rememberInfiniteTransition(label = "homeRefreshSpin")
+                val angle by spinTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart),
+                    label = "homeRefreshAngle",
+                )
+                angle
+            } else {
+                0f
+            }
             LiquidGlassOrb(onClick = onRefresh, backdrop = ambientBackdrop) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Color.White, modifier = Modifier.size(20.dp))
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = "Refresh",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = orbSpinAngle },
+                )
             }
             Spacer(modifier = Modifier.width(8.dp))
 

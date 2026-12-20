@@ -23,6 +23,10 @@ object FluxMetadataEnricher {
     private val UA = mapOf("User-Agent" to "FluxApp/1.0 (https://github.com/dwip-the-dev/Flux)")
     private val cache = ConcurrentHashMap<String, Result>()
 
+    fun clearCache() {
+        cache.clear()
+    }
+
     suspend fun enrich(
         title: String,
         year: String?,

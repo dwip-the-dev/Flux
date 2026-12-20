@@ -688,7 +688,7 @@ private fun FluxRoot(
                                             ambientTint = vm.heroTint,
                                             onHeroArtworkChanged = { heroArtworkUrl = it },
                                             onSelectFilter = vm::setHomeFilter,
-                                            onRefresh = vm::loadHome,
+                                            onRefresh = vm::hardRefreshHome,
                                             onOpenSearch = { activeTab = 1 },
                                             onOpenAddons = { activeTab = 3 },
                                             onItemClick = vm::openDetail,

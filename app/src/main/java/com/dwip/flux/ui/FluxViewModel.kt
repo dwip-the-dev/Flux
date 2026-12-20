@@ -106,6 +106,7 @@ import com.dwip.flux.data.VidSrcMoonGetterSource
 import com.dwip.flux.data.StreambertSource
 import com.dwip.flux.data.YtsSource
 import java.io.File
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -1020,7 +1021,40 @@ class FluxViewModel : ViewModel() {
         )
     }
 
-    fun loadHome(silent: Boolean = false) {
+    fun hardRefreshHome() {
+        homeLoadJob?.cancel()
+        top10Seq++
+        top10Movies = emptyList()
+        top10Shows = emptyList()
+        detailCache.clear()
+        Hdhub4uSource.clearCache()
+        FourKhdhubSource.clearCache()
+        YtsSource.clearCache()
+        FluxMovieBoxResolver.clearCaches()
+        FluxCastleResolver.clearCaches()
+        FluxStreamflixResolver.clearCaches()
+        StreambertSource.clearIdCache()
+        FluxMetadataEnricher.clearCache()
+        StremioAddonClient.clearCache()
+        ArtworkTintExtractor.clearCache()
+        heroTint = null
+        prefs.clearHomeCache()
+        runCatching { Coil.imageLoader(FluxApp.instance).memoryCache?.clear() }
+        customListRows = emptyList()
+        // Clear cached UI rows right away so the user sees a real hard reload
+        // instead of stale cached cards while fresh data downloads.
+        homeState = HomeUiState(filter = homeState.filter, loading = true, error = null)
+        loadHome(silent = false, hardRefresh = true)
+        refreshSubscribedSeries()
+        refreshCustomLists(hardRefresh = true)
+        if (prefs.isTraktConnected) {
+            syncTraktFull(silent = true)
+        } else if (prefs.isSimklConnected) {
+            syncSimklFull(silent = true)
+        }
+    }
+
+    fun loadHome(silent: Boolean = false, hardRefresh: Boolean = false) {
         // Supersede any in-flight load (e.g. profile switch): the cancelled
         // load must not publish its rows/cache over the newer load's.
         homeLoadJob?.cancel()
@@ -1030,108 +1064,117 @@ class FluxViewModel : ViewModel() {
                 error = if (silent && homeState.rows.isNotEmpty()) null else homeState.error,
             )
             try {
+                if (hardRefresh) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { Coil.imageLoader(FluxApp.instance).diskCache?.clear() }
+                    }
+                }
                 val curProfile = activeProfile
                 val blockedSet = curProfile.blockedAddonIds.toSet()
                 val enabledAddons = addons.filter { it.enabled && it.id !in blockedSet }
-                val addonTasks = enabledAddons.flatMap { addon ->
-                    addon.catalogs
-                        .filterNot { it.id.contains("search", true) || it.id == "kitsu-anime-list" }
-                        .take(3)
-                        .map { cat ->
-                            async {
-                                val rawList = runCatching { StremioAddonClient.fetchCatalog(addon, cat) }.getOrDefault(emptyList())
-                                val list = rawList.filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                                if (list.isEmpty()) null
-                                else {
-                                    val filter = when {
-                                        cat.type.equals("anime", true) || addon.id.contains("kitsu", true) -> HomeFilter.ANIME
-                                        addon.id.contains("streaming", true) || addon.id.contains("netflix", true) -> HomeFilter.STREAMING
-                                        cat.type.equals("series", true) -> HomeFilter.SERIES
-                                        else -> HomeFilter.MOVIES
+                val fetchContext = if (hardRefresh) Http.NoCacheContext else EmptyCoroutineContext
+                val (allRows, tmdb) = withContext(fetchContext) {
+                    val addonTasks = enabledAddons.flatMap { addon ->
+                        addon.catalogs
+                            .filterNot { it.id.contains("search", true) || it.id == "kitsu-anime-list" }
+                            .take(3)
+                            .map { cat ->
+                                async {
+                                    val rawList = runCatching { StremioAddonClient.fetchCatalog(addon, cat) }.getOrDefault(emptyList())
+                                    val list = rawList.filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                                    if (list.isEmpty()) null
+                                    else {
+                                        val filter = when {
+                                            cat.type.equals("anime", true) || addon.id.contains("kitsu", true) -> HomeFilter.ANIME
+                                            addon.id.contains("streaming", true) || addon.id.contains("netflix", true) -> HomeFilter.STREAMING
+                                            cat.type.equals("series", true) -> HomeFilter.SERIES
+                                            else -> HomeFilter.MOVIES
+                                        }
+                                        CatalogRow(
+                                            id = "${addon.id}:${cat.type}:${cat.id}",
+                                            title = cat.name,
+                                            subtitle = addon.name,
+                                            items = list.take(25),
+                                            category = filter,
+                                        )
                                     }
-                                    CatalogRow(
-                                        id = "${addon.id}:${cat.type}:${cat.id}",
-                                        title = cat.name,
-                                        subtitle = addon.name,
-                                        items = list.take(25),
-                                        category = filter,
-                                    )
                                 }
                             }
+                    }
+                    val hdhubDeferred = async {
+                        if (curProfile.isKids && "idx_hdhub" in blockedSet) emptyList()
+                        else runCatching { Hdhub4uSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    val fourkDeferred = async {
+                        if (curProfile.isKids && "idx_4khd" in blockedSet) emptyList()
+                        else runCatching { FourKhdhubSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    val archiveDeferred = async {
+                        if (!prefs.archiveSourceEnabled) emptyList()
+                        else runCatching { ArchiveOrgSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    val tmdbDeferred = async {
+                        if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
+                        else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    val ytsDeferred = async {
+                        if (!prefs.ytsSourceEnabled) emptyList()
+                        else runCatching { YtsSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    val knabenDeferred = async {
+                        if (!prefs.knabenSourceEnabled) emptyList()
+                        else runCatching { KnabenSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                    }
+                    // One row per user-configured generic WP site; a failing or
+                    // empty site contributes no row. genericSiteSources() derives
+                    // from genericSites in order, so zip keeps the display name.
+                    val genericDeferreds = genericSites.zip(genericSiteSources()).map { (site, source) ->
+                        async {
+                            val items = runCatching { source.home() }.getOrDefault(emptyList())
+                                .filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
+                            if (items.isEmpty()) null
+                            else CatalogRow(
+                                id = "idx_generic:${source.baseUrl}",
+                                title = site.first,
+                                subtitle = site.second,
+                                items = items.take(25),
+                                category = HomeFilter.ALL,
+                            )
                         }
-                }
-                val hdhubDeferred = async {
-                    if (curProfile.isKids && "idx_hdhub" in blockedSet) emptyList()
-                    else runCatching { Hdhub4uSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val fourkDeferred = async {
-                    if (curProfile.isKids && "idx_4khd" in blockedSet) emptyList()
-                    else runCatching { FourKhdhubSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val archiveDeferred = async {
-                    if (!prefs.archiveSourceEnabled) emptyList()
-                    else runCatching { ArchiveOrgSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val tmdbDeferred = async {
-                    if (!(prefs.tmdbSourceEnabled && prefs.tmdbApiKey.isNotBlank())) emptyList()
-                    else runCatching { TmdbSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val ytsDeferred = async {
-                    if (!prefs.ytsSourceEnabled) emptyList()
-                    else runCatching { YtsSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                val knabenDeferred = async {
-                    if (!prefs.knabenSourceEnabled) emptyList()
-                    else runCatching { KnabenSource.home() }.getOrDefault(emptyList()).filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                }
-                // One row per user-configured generic WP site; a failing or
-                // empty site contributes no row. genericSiteSources() derives
-                // from genericSites in order, so zip keeps the display name.
-                val genericDeferreds = genericSites.zip(genericSiteSources()).map { (site, source) ->
-                    async {
-                        val items = runCatching { source.home() }.getOrDefault(emptyList())
-                            .filter { Util.isAllowedForProfile(it, curProfile, blockedSet) }
-                        if (items.isEmpty()) null
-                        else CatalogRow(
-                            id = "idx_generic:${source.baseUrl}",
-                            title = site.first,
-                            subtitle = site.second,
-                            items = items.take(25),
-                            category = HomeFilter.ALL,
-                        )
                     }
-                }
 
-                val addonRows = addonTasks.awaitAll().filterNotNull()
-                val hdhub = hdhubDeferred.await()
-                val fourk = fourkDeferred.await()
-                val archive = archiveDeferred.await()
-                val tmdb = tmdbDeferred.await()
-                val yts = ytsDeferred.await()
-                val knaben = knabenDeferred.await()
-                val genericRows = genericDeferreds.awaitAll().filterNotNull()
+                    val addonRows = addonTasks.awaitAll().filterNotNull()
+                    val hdhub = hdhubDeferred.await()
+                    val fourk = fourkDeferred.await()
+                    val archive = archiveDeferred.await()
+                    val tmdbList = tmdbDeferred.await()
+                    val yts = ytsDeferred.await()
+                    val knaben = knabenDeferred.await()
+                    val genericRows = genericDeferreds.awaitAll().filterNotNull()
 
-                val allRows = buildList {
-                    addAll(addonRows)
-                    if (hdhub.isNotEmpty()) {
-                        add(CatalogRow("idx_hdhub", "HDHub4u Latest", "Direct Scraper", hdhub.take(25), HomeFilter.MOVIES))
+                    val assembled = buildList {
+                        addAll(addonRows)
+                        if (hdhub.isNotEmpty()) {
+                            add(CatalogRow("idx_hdhub", "HDHub4u Latest", "Direct Scraper", hdhub.take(25), HomeFilter.MOVIES))
+                        }
+                        if (fourk.isNotEmpty()) {
+                            add(CatalogRow("idx_4khd", "4KHDHub Latest", "Direct Scraper", fourk.take(25), HomeFilter.MOVIES))
+                        }
+                        if (archive.isNotEmpty()) {
+                            add(CatalogRow("idx_archive", "Internet Archive", "Internet Archive", archive.take(25), HomeFilter.MOVIES))
+                        }
+                        if (tmdbList.isNotEmpty()) {
+                            add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdbList.take(25), HomeFilter.ALL))
+                        }
+                        if (yts.isNotEmpty()) {
+                            add(CatalogRow("idx_yts", "YTS Latest", "YTS", yts.take(25), HomeFilter.MOVIES))
+                        }
+                        if (knaben.isNotEmpty()) {
+                            add(CatalogRow("idx_knaben", "Knaben Movies", "Knaben", knaben.take(25), HomeFilter.MOVIES))
+                        }
+                        addAll(genericRows)
                     }
-                    if (fourk.isNotEmpty()) {
-                        add(CatalogRow("idx_4khd", "4KHDHub Latest", "Direct Scraper", fourk.take(25), HomeFilter.MOVIES))
-                    }
-                    if (archive.isNotEmpty()) {
-                        add(CatalogRow("idx_archive", "Internet Archive", "Internet Archive", archive.take(25), HomeFilter.MOVIES))
-                    }
-                    if (tmdb.isNotEmpty()) {
-                        add(CatalogRow("idx_tmdb", "TMDB Trending", "TMDB", tmdb.take(25), HomeFilter.ALL))
-                    }
-                    if (yts.isNotEmpty()) {
-                        add(CatalogRow("idx_yts", "YTS Latest", "YTS", yts.take(25), HomeFilter.MOVIES))
-                    }
-                    if (knaben.isNotEmpty()) {
-                        add(CatalogRow("idx_knaben", "Knaben Movies", "Knaben", knaben.take(25), HomeFilter.MOVIES))
-                    }
-                    addAll(genericRows)
+                    assembled to tmdbList
                 }
 
                 // Child fetches swallow CancellationException via runCatching,
@@ -7243,7 +7286,7 @@ class FluxViewModel : ViewModel() {
         customListRows = customListRows.filterNot { it.config.id == id }
     }
 
-    fun refreshCustomLists() {
+    fun refreshCustomLists(hardRefresh: Boolean = false) {
         val active = customLists.filter { it.enabled }
         // Seq token: two overlapping refreshes (startup + user refresh)
         // share the same `active` list, so the equality check below alone
@@ -7254,7 +7297,8 @@ class FluxViewModel : ViewModel() {
             return
         }
         customListRows = active.map { CustomListRow(it, loading = true) }
-        viewModelScope.launch {
+        val fetchContext = if (hardRefresh) Http.NoCacheContext else EmptyCoroutineContext
+        viewModelScope.launch(fetchContext) {
             val loaded = active.map { cfg ->
                 async {
                     val res = SimklAndListsClient.fetchCustomListItems(
