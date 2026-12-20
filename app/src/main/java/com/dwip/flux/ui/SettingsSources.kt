@@ -56,6 +56,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -75,6 +76,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -336,23 +339,115 @@ internal fun SourcesSection(
             SettingsHairline()
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Preferred sources", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                var preferredMenuOpen by remember { mutableStateOf(false) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Preferred sources", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    if (preferredSourceLabels.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                preferredSourceLabels.toList().forEach { onToggleSourcePreferred(it, false) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("Clear (${preferredSourceLabels.size})", color = Color(0xFFFF8FA3), fontSize = 12.sp)
+                        }
+                    }
+                }
                 Text(
-                    "Streams from preferred sources are shown first.",
+                    "Streams from selected sources are prioritized first.",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textMuted,
                 )
                 if (preferredSourceOptions.isEmpty()) {
                     Text("No sources available.", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                 } else {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        preferredSourceOptions.forEach { label ->
-                            val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
-                            LiquidGlassChip(
-                                label = label,
-                                selected = selected,
-                                onClick = { onToggleSourcePreferred(label, !selected) },
-                                backdrop = backdrop,
+                    val selectedOrdered = remember(preferredSourceOptions, preferredSourceLabels) {
+                        preferredSourceOptions.filter { opt ->
+                            preferredSourceLabels.any { it.equals(opt, ignoreCase = true) }
+                        }
+                    }
+                    val summaryLabel = when {
+                        selectedOrdered.isEmpty() -> "Select preferred sources (None)"
+                        selectedOrdered.size <= 2 -> selectedOrdered.joinToString(", ")
+                        else -> "${selectedOrdered.size} selected · ${selectedOrdered.take(2).joinToString(", ")}…"
+                    }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                                .clickable { preferredMenuOpen = true }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = summaryLabel,
+                                color = if (selectedOrdered.isEmpty()) palette.textMuted else Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = if (preferredMenuOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Toggle preferred sources menu",
+                                tint = Color.White,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = preferredMenuOpen,
+                            onDismissRequest = { preferredMenuOpen = false },
+                            containerColor = Color(0xFF141724),
+                            modifier = Modifier.fillMaxWidth(0.78f),
+                        ) {
+                            preferredSourceOptions.forEach { label ->
+                                val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (selected) Color.White else Color.White.copy(alpha = 0.78f),
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            )
+                                            if (selected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "Selected",
+                                                    tint = palette.accentVariant,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = { onToggleSourcePreferred(label, !selected) },
+                                )
+                            }
+                            if (selectedOrdered.isNotEmpty()) {
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+                                DropdownMenuItem(
+                                    text = { Text("Clear all", color = Color(0xFFFF8FA3)) },
+                                    onClick = {
+                                        preferredSourceLabels.toList().forEach { onToggleSourcePreferred(it, false) }
+                                        preferredMenuOpen = false
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Done", color = palette.accentVariant, fontWeight = FontWeight.SemiBold) },
+                                onClick = { preferredMenuOpen = false },
                             )
                         }
                     }

@@ -140,6 +140,9 @@ class FluxViewModel : ViewModel() {
     private var simklPollJob: Job? = null
     private var stremioLinkJob: Job? = null
     private var stremioLinkSeq = 0
+    private var stremioSyncJob: Job? = null
+    private var stremioSyncSeq = 0
+    private val stremioSyncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var debridVerifyJob: Job? = null
     private var previewJob: Job? = null
     // Sequence tokens for untracked preview/debrid-cloud fetches: a cancelled
@@ -999,6 +1002,9 @@ class FluxViewModel : ViewModel() {
                 } else if (prefs.isSimklConnected) {
                     syncSimklFull(silent = true)
                 }
+                if (prefs.isStremioCoreConnected) {
+                    syncStremioFull(silent = true)
+                }
                 if (customLists.isNotEmpty()) {
                     refreshCustomLists()
                 }
@@ -1051,6 +1057,9 @@ class FluxViewModel : ViewModel() {
             syncTraktFull(silent = true)
         } else if (prefs.isSimklConnected) {
             syncSimklFull(silent = true)
+        }
+        if (prefs.isStremioCoreConnected) {
+            syncStremioFull(silent = true)
         }
     }
 
@@ -3854,6 +3863,16 @@ class FluxViewModel : ViewModel() {
                     if (prefs.isSimklConnected) {
                         SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop", parsedSeason, parsedEp)
                     }
+                    if (prefs.isStremioCoreConnected) {
+                        pushStremioLibraryItem(
+                            item = item,
+                            removed = false,
+                            progressMs = durationMs.coerceAtLeast(positionMs),
+                            durationMs = durationMs,
+                            season = parsedSeason,
+                            episode = parsedEp,
+                        )
+                    }
                 }
                 if (shouldAdvance) {
                     viewModelScope.launch { advanceNextUpAfterEpisode(item, parsedSeason, parsedEp) }
@@ -3898,6 +3917,14 @@ class FluxViewModel : ViewModel() {
                         if (prefs.isSimklConnected) {
                             SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, 95f, "stop")
                         }
+                        if (prefs.isStremioCoreConnected) {
+                            pushStremioLibraryItem(
+                                item = item,
+                                removed = false,
+                                progressMs = durationMs.coerceAtLeast(positionMs),
+                                durationMs = durationMs,
+                            )
+                        }
                     }
                 }
             }
@@ -3920,6 +3947,16 @@ class FluxViewModel : ViewModel() {
                 }
                 if (prefs.isSimklConnected) {
                     SimklAndListsClient.scrobblePlayback(prefs.simklClientId, prefs.simklAccessToken, item, pct, "pause", parsedSeason, parsedEp)
+                }
+                if (prefs.isStremioCoreConnected) {
+                    pushStremioLibraryItem(
+                        item = item,
+                        removed = false,
+                        progressMs = positionMs,
+                        durationMs = durationMs,
+                        season = parsedSeason,
+                        episode = parsedEp,
+                    )
                 }
             }
         }
@@ -4471,6 +4508,8 @@ class FluxViewModel : ViewModel() {
     fun switchProfile(profileId: String) {
         syncGeneration.incrementAndGet()
         simklSyncGeneration.incrementAndGet()
+        stremioSyncGeneration.incrementAndGet()
+        stremioSyncJob?.cancel()
         // Refresh single-flight caches are keyed by token, not profile: drop
         // them so a tuple minted for the previous profile's token is never
         // handed to the next profile's sync.
@@ -5081,7 +5120,7 @@ class FluxViewModel : ViewModel() {
         val candidate = LibraryWritePolicy.watchlistToggled(watchlist, item)
         watchlist = candidate
         enqueueLibraryPersist("watchlist") { prefs.replaceWatchlist(candidate) }
-        if (prefs.isTraktConnected || prefs.isSimklConnected) {
+        if (prefs.isTraktConnected || prefs.isSimklConnected || prefs.isStremioCoreConnected) {
             launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.syncWatchlist(
@@ -5096,6 +5135,15 @@ class FluxViewModel : ViewModel() {
                 }
                 if (prefs.isSimklConnected) {
                     SimklAndListsClient.setWatchlist(prefs.simklClientId, prefs.simklAccessToken, item, inWatchlist = !wasIn)
+                }
+                if (prefs.isStremioCoreConnected) {
+                    val key = (item.imdbId ?: item.id).trim()
+                    val activeInHist = history.any { (it.item.imdbId ?: it.item.id) == key && !it.isNextUp }
+                    val stillWatched = key in watchedIds
+                    pushStremioLibraryItem(
+                        item = item,
+                        removed = wasIn && !activeInHist && !stillWatched,
+                    )
                 }
             }
         }
@@ -5320,7 +5368,7 @@ class FluxViewModel : ViewModel() {
             prefs.replaceWatchedIds(candidateIds)
             prefs.saveWatchedRecords(candidateRecords)
         }
-        if (prefs.isTraktConnected || prefs.isSimklConnected) {
+        if (prefs.isTraktConnected || prefs.isSimklConnected || prefs.isStremioCoreConnected) {
             launchRemoteWrite {
                 if (prefs.isTraktConnected) {
                     TraktClient.syncWatched(
@@ -5335,6 +5383,14 @@ class FluxViewModel : ViewModel() {
                 }
                 if (prefs.isSimklConnected) {
                     SimklAndListsClient.markWatched(prefs.simklClientId, prefs.simklAccessToken, item, watched = nextWatched)
+                }
+                if (prefs.isStremioCoreConnected) {
+                    pushStremioLibraryItem(
+                        item = item,
+                        removed = !nextWatched && !isInWatchlist(item.id),
+                        progressMs = if (nextWatched) 5_400_000L else 0L,
+                        durationMs = 5_400_000L,
+                    )
                 }
             }
         }
@@ -5393,6 +5449,16 @@ class FluxViewModel : ViewModel() {
             }
             if (prefs.isSimklConnected) {
                 SimklAndListsClient.markWatched(prefs.simklClientId, prefs.simklAccessToken, item, episode.season, episode.episode, watched = nextWatched)
+            }
+            if (prefs.isStremioCoreConnected && nextWatched) {
+                pushStremioLibraryItem(
+                    item = item,
+                    removed = false,
+                    progressMs = 2_520_000L,
+                    durationMs = 2_520_000L,
+                    season = episode.season,
+                    episode = episode.episode,
+                )
             }
         }
         // Next-up advance is local-only (detail fetch + history persist);
@@ -5571,6 +5637,7 @@ class FluxViewModel : ViewModel() {
                                 deepLinkBanner = msg
                             }
                             if (newAddon.catalogs.isNotEmpty()) loadHome()
+                            if (prefs.isStremioCoreConnected) syncStremioFull(silent = true)
                         }
                         is StremioAddonClient.InstallResult.NuvioRepo -> {
                             val newIds = result.plugins.map { it.id }.toSet()
@@ -7072,6 +7139,9 @@ class FluxViewModel : ViewModel() {
     fun disconnectStremioCore() {
         stremioLinkSeq++
         stremioLinkJob?.cancel()
+        stremioSyncSeq++
+        stremioSyncJob?.cancel()
+        stremioSyncGeneration.incrementAndGet()
         stremioLinkBusy = false
         stremioLinkCode = null
         prefs.stremioCoreAuthKey = ""
@@ -7095,57 +7165,94 @@ class FluxViewModel : ViewModel() {
         } else {
             "Signed in to Stremio"
         }
-        syncStremioAddonsFromAccount(cleanKey)
+        syncStremioFull(silent = false)
     }
 
     /**
-     * Pulls the account's installed add-ons (addonCollectionGet) into the
-     * local addon list: existing entries matched by base URL are refreshed
-     * from their manifests (user enabled/builtIn/querySuffix preserved),
-     * new account add-ons are appended enabled. Local-only add-ons are kept.
+     * Full 2-way Stremio sync:
+     * 1) Pulls/pushes add-on collection (`addonCollectionGet` / `addonCollectionSet`).
+     * 2) Pulls/pushes library + watchlist + watch progress (`datastoreMeta` /
+     *    `datastoreGet` / `datastorePut`).
      */
-    private fun syncStremioAddonsFromAccount(authKey: String) {
-        viewModelScope.launch {
-            val resp = try {
-                Http.request(
-                    url = "${StremioCoreSync.API_BASE}/addonCollectionGet",
-                    method = "POST",
-                    headers = mapOf(
-                        "Origin" to "https://app.strem.io",
-                        "Referer" to "https://app.strem.io/",
-                    ),
-                    body = StremioCoreSync.addonCollectionGetPayload(authKey),
-                    contentType = "application/json",
-                )
+    fun syncStremioFull(silent: Boolean = false) {
+        val authKey = prefs.stremioCoreAuthKey.trim()
+        if (authKey.isBlank()) return
+        val gen = stremioSyncGeneration.get()
+        stremioSyncJob?.cancel()
+        val mySeq = ++stremioSyncSeq
+        if (!silent) {
+            stremioCoreBusy = true
+            stremioCoreMessage = "Syncing with Stremio…"
+        }
+        stremioSyncJob = viewModelScope.launch {
+            fun isCurrent() =
+                gen == stremioSyncGeneration.get() &&
+                    mySeq == stremioSyncSeq &&
+                    prefs.stremioCoreAuthKey.trim() == authKey
+
+            try {
+                val (pulledAddons, pushedAddons, newCatalogs) = syncStremioAddonsTwoWay(authKey, gen, mySeq)
+                if (!isCurrent()) return@launch
+                val (pulledLib, pushedLib) = syncStremioLibraryTwoWay(authKey, gen, mySeq)
+                if (!isCurrent()) return@launch
+                stremioCoreBusy = false
+                if (!silent || pulledAddons > 0 || pushedAddons > 0 || pulledLib > 0 || pushedLib > 0) {
+                    stremioCoreMessage = "Synced Stremio · ↓$pulledAddons ↑$pushedAddons addons · ↓$pulledLib ↑$pushedLib library"
+                }
+                if (newCatalogs) loadHome(silent = true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                return@launch
+            } catch (e: Exception) {
+                if (!isCurrent()) return@launch
+                stremioCoreBusy = false
+                if (!silent) {
+                    stremioCoreMessage = "Stremio sync failed: ${e.message ?: "network error"}"
+                }
             }
-            if (resp.code !in 200..299) return@launch
-            // User disconnected or re-connected with another key mid-flight.
-            if (prefs.stremioCoreAuthKey != authKey) return@launch
-            val synced = StremioCoreSync.parseAddonCollection(resp.body)
-            if (synced.isEmpty()) return@launch
-            // Normalized merge key: scheme/casing/trailing-slash variants
-            // of one addon (incl. a legacy manually-installed http://
-            // public addon vs its https:// synced copy) must collapse to
-            // a single key, or the same addon persists twice.
-            fun keyOf(config: com.dwip.flux.data.StremioAddonConfig): String =
-                (StremioAddonClient.normalizeAddonBaseUrl(config.baseUrl)
-                    ?: config.baseUrl.trim().trimEnd('/').removeSuffix("/manifest.json"))
-                    .trimEnd('/').lowercase()
+        }
+    }
+
+    private suspend fun stremioApiPost(endpoint: String, body: String): Http.ApiResponse =
+        Http.request(
+            url = "${StremioCoreSync.API_BASE}/$endpoint",
+            method = "POST",
+            headers = mapOf(
+                "Origin" to "https://app.strem.io",
+                "Referer" to "https://app.strem.io/",
+            ),
+            body = body,
+            contentType = "application/json",
+        )
+
+    private suspend fun syncStremioAddonsTwoWay(
+        authKey: String,
+        gen: Long,
+        mySeq: Int,
+    ): Triple<Int, Int, Boolean> {
+        val resp = runCatching {
+            stremioApiPost("addonCollectionGet", StremioCoreSync.addonCollectionGetPayload(authKey))
+        }.getOrNull() ?: return Triple(0, 0, false)
+        if (resp.code !in 200..299) return Triple(0, 0, false)
+        if (gen != stremioSyncGeneration.get() || mySeq != stremioSyncSeq || prefs.stremioCoreAuthKey.trim() != authKey) {
+            return Triple(0, 0, false)
+        }
+
+        val synced = StremioCoreSync.parseAddonCollection(resp.body)
+        fun keyOf(config: com.dwip.flux.data.StremioAddonConfig): String =
+            (StremioAddonClient.normalizeAddonBaseUrl(config.baseUrl)
+                ?: config.baseUrl.trim().trimEnd('/').removeSuffix("/manifest.json"))
+                .trimEnd('/').lowercase()
+
+        var pulledCount = 0
+        var hasNewCatalogs = false
+        if (synced.isNotEmpty()) {
             val incomingByKey = synced.associateBy { keyOf(it) }
-            var updated = 0
             val merged = addons.map { existing ->
                 val incoming = incomingByKey[keyOf(existing)]
                 if (incoming == null) {
                     existing
                 } else {
-                    updated++
                     existing.copy(
-                        // Adopt the normalized (https-upgraded) base so a
-                        // legacy cleartext entry is upgraded in place.
                         baseUrl = incoming.baseUrl.ifBlank { existing.baseUrl },
                         name = incoming.name,
                         description = incoming.description.ifBlank { existing.description },
@@ -7161,11 +7268,174 @@ class FluxViewModel : ViewModel() {
             }
             val existingKeys = merged.map { keyOf(it) }.toSet()
             val added = synced.filter { keyOf(it) !in existingKeys }
-            if (added.isEmpty() && updated == 0) return@launch
-            val result = merged + added
-            addons = result
-            prefs.saveAddons(result)
-            stremioCoreMessage = "${stremioCoreMessage} · synced ${synced.size} add-ons from your account"
+            pulledCount = added.size
+            if (added.isNotEmpty() || merged != addons) {
+                hasNewCatalogs = added.any { it.catalogs.isNotEmpty() }
+                val result = merged + added
+                addons = result
+                prefs.saveAddons(result)
+            }
+        }
+
+        // Push any local enabled non-builtIn addons not present in Stremio's collection
+        val incomingKeys = synced.map { keyOf(it) }.toSet()
+        val localMissing = addons.filter { !it.builtIn && it.enabled && keyOf(it) !in incomingKeys }
+        var pushedCount = 0
+        if (localMissing.isNotEmpty()) {
+            val manifests = coroutineScope {
+                localMissing.map { addon ->
+                    async {
+                        val manifestUrl = addon.manifestUrl
+                        val fetched = runCatching {
+                            val page = Http.get(manifestUrl, acceptJson = true, totalTimeoutMs = 4_000L)
+                            if (page.code in 200..299 && page.body.isNotBlank()) {
+                                org.json.JSONObject(page.body)
+                            } else null
+                        }.getOrNull()
+                        keyOf(addon) to fetched
+                    }
+                }.awaitAll().mapNotNull { (k, v) -> v?.let { k to it } }.toMap()
+            }
+            val (mergedArray, newPushed) = StremioCoreSync.mergeAddonCollectionForPush(
+                rawCollectionJson = resp.body,
+                localAddons = addons,
+                fetchedManifestsByKey = manifests,
+            )
+            if (newPushed > 0) {
+                val setResp = runCatching {
+                    stremioApiPost(
+                        "addonCollectionSet",
+                        StremioCoreSync.addonCollectionSetPayload(authKey, mergedArray),
+                    )
+                }.getOrNull()
+                if (setResp != null && setResp.code in 200..299 &&
+                    StremioCoreSync.parseAuthError(setResp.body) == null
+                ) {
+                    pushedCount = newPushed
+                }
+            }
+        }
+        return Triple(pulledCount, pushedCount, hasNewCatalogs)
+    }
+
+    private suspend fun syncStremioLibraryTwoWay(
+        authKey: String,
+        gen: Long,
+        mySeq: Int,
+    ): Pair<Int, Int> {
+        val metaResp = runCatching {
+            stremioApiPost(
+                "datastoreMeta",
+                StremioCoreSync.datastoreMetaPayload(authKey, StremioCoreSync.LIBRARY_COLLECTION),
+            )
+        }.getOrNull()
+        val remoteIds = if (metaResp != null && metaResp.code in 200..299) {
+            StremioCoreSync.parseDatastoreMetaIds(metaResp.body)
+        } else {
+            emptyList()
+        }
+
+        val remoteItems = mutableListOf<com.dwip.flux.data.CoreLibraryItem>()
+        for (chunk in remoteIds.chunked(200)) {
+            val getResp = runCatching {
+                stremioApiPost(
+                    "datastoreGet",
+                    StremioCoreSync.datastoreGetPayload(authKey, StremioCoreSync.LIBRARY_COLLECTION, chunk),
+                )
+            }.getOrNull() ?: continue
+            if (getResp.code in 200..299) {
+                remoteItems += StremioCoreSync.parseDatastoreItems(getResp.body)
+            }
+        }
+
+        if (gen != stremioSyncGeneration.get() || mySeq != stremioSyncSeq || prefs.stremioCoreAuthKey.trim() != authKey) {
+            return 0 to 0
+        }
+
+        val plan = StremioCoreSync.planTwoWayLibrarySync(
+            localWatchlist = watchlist,
+            localHistory = history,
+            localWatchedIds = watchedIds,
+            localWatchedEpisodes = watchedEpisodes,
+            remoteItems = remoteItems,
+        )
+
+        if (plan.mergedWatchlist !== watchlist) {
+            val candidate = plan.mergedWatchlist
+            watchlist = candidate
+            enqueueLibraryPersist("watchlist") { prefs.replaceWatchlist(candidate) }
+        }
+        if (plan.mergedHistory !== history) {
+            val candidate = plan.mergedHistory
+            history = candidate
+            enqueueLibraryPersist("history") { prefs.replaceHistory(candidate) }
+        }
+        if (plan.mergedWatchedIds !== watchedIds) {
+            val candidate = plan.mergedWatchedIds
+            watchedIds = candidate
+            enqueueLibraryPersist("watched") { prefs.replaceWatchedIds(candidate) }
+        }
+        if (plan.mergedWatchedEpisodes !== watchedEpisodes) {
+            val candidate = plan.mergedWatchedEpisodes
+            watchedEpisodes = candidate
+            enqueueLibraryPersist("episodes") { prefs.saveWatchedEpisodes(candidate) }
+        }
+
+        var pushedCount = 0
+        for (batch in plan.toPush.chunked(100)) {
+            val putResp = runCatching {
+                stremioApiPost(
+                    "datastorePut",
+                    StremioCoreSync.datastorePutPayload(
+                        authKey = authKey,
+                        collection = StremioCoreSync.LIBRARY_COLLECTION,
+                        changes = batch,
+                        includeMetadata = true,
+                    ),
+                )
+            }.getOrNull() ?: continue
+            if (putResp.code in 200..299 && StremioCoreSync.parseDatastorePutResult(putResp.body)) {
+                pushedCount += batch.size
+            }
+        }
+        return plan.pulledCount to pushedCount
+    }
+
+    private suspend fun pushStremioLibraryItem(
+        item: MediaItem,
+        removed: Boolean,
+        progressMs: Long? = null,
+        durationMs: Long? = null,
+        season: Int? = null,
+        episode: Int? = null,
+    ) {
+        val authKey = prefs.stremioCoreAuthKey.trim()
+        if (authKey.isBlank()) return
+        val key = (item.imdbId ?: item.id).trim()
+        if (key.isBlank()) return
+        val videoId = if (season != null && episode != null) "$key:$season:$episode" else key
+        val change = com.dwip.flux.data.CoreLibraryItem(
+            id = key,
+            removed = removed,
+            name = item.title,
+            type = if (item.kind == MediaKind.SERIES) "series" else "movie",
+            poster = item.poster,
+            year = item.year,
+            lastWatchedMs = if (removed) null else System.currentTimeMillis(),
+            progressMs = progressMs,
+            durationMs = durationMs,
+            videoId = videoId,
+        )
+        runCatching {
+            stremioApiPost(
+                "datastorePut",
+                StremioCoreSync.datastorePutPayload(
+                    authKey = authKey,
+                    collection = StremioCoreSync.LIBRARY_COLLECTION,
+                    changes = listOf(change),
+                    includeMetadata = true,
+                ),
+            )
         }
     }
 

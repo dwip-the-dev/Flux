@@ -478,7 +478,7 @@ object Http {
         totalTimeoutMs: Long = SCRAPE_TOTAL_TIMEOUT_MS,
         noCache: Boolean = false,
     ): Page = withContext(Dispatchers.IO) {
-        val forceNoCache = noCache || coroutineContext[NoCacheContext] != null
+        val forceNoCache = noCache || coroutineContext[NoCacheContext.Key] != null
         var current = url.trim().replace(" ", "%20")
         var ref = referer?.takeIf { isValidHeaderValue(it) }
         var lastCode = 0
@@ -675,7 +675,7 @@ object Http {
         body: String? = null,
         contentType: String = "application/x-www-form-urlencoded",
     ): ApiResponse = withContext(Dispatchers.IO) {
-        val forceNoCache = coroutineContext[NoCacheContext] != null
+        val forceNoCache = coroutineContext[NoCacheContext.Key] != null
         val parsed = parseUrlInput(url) ?: return@withContext ApiResponse(0, url, "")
         var currentMethod = method.trim().uppercase().ifBlank { "GET" }
         if (!isValidMethod(currentMethod)) return@withContext ApiResponse(0, url, "")

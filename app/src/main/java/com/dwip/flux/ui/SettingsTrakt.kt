@@ -210,6 +210,8 @@ internal fun TraktPanel(
     stremioLinkCode: String? = null,
     stremioCoreConnected: Boolean = false,
     stremioCoreEmail: String = "",
+    stremioCoreBusy: Boolean = false,
+    onSyncStremioNow: () -> Unit = {},
     onDisconnectStremioCore: () -> Unit = {},
     appUpdateMessage: String? = null,
     appUpdateChecking: Boolean = false,
@@ -619,6 +621,19 @@ internal fun TraktPanel(
                             TextButton(onClick = onDisconnectStremioCore) {
                                 Text("Disconnect", color = Color(0xFFFF8FA3))
                             }
+                        }
+                        LiquidGlassButton(
+                            onClick = { if (!stremioCoreBusy) onSyncStremioNow() },
+                            backdrop = backdrop,
+                            primaryWhite = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = if (stremioCoreBusy) "Syncing Stremio…" else "Sync Now (2-Way)",
+                                color = Color.Black,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                            )
                         }
                     }
                     if (!stremioCoreConnected) {

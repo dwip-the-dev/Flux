@@ -1,6 +1,12 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.CoreLibraryItem
+import com.dwip.flux.data.HistoryEntry
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+import com.dwip.flux.data.SourceId
+import com.dwip.flux.data.StremioAddonConfig
+import com.dwip.flux.data.StremioCatalogRef
 import com.dwip.flux.data.StremioCoreSync
 import org.json.JSONArray
 import org.json.JSONObject
@@ -809,6 +815,124 @@ class StremioCoreSyncTest {
         assertFalse(StremioCoreSync.parseDatastorePutResult(deep))
         assertNull(StremioCoreSync.parseAuthResponse(deep))
         assertTrue(StremioCoreSync.parseLinkReadResponse(deep) is StremioCoreSync.LinkReadResult.Pending)
+    }
+
+    @Test
+    fun `datastoreMetaPayload and parseDatastoreMetaIds roundtrip pairs and objects`() {
+        val req = JSONObject(StremioCoreSync.datastoreMetaPayload("key1", "libraryItem"))
+        assertEquals("key1", req.optString("authKey"))
+        assertEquals("libraryItem", req.optString("collection"))
+
+        val ids = StremioCoreSync.parseDatastoreMetaIds(
+            """{"result":[["tt0111161",1700000000],["tt0068646",1700000100],"tt0111161"]}""",
+        )
+        assertEquals(listOf("tt0111161", "tt0068646"), ids)
+    }
+
+    @Test
+    fun `mergeAddonCollectionForPush preserves remote addons and appends new local ones`() {
+        val rawRemote = """
+            {
+              "result": {
+                "addons": [
+                  {"transportUrl":"https://v3-cinemeta.strem.io/manifest.json","transportName":"Cinemeta","manifest":{"id":"com.linvo.cinemeta","name":"Cinemeta"}}
+                ]
+              }
+            }
+        """.trimIndent()
+        val local = listOf(
+            StremioAddonConfig(
+                id = "com.linvo.cinemeta",
+                name = "Cinemeta",
+                baseUrl = "https://v3-cinemeta.strem.io",
+                enabled = true,
+                builtIn = true,
+            ),
+            StremioAddonConfig(
+                id = "org.torrentio",
+                name = "Torrentio",
+                baseUrl = "https://torrentio.strem.fun",
+                enabled = true,
+                builtIn = false,
+                supportsStreams = true,
+                streamTypes = listOf("movie", "series"),
+                catalogs = listOf(StremioCatalogRef(type = "movie", id = "top", name = "Top", supportsSearch = true)),
+            ),
+            StremioAddonConfig(
+                id = "org.disabled",
+                name = "Disabled",
+                baseUrl = "https://disabled.example.com",
+                enabled = false,
+                builtIn = false,
+            ),
+        )
+        val (arr, pushedCount) = StremioCoreSync.mergeAddonCollectionForPush(rawRemote, local)
+        assertEquals(1, pushedCount)
+        assertEquals(2, arr.length())
+        assertEquals("https://torrentio.strem.fun/manifest.json", arr.getJSONObject(1).optString("transportUrl"))
+        assertEquals("Torrentio", arr.getJSONObject(1).getJSONObject("manifest").optString("name"))
+    }
+
+    @Test
+    fun `planTwoWayLibrarySync pulls remote additions and pushes new local items`() {
+        val localMovie = MediaItem(
+            id = "tt1000001",
+            imdbId = "tt1000001",
+            title = "Local Only Movie",
+            kind = MediaKind.MOVIE,
+            source = SourceId.STREMIO_ADDON,
+        )
+        val localShow = MediaItem(
+            id = "tt2000002",
+            imdbId = "tt2000002",
+            title = "Shared Show",
+            kind = MediaKind.SERIES,
+            source = SourceId.STREMIO_ADDON,
+        )
+        val plan = StremioCoreSync.planTwoWayLibrarySync(
+            localWatchlist = listOf(localMovie, localShow),
+            localHistory = listOf(
+                HistoryEntry(
+                    item = localShow,
+                    positionMs = 120_000L,
+                    durationMs = 2_400_000L,
+                    updatedAt = 1_700_000_000_000L,
+                    episodeLabel = "S1 E1",
+                    season = 1,
+                    episode = 1,
+                ),
+            ),
+            localWatchedIds = setOf("tt1000001"),
+            localWatchedEpisodes = emptyMap(),
+            remoteItems = listOf(
+                CoreLibraryItem(
+                    id = "tt3000003",
+                    removed = false,
+                    name = "Remote Only Series",
+                    type = "series",
+                    year = "2024",
+                    lastWatchedMs = 1_700_001_000_000L,
+                    progressMs = 600_000L,
+                    durationMs = 2_400_000L,
+                    videoId = "tt3000003:2:3",
+                ),
+                CoreLibraryItem(
+                    id = "tt2000002",
+                    removed = false,
+                    name = "Shared Show",
+                    type = "series",
+                    lastWatchedMs = 1_700_002_000_000L,
+                    progressMs = 2_300_000L,
+                    durationMs = 2_400_000L,
+                    videoId = "tt2000002:1:2",
+                ),
+            ),
+        )
+        assertTrue(plan.mergedWatchlist.any { it.id == "tt3000003" })
+        assertTrue(plan.mergedWatchedEpisodes["tt2000002"]?.contains("S01E02") == true)
+        assertTrue(plan.mergedHistory.any { it.item.id == "tt3000003" && it.season == 2 && it.episode == 3 })
+        assertTrue(plan.toPush.any { it.id == "tt1000001" })
+        assertTrue(plan.pulledCount >= 3)
     }
 
     private fun JSONArray.toStringList(): List<String> =
