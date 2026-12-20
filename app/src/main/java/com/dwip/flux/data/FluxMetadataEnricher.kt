@@ -1,23 +1,27 @@
 package com.dwip.flux.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Zero-key cast/overview enrichment for the detail screen, ported from
  * fluxWeb's person.mjs (TVMaze for series, Wikidata for movies). Cinemeta's
  * own cast list is tiny (3 names) and has no portraits, which made the app's
- * Cast row look empty. Runs bounded and degrades to empty on any failure.
+ * Cast row look empty. Runs in parallel under a tight 2.8s cap with memory cache.
  */
 object FluxMetadataEnricher {
 
     data class Result(val cast: List<CastMember> = emptyList(), val overview: String? = null)
 
     private val UA = mapOf("User-Agent" to "FluxApp/1.0 (https://github.com/dwip-the-dev/Flux)")
+    private val cache = ConcurrentHashMap<String, Result>()
 
     suspend fun enrich(
         title: String,
@@ -25,33 +29,50 @@ object FluxMetadataEnricher {
         imdbId: String?,
         kind: MediaKind,
     ): Result = withContext(Dispatchers.IO) {
+        val cacheKey = "${kind.name}|${imdbId ?: ""}|${title.lowercase()}"
+        cache[cacheKey]?.let { return@withContext it }
+
         val cast = mutableListOf<CastMember>()
         var overview: String? = null
-        withTimeoutOrNull(8_000L) {
-            if (kind == MediaKind.SERIES) {
-                val tv = tvMazeShow(title, imdbId)
+        withTimeoutOrNull(2_800L) {
+            coroutineScope {
+                val tvDeferred = async {
+                    if (kind == MediaKind.SERIES || imdbId.isNullOrBlank()) tvMazeShow(title, imdbId) else null
+                }
+                val wikiDeferred = async {
+                    if (!imdbId.isNullOrBlank()) wikidataCast(imdbId) else emptyList()
+                }
+                val wpDeferred = async { wikipediaSummary(title) }
+
+                val tv = tvDeferred.await()
                 if (tv != null) {
                     overview = cleanHtml(tv.optString("summary"))
                     val id = tv.optInt("id")
                     if (id > 0) cast += tvMazeCast(id)
                 }
-            }
-            if (cast.isEmpty() && !imdbId.isNullOrBlank()) cast += wikidataCast(imdbId)
-            if (cast.isEmpty()) cast += tvMazeCastByTitle(title)
-            if (overview.isNullOrBlank()) {
-                overview = wikipediaSummary(title) ?: tvMazeSummaryByTitle(title)
+                if (cast.isEmpty()) cast += wikiDeferred.await()
+                if (overview.isNullOrBlank()) overview = wpDeferred.await()
             }
         }
-        Result(cast.distinctBy { it.name.lowercase() }.take(24), overview?.takeIf { it.isNotBlank() })
+        val res = Result(cast.distinctBy { it.name.lowercase() }.take(24), overview?.takeIf { it.isNotBlank() })
+        if (res.cast.isNotEmpty() || !res.overview.isNullOrBlank()) {
+            if (cache.size > 120) cache.clear()
+            cache[cacheKey] = res
+        }
+        res
     }
 
     private suspend fun getJson(url: String, headers: Map<String, String> = UA): JSONObject? = runCatching {
-        val res = Http.request(url, headers = headers)
+        val res = Http.get(
+            url,
+            acceptJson = headers["Accept"]?.contains("json") == true || !url.contains("sparql"),
+            totalTimeoutMs = 2_400L,
+        )
         if (res.code in 200..299 && res.body.isNotBlank()) JSONObject(res.body) else null
     }.getOrNull()
 
     private suspend fun getArray(url: String, headers: Map<String, String> = UA): JSONArray? = runCatching {
-        val res = Http.request(url, headers = headers)
+        val res = Http.get(url, acceptJson = true, totalTimeoutMs = 2_400L)
         if (res.code in 200..299 && res.body.isNotBlank()) JSONArray(res.body) else null
     }.getOrNull()
 

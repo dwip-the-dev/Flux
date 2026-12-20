@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil.Coil
+import com.dwip.flux.BuildConfig
 import com.dwip.flux.FluxApp
 import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.ArtworkTintExtractor
@@ -165,6 +166,7 @@ class FluxViewModel : ViewModel() {
     private var debridStreamSeq = 0
     private var manualStreamJob: Job? = null
     private var detailFetchJob: Job? = null
+    private var detailEnrichJob: Job? = null
     private var personFetchJob: Job? = null
     private var homeLoadJob: Job? = null
     private var detailFetchSeq = 0
@@ -1611,6 +1613,7 @@ class FluxViewModel : ViewModel() {
         detailTint = null
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
+        detailEnrichJob?.cancel()
         manualStreamJob?.cancel()
         streamFetchJob?.cancel()
         streamFetchSeq++
@@ -1654,28 +1657,20 @@ class FluxViewModel : ViewModel() {
         detailFetchJob = viewModelScope.launch {
             try {
                 if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
-                    // Zero-key cast/overview runs concurrently with the detail
-                    // fetch: previously the Cast row waited for Cinemeta first,
-                    // then fetched again, which made details load in 4-5s.
-                    val enrichDeferred = async(Dispatchers.IO) {
-                        FluxMetadataEnricher.enrich(item.title, item.year, item.imdbId, item.kind)
-                    }
-                    val fetched = StremioAddonClient.fetchDetail(item)
-                    val enriched = enrichDeferred.await()
-                    val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
-                        TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
-                    } else emptyList()
-                    val detail = fetched.copy(
-                        castMembers = tmdbCast.ifEmpty { enriched.cast.ifEmpty { fetched.castMembers } },
-                        synopsis = fetched.synopsis?.takeIf { it.isNotBlank() } ?: enriched.overview,
-                        similar = buildSimilar(fetched.item),
+                    // Phase 1: fast core metadata (<2.8s) so Details opens immediately
+                    // without waiting for Wikidata/TMDB addon/IMDb WebView advisories.
+                    val fetched = withTimeoutOrNull(2_800L) {
+                        StremioAddonClient.fetchCoreDetail(item, timeoutMs = 2_500L)
+                    } ?: MediaDetail(
+                        item = item,
+                        synopsis = item.overview,
+                        backdrop = item.backdrop ?: item.poster,
+                        files = emptyList(),
                     )
+                    val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
                     val seasons = detail.episodes.map { it.season }.filter { it > 0 }.distinct().sorted()
-                    // An explicit history-entry target (openHistoryOrNextUp)
-                    // wins over the plan recomputed here, which would point
-                    // at the latest history episode instead of the tapped one.
                     val plan = detailTargetOverride ?: resolveTargetEpisodePlan(detail.item, detail)
                     detailState = detailState.copy(
                         item = detail.item,
@@ -1691,8 +1686,17 @@ class FluxViewModel : ViewModel() {
                     if (detail.item.kind == MediaKind.MOVIE) {
                         fetchStreamsForDetail(detail.item, season = null, episode = null, openSheet = false, autoPlay = false)
                     }
+                    // Phase 2: progressive non-blocking cast portraits, overview & advisories.
+                    launchDetailEnrichment(myDetailSeq, targetId, cacheKey, detail)
                 } else {
-                    val fetched = sourceFor(item).detail(item)
+                    val fetched = withTimeoutOrNull(2_800L) {
+                        sourceFor(item).detail(item)
+                    } ?: MediaDetail(
+                        item = item,
+                        synopsis = item.overview,
+                        backdrop = item.backdrop ?: item.poster,
+                        files = emptyList(),
+                    )
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
@@ -1710,6 +1714,61 @@ class FluxViewModel : ViewModel() {
                 if (myDetailSeq == detailFetchSeq && detailState.item?.id == targetId) {
                     detailState = detailState.copy(loading = false, error = e.message ?: "Failed to load details")
                 }
+            }
+        }
+    }
+
+    private fun launchDetailEnrichment(
+        myDetailSeq: Int,
+        targetId: String,
+        cacheKey: String,
+        baseDetail: MediaDetail,
+    ) {
+        detailEnrichJob?.cancel()
+        detailEnrichJob = viewModelScope.launch {
+            val updated = withTimeoutOrNull(3_000L) {
+                coroutineScope {
+                    val enrichDef = async(Dispatchers.IO) {
+                        FluxMetadataEnricher.enrich(
+                            baseDetail.item.title,
+                            baseDetail.item.year,
+                            baseDetail.item.imdbId,
+                            baseDetail.item.kind,
+                        )
+                    }
+                    val extrasDef = async(Dispatchers.IO) {
+                        StremioAddonClient.enrichDetailExtras(baseDetail)
+                    }
+                    val tmdbDef = async(Dispatchers.IO) {
+                        val mId = baseDetail.moviedbId
+                        if (!mId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
+                            TmdbPersonClient.fetchEpisodeOrMovieCast(
+                                mId,
+                                baseDetail.item.kind,
+                                null,
+                                null,
+                                prefs.tmdbApiKey,
+                            )
+                        } else emptyList()
+                    }
+                    val extras = extrasDef.await()
+                    val enriched = enrichDef.await()
+                    val tmdbCast = tmdbDef.await()
+                    val bestCast = when {
+                        tmdbCast.isNotEmpty() -> tmdbCast
+                        extras.castMembers.any { it.photo != null } -> extras.castMembers
+                        enriched.cast.isNotEmpty() -> enriched.cast
+                        else -> extras.castMembers
+                    }
+                    extras.copy(
+                        castMembers = bestCast,
+                        synopsis = extras.synopsis?.takeIf { it.isNotBlank() } ?: enriched.overview,
+                    )
+                }
+            } ?: return@launch
+            detailCache[cacheKey] = updated
+            if (myDetailSeq == detailFetchSeq && detailState.item?.id == targetId) {
+                detailState = detailState.copy(item = updated.item, detail = updated)
             }
         }
     }
@@ -1734,6 +1793,7 @@ class FluxViewModel : ViewModel() {
         detailTint = null
         val myDetailSeq = detailFetchSeq
         detailFetchJob?.cancel()
+        detailEnrichJob?.cancel()
         manualStreamJob?.cancel()
         streamFetchJob?.cancel()
         streamFetchSeq++
@@ -1794,22 +1854,15 @@ class FluxViewModel : ViewModel() {
         manualStreamJob = viewModelScope.launch {
             try {
                 if (item.source == SourceId.CINEMETA || item.source == SourceId.ADDON) {
-                    // Zero-key cast/overview runs concurrently with the detail
-                    // fetch: previously the Cast row waited for Cinemeta first,
-                    // then fetched again, which made details load in 4-5s.
-                    val enrichDeferred = async(Dispatchers.IO) {
-                        FluxMetadataEnricher.enrich(item.title, item.year, item.imdbId, item.kind)
-                    }
-                    val fetched = StremioAddonClient.fetchDetail(item)
-                    val enriched = enrichDeferred.await()
-                    val tmdbCast = if (!fetched.moviedbId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
-                        TmdbPersonClient.fetchEpisodeOrMovieCast(fetched.moviedbId, fetched.item.kind, null, null, prefs.tmdbApiKey)
-                    } else emptyList()
-                    val detail = fetched.copy(
-                        castMembers = tmdbCast.ifEmpty { enriched.cast.ifEmpty { fetched.castMembers } },
-                        synopsis = fetched.synopsis?.takeIf { it.isNotBlank() } ?: enriched.overview,
-                        similar = buildSimilar(fetched.item),
+                    val fetched = withTimeoutOrNull(2_800L) {
+                        StremioAddonClient.fetchCoreDetail(item, timeoutMs = 2_500L)
+                    } ?: MediaDetail(
+                        item = item,
+                        synopsis = item.overview,
+                        backdrop = item.backdrop ?: item.poster,
+                        files = emptyList(),
                     )
+                    val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
                     val keepSheetOpen = detailState.streamSheetOpen
@@ -1843,8 +1896,16 @@ class FluxViewModel : ViewModel() {
                             autoPlay = false,
                         )
                     }
+                    launchDetailEnrichment(myDetailSeq, targetId, cacheKey, detail)
                 } else {
-                    val fetched = sourceFor(item).detail(item)
+                    val fetched = withTimeoutOrNull(2_800L) {
+                        sourceFor(item).detail(item)
+                    } ?: MediaDetail(
+                        item = item,
+                        synopsis = item.overview,
+                        backdrop = item.backdrop ?: item.poster,
+                        files = emptyList(),
+                    )
                     val detail = fetched.copy(similar = buildSimilar(fetched.item))
                     detailCache[cacheKey] = detail
                     if (myDetailSeq != detailFetchSeq || detailState.item?.id != targetId) return@launch
@@ -1910,6 +1971,7 @@ class FluxViewModel : ViewModel() {
     fun closeDetail() {
         manualStreamJob?.cancel()
         detailFetchJob?.cancel()
+        detailEnrichJob?.cancel()
         detailFetchSeq++
         detailTintSeq++
         detailTint = null
@@ -5332,12 +5394,21 @@ class FluxViewModel : ViewModel() {
             add(item.id.trim())
             item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.filter { it.isNotBlank() }.toSet()
-        history = prefs.removeHistoryForKeys(keys)
+        val updatedHistory = history.filterNot { entry ->
+            val entryKey = entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: entry.item.id
+            entry.item.id.trim() in keys || entryKey in keys || ContinueWatchingPolicy.keyFor(entry) in keys
+        }
+        history = updatedHistory
         val dismissedKey = ContinueWatchingPolicy.keyFor(item)
-        if (dismissedKey.isNotBlank() && dismissedKey !in dismissedContinueWatchingKeys) {
-            val nextDismissed = dismissedContinueWatchingKeys + dismissedKey
-            dismissedContinueWatchingKeys = nextDismissed
-            enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = nextDismissed }
+        val nextDismissed = if (dismissedKey.isNotBlank() && dismissedKey !in dismissedContinueWatchingKeys) {
+            dismissedContinueWatchingKeys + dismissedKey
+        } else {
+            dismissedContinueWatchingKeys
+        }
+        dismissedContinueWatchingKeys = nextDismissed
+        enqueueLibraryPersist("history") {
+            prefs.removeHistoryForKeys(keys)
+            prefs.dismissedContinueWatchingKeys = nextDismissed
         }
     }
 
@@ -5351,33 +5422,53 @@ class FluxViewModel : ViewModel() {
      */
     fun removeFromContinueWatching(item: MediaItem) {
         val key = ContinueWatchingPolicy.keyFor(item)
-        if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
-            val next = dismissedContinueWatchingKeys + key
-            dismissedContinueWatchingKeys = next
-            enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = next }
+        val nextDismissed = if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
+            dismissedContinueWatchingKeys + key
+        } else {
+            dismissedContinueWatchingKeys
         }
+        dismissedContinueWatchingKeys = nextDismissed
         val entry = if (key.isBlank()) null else history.firstOrNull {
             ContinueWatchingPolicy.keyFor(it) == key || it.item.id == item.id
         }
-        if (entry != null && (entry.positionMs != 0L || entry.isNextUp)) {
-            history = prefs.saveHistoryEntry(entry.copy(positionMs = 0L, isNextUp = false))
+        val clearedEntry = if (entry != null && (entry.positionMs != 0L || entry.isNextUp)) {
+            entry.copy(positionMs = 0L, isNextUp = false)
+        } else null
+        if (clearedEntry != null) {
+            history = LibraryWritePolicy.historySaved(history, clearedEntry)
+        }
+        enqueueLibraryPersist("history") {
+            prefs.dismissedContinueWatchingKeys = nextDismissed
+            if (clearedEntry != null) prefs.saveHistoryEntry(clearedEntry)
         }
     }
 
     fun removeFromContinueWatching(entry: HistoryEntry) = removeFromContinueWatching(entry.item)
 
     fun removeHistoryItem(id: String) {
-        val entry = history.firstOrNull { it.item.id == id }
-        history = prefs.removeHistory(id)
-        if (entry != null) {
-            // Record the dismissal so the watched-records backfill cannot
-            // resurrect this item after a restart; real replay clears it.
-            val key = ContinueWatchingPolicy.keyFor(entry)
-            if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
-                val nextDismissed = dismissedContinueWatchingKeys + key
-                dismissedContinueWatchingKeys = nextDismissed
-                enqueueLibraryPersist("history") { prefs.dismissedContinueWatchingKeys = nextDismissed }
+        val cleanId = id.trim()
+        val entry = history.firstOrNull { it.item.id.trim() == cleanId || it.item.imdbId?.trim() == cleanId }
+        val keys = buildSet {
+            if (cleanId.isNotBlank()) add(cleanId)
+            if (entry != null) {
+                add(ContinueWatchingPolicy.keyFor(entry))
+                entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
             }
+        }
+        val updated = history.filterNot {
+            it.item.id.trim() in keys || (it.item.imdbId?.trim()?.let { im -> im in keys } == true)
+        }
+        history = updated
+        val key = entry?.let { ContinueWatchingPolicy.keyFor(it) }.orEmpty()
+        val nextDismissed = if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
+            dismissedContinueWatchingKeys + key
+        } else {
+            dismissedContinueWatchingKeys
+        }
+        dismissedContinueWatchingKeys = nextDismissed
+        enqueueLibraryPersist("history") {
+            prefs.removeHistoryForKeys(keys)
+            prefs.dismissedContinueWatchingKeys = nextDismissed
         }
     }
 
@@ -6373,10 +6464,17 @@ class FluxViewModel : ViewModel() {
         return true
     }
 
-    private fun currentAppVersion(): String = runCatching {
-        FluxApp.instance.packageManager
-            .getPackageInfo(FluxApp.instance.packageName, 0).versionName.orEmpty()
-    }.getOrDefault("")
+    private fun currentAppVersion(): String {
+        val pkgVer = runCatching {
+            FluxApp.instance.packageManager
+                .getPackageInfo(FluxApp.instance.packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
+        val buildVer = BuildConfig.VERSION_NAME
+        return listOf(pkgVer, buildVer)
+            .filter { it.isNotBlank() }
+            .maxWithOrNull { a, b -> AppUpdater.compareVersions(a, b) }
+            .orEmpty()
+    }
 
     private fun isAppUpdateDismissed(versionName: String): Boolean {
         val dismissed = prefs.appUpdateDismissedVersion
@@ -6500,7 +6598,11 @@ class FluxViewModel : ViewModel() {
             updateDownloadError = null
         }
         if (updateDownloadJob?.isActive == true) return
-        if (updateDownloadProgress != null && downloadedUpdateFile != null) return
+        if (downloadedUpdateFile?.let { it.isFile && downloadedUpdateVersion == rel.versionName } == true) {
+            updateDownloadProgress = 1f
+            installDownloadedUpdate()
+            return
+        }
         updateDownloadError = null
         updateDownloadProgress = 0f
         updateDownloadJob?.cancel()
@@ -6510,6 +6612,9 @@ class FluxViewModel : ViewModel() {
                 val file = withContext(Dispatchers.IO) {
                     val dir = File(FluxApp.instance.cacheDir, "updates").apply { mkdirs() }
                     val target = File(dir, AppUpdater.updateApkFileName(rel.versionName))
+                    if (AppUpdater.fileMatchesSha256(target, rel.apkSha256)) {
+                        return@withContext target
+                    }
                     val ok = AppUpdater.downloadApk(
                         apkUrl,
                         target,
@@ -6531,6 +6636,7 @@ class FluxViewModel : ViewModel() {
                     downloadedUpdateFile = file
                     downloadedUpdateVersion = rel.versionName
                     updateDownloadProgress = 1f
+                    installDownloadedUpdate()
                 } else {
                     updateDownloadProgress = null
                     updateDownloadError = "Download failed. Check your connection and try again."

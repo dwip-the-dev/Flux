@@ -42,6 +42,17 @@
 # precautionary rule and broke the beta.13 release build; beta.12 shipped
 # without it. Extractor classes are safe via the direct factory references.
 -keep class org.libtorrent4j.swig.** { *; }
+# CameraX + ML Kit barcode scanner (reflection providers + Barhopper JNI in QrScannerScreen)
+-keep class androidx.camera.** { *; }
+-keepclassmembers class * implements androidx.camera.core.CameraXConfig$Provider { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_barcode_bundled.** { *; }
+-keep class com.google.android.libraries.barhopper.** { *; }
+-keep class com.google.barhopper.** { *; }
+-keep class com.google.firebase.components.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn androidx.camera.**
 -keepclasseswithmembernames class * {
     native <methods>;
 }

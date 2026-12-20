@@ -25,15 +25,17 @@ android {
     val refName = System.getenv("GITHUB_REF_NAME")
     val versionRegex = Regex("^v\\d")
     val fromEnv = refName?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
-    val fromGit = runCatching {
-        ProcessBuilder("git", "describe", "--tags", "--exact-match", "HEAD")
+    fun gitTag(vararg args: String): String? = runCatching {
+        ProcessBuilder(listOf("git") + args)
             .directory(rootProject.projectDir).start()
             .inputStream.bufferedReader().use { it.readLine()?.trim() }
     }.getOrNull()?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
-    val taggedVersion = fromEnv ?: fromGit ?: "0.1.0-beta.29"
+    val fromGit = gitTag("describe", "--tags", "--exact-match", "HEAD")
+        ?: gitTag("describe", "--tags", "--abbrev=0", "HEAD")
+    val taggedVersion = fromEnv ?: fromGit ?: "0.1.0-beta.32"
     val appVersionName = taggedVersion
     val appVersionCode = Regex("""(?:beta|rc)[.\-]?(\d+)""")
-        .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 29
+        .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 32
 
     defaultConfig {
         applicationId = "com.dwip.flux"

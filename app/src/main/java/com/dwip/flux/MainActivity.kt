@@ -980,7 +980,7 @@ private fun FluxRoot(
             }
 
             AnimatedVisibility(
-                visible = vm.appUpdateEnabled && vm.appUpdateAvailable != null && !vm.appUpdateDismissed,
+                visible = vm.appUpdateEnabled && vm.appUpdateAvailable != null && !vm.appUpdateDismissed && !vm.showUpdatePopup,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
                 modifier = Modifier

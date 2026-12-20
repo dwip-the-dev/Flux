@@ -266,6 +266,7 @@ object AppUpdater {
         val request = okhttp3.Request.Builder()
             .url(apkUrl)
             .header("User-Agent", Http.UA)
+            .header("Accept-Encoding", "identity")
             .build()
         return try {
             Http.playerClient.newCall(request).execute().use { resp ->
@@ -330,6 +331,24 @@ object AppUpdater {
             hex.append("0123456789abcdef"[v ushr 4]).append("0123456789abcdef"[v and 0x0F])
         }
         return hex.toString().equals(expectedHex.trim().lowercase(), ignoreCase = true)
+    }
+
+    internal fun fileMatchesSha256(file: java.io.File, expectedSha256: String?): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        val expected = expectedSha256?.trim()?.lowercase()
+        if (expected.isNullOrEmpty()) return false
+        return runCatching {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            sha256HexMatches(digest.digest(), expected)
+        }.getOrDefault(false)
     }
 
     internal fun fetchUrl(channel: String): String =
