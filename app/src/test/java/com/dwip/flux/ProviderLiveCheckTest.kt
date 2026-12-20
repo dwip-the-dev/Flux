@@ -40,7 +40,7 @@ class ProviderLiveCheckTest {
     fun `stream resolvers return native URLs for live titles`() = runBlocking {
         assumeTrue(liveEnabled)
         println("=== STREAM RESOLVERS ===")
-        fun check(name: String, block: suspend () -> List<com.dwip.flux.data.FileLink>) {
+        suspend fun check(name: String, block: suspend () -> List<com.dwip.flux.data.FileLink>) {
             val t0 = System.currentTimeMillis()
             val result = runCatching { block() }
             val links = result.getOrDefault(emptyList())
