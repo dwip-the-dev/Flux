@@ -18,12 +18,28 @@ android {
     namespace = "com.dwip.flux"
     compileSdk = 36
 
+    // Release builds are tagged (v0.1.0-beta.N). Deriving the APK version
+    // from that tag keeps PackageManager's versionName in sync with GitHub
+    // Releases — a hardcoded value made the updater announce a new version
+    // forever after installing the newest APK.
+    val releaseTag = providers.gradleProperty("releaseTag").orNull
+        ?: System.getenv("GITHUB_REF_NAME")
+        ?: runCatching {
+            ProcessBuilder("git", "describe", "--tags", "--exact-match", "HEAD")
+                .directory(rootProject.projectDir).start()
+                .inputStream.bufferedReader().use { it.readLine()?.trim() }
+        }.getOrNull()
+    val taggedVersion = releaseTag?.removePrefix("v")?.takeIf { it.isNotBlank() }
+    val appVersionName = taggedVersion ?: "0.1.0-beta.29"
+    val appVersionCode = Regex("""(?:beta|rc)[.\-]?(\d+)""")
+        .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 29
+
     defaultConfig {
         applicationId = "com.dwip.flux"
         minSdk = 24
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.1.0-beta.27"
+        versionCode = appVersionCode
+        versionName = appVersionName
         val traktClientIdValue = providers.gradleProperty("TRAKT_CLIENT_ID").getOrElse("")
             .ifBlank { System.getenv("TRAKT_CLIENT_ID") ?: "" }
         buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientIdValue\"")

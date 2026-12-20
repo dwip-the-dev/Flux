@@ -169,7 +169,7 @@ export const TitleView: React.FC<TitleViewProps> = ({
           year: curDetail.year,
           imdbId: curDetail.imdbId,
         }).catch(() => null),
-        Promise.all(['moviebox', 'anifam'].map((p) =>
+        Promise.all(['moviebox', 'anifam', 'mxplayer', 'castle', 'pikashow'].map((p) =>
           resolveProviderStreams(p, {
             title: curDetail.title, year: curDetail.year,
             season: ep?.season, episode: ep?.episode,

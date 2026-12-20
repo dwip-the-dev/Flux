@@ -41,7 +41,7 @@ object FluxAniFamResolver {
             else if (name.contains(title, true) || title.contains(name, true)) score = 4
             if (score > best) { best = score; animeId = id }
         }
-        if (animeId <= 0 || best < 0) return@withContext emptyList()
+        if (animeId <= 0 || best < 4) return@withContext emptyList()
 
         val epJson = getJson("$API/anime/$animeId/episodes") ?: return@withContext emptyList()
         val epRoot = epJson.optJSONObject("data") ?: epJson

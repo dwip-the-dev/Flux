@@ -218,6 +218,10 @@ data class PlayerSession(
     val nextEpisodeLabel: String? = null,
     val nextEpisodePrefetched: Boolean = false,
     val isPipDocked: Boolean = false,
+    /** Playback was launched from a WebView embed handoff. Such a session
+     *  must not silently auto-fail over into unrelated providers' streams —
+     *  the user picked that embed, so a failure is reported instead. */
+    val fromEmbed: Boolean = false,
 )
 
 /**

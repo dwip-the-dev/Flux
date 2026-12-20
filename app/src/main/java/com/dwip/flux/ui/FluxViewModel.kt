@@ -46,7 +46,10 @@ import com.dwip.flux.data.Hdhub4uSource
 import com.dwip.flux.data.HistoryEntry
 import com.dwip.flux.data.HouseholdProfile
 import com.dwip.flux.data.FluxAniFamResolver
+import com.dwip.flux.data.FluxCastleResolver
 import com.dwip.flux.data.FluxMovieBoxResolver
+import com.dwip.flux.data.FluxMxPlayerResolver
+import com.dwip.flux.data.FluxPikaShowResolver
 import com.dwip.flux.data.FluxServerCatalog
 import com.dwip.flux.data.FluxStreamflixResolver
 import com.dwip.flux.data.Http
@@ -2382,6 +2385,18 @@ class FluxViewModel : ViewModel() {
                             batch += runCatching {
                                 FluxAniFamResolver.resolve(item.title, capturedSeason, capturedEpisode)
                             }.getOrDefault(emptyList())
+                            // MX Player: HLS/DASH from its public web API.
+                            batch += runCatching {
+                                FluxMxPlayerResolver.resolve(item.title, capturedSeason, capturedEpisode)
+                            }.getOrDefault(emptyList())
+                            // Castle: AES-encrypted API → HLS.
+                            batch += runCatching {
+                                FluxCastleResolver.resolve(item.title, capturedSeason, capturedEpisode)
+                            }.getOrDefault(emptyList())
+                            // PikaShow: signed catalog → embed scraper → m3u8.
+                            batch += runCatching {
+                                FluxPikaShowResolver.resolve(item.title, capturedSeason, capturedEpisode)
+                            }.getOrDefault(emptyList())
                             batch
                         }.orEmpty()
                         publishBatch(providerBatch)
@@ -2562,7 +2577,7 @@ class FluxViewModel : ViewModel() {
                         resolveError = null,
                         resolvingFile = null,
                     )
-                    launchPlayer(item, options, 0, episodeLabel)
+                    launchPlayer(item, options, 0, episodeLabel, fromEmbed = true)
                 } else {
                     embedSession = EmbedSession(
                         item = item,
@@ -2874,6 +2889,7 @@ class FluxViewModel : ViewModel() {
         options: List<StreamOption>,
         index: Int,
         episodeLabel: String? = detailState.activeEpisodeLabel,
+        fromEmbed: Boolean = false,
     ) {
         if (options.isEmpty()) return
         // Per-launch resets: duration fallback and stream stamping must not
@@ -2915,6 +2931,7 @@ class FluxViewModel : ViewModel() {
             item = item,
             options = options,
             activeIndex = index.coerceIn(0, (options.size - 1).coerceAtLeast(0)),
+            fromEmbed = fromEmbed,
             resumePositionMs = resumeMs,
             episodeLabel = episodeLabel,
             engineMode = engineMode,
@@ -3024,10 +3041,17 @@ class FluxViewModel : ViewModel() {
             return
         }
 
-        val candidates = session.sourceFiles.filter { f ->
-            val key = f.directUrl ?: f.url
-            key !in failedFailoverKeys && Util.isPlayableVideoSource(f)
-        }.take(6)
+        val candidates = if (session.fromEmbed) {
+            // A user-chosen embed is a specific source. Falling through to
+            // unrelated providers' streams made it look like the embed
+            // "didn't work" while a backup silently played instead.
+            emptyList()
+        } else {
+            session.sourceFiles.filter { f ->
+                val key = f.directUrl ?: f.url
+                key !in failedFailoverKeys && Util.isPlayableVideoSource(f)
+            }.take(6)
+        }
 
         if (candidates.isEmpty()) {
             // Terminal: nothing left to try. Flag it so the player shows a
@@ -3035,7 +3059,9 @@ class FluxViewModel : ViewModel() {
             // its banner flaps (PlayerScreen cannot derive this from raw
             // option/source counts, which never shrink to zero).
             playerSession = session.copy(
-                failoverBanner = failedReason,
+                failoverBanner = if (session.fromEmbed) {
+                    "This embed's stream could not be played. Try another source."
+                } else failedReason,
                 failoverExhausted = true,
             )
             return
@@ -4152,7 +4178,7 @@ class FluxViewModel : ViewModel() {
             if (myToken != resolveSeq || embedSession?.embedUrl != next.first) return@launch
             if (options.isNotEmpty()) {
                 embedSession = null
-                launchPlayer(session.item, options, 0, session.episodeLabel)
+                launchPlayer(session.item, options, 0, session.episodeLabel, fromEmbed = true)
             }
         }
     }
@@ -4193,7 +4219,7 @@ class FluxViewModel : ViewModel() {
             headers = mergedHeaders,
             subtitles = emptyList(),
         )
-        launchPlayer(session.item, listOf(opt), 0, session.episodeLabel)
+        launchPlayer(session.item, listOf(opt), 0, session.episodeLabel, fromEmbed = true)
     }
 
     fun closePlayer() {
