@@ -150,13 +150,26 @@ fun EmbedPlayerScreen(
     val bridge = remember(session.embedUrl) {
         object {
             @JavascriptInterface
-            fun capture(url: String?) {
+            fun capture(url: String?, frameUrl: String?) {
                 val clean = url?.trim().orEmpty()
                 if (clean.isBlank()) return
                 webView?.post {
                     recordCandidate(clean)
                     if (EmbedLinkExtractor.isPlaylist(clean)) {
-                        reportMedia(clean, emptyMap())
+                        // The hook runs in the frame that made the request:
+                        // for a cross-origin player iframe this is the REAL
+                        // player page, not the top-level embed wrapper. CDNs
+                        // hotlink-check that Referer/Origin.
+                        val referer = frameUrl?.trim()
+                            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                            ?: session.embedUrl
+                        val origin = Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
+                            .find(referer)?.value.orEmpty()
+                        val headers = buildMap {
+                            put("Referer", referer)
+                            if (origin.isNotBlank()) put("Origin", origin)
+                        }
+                        reportMedia(clean, headers)
                     }
                 }
             }
@@ -534,7 +547,7 @@ private val EMBED_HOOK_JS = """
     try {
       if (!window.FluxEmbedBridge) return;
       if (kind === 'p') window.FluxEmbedBridge.promote(String(url));
-      else window.FluxEmbedBridge.capture(String(url));
+      else window.FluxEmbedBridge.capture(String(url), String(location.href));
     } catch (e) {}
   }
   function isHttp(u) {
