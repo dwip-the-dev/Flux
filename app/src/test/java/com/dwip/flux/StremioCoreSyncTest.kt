@@ -879,6 +879,7 @@ class StremioCoreSyncTest {
             id = "tt1000001",
             imdbId = "tt1000001",
             title = "Local Only Movie",
+            poster = null,
             kind = MediaKind.MOVIE,
             source = SourceId.ADDON,
         )
@@ -886,6 +887,7 @@ class StremioCoreSyncTest {
             id = "tt2000002",
             imdbId = "tt2000002",
             title = "Shared Show",
+            poster = null,
             kind = MediaKind.SERIES,
             source = SourceId.ADDON,
         )

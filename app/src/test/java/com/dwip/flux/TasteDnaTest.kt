@@ -17,6 +17,7 @@ class TasteDnaTest {
         val actionMovie = MediaItem(
             id = "tt1",
             title = "Action Flick",
+            poster = null,
             kind = MediaKind.MOVIE,
             genres = listOf("Action"),
             source = SourceId.ADDON,
@@ -24,6 +25,7 @@ class TasteDnaTest {
         val comedySeries = MediaItem(
             id = "tt2",
             title = "Sitcom Show",
+            poster = null,
             kind = MediaKind.SERIES,
             genres = listOf("Comedy"),
             source = SourceId.ADDON,
@@ -52,6 +54,7 @@ class TasteDnaTest {
         val dramaSeries = MediaItem(
             id = "tt3",
             title = "Prestige Drama",
+            poster = null,
             kind = MediaKind.SERIES,
             genres = listOf("Drama"),
             source = SourceId.ADDON,
@@ -59,6 +62,7 @@ class TasteDnaTest {
         val scifiMovie = MediaItem(
             id = "tt4",
             title = "Space Movie",
+            poster = null,
             kind = MediaKind.MOVIE,
             genres = listOf("Sci-Fi"),
             source = SourceId.ADDON,
