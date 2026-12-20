@@ -124,11 +124,15 @@ object FluxMovieBoxResolver {
         if (title.isBlank()) return@withContext emptyList()
         val searchTerms = linkedSetOf(title.trim(), title.trim().replace(Regex("\\s*[\\[(][^\\])]*[\\])]"), " ").trim())
             .filter { it.isNotBlank() }.take(3)
+        val verbose = System.getenv("FLUX_LIVE_TESTS") == "1"
+        fun dbg(msg: String) { if (verbose) println("MOVIEBOX_DBG $msg") }
         var subjectId = ""
         var detailPath = ""
         for (term in searchTerms) {
             val body = JSONObject().put("keyword", term).put("page", 1).put("perPage", 24).put("subjectType", 0).toString()
-            val root = webJson("/wefeed-h5api-bff/subject/search", postBody = body) ?: continue
+            val root = webJson("/wefeed-h5api-bff/subject/search", postBody = body)
+            dbg("search=${term.take(30)} root=${root?.take(80)}")
+            if (root == null) continue
             val data = root.optJSONObject("data") ?: root
             val items = data.optJSONArray("items") ?: data.optJSONArray("list") ?: continue
             var bestScore = -1
@@ -150,18 +154,26 @@ object FluxMovieBoxResolver {
             }
             if (subjectId.isNotBlank() && bestScore >= 4) break
         }
-        if (subjectId.isBlank()) return@withContext emptyList()
+        if (subjectId.isBlank()) { dbg("no subjectId"); return@withContext emptyList() }
+        dbg("subjectId=$subjectId detailPath=$detailPath")
 
         val se = (season ?: 0).coerceAtLeast(0)
         val ep = (episode ?: 0).coerceAtLeast(0)
         val path = "/wefeed-h5api-bff/subject/play?subjectId=${enc(subjectId)}&se=$se&ep=$ep" +
             "&detailPath=${enc(detailPath)}&streamSignType=1"
-        val playRoot = webJson(path, detailPath.ifBlank { null }) ?: return@withContext emptyList()
-        val data = playRoot.optJSONObject("data") ?: playRoot
+        val playRoot = webJson(path, detailPath.ifBlank { null })
+        dbg("playRoot=${playRoot?.take(100)}")
+        val data = playRoot?.optJSONObject("data") ?: playRoot ?: run {
+            dbg("no play data"); return@withContext emptyList()
+        }
+        dbg("data keys=${data.keys().asSequence().take(12).joinToString()}")
         if (isTrue(data, "limited") || isTrue(data, "vipLocked") || data.has("hasResource") && !data.optBoolean("hasResource", true)) {
             return@withContext emptyList()
         }
-        val streams = data.optJSONArray("streams") ?: return@withContext emptyList()
+        val streams = data.optJSONArray("streams") ?: run {
+            dbg("no streams array"); return@withContext emptyList()
+        }
+        dbg("streams=${streams.length()}")
         val headers = mapOf(
             "Referer" to "$ORIGIN/", "Origin" to ORIGIN, "Cookie" to MEDIA_COOKIE, "User-Agent" to MEDIA_UA,
         )
@@ -173,6 +185,7 @@ object FluxMovieBoxResolver {
             val codec = s.optString("codecName").lowercase()
             if (codec.isNotBlank() && codec !in setOf("h264", "avc", "h265", "hevc")) continue
             val url = (s.optString("url").ifBlank { s.optString("playUrl") }.ifBlank { s.optString("src") }).trim()
+            dbg("stream url=${url.take(60)} https=${isHttps(url)} dummy=${isPlaceholder(url)}")
             if (!isHttps(url) || isPlaceholder(url)) continue
             val resolution = resolutionOf(s)
             val label = resolution?.let { "${it}p" } ?: s.optString("quality").ifBlank { s.optString("label") }.ifBlank { "MovieBox" }
