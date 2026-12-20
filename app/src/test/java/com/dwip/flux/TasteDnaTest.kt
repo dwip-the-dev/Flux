@@ -19,14 +19,14 @@ class TasteDnaTest {
             title = "Action Flick",
             kind = MediaKind.MOVIE,
             genres = listOf("Action"),
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
         val comedySeries = MediaItem(
             id = "tt2",
             title = "Sitcom Show",
             kind = MediaKind.SERIES,
             genres = listOf("Comedy"),
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
 
         val stats = computeTasteDnaStats(
@@ -54,14 +54,14 @@ class TasteDnaTest {
             title = "Prestige Drama",
             kind = MediaKind.SERIES,
             genres = listOf("Drama"),
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
         val scifiMovie = MediaItem(
             id = "tt4",
             title = "Space Movie",
             kind = MediaKind.MOVIE,
             genres = listOf("Sci-Fi"),
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
 
         val stats = computeTasteDnaStats(
