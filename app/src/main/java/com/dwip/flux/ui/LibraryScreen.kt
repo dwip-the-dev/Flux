@@ -1,5 +1,6 @@
 package com.dwip.flux.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,6 +41,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -583,9 +585,28 @@ fun LibraryScreen(
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     LiquidGlassOrb(
+                                        onClick = {
+                                            onHideHistoryItem(entry.item)
+                                            onRemoveHistory(entry.item.id)
+                                        },
+                                        backdrop = backdrop,
+                                        size = 36.dp,
+                                        enforceMinTouchTarget = false,
+                                        lightweight = true,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove ${entry.item.title} from history",
+                                            tint = Color(0xFFFF8FA3),
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    LiquidGlassOrb(
                                         onClick = { historyActionEntry = entry },
                                         backdrop = backdrop,
-                                        size = 36.dp, enforceMinTouchTarget = false,
+                                        size = 36.dp,
+                                        enforceMinTouchTarget = false,
                                         lightweight = true,
                                     ) {
                                         Icon(
@@ -1081,15 +1102,16 @@ fun LibraryScreen(
 
     historyActionEntry?.let { entry ->
         Dialog(onDismissRequest = { historyActionEntry = null }) {
-            LiquidGlassCard(
-                backdrop = backdrop,
-                cornerRadius = 20.dp,
-                lightweight = true,
+            Surface(
+                color = Color(0xFF131622),
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                shadowElevation = 20.dp,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = entry.item.title,
@@ -1099,33 +1121,43 @@ fun LibraryScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = "Remove from Continue Watching keeps your history and watched episodes; Hide from history deletes the entry.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textMuted,
-                    )
+                    entry.episodeLabel?.let { ep ->
+                        Text(
+                            text = ep,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFF9AD1FF),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     HistoryActionRow(
-                        title = "Remove from Continue Watching",
-                        subtitle = "History and watched episodes stay untouched.",
+                        title = "Remove from History",
+                        subtitle = "Deletes this entry from History & Continue Watching.",
+                        containerColor = Color(0xFF2B161C),
+                        borderColor = Color(0xFFFF6B81).copy(alpha = 0.38f),
+                        titleColor = Color(0xFFFF9CA8),
                         onClick = {
-                            onRemoveFromContinueWatching(entry.item)
-                            historyActionEntry = null
-                        },
-                    )
-                    HistoryActionRow(
-                        title = "Hide from history",
-                        subtitle = "Deletes this entry from History.",
-                        onClick = {
-                            // Both delete the entry; calling both is idempotent
-                            // and keeps Hide working via onRemoveHistory until
-                            // the integrator wires onHideHistoryItem in the VM.
                             onHideHistoryItem(entry.item)
                             onRemoveHistory(entry.item.id)
                             historyActionEntry = null
                         },
                     )
-                    TextButton(onClick = { historyActionEntry = null }) {
-                        Text("Cancel", color = palette.textMuted)
+                    HistoryActionRow(
+                        title = "Remove from Continue Watching",
+                        subtitle = "Hides from Home Continue Watching; keeps History.",
+                        containerColor = Color(0xFF1D2234),
+                        borderColor = Color.White.copy(alpha = 0.14f),
+                        titleColor = Color.White,
+                        onClick = {
+                            onRemoveFromContinueWatching(entry.item)
+                            historyActionEntry = null
+                        },
+                    )
+                    TextButton(
+                        onClick = { historyActionEntry = null },
+                        modifier = Modifier.align(Alignment.End),
+                    ) {
+                        Text("Cancel", color = Color.White.copy(alpha = 0.78f), fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1137,18 +1169,37 @@ fun LibraryScreen(
 private fun HistoryActionRow(
     title: String,
     subtitle: String,
+    containerColor: Color,
+    borderColor: Color,
+    titleColor: Color,
     onClick: () -> Unit,
 ) {
-    val palette = LocalFluxPalette.current
-    Column(
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClickLabel = title, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClickLabel = title, onClick = onClick),
     ) {
-        Text(text = title, style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.SemiBold)
-        Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = titleColor,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.75f),
+            )
+        }
     }
 }

@@ -783,7 +783,7 @@ object StremioAddonClient {
         return out
     }
 
-    suspend fun fetchDetail(item: MediaItem): MediaDetail {
+    suspend fun fetchCoreDetail(item: MediaItem, timeoutMs: Long = 2_600L): MediaDetail {
         val rawType = item.rawType?.trim()?.lowercase()
             ?.takeIf { it.isNotBlank() && it != "null" }
             ?: if (item.kind == MediaKind.SERIES) "series" else "movie"
@@ -792,11 +792,11 @@ object StremioAddonClient {
             ?.let { stripManifestJsonSuffixes(it) }
             ?: CINEMETA_META
         val primary = runCatching {
-            // Encoded segments: an id/type containing '/' previously split
-            // the route (`/meta/movie/kitsu:1/extra.json`) and one with
-            // '?'/'#' injected a query/fragment, instead of addressing
-            // the meta resource the catalog actually advertised.
-            val page = Http.get(buildMetaUrl(base, rawType, item.id), acceptJson = true)
+            val page = Http.get(
+                buildMetaUrl(base, rawType, item.id),
+                acceptJson = true,
+                totalTimeoutMs = timeoutMs,
+            )
             if (page.code in 200..299 && page.body.isNotBlank()) {
                 CinemetaSource.parseMetaJson(page.body, item)
             } else {
@@ -807,10 +807,17 @@ object StremioAddonClient {
         val imdb = primary?.item?.imdbId ?: item.imdbId
         val cmType = if (item.kind == MediaKind.MOVIE) "movie" else "series"
 
-        // Merge Cinemeta when primary addon lacks episodes/awards/logo/moviedbId (e.g. TMDB or Kitsu)
-        val withCinemeta = if (!base.equals(CINEMETA_META, ignoreCase = true) && imdb != null && (primary == null || primary.episodes.isEmpty() || primary.cast.isEmpty() || primary.awards == null || primary.moviedbId == null)) {
+        // Merge Cinemeta when primary addon lacks episodes/awards/logo/moviedbId (bounded quickly).
+        val withCinemeta = if (!base.equals(CINEMETA_META, ignoreCase = true) &&
+            imdb != null &&
+            (primary == null || primary.episodes.isEmpty() || primary.cast.isEmpty() || primary.moviedbId == null)
+        ) {
             val cm = runCatching {
-                val p = Http.get(buildMetaUrl(CINEMETA_META, cmType, imdb), acceptJson = true)
+                val p = Http.get(
+                    buildMetaUrl(CINEMETA_META, cmType, imdb),
+                    acceptJson = true,
+                    totalTimeoutMs = timeoutMs,
+                )
                 if (p.code in 200..299 && p.body.isNotBlank()) CinemetaSource.parseMetaJson(p.body, item) else null
             }.getOrNull()
             when {
@@ -844,45 +851,64 @@ object StremioAddonClient {
             primary
         }
 
-        val resolved = withCinemeta ?: CinemetaSource.detail(item)
-        val effectiveImdb = resolved.item.imdbId ?: item.imdbId
+        return withCinemeta ?: withTimeoutOrNull(timeoutMs) { CinemetaSource.detail(item) }
+            ?: MediaDetail(
+                item = item,
+                synopsis = item.overview,
+                backdrop = item.backdrop ?: item.poster,
+                files = emptyList(),
+            )
+    }
 
-        return coroutineScope {
-            val advisoriesDeferred = async {
-                validImdbId(effectiveImdb)?.let { id ->
-                    withTimeoutOrNull(8_000L) { fetchContentAdvisories(id) }.orEmpty()
-                }.orEmpty()
-            }
-
-            // Enrich cast headshots & ageRating from TMDB Addon when moviedbId is known
-            val tmdbIdRaw = resolved.moviedbId?.trim()
-            val tmdbId = tmdbIdRaw?.let {
-                if (it.startsWith("tmdb:", ignoreCase = true)) it.substring("tmdb:".length).trim() else it
-            }?.takeIf { it.isNotBlank() && it != "0" }
-            val tmdbEnriched = if (tmdbId != null && resolved.castMembers.none { it.photo != null }) {
+    /**
+     * Background enrichment (TMDB addon cast headshots/rating + IMDb advisories)
+     * run after core metadata is already shown so Details never stalls.
+     */
+    suspend fun enrichDetailExtras(resolved: MediaDetail): MediaDetail = coroutineScope {
+        val effectiveImdb = resolved.item.imdbId
+        val advisoriesDeferred = async {
+            validImdbId(effectiveImdb)?.let { id ->
+                withTimeoutOrNull(2_800L) { fetchContentAdvisories(id) }.orEmpty()
+            }.orEmpty()
+        }
+        val tmdbIdRaw = resolved.moviedbId?.trim()
+        val tmdbId = tmdbIdRaw?.let {
+            if (it.startsWith("tmdb:", ignoreCase = true)) it.substring("tmdb:".length).trim() else it
+        }?.takeIf { it.isNotBlank() && it != "0" }
+        val tmdbDeferred = async {
+            if (tmdbId != null && resolved.castMembers.none { it.photo != null }) {
                 val tmdbType = if (resolved.item.kind == MediaKind.MOVIE) "movie" else "series"
-                val tmdbMeta = runCatching {
-                    val tp = Http.get(buildMetaUrl(TMDB_ADDON, tmdbType, "tmdb:$tmdbId"), acceptJson = true)
+                runCatching {
+                    val tp = Http.get(
+                        buildMetaUrl(TMDB_ADDON, tmdbType, "tmdb:$tmdbId"),
+                        acceptJson = true,
+                        totalTimeoutMs = 2_600L,
+                    )
                     if (tp.code in 200..299 && tp.body.isNotBlank()) CinemetaSource.parseMetaJson(tp.body, resolved.item) else null
                 }.getOrNull()
-                if (tmdbMeta != null) {
-                    resolved.copy(
-                        item = resolved.item.copy(imdbId = resolved.item.imdbId ?: tmdbMeta.item.imdbId),
-                        castMembers = if (tmdbMeta.castMembers.isNotEmpty()) tmdbMeta.castMembers else resolved.castMembers,
-                        ageRating = resolved.ageRating ?: tmdbMeta.ageRating,
-                        country = resolved.country ?: tmdbMeta.country,
-                    )
-                } else {
-                    resolved
-                }
             } else {
-                resolved
+                null
             }
-
-            val rawAdv = advisoriesDeferred.await()
-            val finalAdv = if (rawAdv.isNotEmpty()) rawAdv else deriveFallbackAdvisories(tmdbEnriched.ageRating, tmdbEnriched.item.genres)
-            tmdbEnriched.copy(advisories = finalAdv)
         }
+        val tmdbMeta = tmdbDeferred.await()
+        val tmdbEnriched = if (tmdbMeta != null) {
+            resolved.copy(
+                item = resolved.item.copy(imdbId = resolved.item.imdbId ?: tmdbMeta.item.imdbId),
+                castMembers = if (tmdbMeta.castMembers.isNotEmpty()) tmdbMeta.castMembers else resolved.castMembers,
+                ageRating = resolved.ageRating ?: tmdbMeta.ageRating,
+                country = resolved.country ?: tmdbMeta.country,
+            )
+        } else {
+            resolved
+        }
+        val rawAdv = advisoriesDeferred.await()
+        val finalAdv = if (rawAdv.isNotEmpty()) rawAdv else deriveFallbackAdvisories(tmdbEnriched.ageRating, tmdbEnriched.item.genres)
+        tmdbEnriched.copy(advisories = finalAdv)
+    }
+
+    suspend fun fetchDetail(item: MediaItem): MediaDetail {
+        val core = fetchCoreDetail(item)
+        return enrichDetailExtras(core)
     }
 
     private fun deriveFallbackAdvisories(ageRating: String?, genres: List<String>): List<ContentAdvisory> {

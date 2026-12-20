@@ -464,14 +464,16 @@ object Http {
         origin: String? = null,
         cookie: String? = null,
         acceptJson: Boolean = false,
+        totalTimeoutMs: Long = SCRAPE_TOTAL_TIMEOUT_MS,
     ): Page = withContext(Dispatchers.IO) {
         var current = url.trim().replace(" ", "%20")
         var ref = referer?.takeIf { isValidHeaderValue(it) }
         var lastCode = 0
         var lastType: String? = null
         var initial: HttpUrl? = null
+        val boundMs = totalTimeoutMs.coerceIn(500L, SCRAPE_TOTAL_TIMEOUT_MS)
         val deadlineNanos = System.nanoTime() +
-            TimeUnit.MILLISECONDS.toNanos(SCRAPE_TOTAL_TIMEOUT_MS)
+            TimeUnit.MILLISECONDS.toNanos(boundMs)
 
         for (attempt in 0 until 8) {
             if (!isAcceptableUrlInput(current)) return@withContext Page(current, "", 0)
@@ -509,6 +511,8 @@ object Http {
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
             if (remainingMs <= 0) return@withContext Page(current, "", lastCode, lastType)
             val hopClient = client.newBuilder()
+                .connectTimeout(minOf(boundMs, 10_000L), TimeUnit.MILLISECONDS)
+                .readTimeout(minOf(boundMs, 30_000L), TimeUnit.MILLISECONDS)
                 .callTimeout(minOf(SCRAPE_HOP_TIMEOUT_MS, remainingMs), TimeUnit.MILLISECONDS)
                 .build()
             val raw = hopClient.newCall(request).execute().use { response ->

@@ -1,7 +1,10 @@
 package com.dwip.flux.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +15,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -24,10 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.activity.compose.BackHandler
 import com.dwip.flux.data.AppRelease
-import com.dwip.flux.ui.glass.LiquidGlassButton
-import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.kashif_e.backdrop.Backdrop
 
 /**
@@ -47,23 +51,29 @@ fun UpdatePopupDialog(
     onViewRelease: () -> Unit,
     backdrop: Backdrop,
 ) {
+    // Keep unused parameter for call-site compatibility without breaking callers.
+    @Suppress("UNUSED_VARIABLE")
+    val unusedBackdrop = backdrop
     // Back dismisses the popup instead of falling through to the root
     // predictive-back callback (which would pop the layer underneath).
     BackHandler { onDismiss() }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color.Black.copy(alpha = 0.72f))
             .statusBarsPadding()
             .navigationBarsPadding()
             .clickable(enabled = false) {},
         contentAlignment = Alignment.Center,
     ) {
-        LiquidGlassCard(
-            backdrop = backdrop,
-            cornerRadius = 26.dp,
-            frosted = true,
-            modifier = Modifier.fillMaxWidth(0.86f).clickable(enabled = false) {},
+        Surface(
+            color = Color(0xFF131622),
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+            shadowElevation = 24.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.88f)
+                .clickable(enabled = false) {},
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -78,18 +88,22 @@ fun UpdatePopupDialog(
                     text = "Flux v${release.versionName}" +
                         if (release.isPrerelease) " (Beta)" else "",
                     style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
+                    color = Color(0xFF9AD1FF),
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                 )
-                if (release.body.isNotBlank()) {
+                val cleanNotes = release.body
+                    .replace("**", "")
+                    .replace("`", "")
+                    .trim()
+                if (cleanNotes.isNotBlank()) {
                     Text(
-                        text = release.body.take(500).replace("**", "").replace("`", ""),
+                        text = cleanNotes.take(360),
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFB0B3BE),
-                        maxLines = 8,
+                        color = Color(0xFFB4B9C9),
+                        maxLines = 5,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 12.dp),
+                        modifier = Modifier.padding(bottom = 14.dp),
                     )
                 }
                 downloadError?.let { err ->
@@ -107,7 +121,7 @@ fun UpdatePopupDialog(
                             .fillMaxWidth()
                             .height(8.dp)
                             .clip(RoundedCornerShape(100.dp))
-                            .background(Color.White.copy(alpha = 0.12f)),
+                            .background(Color.White.copy(alpha = 0.14f)),
                     ) {
                         Box(
                             modifier = Modifier
@@ -122,56 +136,64 @@ fun UpdatePopupDialog(
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xFFB0B3BE),
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 14.dp),
                     )
                 }
-                Row(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     if (downloadProgress != null && downloadProgress >= 1f) {
-                        LiquidGlassButton(
+                        Button(
                             onClick = onInstall,
-                            backdrop = backdrop,
-                            primaryWhite = false,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color(0xFF07070A),
+                            ),
+                            shape = RoundedCornerShape(100.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Install update", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            Text("Install now", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     } else if (downloadProgress == null) {
-                        LiquidGlassButton(
+                        Button(
                             onClick = onDownload,
-                            backdrop = backdrop,
-                            primaryWhite = false,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color(0xFF07070A),
+                            ),
+                            shape = RoundedCornerShape(100.dp),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = if (release.apkUrl.isNullOrBlank()) "View release" else "Download update",
-                                color = Color.White,
+                                text = if (release.apkUrl.isNullOrBlank()) "View release" else "Update now",
                                 fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
+                                maxLines = 1,
                             )
                         }
                     }
-                    Box(modifier = Modifier.padding(horizontal = 5.dp))
-                    LiquidGlassButton(
+                    OutlinedButton(
                         onClick = onDismiss,
-                        backdrop = backdrop,
-                        primaryWhite = false,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                        shape = RoundedCornerShape(100.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Later", color = Color.White, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                        Text("Later", fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
                 if (release.htmlUrl.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp)
+                            .padding(top = 12.dp)
                             .clickable(onClick = onViewRelease),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = "View release page",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.75f),
+                            color = Color.White.copy(alpha = 0.78f),
                             textAlign = TextAlign.Center,
                         )
                     }
