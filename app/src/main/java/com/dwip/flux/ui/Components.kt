@@ -216,25 +216,24 @@ fun NetflixFluxIntroOverlay(
             return@LaunchedEffect
         }
         // Settle the dual F layers centered, then the depth zoom.
-        delay(300L)
-        glowAlpha.animateTo(0.85f, tween(420))
+        delay(140L)
+        glowAlpha.animateTo(0.85f, tween(200))
 
-        // Netflix-N depth zoom (~1.25s): front F surges ahead, the dark
+        // Netflix-N depth zoom (~620ms): front F surges ahead, the dark
         // back layer lags behind and separates sideways.
         val backZoom = launch {
-            fScaleBack.animateTo(2.55f, tween(1250, easing = EaseInExpo))
+            fScaleBack.animateTo(2.55f, tween(620, easing = EaseInExpo))
         }
-        fScale.animateTo(3.1f, tween(1050, easing = EaseInExpo))
-        fSpread.animateTo(16f, tween(1150, easing = FastOutSlowInEasing))
+        fScale.animateTo(3.1f, tween(500, easing = EaseInExpo))
+        fSpread.animateTo(16f, tween(560, easing = FastOutSlowInEasing))
         backZoom.join()
 
-        // Fill the screen and fade straight into Home (~650ms), for a
-        // total opening sequence of roughly 2.6-2.7 seconds.
+        // Fill the screen and fade straight into Home (~450ms).
         val backFill = launch {
-            fScaleBack.animateTo(26f, tween(650, easing = EaseInExpo))
+            fScaleBack.animateTo(26f, tween(320, easing = EaseInExpo))
         }
-        fScale.animateTo(34f, tween(650, easing = EaseInExpo))
-        overlayAlpha.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
+        fScale.animateTo(34f, tween(320, easing = EaseInExpo))
+        overlayAlpha.animateTo(0f, tween(260, easing = FastOutSlowInEasing))
         backFill.join()
         finish()
     }

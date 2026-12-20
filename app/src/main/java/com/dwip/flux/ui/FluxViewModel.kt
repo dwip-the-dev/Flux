@@ -814,6 +814,11 @@ class FluxViewModel : ViewModel() {
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
         framextvOverride = prefs.framextvBaseUrl
+        providerUrls = ProviderUrlOverrides(
+            moviebox = prefs.movieboxBaseUrl, castle = prefs.castleBaseUrl,
+            anifam = prefs.anifamBaseUrl, pikashow = prefs.pikashowBaseUrl,
+            mxplayer = prefs.mxplayerBaseUrl, embedServers = prefs.embedServersUrl,
+        )
         autoPlayBest = prefs.autoPlayBest
         autoPlayNextEpisode = prefs.autoPlayNextEpisode
         preferredSourceLabels = prefs.preferredSourceLabels.sorted()
@@ -4182,8 +4187,14 @@ class FluxViewModel : ViewModel() {
             }
         }
     }
-    /** Main-frame load failure inside the embed player: auto-advance the queue. */
-    fun onEmbedLoadFailed() = advanceEmbedProvider()
+    /** Main-frame load failure inside the embed player. Never silently jump
+     *  to the next provider: the user picked this embed, and auto-advancing
+     *  made a failed vidsrc/vidnest load look like "it played a backup". */
+    fun onEmbedLoadFailed() {
+        detailState = detailState.copy(
+            resolveLogs = listOf("Embed could not load. Replay or pick another source."),
+        )
+    }
 
     /**
      * The WebView embed player captured a direct stream URL: swap the embed
@@ -5537,6 +5548,28 @@ class FluxViewModel : ViewModel() {
         YtsSource.clearCache()
         loadHome()
     }
+
+    fun saveProviderUrls(
+        moviebox: String, castle: String, anifam: String,
+        pikashow: String, mxplayer: String, embedServers: String,
+    ) {
+        prefs.movieboxBaseUrl = moviebox
+        prefs.castleBaseUrl = castle
+        prefs.anifamBaseUrl = anifam
+        prefs.pikashowBaseUrl = pikashow
+        prefs.mxplayerBaseUrl = mxplayer
+        prefs.embedServersUrl = embedServers
+        providerUrls = ProviderUrlOverrides(
+            moviebox = prefs.movieboxBaseUrl, castle = prefs.castleBaseUrl,
+            anifam = prefs.anifamBaseUrl, pikashow = prefs.pikashowBaseUrl,
+            mxplayer = prefs.mxplayerBaseUrl, embedServers = prefs.embedServersUrl,
+        )
+        FluxMovieBoxResolver.clearCaches()
+        FluxCastleResolver.clearCaches()
+    }
+
+    var providerUrls by mutableStateOf(ProviderUrlOverrides())
+        private set
 
     fun resetBaseUrls() = saveBaseUrls("", "", "", "", "")
 

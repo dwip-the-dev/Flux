@@ -22,11 +22,10 @@ import java.net.URLEncoder
 object YtsSource : Source {
     override val id = SourceId.YTS
 
-    // yts.mx no longer resolves everywhere; yts.ag redirects to
-    // yts.pw, which is the current home (API verified live there).
-    // The API itself announces a move to movies-api.accel.li, so it
-    // is listed as a fallback base (root returns a tiny JSON hello).
+    // yifystatus.com is the current status/API mirror; yts.pw and the
+    // movies-api mirror are kept as fallbacks for regions where it is blocked.
     private val MIRRORS = listOf(
+        "https://yifystatus.com",
         "https://yts.pw",
         "https://movies-api.accel.li",
         "https://yts.mx",

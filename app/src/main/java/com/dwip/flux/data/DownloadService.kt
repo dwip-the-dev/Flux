@@ -46,6 +46,7 @@ import java.util.concurrent.ConcurrentHashMap
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val localP2PUsers = java.util.concurrent.atomic.AtomicInteger(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -89,45 +90,45 @@ class DownloadService : Service() {
     private val queueLock = Any()
 
     private fun processQueue() {
-        // Serial queue, claimed atomically under queueLock: picking the first
-        // QUEUED task while another job was DOWNLOADING launched downloads in
-        // parallel (new tasks were prepended ahead of the active one), so
-        // siblings clobbered the shared notification and an finishing P2P
-        // job's engine-stop killed its still-running sibling. The active
-        // job's finally re-invokes processQueue to advance the queue.
+        // Up to MAX_CONCURRENT downloads run at once. Claim slots atomically
+        // under queueLock so a new enqueue cannot double-launch the same task.
+        // Each job's finally re-invokes processQueue to fill freed slots.
         synchronized(queueLock) {
-            if (activeJobs.isNotEmpty()) return
+            val running = activeJobs.values.count { it.isActive }
+            var free = (MAX_CONCURRENT - running).coerceAtLeast(0)
+            if (free <= 0) return
             val current = _downloadsFlow.value
-            val next = current.firstOrNull { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
-            if (next == null) {
+            val pending = current.filter { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
+            for (next in pending) {
+                if (free <= 0) break
+                if (activeJobs.containsKey(next.id)) continue
+                free--
+
+                // LAZY + manual start: registering the job before it can run closes the race
+                // where a fast-returning download removed itself (and advanced the queue)
+                // before `activeJobs[next.id] = job` overwrote that with a stale entry.
+                val jobRef = java.util.concurrent.atomic.AtomicReference<Job?>()
+                val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        runDownload(next)
+                    } finally {
+                        val self = jobRef.get()
+                        if (self != null) activeJobs.remove(next.id, self)
+                        processQueue()
+                    }
+                }
+                jobRef.set(job)
+                if (activeJobs.putIfAbsent(next.id, job) != null) {
+                    job.cancel()
+                    free++
+                    continue
+                }
+                job.start()
+            }
+            if (activeJobs.isEmpty() && pending.none { !activeJobs.containsKey(it.id) }) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
-                return
             }
-
-            // LAZY + manual start: registering the job before it can run closes the race
-            // where a fast-returning download removed itself (and advanced the queue)
-            // before `activeJobs[next.id] = job` overwrote that with a stale entry.
-            // try/finally: a cancelled job (pause) must still advance the queue, which
-            // the old post-runDownload continuation skipped once CE propagated.
-            // remove conditionally (remove(k,v)) so a finishing job cannot evict a
-            // successor job registered under the same id after a quick resume.
-            val jobRef = java.util.concurrent.atomic.AtomicReference<Job?>()
-            val job = serviceScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    runDownload(next)
-                } finally {
-                    val self = jobRef.get()
-                    if (self != null) activeJobs.remove(next.id, self)
-                    processQueue()
-                }
-            }
-            jobRef.set(job)
-            if (activeJobs.putIfAbsent(next.id, job) != null) {
-                job.cancel()
-                return
-            }
-            job.start()
         }
     }
 
@@ -191,6 +192,7 @@ class DownloadService : Service() {
         // resolved through it; stopping it for a debrid/CDN download would kill an
         // unrelated torrent stream the user may be playing in the UI.
         var usedLocalP2P = initial.url.startsWith("http://127.0.0.1:")
+        if (usedLocalP2P) localP2PUsers.incrementAndGet()
         // The resolve phase is inside the try: an escaping throw here used to
         // bypass the FAILED handler entirely, leaving the task DOWNLOADING in
         // the flow forever — and job-finally processQueue relaunched it in a
@@ -212,7 +214,9 @@ class DownloadService : Service() {
             when (val res = DebridResolver.resolveTorrent(link, prefs.debridConfig()) {}) {
                 is ResolveResult.Success -> {
                     downloadUrl = res.options.firstOrNull()?.url ?: downloadUrl
+                    val wasLocalP2P = usedLocalP2P
                     usedLocalP2P = downloadUrl.startsWith("http://127.0.0.1:")
+                    if (usedLocalP2P && !wasLocalP2P) localP2PUsers.incrementAndGet()
                 }
                 is ResolveResult.Failure -> {
                     updateTask(initial.id) {
@@ -386,7 +390,7 @@ class DownloadService : Service() {
                                 if (pct != lastNotifiedPct || total <= 0L) {
                                     lastNotifiedPct = pct
                                     notifMgr.notify(
-                                        NOTIF_ID,
+                                        progressNotificationId(initial.id),
                                         buildNotification("${initial.item.title} · $pct%", pct, 100, total <= 0L),
                                     )
                                 }
@@ -449,11 +453,19 @@ class DownloadService : Service() {
             }
         } finally {
             cancelCallOnCompletion?.dispose()
-            if (usedLocalP2P) {
+            if (usedLocalP2P && localP2PUsers.decrementAndGet() <= 0) {
+                // Other concurrent downloads may still be streaming from the
+                // phone's local P2P server; only stop it when the last one ends.
+                localP2PUsers.set(0)
                 runCatching { TorrentStreamEngine.stop() }
             }
         }
     }
+
+    /** Distinct progress notification per task so parallel downloads don't
+     *  overwrite each other's single shared notification. */
+    private fun progressNotificationId(taskId: String): Int =
+        NOTIF_ID + 1 + (taskId.hashCode() and 0xFF)
 
     // Built once: buildNotification runs on the 700ms progress tick, and the
     // public (lock-screen) version is byte-identical every time, so rebuilding
@@ -499,6 +511,7 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "flux_downloads"
         private const val NOTIF_ID = 4102
         private const val MAX_QUEUE_SIZE = 500
+        private const val MAX_CONCURRENT = 3
         const val ACTION_START = "com.dwip.flux.DOWNLOAD_START"
         const val ACTION_PAUSE = "com.dwip.flux.DOWNLOAD_PAUSE"
         const val ACTION_RESUME = "com.dwip.flux.DOWNLOAD_RESUME"

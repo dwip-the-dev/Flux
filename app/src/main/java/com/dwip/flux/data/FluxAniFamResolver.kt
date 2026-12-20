@@ -19,13 +19,19 @@ object FluxAniFamResolver {
         "user-agent" to "okhttp/4.12.0",
     )
 
+    private val apiBase: String
+        get() = runCatching {
+            FluxApp.instance.prefs.anifamBaseUrl.takeIf { it.isNotBlank() }?.trimEnd('/')
+                ?.let { if (it.endsWith("/api/v1/app")) it else "$it/api/v1/app" } ?: API
+        }.getOrDefault(API)
+
     suspend fun resolve(
         title: String,
         season: Int?,
         episode: Int?,
     ): List<FileLink> = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext emptyList()
-        val searchJson = getJson("$API/search?q=${java.net.URLEncoder.encode(title.trim(), "UTF-8")}") ?: return@withContext emptyList()
+        val searchJson = getJson("$apiBase/search?q=${java.net.URLEncoder.encode(title.trim(), "UTF-8")}") ?: return@withContext emptyList()
         val items = (searchJson.optJSONObject("data") ?: searchJson).optJSONArray("data")
             ?: (searchJson.optJSONObject("data") ?: searchJson).optJSONArray("items")
             ?: return@withContext emptyList()
@@ -43,7 +49,7 @@ object FluxAniFamResolver {
         }
         if (animeId <= 0 || best < 4) return@withContext emptyList()
 
-        val epJson = getJson("$API/anime/$animeId/episodes") ?: return@withContext emptyList()
+        val epJson = getJson("$apiBase/anime/$animeId/episodes") ?: return@withContext emptyList()
         val epRoot = epJson.optJSONObject("data") ?: epJson
         val eps = epRoot.optJSONArray("data") ?: epRoot.optJSONArray("episodes") ?: emptyJSON()
         var epId = 0
@@ -59,7 +65,7 @@ object FluxAniFamResolver {
 
         val out = mutableListOf<FileLink>()
         for (track in listOf("sub", "dub")) {
-            val play = postJson("$API/episodes/$epId/play", JSONObject().put("track", track).toString()) ?: continue
+            val play = postJson("$apiBase/episodes/$epId/play", JSONObject().put("track", track).toString()) ?: continue
             val sources = play.optJSONArray("sources") ?: continue
             for (i in 0 until sources.length()) {
                 val src = sources.optJSONObject(i) ?: continue
@@ -67,7 +73,7 @@ object FluxAniFamResolver {
                 val serverId = src.optInt("server_id")
                 if (url.isBlank() && serverId > 0) {
                     val resolved = runCatching {
-                        postJson("$API/episodes/$epId/resolve", JSONObject().put("server_id", serverId).put("track", track).toString())
+                        postJson("$apiBase/episodes/$epId/resolve", JSONObject().put("server_id", serverId).put("track", track).toString())
                     }.getOrNull()
                     url = resolved?.optString("url")?.trim().orEmpty()
                 }

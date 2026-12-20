@@ -141,6 +141,15 @@ data class DeepLinkInstallRequest(
     val likelyPluginRepo: Boolean,
 )
 
+data class ProviderUrlOverrides(
+    val moviebox: String = "",
+    val castle: String = "",
+    val anifam: String = "",
+    val pikashow: String = "",
+    val mxplayer: String = "",
+    val embedServers: String = "",
+)
+
 /**
  * Staged `flux://web-setup` QR transfer request awaiting user confirmation
  * before posting addons, plugins, logins, and settings to the PC's FluxWeb server.

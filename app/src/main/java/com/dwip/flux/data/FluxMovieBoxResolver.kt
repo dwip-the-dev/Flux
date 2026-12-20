@@ -29,6 +29,11 @@ object FluxMovieBoxResolver {
         "macdn.aoneroom.com", "b164fbfb4347792950bdfbfb563d39d9", "please_update", "update_app",
     )
 
+    private val apiBase: String
+        get() = runCatching {
+            FluxApp.instance.prefs.movieboxBaseUrl.takeIf { it.isNotBlank() }?.trimEnd('/') ?: WEB_API
+        }.getOrDefault(WEB_API)
+
     @Volatile
     private var cachedBearer: String? = null
     @Volatile
@@ -40,7 +45,7 @@ object FluxMovieBoxResolver {
         if (!forceNew && !cachedBearer.isNullOrBlank() && now < bearerExpiresAtMs) return cachedBearer
         val res = runCatching {
             Http.request(
-                "$WEB_API/wefeed-h5api-bff/home",
+                "$apiBase/wefeed-h5api-bff/home",
                 headers = baseHeaders() + mapOf(
                     "X-Client-Token" to clientToken(),
                     "X-Client-Info" to "{\"timezone\":\"Asia/Kolkata\"}",
@@ -89,9 +94,9 @@ object FluxMovieBoxResolver {
             )
             val res = runCatching {
                 if (postBody != null) {
-                    Http.request("$WEB_API$path", method = "POST", headers = headers, body = postBody, contentType = "application/json")
+                    Http.request("$apiBase$path", method = "POST", headers = headers, body = postBody, contentType = "application/json")
                 } else {
-                    Http.request("$WEB_API$path", headers = headers)
+                    Http.request("$apiBase$path", headers = headers)
                 }
             }.getOrNull() ?: return null
             if ((res.code == 401 || res.code == 403) && allowRetry) {
@@ -124,14 +129,11 @@ object FluxMovieBoxResolver {
         if (title.isBlank()) return@withContext emptyList()
         val searchTerms = linkedSetOf(title.trim(), title.trim().replace(Regex("\\s*[\\[(][^\\])]*[\\])]"), " ").trim())
             .filter { it.isNotBlank() }.take(3)
-        val verbose = System.getenv("FLUX_LIVE_TESTS") == "1"
-        fun dbg(msg: String) { if (verbose) println("MOVIEBOX_DBG $msg") }
         var subjectId = ""
         var detailPath = ""
         for (term in searchTerms) {
             val body = JSONObject().put("keyword", term).put("page", 1).put("perPage", 24).put("subjectType", 0).toString()
             val root = webJson("/wefeed-h5api-bff/subject/search", postBody = body)
-            dbg("search=${term.take(30)} root=${root?.toString()?.take(80)}")
             if (root == null) continue
             val data = root.optJSONObject("data") ?: root
             val items = data.optJSONArray("items") ?: data.optJSONArray("list") ?: continue
@@ -154,26 +156,20 @@ object FluxMovieBoxResolver {
             }
             if (subjectId.isNotBlank() && bestScore >= 4) break
         }
-        if (subjectId.isBlank()) { dbg("no subjectId"); return@withContext emptyList() }
-        dbg("subjectId=$subjectId detailPath=$detailPath")
+        if (subjectId.isBlank()) return@withContext emptyList()
 
         val se = (season ?: 0).coerceAtLeast(0)
         val ep = (episode ?: 0).coerceAtLeast(0)
         val path = "/wefeed-h5api-bff/subject/play?subjectId=${enc(subjectId)}&se=$se&ep=$ep" +
             "&detailPath=${enc(detailPath)}&streamSignType=1"
         val playRoot = webJson(path, detailPath.ifBlank { null })
-        dbg("playRoot=${playRoot?.toString()?.take(100)}")
-        val data = playRoot?.optJSONObject("data") ?: playRoot ?: run {
-            dbg("no play data"); return@withContext emptyList()
+        val data = playRoot?.optJSONObject("data") ?: playRoot ?: run {; return@withContext emptyList()
         }
-        dbg("data keys=${data.keys().asSequence().take(12).joinToString()}")
         if (isTrue(data, "limited") || isTrue(data, "vipLocked") || data.has("hasResource") && !data.optBoolean("hasResource", true)) {
             return@withContext emptyList()
         }
-        val streams = data.optJSONArray("streams") ?: run {
-            dbg("no streams array"); return@withContext emptyList()
+        val streams = data.optJSONArray("streams") ?: run {; return@withContext emptyList()
         }
-        dbg("streams=${streams.length()}")
         val headers = mapOf(
             "Referer" to "$ORIGIN/", "Origin" to ORIGIN, "Cookie" to MEDIA_COOKIE, "User-Agent" to MEDIA_UA,
         )
@@ -185,7 +181,6 @@ object FluxMovieBoxResolver {
             val codec = s.optString("codecName").lowercase()
             if (codec.isNotBlank() && codec !in setOf("h264", "avc", "h265", "hevc")) continue
             val url = (s.optString("url").ifBlank { s.optString("playUrl") }.ifBlank { s.optString("src") }).trim()
-            dbg("stream url=${url.take(60)} https=${isHttps(url)} dummy=${isPlaceholder(url)}")
             if (!isHttps(url) || isPlaceholder(url)) continue
             val resolution = resolutionOf(s)
             val label = resolution?.let { "${it}p" } ?: s.optString("quality").ifBlank { s.optString("label") }.ifBlank { "MovieBox" }
@@ -261,6 +256,12 @@ object FluxMovieBoxResolver {
             .filter { it in 1..4320 }.maxOrNull()?.let { return it }
         s.optString("quality").trim().trimEnd('p', 'P').toIntOrNull()?.takeIf { it in 1..4320 }?.let { return it }
         return null
+    }
+
+    /** Drops cached guest bearer so a URL override takes effect at once. */
+    fun clearCaches() {
+        cachedBearer = null
+        bearerExpiresAtMs = 0L
     }
 
     private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")

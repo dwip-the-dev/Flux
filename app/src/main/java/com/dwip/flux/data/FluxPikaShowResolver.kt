@@ -28,6 +28,11 @@ object FluxPikaShowResolver {
     private val uuid = UUID.randomUUID().toString()
     private val gaid = UUID.randomUUID().toString()
 
+    private val baseOverride: String
+        get() = runCatching {
+            FluxApp.instance.prefs.pikashowBaseUrl.takeIf { it.isNotBlank() }?.trimEnd('/')
+        }.getOrNull().orEmpty()
+
     private fun signedHeaders(method: String, path: String): Map<String, String> {
         val ts = (System.currentTimeMillis() / 1000L).toString()
         val canonical = "${method.uppercase()}\n$path\n$ts\n"
@@ -52,7 +57,7 @@ object FluxPikaShowResolver {
         val catalogs = listOf("series", "bollywood", "hollywood").mapNotNull { section ->
             val path = "/v1/api/videos"
             val res = runCatching {
-                Http.request("$BASE$path?type=$section&channel=pikashow", headers = signedHeaders("GET", path))
+                Http.request("${baseOverride.ifBlank { BASE }}$path?type=$section&channel=pikashow", headers = signedHeaders("GET", path))
             }.getOrNull()
             if (res == null || res.code !in 200..299 || res.body.isBlank()) null
             else runCatching { JSONObject(res.body) }.getOrNull()?.let { section to it }
