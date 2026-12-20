@@ -880,14 +880,14 @@ class StremioCoreSyncTest {
             imdbId = "tt1000001",
             title = "Local Only Movie",
             kind = MediaKind.MOVIE,
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
         val localShow = MediaItem(
             id = "tt2000002",
             imdbId = "tt2000002",
             title = "Shared Show",
             kind = MediaKind.SERIES,
-            source = SourceId.STREMIO_ADDON,
+            source = SourceId.ADDON,
         )
         val plan = StremioCoreSync.planTwoWayLibrarySync(
             localWatchlist = listOf(localMovie, localShow),

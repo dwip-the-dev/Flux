@@ -1,5 +1,6 @@
 package com.dwip.flux.data
 
+import com.dwip.flux.ui.LibraryMergePolicy
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -926,7 +927,7 @@ object StremioCoreSync {
                 kind = if (isSeries) MediaKind.SERIES else MediaKind.MOVIE,
                 poster = remote.poster,
                 year = remote.year,
-                source = SourceId.STREMIO_ADDON,
+                source = SourceId.ADDON,
             )
 
             if (remote.id !in localWatchlistKeys && remote.name != null) {
