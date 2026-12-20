@@ -665,6 +665,9 @@ class FluxViewModel : ViewModel() {
     var ytsOverride by mutableStateOf("")
         private set
 
+    var providerUrls by mutableStateOf(ProviderUrlOverrides())
+        private set
+
     var knabenOverride by mutableStateOf("")
         private set
 
@@ -5584,9 +5587,6 @@ class FluxViewModel : ViewModel() {
         FluxMovieBoxResolver.clearCaches()
         FluxCastleResolver.clearCaches()
     }
-
-    var providerUrls by mutableStateOf(ProviderUrlOverrides())
-        private set
 
     fun resetBaseUrls() = saveBaseUrls("", "", "", "", "")
 
