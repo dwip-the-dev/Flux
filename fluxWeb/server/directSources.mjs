@@ -144,6 +144,13 @@ const EMBED_PROVIDERS = [
     tvUrl: (id, s, e) => `https://www.2embed.cc/embedtv/${id}&s=${s}&e=${e}`,
   },
   {
+    name: 'SweetFox',
+    recommended: false,
+    idType: 'tmdb',
+    movieUrl: (id) => `https://sweetfox.st/embed/movie/${id}`,
+    tvUrl: (id, s, e) => `https://sweetfox.st/embed/tv/${id}/${s}/${e}`,
+  },
+  {
     name: 'DeVideoSrc',
     recommended: false,
     idType: 'imdb',

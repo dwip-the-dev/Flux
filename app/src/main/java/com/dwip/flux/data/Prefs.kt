@@ -188,6 +188,31 @@ class Prefs(context: Context) {
             FrameXtvSource.setOverrideBase(normalizeBase(value))
         }
 
+    // Overrides for the newly added stream providers (blank = built-in default).
+    var movieboxBaseUrl: String
+        get() = safeGetString(KEY_MOVIEBOX_BASE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_MOVIEBOX_BASE, normalizeBase(value)).apply()
+
+    var castleBaseUrl: String
+        get() = safeGetString(KEY_CASTLE_BASE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_CASTLE_BASE, normalizeBase(value)).apply()
+
+    var anifamBaseUrl: String
+        get() = safeGetString(KEY_ANIFAM_BASE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_ANIFAM_BASE, normalizeBase(value)).apply()
+
+    var pikashowBaseUrl: String
+        get() = safeGetString(KEY_PIKASHOW_BASE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_PIKASHOW_BASE, normalizeBase(value)).apply()
+
+    var mxplayerBaseUrl: String
+        get() = safeGetString(KEY_MXPLAYER_BASE, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_MXPLAYER_BASE, normalizeBase(value)).apply()
+
+    var embedServersUrl: String
+        get() = safeGetString(KEY_EMBED_SERVERS_URL, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_EMBED_SERVERS_URL, value.trim()).apply()
+
     /** One-time marker: the prebuilt WordPress sites have been seeded. */
     var prebuiltSitesSeeded: Boolean
         get() = safeGetBoolean(KEY_PREBUILT_SITES_SEEDED, false)
@@ -1321,6 +1346,12 @@ class Prefs(context: Context) {
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
         private const val KEY_FRAMEXTV_BASE = "framextv_base_url"
+        private const val KEY_MOVIEBOX_BASE = "moviebox_base_url"
+        private const val KEY_CASTLE_BASE = "castle_base_url"
+        private const val KEY_ANIFAM_BASE = "anifam_base_url"
+        private const val KEY_PIKASHOW_BASE = "pikashow_base_url"
+        private const val KEY_MXPLAYER_BASE = "mxplayer_base_url"
+        private const val KEY_EMBED_SERVERS_URL = "embed_servers_url"
         private const val KEY_PREBUILT_SITES_SEEDED = "prebuilt_sites_seeded_v1"
         private const val KEY_AUTO_PLAY = "auto_play_best"
         private const val KEY_PREFERRED_SOURCE_LABELS = "preferred_source_labels_v1"

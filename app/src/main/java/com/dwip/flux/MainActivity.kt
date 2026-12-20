@@ -70,6 +70,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
 import com.dwip.flux.ui.NetflixFluxIntroOverlay
+import com.dwip.flux.ui.ProviderUrlOverrides
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -783,6 +784,7 @@ private fun FluxRoot(
                                             ytsOverride = vm.ytsOverride,
                                             knabenOverride = vm.knabenOverride,
                                             framextvOverride = vm.framextvOverride,
+                                            providerUrls = vm.providerUrls,
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,
                                             lanCastAudioPhone = vm.lanCastAudioPhone,
@@ -885,6 +887,7 @@ private fun FluxRoot(
                                             onSaveSubdlApiKey = vm::saveSubdlApiKey,
                                             onResetAddons = vm::resetAddons,
                                             onSaveUrls = vm::saveBaseUrls,
+                                            onSaveProviderUrls = vm::saveProviderUrls,
                                             onResetUrls = vm::resetBaseUrls,
                                             onAutoPlayChange = vm::setAutoPlay,
                                             hasActiveProfilePin = vm.activeProfile.id in vm.pinProtectedProfileIds,

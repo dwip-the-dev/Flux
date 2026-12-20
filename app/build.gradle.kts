@@ -22,15 +22,16 @@ android {
     // from that tag keeps PackageManager's versionName in sync with GitHub
     // Releases — a hardcoded value made the updater announce a new version
     // forever after installing the newest APK.
-    val releaseTag = providers.gradleProperty("releaseTag").orNull
-        ?: System.getenv("GITHUB_REF_NAME")
-        ?: runCatching {
-            ProcessBuilder("git", "describe", "--tags", "--exact-match", "HEAD")
-                .directory(rootProject.projectDir).start()
-                .inputStream.bufferedReader().use { it.readLine()?.trim() }
-        }.getOrNull()
-    val taggedVersion = releaseTag?.removePrefix("v")?.takeIf { it.isNotBlank() }
-    val appVersionName = taggedVersion ?: "0.1.0-beta.29"
+    val refName = System.getenv("GITHUB_REF_NAME")
+    val versionRegex = Regex("^v\\d")
+    val fromEnv = refName?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
+    val fromGit = runCatching {
+        ProcessBuilder("git", "describe", "--tags", "--exact-match", "HEAD")
+            .directory(rootProject.projectDir).start()
+            .inputStream.bufferedReader().use { it.readLine()?.trim() }
+    }.getOrNull()?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
+    val taggedVersion = fromEnv ?: fromGit ?: "0.1.0-beta.29"
+    val appVersionName = taggedVersion
     val appVersionCode = Regex("""(?:beta|rc)[.\-]?(\d+)""")
         .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 29
 

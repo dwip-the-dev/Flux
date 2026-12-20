@@ -131,7 +131,10 @@ object FluxCastleResolver {
 
     private suspend fun initKeys(): Boolean {
         if (activeHost.isNotBlank() && activeKey != null) return true
-        for (host in HOSTS) {
+        val override = runCatching {
+            FluxApp.instance.prefs.castleBaseUrl.takeIf { it.isNotBlank() }?.trimEnd('/')
+        }.getOrNull()
+        for (host in (if (override != null) listOf(override) + HOSTS else HOSTS)) {
             val mobile = fetchKey(host, "1", JNI_SUFFIX)
             val tv = fetchKey(host, "6", JNI_SUFFIX_TV)
             if (mobile != null) { activeHost = host; activeKey = mobile; tvKey = tv; return true }
@@ -163,6 +166,12 @@ object FluxCastleResolver {
             if (result != null) return result
         }
         return null
+    }
+
+    fun clearCaches() {
+        activeHost = ""
+        activeKey = null
+        tvKey = null
     }
 
     private suspend fun get(endpoint: String, params: Map<String, String>): JSONObject? = runCatching {

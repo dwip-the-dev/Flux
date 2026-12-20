@@ -123,6 +123,12 @@ object FluxServerCatalog {
             tvUrlPattern = "{url}/{type}/{tmdbId}/{season}/{episode}",
             scraperTimeoutSeconds = 30,
         ),
+        FluxEmbedServer(
+            id = "sweetfox", name = "SweetFox", url = "https://sweetfox.st",
+            movieUrlPattern = "{url}/embed/movie/{tmdbId}",
+            tvUrlPattern = "{url}/embed/tv/{tmdbId}/{season}/{episode}",
+            scraperTimeoutSeconds = 45,
+        ),
     )
 
     fun byId(id: String): FluxEmbedServer? = servers.firstOrNull { it.id.equals(id, true) }

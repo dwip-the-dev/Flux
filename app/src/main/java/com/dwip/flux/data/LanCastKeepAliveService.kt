@@ -27,6 +27,15 @@ class LanCastKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // START_STICKY made Android resurrect this foreground service after a
+        // process kill even when the LAN server was long gone — hence the
+        // "browser hub active" notification every time the app was opened.
+        // Only the ViewModel that started a real server sets sActive.
+        if (!sActive) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         ensureChannel(this)
         ServiceCompat.startForeground(
             this,
@@ -34,7 +43,7 @@ class LanCastKeepAliveService : Service() {
             buildNotification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -55,7 +64,12 @@ class LanCastKeepAliveService : Service() {
         private const val CHANNEL_ID = "flux_lancast"
         private const val NOTIF_ID = 4103
 
+        /** Set only by a ViewModel that actually started the LAN server. */
+        @Volatile
+        private var sActive = false
+
         fun start(context: Context) {
+            sActive = true
             runCatching {
                 val intent = Intent(context, LanCastKeepAliveService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -67,6 +81,7 @@ class LanCastKeepAliveService : Service() {
         }
 
         fun stop(context: Context) {
+            sActive = false
             runCatching { context.stopService(Intent(context, LanCastKeepAliveService::class.java)) }
         }
 

@@ -55,6 +55,12 @@ const SERVERS = [
     tv_url_pattern: '{url}/{type}/{tmdbId}/{season}/{episode}',
     scraper_timeout_seconds: 30,
   },
+  {
+    id: 'sweetfox', name: 'SweetFox', url: 'https://sweetfox.st',
+    movie_url_pattern: '{url}/embed/movie/{tmdbId}',
+    tv_url_pattern: '{url}/embed/tv/{tmdbId}/{season}/{episode}',
+    scraper_timeout_seconds: 45,
+  },
 ];
 
 export function listServers() {

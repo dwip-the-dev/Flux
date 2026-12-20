@@ -154,10 +154,12 @@ internal fun MirrorsPanel(
     ytsOverride: String = "",
     knabenOverride: String = "",
     framextvOverride: String = "",
+    providerUrls: ProviderUrlOverrides = ProviderUrlOverrides(),
     diagnosticState: DiagnosticState,
     backdrop: Backdrop,
     onBack: () -> Unit,
     onSaveUrls: (String, String, String, String, String) -> Unit,
+    onSaveProviderUrls: (String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _ -> },
     onResetUrls: () -> Unit,
     onRunDiagnostics: () -> Unit,
 ) {
@@ -167,6 +169,12 @@ internal fun MirrorsPanel(
     var ytsText by remember(ytsOverride) { mutableStateOf(ytsOverride) }
     var knabenText by remember(knabenOverride) { mutableStateOf(knabenOverride) }
     var framextvText by remember(framextvOverride) { mutableStateOf(framextvOverride) }
+    var movieboxText by remember(providerUrls.moviebox) { mutableStateOf(providerUrls.moviebox) }
+    var castleText by remember(providerUrls.castle) { mutableStateOf(providerUrls.castle) }
+    var anifamText by remember(providerUrls.anifam) { mutableStateOf(providerUrls.anifam) }
+    var pikaText by remember(providerUrls.pikashow) { mutableStateOf(providerUrls.pikashow) }
+    var mxText by remember(providerUrls.mxplayer) { mutableStateOf(providerUrls.mxplayer) }
+    var serversText by remember(providerUrls.embedServers) { mutableStateOf(providerUrls.embedServers) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color.White,
@@ -239,6 +247,70 @@ internal fun MirrorsPanel(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    // New stream providers (blank = built-in host).
+                    OutlinedTextField(
+                        value = movieboxText,
+                        onValueChange = { movieboxText = it },
+                        label = { Text("MovieBox Web API") },
+                        placeholder = { Text("https://h5-api.aoneroom.com") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = castleText,
+                        onValueChange = { castleText = it },
+                        label = { Text("Castle API Host") },
+                        placeholder = { Text("https://api.hwnou.com") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = anifamText,
+                        onValueChange = { anifamText = it },
+                        label = { Text("AniFam Host") },
+                        placeholder = { Text("https://anifam.net") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pikaText,
+                        onValueChange = { pikaText = it },
+                        label = { Text("PikaShow Host") },
+                        placeholder = { Text("https://manoda.co") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = mxText,
+                        onValueChange = { mxText = it },
+                        label = { Text("MX Player API Host") },
+                        placeholder = { Text("https://api.mxplayer.in") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = serversText,
+                        onValueChange = { serversText = it },
+                        label = { Text("Embed Servers List URL") },
+                        placeholder = { Text("https://…/servers/list.json") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    LiquidGlassButton(
+                        onClick = {
+                            onSaveProviderUrls(movieboxText, castleText, anifamText, pikaText, mxText, serversText)
+                        },
+                        backdrop = backdrop,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Save Provider URLs", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiquidGlassButton(
                             onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText, framextvText) },

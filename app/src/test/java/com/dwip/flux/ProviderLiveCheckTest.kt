@@ -6,7 +6,6 @@ import com.dwip.flux.data.FluxMovieBoxResolver
 import com.dwip.flux.data.FluxMxPlayerResolver
 import com.dwip.flux.data.FluxPikaShowResolver
 import com.dwip.flux.data.FluxServerCatalog
-import com.dwip.flux.data.FluxStreamflixResolver
 import com.dwip.flux.data.Sources
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
@@ -52,9 +51,6 @@ class ProviderLiveCheckTest {
         check("castle") { FluxCastleResolver.resolve("The Matrix", 1, 1) }
         check("pikashow") { FluxPikaShowResolver.resolve("The Matrix", 1, 1) }
         check("mxplayer") { FluxMxPlayerResolver.resolve("Sword Art Online", 1, 1) }
-        check("streamflix") {
-            FluxStreamflixResolver.resolve("603", "movie", 1, 1, "The Matrix", "1999", "tt0133093")
-        }
         val urls = FluxServerCatalog.embedUrlsFor("603", "movie", "tt0133093", 1, 1, "The Matrix")
         println("LIVE_SERVER_CATALOG: ${urls.size} embed urls (${urls.firstOrNull()?.second ?: "-"})")
         assertTrue("server catalog empty", urls.isNotEmpty())

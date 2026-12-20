@@ -25,16 +25,19 @@ object FluxMxPlayerResolver {
     )
     private val userId: String = UUID.randomUUID().toString()
 
+    private val apiBase: String
+        get() = runCatching {
+            FluxApp.instance.prefs.mxplayerBaseUrl.takeIf { it.isNotBlank() }?.trimEnd('/')
+                ?.let { if (it.endsWith("/v1/web")) it else "$it/v1/web" } ?: API
+        }.getOrDefault(API)
+
     suspend fun resolve(
         title: String,
         season: Int?,
         episode: Int?,
     ): List<FileLink> = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext emptyList()
-        val verbose = System.getenv("FLUX_LIVE_TESTS") == "1"
-        fun dbg(msg: String) { if (verbose) println("MX_DBG $msg") }
         val root = postJson(url("/search/resultv2", mapOf("query" to title.trim())))
-        dbg("root=${root?.toString()?.take(120)}")
         if (root == null) return@withContext emptyList()
         val payload = root.optJSONObject("data") ?: root
         val items = mutableListOf<JSONObject>()
@@ -57,12 +60,9 @@ object FluxMxPlayerResolver {
             else if (name.contains(title, true) || title.contains(name, true)) score = 4
             if (score > bestScore) { bestScore = score; best = item }
         }
-        val chosen = best ?: run { dbg("no match best=$bestScore"); return@withContext emptyList() }
+        val chosen = best ?: return@withContext emptyList()
         val rawId = chosen.optString("id")
-        if (rawId.isBlank() || bestScore < 4) {
-            dbg("bad match id=$rawId score=$bestScore"); return@withContext emptyList()
-        }
-        dbg("chosen=$rawId score=$bestScore type=${chosen.optString("type")}")
+        if (rawId.isBlank() || bestScore < 4) return@withContext emptyList()
         val type = chosen.optString("type").lowercase().ifBlank { "movie" }
 
         val out = mutableListOf<FileLink>()
@@ -153,7 +153,7 @@ object FluxMxPlayerResolver {
             "userid" to userId,
         )
         params.putAll(extra)
-        return "$API$path?" + params.entries.joinToString("&") { (k, v) ->
+        return "$apiBase$path?" + params.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
     }
