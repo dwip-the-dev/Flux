@@ -1179,6 +1179,9 @@ class FluxLanServer(
         putCachedApiJson(cacheKey, payload)
         writeText(out, 200, "application/json", payload, cacheControl = "private, max-age=180")
     }
+
+    /**
+     * GET /api/now: what the phone is playing right now (hub "Streaming
      * now" card). playing = a stream is selected and the phone has
      * started (position > 0) or is not paused. Artwork fields are null
      * today - LanStream carries no poster/backdrop; the hub falls back

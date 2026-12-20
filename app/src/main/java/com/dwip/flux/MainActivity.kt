@@ -71,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
 import com.dwip.flux.ui.NetflixFluxIntroOverlay
 import com.dwip.flux.ui.ProviderUrlOverrides
+import com.dwip.flux.ui.QrScannerScreen
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
