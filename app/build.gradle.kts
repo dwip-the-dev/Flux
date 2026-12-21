@@ -32,10 +32,13 @@ android {
     }.getOrNull()?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
     val fromGit = gitTag("describe", "--tags", "--exact-match", "HEAD")
         ?: gitTag("describe", "--tags", "--abbrev=0", "HEAD")
-    val taggedVersion = fromEnv ?: fromGit ?: "0.1.0-beta.32"
+    // No tag visible (shallow clone, plain dev checkout): report a clearly
+    // non-release version instead of a stale hardcoded beta number, which
+    // made the updater offer "new" releases forever.
+    val taggedVersion = fromEnv ?: fromGit ?: "0.0.0-dev"
     val appVersionName = taggedVersion
     val appVersionCode = Regex("""(?:beta|rc)[.\-]?(\d+)""")
-        .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 32
+        .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 1
 
     defaultConfig {
         applicationId = "com.dwip.flux"

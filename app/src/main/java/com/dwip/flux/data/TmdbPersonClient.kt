@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -209,7 +210,13 @@ object TmdbPersonClient {
         if (key.isNotBlank()) {
             val tmdbRes = runCatching { fetchFromTmdbApi(cleanName, key) }.getOrNull()
             if (tmdbRes != null) {
-                val crossMatched = enrichAcrossAddons(cleanName, tmdbRes, addons)
+                // Cross-addon search used to await EVERY addon here, which
+                // kept the person page on a spinner for 10-15s. The actor
+                // bio/photo/filmography from TMDB is already complete; cap
+                // the optional addon cross-match so the page appears fast.
+                val crossMatched = withTimeoutOrNull(1_500L) {
+                    enrichAcrossAddons(cleanName, tmdbRes, addons)
+                } ?: tmdbRes
                 return@coroutineScope crossMatched
             }
         }
@@ -217,7 +224,13 @@ object TmdbPersonClient {
         // 2. Zero-key parallel enrichment: Wikipedia summary + TVMaze person/credits + Addon/Cinemeta search
         val wikiJob = async { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
         val tvMazeJob = async { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
-        val addonSearchJob = async { runCatching { searchMediaAcrossAddons(cleanName, addons) }.getOrDefault(emptyList()) }
+        // Cap the addon search here too: it is the slowest of the three and
+        // a few dead addons used to hold the whole page on a spinner.
+        val addonSearchJob = async {
+            withTimeoutOrNull(2_000L) {
+                runCatching { searchMediaAcrossAddons(cleanName, addons) }.getOrDefault(emptyList())
+            } ?: emptyList()
+        }
 
         val wiki = wikiJob.await()
         val tvm = tvMazeJob.await()

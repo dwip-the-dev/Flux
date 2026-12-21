@@ -23,6 +23,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # Tags are required: app/build.gradle.kts derives versionName from
+          # `git describe --tags`. Without them every build fell back to the
+          # hardcoded default, so the version never "auto-upgraded".
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6

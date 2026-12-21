@@ -21,6 +21,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # Tags are required: app/build.gradle.kts derives versionName from
+          # the pushed tag (`GITHUB_REF_NAME` wins, `git describe` is the
+          # fallback). A shallow tagless clone made the fallback silently
+          # return the hardcoded default version.
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
