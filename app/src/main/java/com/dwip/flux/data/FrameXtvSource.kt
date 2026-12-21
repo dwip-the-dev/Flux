@@ -91,7 +91,25 @@ object FrameXtvSource : Source {
         val res = runCatching { Http.get(url, referer = "$ORIGIN/", acceptJson = true) }.getOrNull()
             ?: return emptyList()
         if (res.code !in 200..299 || res.body.isBlank()) return emptyList()
-        return parseStreamsJson(res.body)
+        val parsed = parseStreamsJson(res.body)
+        // The API answers with a 15s pre-roll bumper before the feature
+        // (its only source, verified live). The bumper is never the movie:
+        // the embed page's own player chains bumper -> feature, so offer
+        // the embed page instead of a dead-looking native stream.
+        val real = parsed.filterNot { (_, streamUrl, _) -> EmbedLinkExtractor.isBumperUrl(streamUrl) }
+        if (real.isEmpty()) {
+            val embedPage = embedPageUrl(id, isSeries, season, episode) ?: return emptyList()
+            return listOf(
+                FileLink(
+                    label = "$SOURCE_LABEL · embed",
+                    url = embedPage,
+                    host = Util.hostOf(embedPage),
+                    sourceLabel = SOURCE_LABEL,
+                    externalUrl = embedPage,
+                ),
+            )
+        }
+        return real
             .take(MAX_LINKS)
             .map { (label, streamUrl, quality) ->
                 FileLink(
@@ -102,9 +120,22 @@ object FrameXtvSource : Source {
                     sourceLabel = SOURCE_LABEL,
                     directUrl = streamUrl,
                     directHeaders = mapOf("Referer" to "$ORIGIN/", "Origin" to ORIGIN),
-                    directIsHls = streamUrl.contains(".m3u8", ignoreCase = true),
+                    directIsHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
+                        EmbedLinkExtractor.isPlaylist(streamUrl),
                 )
             }
+    }
+
+    /** The site's own watch page for a title (the player the bumper chains into). */
+    internal fun embedPageUrl(id: String, isSeries: Boolean, season: Int?, episode: Int?): String? {
+        val clean = normalizeNumericId(id) ?: return null
+        return if (isSeries) {
+            val ep = episode?.takeIf { it >= 1 } ?: return null
+            val se = (season ?: 1).takeIf { it >= 0 } ?: return null
+            "$ORIGIN/embed/tv/$clean/$se/$ep"
+        } else {
+            "$ORIGIN/embed/movie/$clean"
+        }
     }
 
     internal fun buildStreamUrl(id: String, isSeries: Boolean, season: Int?, episode: Int?): String? {
