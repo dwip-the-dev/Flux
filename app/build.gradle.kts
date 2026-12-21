@@ -218,7 +218,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
 
-    implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.1")
+    implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
     implementation("org.videolan.android:libvlc-all:3.7.8")
 
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-39")
