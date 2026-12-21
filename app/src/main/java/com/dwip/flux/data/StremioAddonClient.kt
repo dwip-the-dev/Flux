@@ -851,13 +851,42 @@ object StremioAddonClient {
             primary
         }
 
-        return withCinemeta ?: withTimeoutOrNull(timeoutMs) { CinemetaSource.detail(item) }
-            ?: MediaDetail(
-                item = item,
-                synopsis = item.overview,
-                backdrop = item.backdrop ?: item.poster,
-                files = emptyList(),
-            )
+        val resolved = withCinemeta ?: withTimeoutOrNull(timeoutMs) { CinemetaSource.detail(item) }
+        // A series whose catalog record carries a wrong/stale id resolves to
+        // an EMPTY Cinemeta meta (verified: White Collar tt0151804 -> {}), so
+        // no episode list is ever shown. Recover by searching Cinemeta by
+        // title and merging episodes from a year/title-matching result, while
+        // keeping the user's selected metadata intact.
+        if (resolved != null && resolved.episodes.isEmpty() &&
+            (cmType == "series") && item.title.isNotBlank()
+        ) {
+            val recovered = withTimeoutOrNull(timeoutMs * 2L) {
+                val hits = CinemetaSource.search(item.title)
+                val wantedYear = item.year?.trim()?.toIntOrNull()
+                val match = hits.firstOrNull { hit ->
+                    hit.kind == MediaKind.SERIES &&
+                        hit.title.equals(item.title, ignoreCase = true) &&
+                        (wantedYear == null || hit.year?.trim()?.toIntOrNull()?.let {
+                            kotlin.math.abs(it - wantedYear) <= 1
+                        } != false)
+                }
+                if (match != null) CinemetaSource.detail(match) else null
+            }
+            if (recovered != null && recovered.episodes.isNotEmpty()) {
+                return resolved.copy(
+                    item = resolved.item.copy(
+                        imdbId = recovered.item.imdbId ?: resolved.item.imdbId,
+                    ),
+                    episodes = recovered.episodes,
+                )
+            }
+        }
+        return resolved ?: MediaDetail(
+            item = item,
+            synopsis = item.overview,
+            backdrop = item.backdrop ?: item.poster,
+            files = emptyList(),
+        )
     }
 
     /**
