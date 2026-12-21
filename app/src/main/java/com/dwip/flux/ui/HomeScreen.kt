@@ -364,8 +364,18 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // No pull-to-refresh in the app yet; refresh orb is the explicit hard-refresh affordance.
-            val orbSpinAngle = if (state.loading) {
+            // No pull-to-refresh in the app yet; refresh orb is the explicit
+            // hard-refresh affordance. It spins ONLY for a user-initiated
+            // refresh that is still running: background/silent loads never
+            // animate it, and the spin stops as soon as loading completes.
+            // The transition is composed only while spinning so no animation
+            // runs (and no frame work happens) in the idle state.
+            var refreshRequested by remember { mutableStateOf(false) }
+            LaunchedEffect(state.loading) {
+                if (!state.loading) refreshRequested = false
+            }
+            val spinning = refreshRequested && state.loading
+            val orbSpinAngle = if (spinning) {
                 val spinTransition = rememberInfiniteTransition(label = "homeRefreshSpin")
                 val angle by spinTransition.animateFloat(
                     initialValue = 0f,
@@ -377,7 +387,15 @@ fun HomeScreen(
             } else {
                 0f
             }
-            LiquidGlassOrb(onClick = onRefresh, backdrop = ambientBackdrop) {
+            LiquidGlassOrb(
+                onClick = {
+                    if (!spinning) {
+                        refreshRequested = true
+                        onRefresh()
+                    }
+                },
+                backdrop = ambientBackdrop,
+            ) {
                 Icon(
                     Icons.Rounded.Refresh,
                     contentDescription = "Refresh",
