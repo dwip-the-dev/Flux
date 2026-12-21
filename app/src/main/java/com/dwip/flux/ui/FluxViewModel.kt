@@ -1805,29 +1805,35 @@ class FluxViewModel : ViewModel() {
                         StremioAddonClient.enrichDetailExtras(baseDetail)
                     }
                     val tmdbDef = async(Dispatchers.IO) {
-                        if (prefs.tmdbApiKey.isBlank()) return@async emptyList()
-                        // A detail without a TMDB id used to fall through to
-                        // Cinemeta's name-only cast (initials, no photos).
-                        // Resolve it from IMDb/title like the other TMDB-keyed
-                        // sources so the cast carousel gets real portraits.
-                        val mId = baseDetail.moviedbId?.takeIf { it.isNotBlank() }
-                            ?: VidSrcMoonGetterSource.resolveTmdbId(
-                                explicit = null,
-                                imdbId = baseDetail.item.imdbId,
-                                title = baseDetail.item.title,
-                                year = baseDetail.item.year,
-                                wantSeries = baseDetail.item.kind == MediaKind.SERIES,
-                            )?.toString()
-                        if (mId.isNullOrBlank()) {
-                            emptyList()
-                        } else {
-                            TmdbPersonClient.fetchEpisodeOrMovieCast(
-                                mId,
-                                baseDetail.item.kind,
-                                null,
-                                null,
-                                prefs.tmdbApiKey,
+                        val key = prefs.tmdbApiKey
+                        if (key.isBlank()) {
+                            // No TMDB key: use the keyless frameXTV details API,
+                            // which carries cast + profile photos (Cinemeta's
+                            // cast is names only -> initials circles).
+                            FrameXtvSource.fetchCastPhotos(
+                                rawId = baseDetail.item.imdbId ?: baseDetail.moviedbId,
+                                isSeries = baseDetail.item.kind == MediaKind.SERIES,
                             )
+                        } else {
+                            val mId = baseDetail.moviedbId?.takeIf { it.isNotBlank() }
+                                ?: VidSrcMoonGetterSource.resolveTmdbId(
+                                    explicit = null,
+                                    imdbId = baseDetail.item.imdbId,
+                                    title = baseDetail.item.title,
+                                    year = baseDetail.item.year,
+                                    wantSeries = baseDetail.item.kind == MediaKind.SERIES,
+                                )?.toString()
+                            if (mId.isNullOrBlank()) {
+                                emptyList()
+                            } else {
+                                TmdbPersonClient.fetchEpisodeOrMovieCast(
+                                    mId,
+                                    baseDetail.item.kind,
+                                    null,
+                                    null,
+                                    key,
+                                )
+                            }
                         }
                     }
                     val extras = extrasDef.await()

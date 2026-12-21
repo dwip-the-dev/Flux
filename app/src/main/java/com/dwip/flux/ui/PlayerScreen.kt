@@ -3715,45 +3715,41 @@ fun PlayerScreen(
                                                     }
                                                     vadSyncBusy = false
                                                     res.onSuccess { sync ->
-                                                        if (AutoSubSyncEngine.shouldRewriteWithTransform(sync.speedRatio)) {
-                                                            val rewritten = AutoSubSyncEngine.rewriteSrtWithTransform(
-                                                                rawSrt = subBody,
-                                                                offsetSec = sync.offsetSec,
-                                                                speedRatio = sync.speedRatio,
-                                                            )
-                                                            val tmpFile = File(
-                                                                context.cacheDir,
-                                                                "vad_synced_${System.currentTimeMillis()}." +
-                                                                    AutoSubSyncEngine.subtitleFileExtension(subBody),
-                                                            )
-                                                            val writeOk = runCatching {
-                                                                withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) }
-                                                            }.isSuccess && tmpFile.exists() && tmpFile.length() > 0L
-                                                            if (writeOk) {
-                                                                val syncedTrack = chosenSub.copy(
-                                                                    url = "file://${tmpFile.absolutePath}",
-                                                                    source = "${chosenSub.source} · VAD Synced",
-                                                                )
-                                                                subDelaySec = 0.0
-                                                                activeExternalSub = syncedTrack
-                                                                selectExternalSubFn(syncedTrack)
-                                                                vadSyncMessage = sync.message
-                                                            } else {
-                                                                // Never select a track whose file was not
-                                                                // written: keep the original subtitle.
-                                                                vadSyncMessage = "Could not save synced subtitles — original track kept."
-                                                            }
-                                                        } else {
-                                                            subDelaySec = sync.offsetSec.takeIf { it.isFinite() }?.coerceIn(-60.0, 60.0) ?: 0.0
-                                                            if (activeExternalSub == null) {
-                                                                activeExternalSub = chosenSub
-                                                                selectExternalSubFn(chosenSub)
-                                                            }
-                                                            if (activeEngine != ActiveEngine.MPV && kotlin.math.abs(sync.offsetSec) > 0.01) {
-                                                                activeEngine = ActiveEngine.MPV
-                                                            }
-                                                            vadSyncMessage = sync.message
+                                                        // Always apply by rewriting cue timings into a cached file and
+                                                        // selecting that track. The old offset-only path set
+                                                        // subDelaySec, which forced an MPV engine flip, recreated
+                                                        // playback and often landed on a different stream.
+                                                        val safeRatio = sync.speedRatio.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                                                        val safeOffset = sync.offsetSec.takeIf { it.isFinite() }
+                                                            ?.coerceIn(-60.0, 60.0) ?: 0.0
+                                                        val rewritten = AutoSubSyncEngine.rewriteSrtWithTransform(
+                                                            rawSrt = subBody,
+                                                            offsetSec = safeOffset,
+                                                            speedRatio = safeRatio,
+                                                        )
+                                                        // Stable name per source+track: repeated syncs overwrite
+                                                        // instead of leaving a file per run in cacheDir.
+                                                        val fileTag = "${currentOption.url.hashCode()}_${chosenSub.url.hashCode()}"
+                                                        val tmpFile = File(
+                                                            context.cacheDir,
+                                                            "vad_synced_$fileTag." +
+                                                                AutoSubSyncEngine.subtitleFileExtension(subBody),
+                                                        )
+                                                        val writeOk = runCatching {
+                                                            withContext(Dispatchers.IO) { tmpFile.writeText(rewritten) }
+                                                        }.isSuccess && tmpFile.exists() && tmpFile.length() > 0L
+                                                        if (!writeOk) {
+                                                            vadSyncMessage = "Could not save synced subtitles — original track kept."
+                                                            return@onSuccess
                                                         }
+                                                        val syncedTrack = chosenSub.copy(
+                                                            url = "file://${tmpFile.absolutePath}",
+                                                            source = "${chosenSub.source} · VAD Synced",
+                                                        )
+                                                        subDelaySec = 0.0
+                                                        activeExternalSub = syncedTrack
+                                                        selectExternalSubFn(syncedTrack)
+                                                        vadSyncMessage = sync.message
                                                     }.onFailure { err ->
                                                         vadSyncMessage = err.message ?: "VAD sync failed; use Sync by ear."
                                                     }
