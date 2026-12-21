@@ -815,7 +815,6 @@ fun PlayerScreen(
     DisposableEffect(activity) {
         val window = activity?.window
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
@@ -838,6 +837,18 @@ fun PlayerScreen(
                     w.attributes = lp
                 }
             }
+        }
+    }
+
+    // Screen wake is tied to playback intent, not to the composition lifetime:
+    // pausing (including the 5s pause curtain) clears FLAG_KEEP_SCREEN_ON so
+    // the device sleeps at its normal screen-timeout, and resuming restores it.
+    LaunchedEffect(activity, playIntent, showPauseCurtain) {
+        val w = activity?.window ?: return@LaunchedEffect
+        if (playIntent && !showPauseCurtain) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 

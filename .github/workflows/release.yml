@@ -65,6 +65,43 @@ jobs:
           # No TRAKT_CLIENT_SECRET: secrets must not ship inside the APK (PKCE flow).
         run: ./gradlew assembleRelease --stacktrace
 
+      - name: Verify 16KB native library alignment
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$SDK/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$APK"
+          python3 - <<'PY'
+          import zipfile, struct, sys
+          apk = 'app/build/outputs/apk/release/app-release.apk'
+          bad = []
+          with zipfile.ZipFile(apk) as z:
+              for i in z.infolist():
+                  if not i.filename.endswith('.so'):
+                      continue
+                  d = z.read(i)
+                  if d[:4] != b'\x7fELF':
+                      continue
+                  if d[4] == 2:
+                      phoff = struct.unpack_from('<Q', d, 32)[0]
+                      es = struct.unpack_from('<H', d, 54)[0]
+                      n = struct.unpack_from('<H', d, 56)[0]
+                      align_at, fmt = 48, '<Q'
+                  else:
+                      phoff = struct.unpack_from('<I', d, 28)[0]
+                      es = struct.unpack_from('<H', d, 42)[0]
+                      n = struct.unpack_from('<H', d, 44)[0]
+                      align_at, fmt = 28, '<I'
+                  aligns = [struct.unpack_from(fmt, d, phoff + j * es + align_at)[0]
+                            for j in range(n)
+                            if struct.unpack_from('<I', d, phoff + j * es)[0] == 1]
+                  if aligns and max(aligns) < 0x4000:
+                      bad.append(i.filename)
+          if bad:
+              print('Libraries without 16KB ELF alignment:', bad)
+              sys.exit(1)
+          print('All native libraries are 16KB aligned')
+          PY
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
