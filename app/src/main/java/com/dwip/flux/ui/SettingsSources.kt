@@ -443,11 +443,11 @@ internal fun SourcesSection(
                         DropdownMenu(
                             expanded = preferredMenuOpen,
                             onDismissRequest = { preferredMenuOpen = false },
-                            // Frosted glass panel instead of a flat blue-dark
-                            // slab: translucent surface + rounded shape so
-                            // the ambient wallpaper shows through.
+                            // Opaque surface: a translucent container made
+                            // the menu see-through and unreadable over the
+                            // settings list.
                             shape = RoundedCornerShape(18.dp),
-                            containerColor = Color(0x14161F),
+                            containerColor = Color(0xFF141724),
                             tonalElevation = 8.dp,
                             shadowElevation = 18.dp,
                             modifier = Modifier.fillMaxWidth(0.78f),

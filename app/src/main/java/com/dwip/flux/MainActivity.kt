@@ -518,6 +518,7 @@ private fun FluxRoot(
                                 onSwitchSourceFile = vm::switchPlayerSourceFile,
                                 onTryAutoFailover = vm::tryAutoFailover,
                                 onNextEpisodeClick = vm::openNextEpisodeStreamSelection,
+                                onEpisodeCompleted = vm::markCurrentEpisodeComplete,
                                 onDockPip = vm::dockPlayerInPip,
                                 onRefreshSources = vm::refreshPlayerSources,
                                 onSaveProgress = vm::savePlaybackProgress,
