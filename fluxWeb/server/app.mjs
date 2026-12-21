@@ -93,6 +93,30 @@ function sendText(res, status, text) {
   res.end(text);
 }
 
+/**
+ * Percent-decodes a request path without ever throwing (malformed escapes
+ * like `/%E0%A4%A` previously crashed into a 500), then normalizes it and
+ * strips leading traversal segments. Callers still verify the joined path
+ * stays inside its root.
+ */
+function safeDecodePath(rawPath) {
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    // Malformed escape: decode what we can, leave the rest literal.
+    decoded = rawPath.replace(/%[0-9A-Fa-f]{2}/g, (m) => {
+      try {
+        return decodeURIComponent(m);
+      } catch {
+        return m;
+      }
+    });
+  }
+  const normalized = path.normalize(decoded);
+  return normalized.replace(/^(\.\.[/\\])+/, '');
+}
+
 export async function filterLiveHttpAddonStreams(streams, probeFn = probeHttpStreamReachable) {
   if (!Array.isArray(streams) || streams.length === 0) return [];
   const httpUrls = [];
@@ -659,11 +683,33 @@ export function createFluxServer({
           upstreamHeaders.Range = req.headers.range;
         }
 
-        const upstream = await fetch(target, {
-          method: req.method,
-          headers: upstreamHeaders,
-          redirect: 'follow',
-        });
+        // Manual redirect handling: `redirect: 'follow'` would let a public
+        // URL bounce to a private/link-local one after the initial check
+        // above has passed. Each hop is re-validated.
+        let upstream = null;
+        let currentUrl = target;
+        for (let hop = 0; hop < 6; hop++) {
+          upstream = await fetch(currentUrl, {
+            method: req.method,
+            headers: upstreamHeaders,
+            redirect: 'manual',
+          });
+          if (![301, 302, 303, 307, 308].includes(upstream.status)) break;
+          const loc = upstream.headers.get('location');
+          try {
+            await upstream.body?.cancel();
+          } catch {
+            // ignore
+          }
+          const next = loc ? new URL(loc, currentUrl).toString() : null;
+          const safeNext = next ? validateHttpUrl(next, { allowPrivate: true }) : null;
+          if (!safeNext) {
+            return sendText(res, 502, 'Upstream redirect rejected');
+          }
+          currentUrl = safeNext;
+          upstream = null;
+        }
+        if (!upstream) return sendText(res, 502, 'Too many upstream redirects');
 
         const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
         const isM3u8 =
@@ -757,7 +803,7 @@ export function createFluxServer({
       }
 
       if (pathname.startsWith('/tv/') && (req.method === 'GET' || req.method === 'HEAD')) {
-        const tvRel = path.normalize(decodeURIComponent(pathname.slice(4))).replace(/^(\.\.[/\\])+/, '');
+        const tvRel = safeDecodePath(pathname.slice(4));
         const tvFile = path.join(tvDir, tvRel);
         if (!tvFile.startsWith(tvDir) || !fs.existsSync(tvFile) || fs.statSync(tvFile).isDirectory()) {
           return sendText(res, 404, 'Not found');
@@ -803,7 +849,7 @@ export function createFluxServer({
         );
       }
 
-      const safeRel = path.normalize(decodeURIComponent(pathname)).replace(/^(\.\.[/\\])+/, '');
+      const safeRel = safeDecodePath(pathname);
       let filePath = path.join(distDir, safeRel === '/' ? 'index.html' : safeRel);
       if (!filePath.startsWith(distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         filePath = path.join(distDir, 'index.html');

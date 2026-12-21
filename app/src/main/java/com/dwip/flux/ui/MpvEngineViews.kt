@@ -494,7 +494,10 @@ internal fun MpvEngineView(
         hostView.applyAudioConfig(playerAudioConfig)
     }
 
-    LaunchedEffect(subDelaySec) {
+    // Keyed on the URL as well: switching source must re-apply the delay
+    // even when the seeded value equals the previous one (the engine keeps
+    // the old stream's sub-delay otherwise).
+    LaunchedEffect(subDelaySec, url) {
         hostView.setSubtitleDelay(subDelaySec)
     }
 
