@@ -42,7 +42,7 @@ android {
     // A tagged release falling back to 0.0.0-dev/1 produced APKs the phone
     // rejected as a downgrade (and an updater that never settled). Fail the
     // build instead of silently shipping an invalid version.
-    val isTaggedBuild = !System.getenv("GITHUB_REF_NAME").isNullOrBlank() || fromGit != null
+    val isTaggedBuild = (refName?.let { versionRegex.matches(it) } == true) || fromGit != null
     check(!isTaggedBuild || appVersionCode > 1) {
         "Tagged release derived invalid versionCode $appVersionCode from '$appVersionName'"
     }
