@@ -1,6 +1,7 @@
 package com.dwip.flux.data
 
 import org.json.JSONObject
+import org.json.JSONObject
 import java.net.URLEncoder
 
 /**
@@ -41,6 +42,40 @@ object FrameXtvSource : Source {
     }
 
     private fun apiBase(): String = overrideBase.ifBlank { API_BASE }
+
+    /**
+     * Keyless cast-with-photos from the site's details API (verified live:
+     * `cast[]` carries name, character and a TMDB profile URL). Used by the
+     * detail screen when no TMDB API key is configured, so cast portraits
+     * don't degrade to initials-only circles.
+     */
+    suspend fun fetchCastPhotos(rawId: String?, isSeries: Boolean): List<CastMember> {
+        val id = normalizeNumericId(rawId) ?: rawId?.trim()?.takeIf {
+            it.startsWith("tt", ignoreCase = true) && it.length in 9..15 &&
+                it.substring(2).all { c -> c.isDigit() }
+        } ?: return emptyList()
+        val type = if (isSeries) "tv" else "movie"
+        val url = "${apiBase()}/api/details?id=${encode(id)}&type=$type"
+        val res = runCatching {
+            Http.get(url, referer = "$ORIGIN/", acceptJson = true, totalTimeoutMs = 5_000L)
+        }.getOrNull() ?: return emptyList()
+        if (res.code !in 200..299 || res.body.isBlank()) return emptyList()
+        return runCatching {
+            val root = JSONObject(res.body)
+            val arr = root.optJSONArray("cast") ?: return@runCatching emptyList()
+            val out = mutableListOf<CastMember>()
+            for (i in 0 until minOf(arr.length(), MAX_LINKS)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").trim().takeIf { it.isNotBlank() && it != "null" } ?: continue
+                val role = obj.optString("character").trim().takeIf { it.isNotBlank() && it != "null" }
+                val photo = listOf("profile", "profile_path")
+                    .map { obj.optString(it).trim() }
+                    .firstOrNull { Http.isAcceptableContentUrl(it) }
+                out += CastMember(name = name.take(MAX_LABEL_CHARS), role = role?.take(120), photo = photo)
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
 
     private val NUMERIC_ID_REGEX = Regex("^\\d{1,12}$")
 

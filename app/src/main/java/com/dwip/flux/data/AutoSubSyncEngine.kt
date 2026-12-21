@@ -142,10 +142,11 @@ object AutoSubSyncEngine {
 
     /**
      * Where the 20-second analysis windows start for a stream of
-     * [durationMs]: seven windows spread across the usable timeline
-     * (skipping the opening 45s and the last 45s of credits), so the FPS
-     * drift estimate gets a full-runtime baseline instead of extrapolating
-     * from the first minutes. Pure and deterministic for unit tests.
+     * [durationMs]: four windows spread across the usable timeline
+     * (skipping the opening 45s and the last 45s of credits). Seven windows
+     * gave a slightly better drift baseline but meant 7 network fetches and
+     * ~20s before any result; four still span most of the film while roughly
+     * halving sync time. Pure and deterministic for unit tests.
      * Degenerate durations collapse to fewer (or zero) windows: a stream
      * no longer than one window yields a single window at 0, and a
      * non-positive duration yields none (caller fails closed).
@@ -161,7 +162,7 @@ object AutoSubSyncEngine {
         val latestStart = maxOf(start, durationMs - 45_000L - chunk)
         val span = latestStart - start
         if (span <= 0L) return listOf(start)
-        val fractions = listOf(0.0, 0.16, 0.33, 0.50, 0.66, 0.83, 1.0)
+        val fractions = listOf(0.0, 0.35, 0.7, 1.0)
         return fractions.map { fraction -> start + (span * fraction).toLong() }.distinct()
     }
 
@@ -758,7 +759,10 @@ object AutoSubSyncEngine {
         onProgress: (String) -> Unit = {},
     ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
         runCatching {
-            withTimeout(AUTO_SYNC_TIMEOUT_MS) {
+            // HLS window materialization does several network fetches; cap it
+            // well below the old 180s so a slow CDN cannot keep the player on
+            // a spinner for ~20s before failing or producing a result.
+            withTimeout(if (isHlsHint == true) 12_000L else AUTO_SYNC_TIMEOUT_MS) {
                 val cues = parseSubtitleCues(subtitleText)
                 if (cues.size < 6) {
                     error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")

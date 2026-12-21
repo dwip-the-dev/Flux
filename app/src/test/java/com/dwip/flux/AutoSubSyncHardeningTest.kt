@@ -26,10 +26,10 @@ class AutoSubSyncHardeningTest {
     }
 
     @Test
-    fun `two hour film gets seven windows spread across the runtime`() {
+    fun `two hour film gets four windows spread across the runtime`() {
         val durationMs = 2L * 3_600_000L
         val targets = AutoSubSyncEngine.chunkTargets(durationMs)
-        assertEquals(7, targets.size)
+        assertEquals(4, targets.size)
         assertEquals(targets.sorted(), targets)
         assertEquals(targets.distinct().size, targets.size)
         assertTrue("first window starts after the intro: ${targets.first()}", targets.first() >= 45_000L)
