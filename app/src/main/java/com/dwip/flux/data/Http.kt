@@ -10,6 +10,7 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -17,6 +18,7 @@ import okhttp3.ResponseBody
 import okio.Buffer
 import java.io.IOException
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -375,7 +377,37 @@ object Http {
         cookieJar.saveFromResponse(parsed, listOf(cookie))
     }
 
+    /**
+     * DNS-rebinding guard. A hostname that resolves to a loopback/RFC1918/
+     * link-local/metadata address must never be fetched from an untrusted URL
+     * (an addon or redirector can point a public name at 127.0.0.1). The
+     * literal-host checks elsewhere only cover IPs written in the URL.
+     *
+     * Exemptions preserve deliberate LAN features: literal-IP URLs (TorrServe,
+     * Plex) and mDNS `.local` names are user-configured local services.
+     */
+    internal fun hasPrivateDnsAnswer(hostname: String, addresses: List<InetAddress>): Boolean {
+        val lower = hostname.lowercase().removeSuffix(".")
+        if (isIpLiteral(lower) || lower.endsWith(".local")) return false
+        if (addresses.isEmpty()) return true // fail closed: no answer is not a public answer
+        return addresses.any { address ->
+            val literal = address.hostAddress.orEmpty()
+            if (literal.isBlank()) true else isNonPublicIpv6(literal)
+        }
+    }
+
+    private val validatingDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addresses = Dns.SYSTEM.lookup(hostname)
+            if (hasPrivateDnsAnswer(hostname, addresses)) {
+                throw UnknownHostException("Blocked $hostname: DNS resolved to a non-public address")
+            }
+            return addresses
+        }
+    }
+
     val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(validatingDns)
         .cookieJar(cookieJar)
         .followRedirects(false)
         .followSslRedirects(false)
@@ -425,6 +457,7 @@ object Http {
      * (they are not representable as [request]'s capped String body anyway).
      */
     internal val requestClient: OkHttpClient = playerClient.newBuilder()
+        .dns(validatingDns)
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
 
