@@ -137,7 +137,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = true
+            // Uncompressed native libs let AGP zipalign them on 16KB
+            // boundaries. Legacy packaging compressed them at 4KB, which
+            // Android 15+ (16KB-page devices) rejects at install time with
+            // "package appears to be invalid".
+            useLegacyPackaging = false
             // libVLC and the mpv/libtorrent AARs each bundle their own
             // libc++_shared.so; both are the same NDK C++ runtime ABI, so
             // keep the first copy instead of failing the merge.

@@ -222,10 +222,15 @@ object TmdbPersonClient {
         }
 
         // 2. Zero-key parallel enrichment: Wikipedia summary + TVMaze person/credits + Addon/Cinemeta search
-        val wikiJob = async { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
-        val tvMazeJob = async { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
-        // Cap the addon search here too: it is the slowest of the three and
-        // a few dead addons used to hold the whole page on a spinner.
+        // Every source is capped: Http.request has a 120s total timeout, so a
+        // slow Wikipedia/TVMaze response alone kept the page spinning for tens
+        // of seconds. Missing sources degrade to the tapped cast member's data.
+        val wikiJob = async {
+            withTimeoutOrNull(2_000L) { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
+        }
+        val tvMazeJob = async {
+            withTimeoutOrNull(2_000L) { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
+        }
         val addonSearchJob = async {
             withTimeoutOrNull(2_000L) {
                 runCatching { searchMediaAcrossAddons(cleanName, addons) }.getOrDefault(emptyList())
