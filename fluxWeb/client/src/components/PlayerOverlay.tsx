@@ -32,6 +32,7 @@ import {
   traktScrobble,
 } from '../lib/api';
 import { useFluxStore } from '../store/fluxStore';
+import { safeHref } from '../lib/safeHref';
 import type { IntroSkipSegment, PlayerTarget } from '../types/flux';
 import { SmartImage } from './SmartImage';
 
@@ -600,7 +601,7 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
               {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
             </button>
             <a
-              href={target.embedUrl}
+              href={safeHref(target.embedUrl)}
               target="_blank"
               rel="noopener noreferrer"
               className="btn-glass btn-sm"

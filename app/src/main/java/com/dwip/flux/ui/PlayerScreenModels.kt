@@ -292,10 +292,11 @@ object PlayerStallWatchdog {
  */
 /**
  * Which edge gesture a vertical drag starting at [x] of a [width]-px-wide
- * player surface belongs to. Only the outer quarters are brightness
- * (left) / volume (right); the middle half is deliberately inert so
- * ordinary center-screen drags can never accidentally change volume or
- * brightness. Degenerate widths are inert.
+ * player surface belongs to. The outer thirds are brightness (left) /
+ * volume (right); the middle third is deliberately inert so ordinary
+ * center-screen drags can never accidentally change volume or brightness.
+ * (The previous outer-quarters split left half the screen inert, which made
+ * the gestures hard to hit on a phone.) Degenerate widths are inert.
  */
 object GestureZonePolicy {
     enum class Zone { BRIGHTNESS, VOLUME, NONE }
@@ -304,8 +305,8 @@ object GestureZonePolicy {
         if (width <= 0f) return Zone.NONE
         val fraction = x / width
         return when {
-            fraction < 0.25f -> Zone.BRIGHTNESS
-            fraction > 0.75f -> Zone.VOLUME
+            fraction < 1f / 3f -> Zone.BRIGHTNESS
+            fraction > 2f / 3f -> Zone.VOLUME
             else -> Zone.NONE
         }
     }

@@ -24,6 +24,7 @@ import {
   traktSyncNow,
   type ServerInfo,
 } from '../lib/api';
+import { safeHref } from '../lib/safeHref';
 import { useFluxStore } from '../store/fluxStore';
 
 interface SettingsViewProps {
@@ -395,7 +396,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
             <div style={{ fontSize: 13.5 }}>
               Open{' '}
               <a
-                href={traktCode.verification_url}
+                href={safeHref(traktCode.verification_url)}
                 target="_blank"
                 rel="noreferrer"
                 style={{ color: '#9ad1ff', fontWeight: 700 }}
@@ -460,7 +461,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
             <div className="glass-card" style={{ borderColor: 'rgba(154, 209, 255, 0.45)', padding: 14 }}>
               <div style={{ fontSize: 13 }}>
                 Open{' '}
-                <a href={simklPin.verification_url} target="_blank" rel="noreferrer" style={{ color: '#9ad1ff' }}>
+                <a href={safeHref(simklPin.verification_url)} target="_blank" rel="noreferrer" style={{ color: '#9ad1ff' }}>
                   {simklPin.verification_url}
                 </a>{' '}
                 and enter PIN: <strong className="mono">{simklPin.user_code}</strong>

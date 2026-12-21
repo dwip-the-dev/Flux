@@ -453,10 +453,18 @@ fun PlayerScreen(
     var subDelaySec by remember(currentOption.url) {
         mutableStateOf(PlayerDefaultsPolicy.clampedSubDelaySec(playerDefaults?.subDelaySec ?: 0.0))
     }
+    // Re-apply the delay whenever the SOURCE changes: the value is
+    // re-seeded above, but the engine keeps the previous stream's applied
+    // sub-delay, and LaunchedEffect(subDelaySec) does not re-run when the
+    // new seed happens to equal the old value. The tick forces it.
+    var subDelayApplyTick by remember { mutableStateOf(0) }
+    LaunchedEffect(currentOption.url) {
+        subDelayApplyTick++
+    }
     // Subtitle delay only renders under libmpv: whenever a delay is in
     // effect (seeded default, manual stepper, AI sync, or retained across
     // an engine cycle) stay on MPV instead of silently losing the delay.
-    LaunchedEffect(subDelaySec, activeEngine) {
+    LaunchedEffect(subDelaySec, subDelayApplyTick, activeEngine) {
         if (SubtitleDelayEnginePolicy.requiresMpv(subDelaySec) && activeEngine != ActiveEngine.MPV) {
             activeEngine = ActiveEngine.MPV
         }
@@ -1685,6 +1693,18 @@ fun PlayerScreen(
                                 }
                                 gestureHudVisible = true
                             }
+                        },
+                        // Reset the zone when the gesture ends, or the NEXT
+                        // drag (e.g. one starting in the middle band) would
+                        // inherit this zone and keep changing the value.
+                        // Also hide the HUD so it does not linger.
+                        onDragEnd = {
+                            dragZone = GestureZonePolicy.Zone.NONE
+                            gestureHudVisible = false
+                        },
+                        onDragCancel = {
+                            dragZone = GestureZonePolicy.Zone.NONE
+                            gestureHudVisible = false
                         },
                     )
                 },
