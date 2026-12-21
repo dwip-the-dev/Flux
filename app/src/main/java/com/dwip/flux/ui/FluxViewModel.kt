@@ -7216,7 +7216,7 @@ class FluxViewModel : ViewModel() {
                 val (pulledLib, pushedLib) = syncStremioLibraryTwoWay(authKey, gen, mySeq)
                 if (!isCurrent()) return@launch
                 stremioCoreBusy = false
-                val failed = stremioCoreMessage.startsWith("Stremio sync failed")
+                val failed = stremioCoreMessage?.startsWith("Stremio sync failed") == true
                 if (!failed && (!silent || pulledAddons > 0 || pushedAddons > 0 || pulledLib > 0 || pushedLib > 0)) {
                     stremioCoreMessage = "Synced Stremio · ↓$pulledAddons ↑$pushedAddons addons · ↓$pulledLib ↑$pushedLib library"
                 }
