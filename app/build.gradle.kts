@@ -23,7 +23,7 @@ android {
     // Releases — a hardcoded value made the updater announce a new version
     // forever after installing the newest APK.
     val refName = System.getenv("GITHUB_REF_NAME")
-    val versionRegex = Regex("^v\\d")
+    val versionRegex = Regex("^v\\d.*")
     val fromEnv = refName?.takeIf { versionRegex.matches(it) }?.removePrefix("v")
     fun gitTag(vararg args: String): String? = runCatching {
         ProcessBuilder(listOf("git") + args)
@@ -39,6 +39,13 @@ android {
     val appVersionName = taggedVersion
     val appVersionCode = Regex("""(?:beta|rc)[.\-]?(\d+)""")
         .find(appVersionName)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+    // A tagged release falling back to 0.0.0-dev/1 produced APKs the phone
+    // rejected as a downgrade (and an updater that never settled). Fail the
+    // build instead of silently shipping an invalid version.
+    val isTaggedBuild = !System.getenv("GITHUB_REF_NAME").isNullOrBlank() || fromGit != null
+    check(!isTaggedBuild || appVersionCode > 1) {
+        "Tagged release derived invalid versionCode $appVersionCode from '$appVersionName'"
+    }
 
     defaultConfig {
         applicationId = "com.dwip.flux"
