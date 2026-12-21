@@ -67,6 +67,15 @@ object EmbedLinkExtractor {
         "exoclick", "trafficjunky", "adsterra", "monetag",
     )
 
+    /**
+     * Pre-roll "bumper" playlists some embed APIs answer with before the
+     * feature (frameXTV returns a 15s bumper.m3u8 as its only source). These
+     * are never the movie: handing one to the native player looks like a
+     * dead stream, while the embed page itself plays bumper -> feature.
+     */
+    fun isBumperUrl(url: String): Boolean =
+        url.substringBefore('?').substringBefore('#').lowercase().contains("bumper")
+
     fun isAdLikeUrl(url: String): Boolean {
         val host = Util.hostOf(url).lowercase()
         if (host.isBlank()) return false

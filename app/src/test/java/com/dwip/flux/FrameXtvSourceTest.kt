@@ -2,6 +2,7 @@ package com.dwip.flux
 
 import com.dwip.flux.data.FrameXtvSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -60,5 +61,25 @@ class FrameXtvSourceTest {
         assertEquals(emptyList<Any>(), FrameXtvSource.parseStreamsJson("not json"))
         assertEquals(emptyList<Any>(), FrameXtvSource.parseStreamsJson("{}"))
         assertEquals(emptyList<Any>(), FrameXtvSource.parseStreamsJson("""{"sources":[]}"""))
+    }
+
+    @Test
+    fun `bumper pre-roll is recognised and never treated as the feature`() {
+        assertTrue(com.dwip.flux.data.EmbedLinkExtractor.isBumperUrl("https://edge2.framextv.app/bumper.m3u8"))
+        assertTrue(com.dwip.flux.data.EmbedLinkExtractor.isBumperUrl("https://x.example/bumper.ts?v=3"))
+        assertFalse(com.dwip.flux.data.EmbedLinkExtractor.isBumperUrl("https://x.example/hls/master.m3u8"))
+    }
+
+    @Test
+    fun `embed page url shapes per media kind`() {
+        assertEquals(
+            "https://framextv.fun/embed/movie/603",
+            FrameXtvSource.embedPageUrl("603", isSeries = false, season = null, episode = null),
+        )
+        assertEquals(
+            "https://framextv.fun/embed/tv/1396/1/2",
+            FrameXtvSource.embedPageUrl("1396", isSeries = true, season = 1, episode = 2),
+        )
+        assertNull(FrameXtvSource.embedPageUrl("1396", isSeries = true, season = 1, episode = null))
     }
 }

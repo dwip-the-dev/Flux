@@ -2717,7 +2717,13 @@ class FluxViewModel : ViewModel() {
                 resolveError = null,
             )
             resolveJob = viewModelScope.launch {
-                val options = withTimeoutOrNull(25_000L) {
+                // Short native attempt: static/MoonGetter resolution succeeds
+                // in 1-3s when it can at all. A 25s budget here meant the
+                // WebView fallback (the only path for encrypted-API embeds
+                // like frameXTV/VidLink) opened after up to 25s of a frozen
+                // sheet. The embed page itself starts playing in a few
+                // seconds once opened.
+                val options = withTimeoutOrNull(7_000L) {
                     UniversalEmbedResolver.resolveEmbed(embedUrl, file.label, file.directHeaders)
                 }.orEmpty()
                 if (myToken != resolveSeq ||
