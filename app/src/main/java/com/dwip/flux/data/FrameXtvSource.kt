@@ -1,7 +1,6 @@
 package com.dwip.flux.data
 
 import org.json.JSONObject
-import org.json.JSONObject
 import java.net.URLEncoder
 
 /**
