@@ -58,6 +58,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
@@ -370,8 +371,45 @@ internal fun SourcesSection(
                             preferredSourceLabels.any { it.equals(opt, ignoreCase = true) }
                         }
                     }
+                    // Ranked chips: the order IS the priority (PreferredSources
+                    // boosts in list order), so number them and make each chip
+                    // tappable to drop it. The dropdown below only adds.
+                    if (selectedOrdered.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            selectedOrdered.forEachIndexed { idx, label ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(100))
+                                        .background(palette.accentVariant.copy(alpha = 0.22f))
+                                        .border(0.75.dp, palette.accentVariant.copy(alpha = 0.55f), RoundedCornerShape(100))
+                                        .clickable { onToggleSourcePreferred(label, false) }
+                                        .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}. $label",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove $label",
+                                        tint = Color.White.copy(alpha = 0.75f),
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     val summaryLabel = when {
-                        selectedOrdered.isEmpty() -> "Select preferred sources (None)"
+                        selectedOrdered.isEmpty() -> "Add preferred sources…"
                         selectedOrdered.size <= 2 -> selectedOrdered.joinToString(", ")
                         else -> "${selectedOrdered.size} selected · ${selectedOrdered.take(2).joinToString(", ")}…"
                     }
@@ -410,6 +448,7 @@ internal fun SourcesSection(
                         ) {
                             preferredSourceOptions.forEach { label ->
                                 val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
+                                val rank = selectedOrdered.indexOfFirst { it.equals(label, ignoreCase = true) }
                                 DropdownMenuItem(
                                     text = {
                                         Row(
@@ -423,12 +462,21 @@ internal fun SourcesSection(
                                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                             )
                                             if (selected) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Check,
-                                                    contentDescription = "Selected",
-                                                    tint = palette.accentVariant,
-                                                    modifier = Modifier.size(18.dp),
-                                                )
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = "#${rank + 1}",
+                                                        color = palette.accentVariant,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "Selected",
+                                                        tint = palette.accentVariant,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     },

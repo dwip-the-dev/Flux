@@ -9,6 +9,22 @@ interface QrTransferModalProps {
   onClose: () => void;
 }
 
+/**
+ * Whether a phone on the same Wi-Fi could plausibly reach [base]:
+ * http(s) with a host that is not localhost/loopback. RFC1918 LAN
+ * addresses and .local names are the normal case.
+ */
+export function isPhoneReachableBase(base: string): boolean {
+  try {
+    const u = new URL(base.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h !== 'localhost' && h !== '127.0.0.1' && h !== '::1' && h !== '[::1]' && h !== '0.0.0.0';
+  } catch {
+    return false;
+  }
+}
+
 export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose }) => {
   const { applyTransferPayload, setLiveError } = useFluxStore();
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
@@ -26,7 +42,20 @@ export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose 
     try {
       const [info, sess] = await Promise.all([getServerInfo(), initTransferSession()]);
       setServerInfo(info);
-      setSelectedBaseUrl((prev) => prev || info.urls[0] || `http://localhost:${info.port}`);
+      setSelectedBaseUrl((prev) => {
+        if (prev) return prev;
+        // Prefer the exact host:port the browser used to reach this PC: the
+        // phone must POST back to the SAME reachable address. window.location
+        // is correct in dev (Vite, 5173, which proxies /api to the API) and in
+        // prod; the server-reported URLs only list LAN IPs on the API port and
+        // are empty when interface detection fails (-> localhost, unreachable
+        // from the phone: the "port error" users hit).
+        const here = window.location;
+        if (here.hostname && here.hostname !== 'localhost' && here.hostname !== '127.0.0.1') {
+          return `${here.protocol}//${here.hostname}${here.port ? ':' + here.port : ''}`;
+        }
+        return info.urls[0] || `http://localhost:${info.port}`;
+      });
       setSessionId(sess.id);
       setStatus('waiting');
     } catch (err) {
@@ -178,23 +207,36 @@ export const QrTransferModal: React.FC<QrTransferModalProps> = ({ open, onClose 
               {status === 'error' && 'Could not start transfer session.'}
             </div>
 
-            {serverInfo && serverInfo.urls.length > 0 && (
-              <div className="field" style={{ width: '100%' }}>
-                <label htmlFor="lanUrlSelect">PC LAN address (must be reachable from phone Wi-Fi)</label>
-                <select
-                  id="lanUrlSelect"
-                  className="input mono"
-                  value={selectedBaseUrl}
-                  onChange={(e) => setSelectedBaseUrl(e.target.value)}
-                >
-                  {serverInfo.urls.map((u) => (
-                    <option key={u} value={u} style={{ background: '#13131a' }}>
-                      {u}
-                    </option>
-                  ))}
-                </select>
+            {status === 'waiting' && !isPhoneReachableBase(selectedBaseUrl) && (
+              <div
+                className="glass-card"
+                style={{ background: 'rgba(77, 62, 31, 0.45)', borderColor: 'rgba(250, 204, 99, 0.5)', fontSize: 13, lineHeight: 1.5 }}
+              >
+                <strong style={{ color: '#facc63' }}>Phone cannot reach {selectedBaseUrl}</strong>
+                <br />
+                The phone must open the PC over Wi-Fi. Enter the PC's LAN address below
+                (e.g. <span className="mono">http://192.168.1.20:5173</span>) or open FluxWeb from
+                that address instead of localhost.
               </div>
             )}
+
+            <div className="field" style={{ width: '100%' }}>
+              <label htmlFor="lanUrlSelect">PC address the phone will connect to</label>
+              <input
+                id="lanUrlSelect"
+                className="input mono"
+                list="lanUrlOptions"
+                placeholder="http://192.168.1.20:5173"
+                value={selectedBaseUrl}
+                onChange={(e) => setSelectedBaseUrl(e.target.value)}
+              />
+              <datalist id="lanUrlOptions">
+                {(serverInfo?.urls ?? []).map((u) => (
+                  <option key={u} value={u} />
+                ))}
+                {selectedBaseUrl && <option value={selectedBaseUrl} />}
+              </datalist>
+            </div>
           </div>
         )}
 
