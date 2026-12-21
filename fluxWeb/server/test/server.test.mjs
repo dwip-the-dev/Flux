@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildAddonEndpoint,
+  corsOriginAllowed,
   createFluxServer,
   filterLiveHttpAddonStreams,
   isLegacyTvUserAgent,
@@ -16,6 +17,15 @@ import {
 import { normalizeInfoHash, buildMagnetUri } from '../debrid.mjs';
 import { TransferStore } from '../transferStore.mjs';
 import { isPrivateOrReservedIp, sanitizeForwardHeaders, validateHttpUrl } from '../urlSafety.mjs';
+
+test('CORS only allows same-host browser origins', () => {
+  assert.equal(corsOriginAllowed('http://192.168.1.5:5173', '192.168.1.5:3200'), true);
+  assert.equal(corsOriginAllowed('http://localhost:5173', 'localhost:3200'), true);
+  assert.equal(corsOriginAllowed('http://localhost:5173', '127.0.0.1:3200'), true);
+  assert.equal(corsOriginAllowed('https://evil.example', '192.168.1.5:3200'), false);
+  assert.equal(corsOriginAllowed('http://192.168.1.5.evil.example', '192.168.1.5:3200'), false);
+  assert.equal(corsOriginAllowed('javascript:alert(1)', 'localhost:3200'), false);
+});
 
 test('TransferStore enforces one-time, one-way delivery and TTL', () => {
   let fakeNow = 1000;

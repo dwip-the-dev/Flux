@@ -54,6 +54,25 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+/**
+ * Whether a browser Origin may read this server's responses. Only same-host
+ * origins are allowed (a dev client on a different port is fine): a wildcard
+ * combined with the private-IP-accepting /api/stream would turn this local
+ * server into a cross-origin LAN proxy for any website the user visits.
+ */
+export function corsOriginAllowed(origin, hostHeader) {
+  try {
+    const o = new URL(origin);
+    if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+    const host = String(hostHeader || '').split(':')[0].toLowerCase();
+    if (!host) return false;
+    const oh = o.hostname.toLowerCase();
+    return oh === host || (oh === 'localhost' && host === '127.0.0.1') || (oh === '127.0.0.1' && host === 'localhost');
+  } catch {
+    return false;
+  }
+}
+
 export function getLanIpv4Addresses() {
   const ifaces = os.networkInterfaces();
   const ips = [];
@@ -305,10 +324,16 @@ export function createFluxServer({
   publicPort = 3200,
 } = {}) {
   const server = http.createServer(async (req, res) => {
-    // Allow local dev Vite origin & LAN phone requests
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    // CORS restricted to same-host origins (dev Vite on another port is fine).
+    // A wildcard let ANY website the user visited pivot through this server
+    // into the LAN via /api/stream (which allows private IP targets).
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && corsOriginAllowed(origin, req.headers.host)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
