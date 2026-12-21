@@ -443,7 +443,13 @@ internal fun SourcesSection(
                         DropdownMenu(
                             expanded = preferredMenuOpen,
                             onDismissRequest = { preferredMenuOpen = false },
-                            containerColor = Color(0xFF141724),
+                            // Frosted glass panel instead of a flat blue-dark
+                            // slab: translucent surface + rounded shape so
+                            // the ambient wallpaper shows through.
+                            shape = RoundedCornerShape(18.dp),
+                            containerColor = Color(0x14161F),
+                            tonalElevation = 8.dp,
+                            shadowElevation = 18.dp,
                             modifier = Modifier.fillMaxWidth(0.78f),
                         ) {
                             preferredSourceOptions.forEach { label ->

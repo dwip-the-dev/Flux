@@ -1805,8 +1805,22 @@ class FluxViewModel : ViewModel() {
                         StremioAddonClient.enrichDetailExtras(baseDetail)
                     }
                     val tmdbDef = async(Dispatchers.IO) {
-                        val mId = baseDetail.moviedbId
-                        if (!mId.isNullOrBlank() && prefs.tmdbApiKey.isNotBlank()) {
+                        if (prefs.tmdbApiKey.isBlank()) return@async emptyList()
+                        // A detail without a TMDB id used to fall through to
+                        // Cinemeta's name-only cast (initials, no photos).
+                        // Resolve it from IMDb/title like the other TMDB-keyed
+                        // sources so the cast carousel gets real portraits.
+                        val mId = baseDetail.moviedbId?.takeIf { it.isNotBlank() }
+                            ?: VidSrcMoonGetterSource.resolveTmdbId(
+                                explicit = null,
+                                imdbId = baseDetail.item.imdbId,
+                                title = baseDetail.item.title,
+                                year = baseDetail.item.year,
+                                wantSeries = baseDetail.item.kind == MediaKind.SERIES,
+                            )?.toString()
+                        if (mId.isNullOrBlank()) {
+                            emptyList()
+                        } else {
                             TmdbPersonClient.fetchEpisodeOrMovieCast(
                                 mId,
                                 baseDetail.item.kind,
@@ -1814,7 +1828,7 @@ class FluxViewModel : ViewModel() {
                                 null,
                                 prefs.tmdbApiKey,
                             )
-                        } else emptyList()
+                        }
                     }
                     val extras = extrasDef.await()
                     val enriched = enrichDef.await()
@@ -7202,7 +7216,8 @@ class FluxViewModel : ViewModel() {
                 val (pulledLib, pushedLib) = syncStremioLibraryTwoWay(authKey, gen, mySeq)
                 if (!isCurrent()) return@launch
                 stremioCoreBusy = false
-                if (!silent || pulledAddons > 0 || pushedAddons > 0 || pulledLib > 0 || pushedLib > 0) {
+                val failed = stremioCoreMessage.startsWith("Stremio sync failed")
+                if (!failed && (!silent || pulledAddons > 0 || pushedAddons > 0 || pulledLib > 0 || pushedLib > 0)) {
                     stremioCoreMessage = "Synced Stremio · ↓$pulledAddons ↑$pushedAddons addons · ↓$pulledLib ↑$pushedLib library"
                 }
                 if (newCatalogs) loadHome(silent = true)
@@ -7237,8 +7252,14 @@ class FluxViewModel : ViewModel() {
     ): Triple<Int, Int, Boolean> {
         val resp = runCatching {
             stremioApiPost("addonCollectionGet", StremioCoreSync.addonCollectionGetPayload(authKey))
-        }.getOrNull() ?: return Triple(0, 0, false)
-        if (resp.code !in 200..299) return Triple(0, 0, false)
+        }.getOrNull() ?: run {
+            stremioCoreMessage = "Stremio sync failed: could not reach api.strem.io"
+            return Triple(0, 0, false)
+        }
+        if (resp.code !in 200..299) {
+            stremioCoreMessage = "Stremio sync failed: addon collection HTTP ${resp.code}"
+            return Triple(0, 0, false)
+        }
         if (gen != stremioSyncGeneration.get() || mySeq != stremioSyncSeq || prefs.stremioCoreAuthKey.trim() != authKey) {
             return Triple(0, 0, false)
         }
