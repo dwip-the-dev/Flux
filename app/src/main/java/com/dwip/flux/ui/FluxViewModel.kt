@@ -3473,6 +3473,41 @@ class FluxViewModel : ViewModel() {
      * this opens Detail's stream sheet for the adjacent episode via
      * [openManualStreamsDirect] and never blocks waiting for a resolve.
      */
+    /**
+     * "Skip Outro" marks the current episode complete and advances Continue
+     * Watching to the next episode, even when playback never crossed the 80%
+     * completion threshold (the user is explicitly saying the episode is done).
+     */
+    fun markCurrentEpisodeComplete() {
+        val session = playerSession ?: return
+        val season = session.activeSeason ?: return
+        val episode = session.activeEpisode ?: return
+        val item = session.item
+        val itemKey = ContinueWatchingPolicy.keyFor(item)
+        val epKey = TraktClient.formatEpisodeKey(season, episode)
+        if (epKey !in (watchedEpisodes[itemKey].orEmpty())) {
+            val candidateEpisodes = LibraryWritePolicy.episodeWatchedUpdated(watchedEpisodes, itemKey, epKey, true)
+            watchedEpisodes = candidateEpisodes
+            val candidateRecords = LibraryWritePolicy.recordsUpserted(
+                watchedRecords,
+                WatchedMediaRecord(
+                    item = item,
+                    plays = candidateEpisodes[itemKey]?.size ?: 1,
+                    watchedEpisodesCount = candidateEpisodes[itemKey]?.size ?: 1,
+                    totalEpisodesCount = detailState.detail?.episodes?.size ?: 0,
+                    runtimeMinutes = (candidateEpisodes[itemKey]?.size ?: 1) * 42,
+                    lastWatchedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            watchedRecords = candidateRecords
+            enqueueLibraryPersist("episodes") {
+                prefs.saveWatchedEpisodes(candidateEpisodes)
+                prefs.saveWatchedRecords(candidateRecords)
+            }
+        }
+        viewModelScope.launch { advanceNextUpAfterEpisode(item, season, episode) }
+    }
+
     fun openNextEpisodeStreamSelection() {
         val session = playerSession ?: return
         val s = session.activeSeason ?: return
@@ -5333,8 +5368,15 @@ class FluxViewModel : ViewModel() {
             val rKey = rec.item.imdbId ?: rec.item.id
             if (rKey in currentHistKeys) continue
             // Explicitly hidden/dismissed items must not be resurrected by
-            // the backfill (hideHistoryItem records the dismissal).
-            if (ContinueWatchingPolicy.keyFor(rec.item) in dismissedContinueWatchingKeys) continue
+            // the backfill. Check ALL known key shapes: a history entry may
+            // carry a numeric/tmdb id while the watched record carries an
+            // IMDb id, and checking only one let removed items return on
+            // every restart.
+            listOfNotNull(
+                ContinueWatchingPolicy.keyFor(rec.item),
+                rec.item.id.takeIf { it.isNotBlank() },
+                rec.item.imdbId?.trim()?.takeIf { it.isNotBlank() },
+            ).any { it in dismissedContinueWatchingKeys } && continue
             val epSet = watchedEpisodes[rKey] ?: watchedEpisodes[rec.item.id] ?: emptySet()
             if (epSet.isEmpty()) continue
             val maxPair = epSet.mapNotNull { epStr ->
@@ -5608,10 +5650,13 @@ class FluxViewModel : ViewModel() {
         }
         history = updated
         val key = entry?.let { ContinueWatchingPolicy.keyFor(it) }.orEmpty()
-        val nextDismissed = if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {
-            dismissedContinueWatchingKeys + key
-        } else {
-            dismissedContinueWatchingKeys
+        val nextDismissed = buildSet {
+            addAll(dismissedContinueWatchingKeys)
+            if (key.isNotBlank()) add(key)
+            if (entry != null) {
+                add(entry.item.id.trim())
+                entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
         }
         dismissedContinueWatchingKeys = nextDismissed
         enqueueLibraryPersist("history") {
@@ -6693,8 +6738,15 @@ class FluxViewModel : ViewModel() {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                if (force && mySeq == updateCheckSeq) appUpdateMessage = "Couldn't check for updates right now."
+            } catch (e: Exception) {
+                if (force && mySeq == updateCheckSeq) {
+                    val reason = e.message?.trim()?.take(120).orEmpty()
+                    appUpdateMessage = if (reason.isBlank()) {
+                        "Couldn't check for updates right now."
+                    } else {
+                        "Couldn't check for updates: $reason"
+                    }
+                }
             } finally {
                 if (mySeq == updateCheckSeq) appUpdateChecking = false
             }

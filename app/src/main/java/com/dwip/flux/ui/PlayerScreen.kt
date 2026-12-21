@@ -246,6 +246,7 @@ fun PlayerScreen(
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
     onTryAutoFailover: (String, Long) -> Unit = { _, _ -> },
     onNextEpisodeClick: () -> Unit = {},
+    onEpisodeCompleted: () -> Unit = {},
     onDockPip: (Long) -> Unit = {},
     onRefreshSources: () -> Unit = {},
     onSaveProgress: (MediaItem, Long, Long, String?) -> Unit,
@@ -2084,6 +2085,10 @@ fun PlayerScreen(
                 activeSkipSegment?.let { seg ->
                     LiquidGlassButton(
                         onClick = {
+                            val isOutro = session.introSkipData.outro?.let {
+                                seg.startMs >= it.startMs && seg.endMs <= it.endMs + 1_000L
+                            } == true
+                            if (isOutro) onEpisodeCompleted()
                             val segTarget = EscalatingSkipPolicy.clampedSeekTarget(seg.endMs, 250L, durationMs)
                             positionMs = segTarget
                             lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
