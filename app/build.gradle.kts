@@ -56,7 +56,11 @@ android {
         // Native engines (mpv/libVLC/libtorrent) ship arm-only; slicing ABIs
         // keeps the APK from packing x86/x86_64 copies of every .so.
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // arm64-only: the four 32-bit .so files bundled by dependencies
+            // (barhopper, libc++_shared, libplayer, libtorrent4j) have 4KB ELF
+            // alignment, which Android 15+ rejects as an invalid package.
+            // 64-bit libs are already 16KB aligned.
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
