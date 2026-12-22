@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release (false = build signed APK artifact only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -102,7 +108,15 @@ jobs:
           print('All native libraries are 16KB aligned')
           PY
 
+      - name: Upload signed APK artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_release }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flux-signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
+
       - name: Publish GitHub release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
           name: Flux ${{ github.ref_name }}
