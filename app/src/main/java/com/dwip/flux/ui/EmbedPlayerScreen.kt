@@ -575,9 +575,16 @@ private val EMBED_HOOK_JS = """
     }
     // VidLink / Vidstack / JW hand the real stream inside a JSON response
     // (playlist, url, file, source, hls) instead of on the request URL.
-    var fre = /"(?:playlist|url|file|source|hls|link)"\s*:\s*"([^"]+)"/gi;
+    var fre = /"(?:playlist|url|file|source|hls|link|src)"\s*:\s*"([^"]+)"/gi;
     while (!found && (m = fre.exec(text)) !== null && n < 10) {
-      emit(String(m[1]).replace(/\\\//g, '/').replace(/\\u002F/gi, '/'), 'json'); n++;
+      var ju = String(m[1]).replace(/\\\//g, '/').replace(/\\u002F/gi, '/');
+      n++;
+      if (!isHttp(ju) || AD_RE.test(ju)) continue;
+      if (looksLikeStream(ju)) { emit(ju, 'json'); continue; }
+      // VidSrc-style APIs return {"src":"https://player/embed/..."} — a
+      // player page, not a stream. Promote it to the main frame so the
+      // document-start hook can catch the real playlist there.
+      post('p', ju);
     }
   }
 

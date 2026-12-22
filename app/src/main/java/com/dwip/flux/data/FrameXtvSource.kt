@@ -28,7 +28,7 @@ object FrameXtvSource : Source {
 
     const val SOURCE_LABEL = "frameXTV"
     const val API_BASE = "https://api.framextv.tech"
-    private const val ORIGIN = "https://framextv.fun"
+    private const val ORIGIN = "https://framextv.app"
     private const val MAX_LINKS = 20
     private const val MAX_LABEL_CHARS = 120
 

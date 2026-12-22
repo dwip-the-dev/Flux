@@ -73,11 +73,11 @@ class FrameXtvSourceTest {
     @Test
     fun `embed page url shapes per media kind`() {
         assertEquals(
-            "https://framextv.fun/embed/movie/603",
+            "https://framextv.app/embed/movie/603",
             FrameXtvSource.embedPageUrl("603", isSeries = false, season = null, episode = null),
         )
         assertEquals(
-            "https://framextv.fun/embed/tv/1396/1/2",
+            "https://framextv.app/embed/tv/1396/1/2",
             FrameXtvSource.embedPageUrl("1396", isSeries = true, season = 1, episode = 2),
         )
         assertNull(FrameXtvSource.embedPageUrl("1396", isSeries = true, season = 1, episode = null))
