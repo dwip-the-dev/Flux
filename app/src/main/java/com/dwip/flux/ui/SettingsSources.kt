@@ -452,57 +452,112 @@ internal fun SourcesSection(
                             shadowElevation = 18.dp,
                             modifier = Modifier.fillMaxWidth(0.78f),
                         ) {
-                            preferredSourceOptions.forEach { label ->
-                                val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
-                                val rank = selectedOrdered.indexOfFirst { it.equals(label, ignoreCase = true) }
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(
-                                                text = label,
-                                                color = if (selected) Color.White else Color.White.copy(alpha = 0.78f),
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            )
-                                            if (selected) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                            // Polished menu: title + count, grouped sources,
+                            // ranked selection states, and a footer action row.
+                            Column(modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "Preferred sources",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        "${selectedOrdered.size}/${preferredSourceOptions.size}",
+                                        color = palette.accentVariant,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                val builtIns = preferredSourceOptions.take(9)
+                                val addons = preferredSourceOptions.drop(9)
+                                @Composable
+                                fun SourceGroup(title: String, labels: List<String>) {
+                                    if (labels.isEmpty()) return
+                                    Text(
+                                        title.uppercase(),
+                                        color = palette.textMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.2.sp),
+                                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 4.dp),
+                                    )
+                                    labels.forEach { label ->
+                                        val selected = preferredSourceLabels.any { it.equals(label, ignoreCase = true) }
+                                        val rank = selectedOrdered.indexOfFirst { it.equals(label, ignoreCase = true) }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                ) {
                                                     Text(
-                                                        text = "#${rank + 1}",
-                                                        color = palette.accentVariant,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.Bold,
+                                                        text = label,
+                                                        color = if (selected) Color.White else Color.White.copy(alpha = 0.78f),
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
                                                     )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Check,
-                                                        contentDescription = "Selected",
-                                                        tint = palette.accentVariant,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
+                                                    if (selected) {
+                                                        Spacer(modifier = Modifier.width(8.dp))
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(50))
+                                                                .background(palette.accentVariant.copy(alpha = 0.18f))
+                                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                        ) {
+                                                            Text(
+                                                                text = "#${rank + 1}",
+                                                                color = palette.accentVariant,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                            )
+                                                            Spacer(modifier = Modifier.width(4.dp))
+                                                            Icon(
+                                                                Icons.Rounded.Check,
+                                                                contentDescription = "Selected",
+                                                                tint = palette.accentVariant,
+                                                                modifier = Modifier.size(14.dp),
+                                                            )
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        }
-                                    },
-                                    onClick = { onToggleSourcePreferred(label, !selected) },
+                                            },
+                                            onClick = { onToggleSourcePreferred(label, !selected) },
+                                        )
+                                    }
+                                }
+                                SourceGroup("Built-in sources", builtIns)
+                                SourceGroup("Add-ons", addons)
+                                HorizontalDivider(
+                                    color = Color.White.copy(alpha = 0.1f),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
                                 )
-                            }
-                            if (selectedOrdered.isNotEmpty()) {
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
-                                DropdownMenuItem(
-                                    text = { Text("Clear all", color = Color(0xFFFF8FA3)) },
-                                    onClick = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TextButton(onClick = {
                                         preferredSourceLabels.toList().forEach { onToggleSourcePreferred(it, false) }
                                         preferredMenuOpen = false
-                                    },
-                                )
+                                    }, modifier = Modifier.weight(1f)) {
+                                        Text("Clear all", color = Color(0xFFFF8FA3), fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { preferredMenuOpen = false }, modifier = Modifier.weight(1f)) {
+                                        Text("Done", color = palette.accentVariant, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    }
+                                }
                             }
-                            DropdownMenuItem(
-                                text = { Text("Done", color = palette.accentVariant, fontWeight = FontWeight.SemiBold) },
-                                onClick = { preferredMenuOpen = false },
-                            )
                         }
                     }
                 }

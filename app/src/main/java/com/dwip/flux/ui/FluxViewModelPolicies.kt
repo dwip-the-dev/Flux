@@ -622,6 +622,16 @@ object ContinueWatchingPolicy {
 
     fun keyFor(entry: HistoryEntry): String = keyFor(entry.item)
 
+    /** All id shapes a dismissed item may be stored under (IMDb, tmdb/id, numeric). */
+    fun keysFor(item: MediaItem): Set<String> = buildSet {
+        add(keyFor(item))
+        if (item.id.isNotBlank()) add(item.id.trim())
+        item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+    }
+
+    fun isDismissed(item: MediaItem, dismissedKeys: Set<String>): Boolean =
+        keysFor(item).any { it in dismissedKeys }
+
     /** [entries] in order, minus any whose item key is in [dismissedKeys] (trimmed, blanks ignored). */
     fun visible(entries: List<HistoryEntry>, dismissedKeys: Set<String>): List<HistoryEntry> {
         val clean = dismissedKeys.map { it.trim() }.filter { it.isNotBlank() }.toSet()
