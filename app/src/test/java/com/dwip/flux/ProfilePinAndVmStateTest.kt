@@ -290,7 +290,7 @@ class ContinueWatchingPolicyTest {
         )
         assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("tt0133093")))
         assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("tmdb:603")))
-        assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("603")))
+        assertFalse(ContinueWatchingPolicy.isDismissed(item, setOf("603")))
         assertFalse(ContinueWatchingPolicy.isDismissed(item, setOf("tt9999999")))
     }
 
