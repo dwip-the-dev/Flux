@@ -1836,12 +1836,24 @@ class FluxViewModel : ViewModel() {
                             }
                         }
                     }
+                    val framextvCastDef = async(Dispatchers.IO) {
+                        // Keyless cast + TMDB profile photos; always fetched
+                        // as a fallback so initials-only Cinemeta names don't
+                        // persist when TMDB is unrated/unconfigured/throttled.
+                        FrameXtvSource.fetchCastPhotos(
+                            rawId = baseDetail.item.imdbId ?: baseDetail.moviedbId,
+                            isSeries = baseDetail.item.kind == MediaKind.SERIES,
+                        )
+                    }
                     val extras = extrasDef.await()
                     val enriched = enrichDef.await()
                     val tmdbCast = tmdbDef.await()
+                    val framextvCast = framextvCastDef.await()
                     val bestCast = when {
-                        tmdbCast.isNotEmpty() -> tmdbCast
+                        tmdbCast.any { it.photo != null } -> tmdbCast
+                        framextvCast.any { it.photo != null } -> framextvCast
                         extras.castMembers.any { it.photo != null } -> extras.castMembers
+                        tmdbCast.isNotEmpty() -> tmdbCast
                         enriched.cast.isNotEmpty() -> enriched.cast
                         else -> extras.castMembers
                     }
