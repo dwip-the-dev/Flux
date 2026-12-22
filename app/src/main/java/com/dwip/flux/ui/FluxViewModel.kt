@@ -5,7 +5,6 @@ import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil.Coil
@@ -4487,7 +4486,6 @@ class FluxViewModel : ViewModel() {
      * from the embed page always ride along — these CDNs hotlink-check them.
      */
     fun onEmbedMediaFound(mediaUrl: String, headers: Map<String, String>) {
-        Log.w("FluxEmbed", "captured media: $mediaUrl | headers=$headers")
         val session = embedSession ?: return
         // The embed screen vetted this URL (playlist policy, Accept-header
         // detection, or the page's own <video> source); extensionless

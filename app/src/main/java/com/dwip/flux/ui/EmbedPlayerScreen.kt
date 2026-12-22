@@ -110,6 +110,7 @@ fun EmbedPlayerScreen(
     val seenHosts = remember(session.embedUrl) { ConcurrentHashMap.newKeySet<String>() }
     val initialHost = remember(session.embedUrl) { Util.hostOf(session.embedUrl).lowercase() }
     var pendingPromotion by remember(session.embedUrl) { mutableStateOf<String?>(null) }
+    var handoffBlocked by remember(session.embedUrl) { mutableStateOf(false) }
     var webView by remember(session.embedUrl) { mutableStateOf<WebView?>(null) }
     var customView by remember(session.embedUrl) { mutableStateOf<View?>(null) }
     var customViewCallback by remember(session.embedUrl) { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
@@ -153,6 +154,7 @@ fun EmbedPlayerScreen(
         scope.launch {
             val ok = withContext(Dispatchers.IO) { nativeCanFetch(url, merged) }
             if (ok) latestOnMediaFound(url, merged)
+            else handoffBlocked = true
         }
     }
 
@@ -481,7 +483,7 @@ fun EmbedPlayerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (candidates.isNotEmpty()) {
+                if (candidates.isNotEmpty() && !handoffBlocked) {
                     // A stream was observed but auto-handoff criteria were
                     // not met (extensionless playlist, direct file, …):
                     // let the user send the best candidate to the native
@@ -524,7 +526,11 @@ fun EmbedPlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 9.dp),
                 ) {
                     Text(
-                        text = "Tap play inside the player — Flux switches to the native player when the stream is detected.",
+                        text = if (handoffBlocked) {
+                            "This stream host blocks Flux's native player — playing here instead."
+                        } else {
+                            "Tap play inside the player — Flux switches to the native player when the stream is detected."
+                        },
                         color = Color.White,
                         style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
                         textAlign = TextAlign.Center,
