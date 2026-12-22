@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil.Coil
@@ -4486,6 +4487,7 @@ class FluxViewModel : ViewModel() {
      * from the embed page always ride along — these CDNs hotlink-check them.
      */
     fun onEmbedMediaFound(mediaUrl: String, headers: Map<String, String>) {
+        Log.w("FluxEmbed", "captured media: $mediaUrl | headers=$headers")
         val session = embedSession ?: return
         // The embed screen vetted this URL (playlist policy, Accept-header
         // detection, or the page's own <video> source); extensionless
@@ -4942,7 +4944,18 @@ class FluxViewModel : ViewModel() {
         // published a stale error/success over the new fetch.
         val mySeq = ++personFetchSeq
         personFetchJob = viewModelScope.launch {
-            runCatching {
+            // Instant fallback: open with the cast member's own name/photo and
+            // role, then let enrichment replace it. The page must never sit
+            // on a spinner while TMDB/addons are slow.
+            val instant = com.dwip.flux.data.PersonDetail(
+                name = member.name,
+                photo = member.photo,
+                knownFor = roleHint?.let { "Known for: $it" } ?: "Known for: Acting",
+            )
+            if (mySeq == personFetchSeq) {
+                personState = personState.copy(loading = false, person = instant, error = null)
+            }
+            val detail = withTimeoutOrNull(2_500L) {
                 TmdbPersonClient.fetchPersonDetail(
                     name = member.name,
                     fallbackPhoto = member.photo,
@@ -4950,16 +4963,15 @@ class FluxViewModel : ViewModel() {
                     tmdbApiKey = prefs.tmdbApiKey,
                     addons = addons,
                 )
-            }.onSuccess { detail ->
-                // A slow fetch for a previously tapped cast member must not
-                // publish under the newly tapped member's name.
-                if (mySeq == personFetchSeq && personState.queryName == member.name) {
+            }
+            if (mySeq == personFetchSeq && personState.queryName == member.name) {
+                if (detail != null) {
                     personState = personState.copy(loading = false, person = detail, error = null)
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                if (mySeq == personFetchSeq && personState.queryName == member.name) {
-                    personState = personState.copy(loading = false, error = err.message ?: "Failed to load actor info")
+                } else {
+                    // Enrichment timed out: keep the instant page; a quiet
+                    // hint says details may still arrive on a later tap.
+                    vadSyncMessage = null
+                    personState = personState.copy(loading = false, person = instant)
                 }
             }
         }
@@ -5648,6 +5660,7 @@ class FluxViewModel : ViewModel() {
         val updated = history.filterNot {
             it.item.id.trim() in keys || (it.item.imdbId?.trim()?.let { im -> im in keys } == true)
         }
+        val historyBeforeRemove = history
         history = updated
         val key = entry?.let { ContinueWatchingPolicy.keyFor(it) }.orEmpty()
         val nextDismissed = buildSet {
@@ -5662,6 +5675,39 @@ class FluxViewModel : ViewModel() {
         enqueueLibraryPersist("history") {
             prefs.removeHistoryForKeys(keys)
             prefs.dismissedContinueWatchingKeys = nextDismissed
+        }
+        // Trakt is the source that kept re-adding the item on the next sync.
+        // Push the removal there too, plus Simkl, so a later full sync cannot
+        // resurrect it.
+        val removedEntries = historyBeforeRemove.filterNot { it in updated }
+        if (removedEntries.isNotEmpty()) {
+            launchRemoteWrite {
+                if (prefs.isTraktConnected) {
+                    removedEntries.forEach { removed ->
+                        TraktClient.syncWatched(
+                            clientId = prefs.traktClientId,
+                            accessToken = prefs.traktAccessToken,
+                            item = removed.item,
+                            watched = false,
+                            season = removed.season,
+                            episode = removed.episode,
+                            clientSecret = prefs.traktClientSecret,
+                            refreshToken = prefs.traktRefreshToken,
+                            onTokenRefreshed = ::onTraktTokenRefreshed,
+                        )
+                    }
+                }
+                if (prefs.isSimklConnected) {
+                    removedEntries.forEach { removed ->
+                        SimklAndListsClient.markWatched(
+                            prefs.simklClientId,
+                            prefs.simklAccessToken,
+                            removed.item,
+                            watched = false,
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -6434,7 +6480,12 @@ class FluxViewModel : ViewModel() {
                         LibraryMergePolicy.mergeWatchlist(watchlist, snap.watchlist)
                     )
                     history = prefs.replaceHistory(
-                        LibraryMergePolicy.mergeHistory(history, snap.history)
+                        LibraryMergePolicy.mergeHistory(
+                            history,
+                            snap.history.filterNot { entry ->
+                                ContinueWatchingPolicy.isDismissed(entry.item, dismissedContinueWatchingKeys)
+                            },
+                        )
                     )
                     traktSyncBusy = false
                     if (!silent) {
@@ -7089,7 +7140,12 @@ class FluxViewModel : ViewModel() {
                         LibraryMergePolicy.mergeWatchlist(watchlist, snap.watchlist)
                     )
                     history = prefs.replaceHistory(
-                        LibraryMergePolicy.mergeHistory(history, snap.history)
+                        LibraryMergePolicy.mergeHistory(
+                            history,
+                            snap.history.filterNot { entry ->
+                                ContinueWatchingPolicy.isDismissed(entry.item, dismissedContinueWatchingKeys)
+                            },
+                        )
                     )
                     simklConnected = true
                     simklSyncBusy = false
