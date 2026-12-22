@@ -4968,9 +4968,8 @@ class FluxViewModel : ViewModel() {
                 if (detail != null) {
                     personState = personState.copy(loading = false, person = detail, error = null)
                 } else {
-                    // Enrichment timed out: keep the instant page; a quiet
-                    // hint says details may still arrive on a later tap.
-                    vadSyncMessage = null
+                    // Enrichment timed out: keep the instant page; a later tap
+                    // can retry the enrichment.
                     personState = personState.copy(loading = false, person = instant)
                 }
             }
