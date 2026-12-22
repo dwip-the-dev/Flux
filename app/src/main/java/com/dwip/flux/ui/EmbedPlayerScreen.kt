@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,7 +62,12 @@ import com.dwip.flux.data.Util
 import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.Backdrop
 import androidx.webkit.WebViewCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -94,6 +100,7 @@ fun EmbedPlayerScreen(
     onEmbedFailed: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val latestOnMediaFound by rememberUpdatedState(onMediaFound)
     val latestOnClose by rememberUpdatedState(onClose)
     val latestOnEmbedFailed by rememberUpdatedState(onEmbedFailed)
@@ -138,9 +145,15 @@ fun EmbedPlayerScreen(
                 ?.takeIf { it.isNotBlank() }
                 ?.let { merged["Cookie"] = it }
         }
-        // shouldInterceptRequest runs on a background thread; the VM
-        // callback must land on the main thread.
-        webView?.post { latestOnMediaFound(url, merged) }
+        // Validate the captured URL from the native HTTP stack BEFORE closing
+        // the WebView. Cloudflare-gated embed CDNs (e.g. VidSrc's
+        // stellarconductornexus -> ...master.m3u8) serve 200 to the browser
+        // but 403 to OkHttp; previously we closed the working WebView and
+        // handed off to a native player that failed every source.
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { nativeCanFetch(url, merged) }
+            if (ok) latestOnMediaFound(url, merged)
+        }
     }
 
     // JS bridge: the document-start hook (injected into EVERY frame,
@@ -481,7 +494,18 @@ fun EmbedPlayerScreen(
                                 val best = candidates.entries
                                     .firstOrNull { it.value }
                                     ?.key ?: candidates.keys.firstOrNull()
-                                if (best != null) reportMedia(best, emptyMap(), force = true)
+                                if (best != null) {
+                                    val origin = Regex("^https?://[^/]+", RegexOption.IGNORE_CASE)
+                                        .find(session.embedUrl)?.value.orEmpty()
+                                    reportMedia(
+                                        best,
+                                        buildMap {
+                                            put("Referer", session.embedUrl)
+                                            if (origin.isNotBlank()) put("Origin", origin)
+                                        },
+                                        force = true,
+                                    )
+                                }
                             }
                             .padding(horizontal = 20.dp, vertical = 11.dp),
                     ) {
@@ -722,6 +746,33 @@ private val EMBED_HOOK_JS = """
   }, 3000);
 })();
 """.trimIndent()
+
+/**
+ * Probes a captured stream with the same OkHttp stack the native player uses,
+ * carrying the WebView's Referer/Origin/Cookie. Returns false on non-2xx or
+ * an invalid playlist body so the WebView can keep playing instead of
+ * handing off to a native player that would fail.
+ */
+private fun nativeCanFetch(url: String, headers: Map<String, String>): Boolean {
+    val builder = Request.Builder().url(url).header("User-Agent", Http.UA)
+    headers.forEach { (name, value) ->
+        if (Http.isValidHeader(name, value)) builder.header(name, value)
+    }
+    val client = Http.playerClient.newBuilder()
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+    return runCatching {
+        client.newCall(builder.build()).execute().use { res ->
+            if (res.code !in 200..299) return false
+            if (!EmbedLinkExtractor.isPlaylist(url)) return true
+            val buf = okio.Buffer()
+            res.body?.source()?.read(buf, 8192L)
+            val head = runCatching { buf.readUtf8() }.getOrDefault("")
+            head.contains("#EXTM3U", true) || head.contains("#EXTINF", true) ||
+                head.contains("<MPD", true)
+        }
+    }.getOrDefault(false)
+}
 
 /**
  * Main-frame navigation policy for the embed player: allow http(s) only,

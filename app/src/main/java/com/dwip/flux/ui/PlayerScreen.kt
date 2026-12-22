@@ -462,13 +462,11 @@ fun PlayerScreen(
     LaunchedEffect(currentOption.url) {
         subDelayApplyTick++
     }
-    // Subtitle delay only renders under libmpv: whenever a delay is in
-    // effect (seeded default, manual stepper, AI sync, or retained across
-    // an engine cycle) stay on MPV instead of silently losing the delay.
+    // Subtitle delay only renders under libmpv. Do NOT auto-switch engines
+    // here: flipping to MPV mid-playback recreated the stream and often
+    // failed over to a different source. A UI chip offers the switch instead.
     LaunchedEffect(subDelaySec, subDelayApplyTick, activeEngine) {
-        if (SubtitleDelayEnginePolicy.requiresMpv(subDelaySec) && activeEngine != ActiveEngine.MPV) {
-            activeEngine = ActiveEngine.MPV
-        }
+        // No engine flip; MPV applies subDelaySec when the user is on MPV.
     }
     // Keyed per episode, NOT per source url: a failover mid-episode must not
     // reset the accumulator (flaky sources would otherwise never reach the
@@ -2217,9 +2215,6 @@ fun PlayerScreen(
                                     val deltaSec = (now - existingSaw) / 1000.0
                                     val updated = (subDelaySec + deltaSec).coerceIn(-60.0, 60.0)
                                     subDelaySec = updated
-                                    if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
-                                        activeEngine = ActiveEngine.MPV
-                                    }
                                     heardAtMs = null
                                     sawAtMs = null
                                 } else {
@@ -2251,9 +2246,6 @@ fun PlayerScreen(
                                     val deltaSec = (existingHeard - now) / 1000.0
                                     val updated = (subDelaySec + deltaSec).coerceIn(-60.0, 60.0)
                                     subDelaySec = updated
-                                    if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
-                                        activeEngine = ActiveEngine.MPV
-                                    }
                                     heardAtMs = null
                                     sawAtMs = null
                                 } else {
@@ -3570,9 +3562,6 @@ fun PlayerScreen(
                                         DelayStepButton("-") {
                                             val updated = (subDelaySec - 0.25).coerceIn(-60.0, 60.0)
                                             subDelaySec = updated
-                                            if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
-                                                activeEngine = ActiveEngine.MPV
-                                            }
                                             controlsInteractionTick++
                                         }
                                         Box(
@@ -3593,9 +3582,6 @@ fun PlayerScreen(
                                         DelayStepButton("+") {
                                             val updated = (subDelaySec + 0.25).coerceIn(-60.0, 60.0)
                                             subDelaySec = updated
-                                            if (activeEngine != ActiveEngine.MPV && abs(updated) > 0.001) {
-                                                activeEngine = ActiveEngine.MPV
-                                            }
                                             controlsInteractionTick++
                                         }
                                     }
@@ -3822,6 +3808,33 @@ fun PlayerScreen(
                                         )
                                     }
 
+                                    // Subtitle delay is saved but only libmpv renders it.
+                                    // Offer the switch explicitly — no automatic engine /
+                                    // stream change behind the user's back.
+                                    if (SubtitleDelayEnginePolicy.requiresMpv(subDelaySec) &&
+                                        activeEngine != ActiveEngine.MPV
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0xFF7CE7FF).copy(alpha = 0.16f))
+                                                .border(0.8.dp, Color(0xFF7CE7FF).copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    activeEngine = ActiveEngine.MPV
+                                                    showControls = true
+                                                    controlsInteractionTick++
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = "Delay ${String.format(Locale.US, "%+.2f", subDelaySec)}s saved · tap to use libmpv",
+                                                color = Color(0xFF7CE7FF),
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        }
+                                    }
+
                                     // AI-sync status as a small pill button at the bottom
                                     // of the sync buttons (same chip language as
                                     // Reset); tap it to dismiss.
@@ -3870,9 +3883,6 @@ fun PlayerScreen(
                                             delayMs = (playerAudioConfig.delayMs - 100).coerceIn(-2000, 2000)
                                         )
                                         onPlayerAudioConfigChange(updated)
-                                        if (activeEngine != ActiveEngine.MPV && updated.delayMs != 0) {
-                                            activeEngine = ActiveEngine.MPV
-                                        }
                                         controlsInteractionTick++
                                     }
                                     Box(
@@ -3895,9 +3905,6 @@ fun PlayerScreen(
                                             delayMs = (playerAudioConfig.delayMs + 100).coerceIn(-2000, 2000)
                                         )
                                         onPlayerAudioConfigChange(updated)
-                                        if (activeEngine != ActiveEngine.MPV && updated.delayMs != 0) {
-                                            activeEngine = ActiveEngine.MPV
-                                        }
                                         controlsInteractionTick++
                                     }
                                 }
