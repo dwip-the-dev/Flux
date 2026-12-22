@@ -283,6 +283,18 @@ class ContinueWatchingPolicyTest {
     }
 
     @Test
+    fun `dismissed matches every id shape of the same item`() {
+        val item = MediaItem(
+            id = "tmdb:603", title = "The Matrix", poster = null,
+            source = SourceId.ADDON, imdbId = "tt0133093",
+        )
+        assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("tt0133093")))
+        assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("tmdb:603")))
+        assertTrue(ContinueWatchingPolicy.isDismissed(item, setOf("603")))
+        assertFalse(ContinueWatchingPolicy.isDismissed(item, setOf("tt9999999")))
+    }
+
+    @Test
     fun `key falls back to id when imdb is blank and blank dismissals are ignored`() {
         val entries = listOf(entry("a", "  "), entry("b", "tt2"))
         assertEquals("a", ContinueWatchingPolicy.keyFor(entries[0]))
