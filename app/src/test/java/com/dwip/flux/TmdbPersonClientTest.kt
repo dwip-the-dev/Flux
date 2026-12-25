@@ -134,6 +134,41 @@ class TmdbPersonClientTest {
     }
 
     @Test
+    fun `keyless wikidata credits include movies and tv with imdb ids`() {
+        val json = """
+            {
+              "results": {
+                "bindings": [
+                  {
+                    "work": {"value": "http://www.wikidata.org/entity/Q1"},
+                    "workLabel": {"value": "Fight Club"},
+                    "imdb": {"value": "tt0137523"},
+                    "date": {"value": "1999-10-15T00:00:00Z"},
+                    "type": {"value": "http://www.wikidata.org/entity/Q11424"}
+                  },
+                  {
+                    "work": {"value": "http://www.wikidata.org/entity/Q2"},
+                    "workLabel": {"value": "Mindhunter"},
+                    "imdb": {"value": "tt5290382"},
+                    "date": {"value": "2017-10-13T00:00:00Z"},
+                    "type": {"value": "http://www.wikidata.org/entity/Q5398426"}
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val credits = TmdbPersonClient.parseWikidataCredits(json)
+        assertEquals(2, credits.size)
+        val movie = credits.first { it.mediaItem.imdbId == "tt0137523" }
+        assertEquals(MediaKind.MOVIE, movie.mediaItem.kind)
+        assertEquals("Fight Club", movie.mediaItem.title)
+        assertEquals("1999", movie.mediaItem.year)
+        val show = credits.first { it.mediaItem.imdbId == "tt5290382" }
+        assertEquals(MediaKind.SERIES, show.mediaItem.kind)
+        assertEquals("2017", show.mediaItem.year)
+    }
+
+    @Test
     fun `birthday line tolerates invalid deathday and year only birthdays`() {
         assertTrue(
             TmdbPersonClient.formatTmdbBirthday("1970-07-30", "2020-13-01")!!.startsWith("Born Jul 30, 1970"),

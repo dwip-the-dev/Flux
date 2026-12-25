@@ -424,6 +424,7 @@ object Http {
     // redirects (the auto path would otherwise 302 http media URLs into
     // LAN/loopback targets unguarded).
     val playerClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(validatingDns)
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(false)

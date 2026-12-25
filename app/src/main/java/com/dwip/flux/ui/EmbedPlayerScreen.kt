@@ -13,6 +13,7 @@ import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -134,6 +135,9 @@ fun EmbedPlayerScreen(
         val blocked = url.isBlank() || url.startsWith("blob:", ignoreCase = true) ||
             EmbedLinkExtractor.isAdLikeUrl(url)
         if (blocked) return
+        // Never let untrusted embed JS hand a loopback/link-local/metadata
+        // URL to the app's privileged OkHttp stack.
+        if (!Http.isAcceptableContentUrl(url)) return
         if (!force && !EmbedLinkExtractor.shouldCapture(url)) return
         if (!force && !EmbedLinkExtractor.isPlaylist(url)) return
         if (!found.compareAndSet(false, true)) return
@@ -201,6 +205,7 @@ fun EmbedPlayerScreen(
             fun promote(url: String?) {
                 val clean = url?.trim().orEmpty()
                 if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return
+                if (decideNavigation(clean, initialHost, seenHosts)) return
                 webView?.post { pendingPromotion = clean }
             }
         }
@@ -277,7 +282,11 @@ fun EmbedPlayerScreen(
                     settings.javaScriptCanOpenWindowsAutomatically = false
                     settings.setSupportMultipleWindows(false)
                     settings.userAgentString = Http.UA
-                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.mixedContentMode = if (session.embedUrl.startsWith("https://", true)) {
+                        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    } else {
+                        WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
 
@@ -295,7 +304,9 @@ fun EmbedPlayerScreen(
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
                             val url = request?.url?.toString().orEmpty()
-                            Util.hostOf(url).lowercase().takeIf { h -> h.isNotBlank() }?.let(seenHosts::add)
+                            // Subresource/iframe hosts must never become
+                            // navigable: an ad iframe could otherwise add its
+                            // own host and then top-navigate to a phishing page.
                             view?.post { recordCandidate(url) }
                             // Playlists only at intercept time: direct files
                             // are confirmed via the <video> poll so an ad's
@@ -760,6 +771,7 @@ private val EMBED_HOOK_JS = """
  * handing off to a native player that would fail.
  */
 private fun nativeCanFetch(url: String, headers: Map<String, String>): Boolean {
+    if (!Http.isAcceptableContentUrl(url)) return false
     val builder = Request.Builder().url(url).header("User-Agent", Http.UA)
     headers.forEach { (name, value) ->
         if (Http.isValidHeader(name, value)) builder.header(name, value)

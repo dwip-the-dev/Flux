@@ -91,6 +91,7 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
   const [curtainLogoLoaded, setCurtainLogoLoaded] = useState(false);
   const [selectedSubUrl, setSelectedSubUrl] = useState<string>('');
   const [adShieldOn, setAdShieldOn] = useState(false);
+  const safeEmbedUrl = safeHref(target.embedUrl);
   const [skipSegments, setSkipSegments] = useState<IntroSkipSegment[]>([]);
   const [resumedBannerSec, setResumedBannerSec] = useState<number | null>(null);
   const [loadingNextEp, setLoadingNextEp] = useState(false);
@@ -614,9 +615,10 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
             </button>
           </div>
         </div>
+        {safeEmbedUrl !== '#' && (
         <iframe
-          key={`${target.embedUrl}-${adShieldOn ? 'shielded' : 'open'}`}
-          src={target.embedUrl}
+          key={`${safeEmbedUrl}-${adShieldOn ? 'shielded' : 'open'}`}
+          src={safeEmbedUrl}
           title={target.streamTitle}
           style={{ flex: 1, width: '100%', border: 0, background: '#000' }}
           sandbox={
@@ -628,6 +630,7 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
           allowFullScreen
           referrerPolicy="origin"
         />
+        )}
       </div>
     );
   }

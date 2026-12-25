@@ -4962,7 +4962,9 @@ class FluxViewModel : ViewModel() {
             if (mySeq == personFetchSeq) {
                 personState = personState.copy(loading = false, person = instant, error = null)
             }
-            val detail = withTimeoutOrNull(2_500L) {
+            // The instant page is already visible; allow the full TMDB/keyless
+            // filmography fetch enough time to finish on mobile networks.
+            val detail = withTimeoutOrNull(15_000L) {
                 TmdbPersonClient.fetchPersonDetail(
                     name = member.name,
                     fallbackPhoto = member.photo,
