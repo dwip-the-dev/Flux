@@ -4964,7 +4964,7 @@ class FluxViewModel : ViewModel() {
             }
             // The instant page is already visible; allow the full TMDB/keyless
             // filmography fetch enough time to finish on mobile networks.
-            val detail = withTimeoutOrNull(15_000L) {
+            val detail = withTimeoutOrNull(20_000L) {
                 TmdbPersonClient.fetchPersonDetail(
                     name = member.name,
                     fallbackPhoto = member.photo,

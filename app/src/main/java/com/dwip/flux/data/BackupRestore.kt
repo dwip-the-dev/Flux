@@ -439,7 +439,8 @@ object BackupRestore {
             val k = key.lowercase()
             if (k.contains("password") || k.contains("oauth_state") ||
                 k.contains("code_verifier") || k == "lan_cast_token_v1" ||
-                k == "require_pin_on_launch_v1" || k == "lock_settings_with_pin_v1"
+                k == "require_pin_on_launch_v1" || k == "lock_settings_with_pin_v1" ||
+                k == "active_profile_id_v1" || k == "household_profiles_v1"
             ) return null
             return value
         }
@@ -460,6 +461,7 @@ object BackupRestore {
             key == DOWNLOADS_KEY -> sanitizeRestoredDownloads(value) ?: value
             key.startsWith("profile_password_pin_v1") || key == "require_pin_on_launch_v1" ||
                 key == "lock_settings_with_pin_v1" || key == "lan_cast_token_v1" ||
+                key == "active_profile_id_v1" || key == "household_profiles_v1" ||
                 key.contains("oauth_state", ignoreCase = true) ||
                 key.contains("code_verifier", ignoreCase = true) ||
                 key.contains("password", ignoreCase = true) -> null

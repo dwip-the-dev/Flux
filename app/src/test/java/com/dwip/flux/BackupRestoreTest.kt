@@ -19,6 +19,13 @@ class BackupRestoreTest {
     }
 
     @Test
+    fun `restore drops profile selection to prevent PIN gate bypass`() {
+        assertNull(BackupRestore.sanitizeRestoredEntry("active_profile_id_v1", "attacker"))
+        assertNull(BackupRestore.sanitizeRestoredEntry("household_profiles_v1", "[{\"id\":\"attacker\"}]"))
+        assertNull(BackupRestore.sanitizeRestoredEntry("require_pin_on_launch_v1", "false"))
+    }
+
+    @Test
     fun `round-trip preserves all types`() {
         val entries: Map<String, Any?> = mapOf(
             "str" to "héllo — \"quoted\" \n newline \t tab emoji 🎬🍿 ünïcödé",
