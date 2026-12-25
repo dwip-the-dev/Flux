@@ -334,12 +334,21 @@ object EnginePlaybackPolicy {
      * available and the path is extensionless. Unknown shapes default to
      * SubRip, matching ExoPlayer's most common subtitle format.
      */
-    fun subtitleMimeType(url: String, bodyHint: String? = null): String {
+    fun subtitleMimeType(
+        url: String,
+        bodyHint: String? = null,
+        formatHint: String? = null,
+    ): String {
         val path = url.substringBefore('?').substringBefore('#').lowercase()
+        val format = formatHint?.trim()?.lowercase()
         return when {
             path.endsWith(".vtt") -> MimeTypes.TEXT_VTT
             path.endsWith(".ass") || path.endsWith(".ssa") -> MimeTypes.TEXT_SSA
             path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+            format == "vtt" || format == "webvtt" -> MimeTypes.TEXT_VTT
+            format == "ass" || format == "ssa" -> MimeTypes.TEXT_SSA
+            format == "ttml" || format == "dfxp" || format == "xml" -> MimeTypes.APPLICATION_TTML
+            format == "srt" || format == "sub" -> MimeTypes.APPLICATION_SUBRIP
             bodyHint != null -> when {
                 bodyHint.trimStart().startsWith("WEBVTT") -> MimeTypes.TEXT_VTT
                 bodyHint.contains("[Script Info]") || bodyHint.contains("Dialogue:") -> MimeTypes.TEXT_SSA
@@ -348,6 +357,29 @@ object EnginePlaybackPolicy {
                 else -> MimeTypes.APPLICATION_SUBRIP
             }
             else -> MimeTypes.APPLICATION_SUBRIP
+        }
+    }
+
+    /**
+     * Caps the side-loaded subtitle list (Exo fetches every configuration at
+     * prepare, MPV sub-adds each one) while guaranteeing the currently
+     * selected external/AI-synced track is never trimmed: it is moved to the
+     * front before the cap. Without this, an AI-rewritten track appended to a
+     * long subtitle list was dropped by `take(32)` and never displayed.
+     */
+    fun limitSubtitles(
+        subtitles: List<SubtitleTrack>,
+        selectedUrl: String? = null,
+        max: Int = 32,
+    ): List<SubtitleTrack> {
+        if (max <= 0) return emptyList()
+        val distinct = subtitles.filter { it.url.isNotBlank() }.distinctBy { it.url }
+        val selected = selectedUrl?.takeIf { it.isNotBlank() }
+            ?.let { url -> distinct.firstOrNull { it.url == url } }
+        return if (selected == null) {
+            distinct.take(max)
+        } else {
+            (listOf(selected) + distinct.filterNot { it.url == selected.url }).take(max)
         }
     }
 

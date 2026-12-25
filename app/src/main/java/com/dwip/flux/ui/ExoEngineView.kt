@@ -504,10 +504,11 @@ internal fun ExoEngineView(
                 itemBuilder.setSubtitleConfigurations(
                     // Cap side-loaded subs: Exo fetches every configuration at
                     // prepare, so thousands of hostile entries = fetch storm.
-                    subsForItem.take(32).map { sub ->
+                    // The selected track is kept first even when the list is long.
+                    EnginePlaybackPolicy.limitSubtitles(subsForItem, selectedUrl = extSub.url, max = 32).map { sub ->
                         Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                             .setId(sub.url)
-                            .setMimeType(EnginePlaybackPolicy.subtitleMimeType(sub.url))
+                            .setMimeType(EnginePlaybackPolicy.subtitleMimeType(sub.url, formatHint = sub.format))
                             .setLanguage(sub.lang)
                             .setLabel("${sub.lang.uppercase()} · ${sub.source}")
                             .apply {
@@ -583,8 +584,8 @@ internal fun ExoEngineView(
         val builder = Media3Item.Builder().setUri(url)
         if (isHls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         if (subtitles.isNotEmpty()) {
-            val subConfigs = subtitles.take(32).map { sub ->
-                val mime = EnginePlaybackPolicy.subtitleMimeType(sub.url)
+            val subConfigs = EnginePlaybackPolicy.limitSubtitles(subtitles, max = 32).map { sub ->
+                val mime = EnginePlaybackPolicy.subtitleMimeType(sub.url, formatHint = sub.format)
                 Media3Item.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                     // URL as configuration id + source-qualified label: this is
                     // what lets selectExternalSub match an already-loaded track

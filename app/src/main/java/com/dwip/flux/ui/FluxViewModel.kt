@@ -3205,14 +3205,13 @@ class FluxViewModel : ViewModel() {
                 }.getOrDefault(emptyList()),
                 preferredSubtitleLanguage,
             )
-            if (externalSubs.isNotEmpty()) {
-                playerSession?.let { cur ->
-                    // Same episode guard as the intro fetch above: without
-                    // it, a slow subtitle fetch for episode N lands on
-                    // episode N+1 of the same series.
-                    if (cur.item.id == item.id && cur.activeSeason == epSeason && cur.activeEpisode == epNum) {
-                        playerSession = cur.copy(externalSubtitles = externalSubs)
-                    }
+            playerSession?.let { cur ->
+                // Same episode guard as the intro fetch above: without
+                // it, a slow subtitle fetch for episode N lands on
+                // episode N+1 of the same series. An empty result still
+                // replaces stale subtitles from the previous episode.
+                if (cur.item.id == item.id && cur.activeSeason == epSeason && cur.activeEpisode == epNum) {
+                    playerSession = cur.copy(externalSubtitles = externalSubs)
                 }
             }
         }
@@ -3459,14 +3458,12 @@ class FluxViewModel : ViewModel() {
                     }.getOrDefault(emptyList()),
                     preferredSubtitleLanguage,
                 )
-                if (externalSubs.isNotEmpty()) {
-                    playerSession?.let { cur ->
-                        if (cur.item.id == session.item.id &&
-                            cur.activeSeason == nextEp.season &&
-                            cur.activeEpisode == nextEp.episode
-                        ) {
-                            playerSession = cur.copy(externalSubtitles = externalSubs)
-                        }
+                playerSession?.let { cur ->
+                    if (cur.item.id == session.item.id &&
+                        cur.activeSeason == nextEp.season &&
+                        cur.activeEpisode == nextEp.episode
+                    ) {
+                        playerSession = cur.copy(externalSubtitles = externalSubs)
                     }
                 }
             }
