@@ -1,6 +1,9 @@
 package com.dwip.flux.data
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -196,6 +199,20 @@ object TmdbPersonClient {
         return out.distinctBy { it.name.lowercase(Locale.US) }
     }
 
+    /**
+     * Bounds a blocking OkHttp-backed suspend call. [Http.request] executes
+     * blocking OkHttp calls inside Dispatchers.IO, so a plain withTimeout
+     * around it cannot cancel until the socket finishes; running it in a
+     * detached job and abandoning the result on timeout keeps the actor page
+     * responsive (and prevents one slow source from discarding credits that
+     * already loaded from another).
+     */
+    private suspend fun <T> boundedFetch(timeoutMs: Long, block: suspend () -> T): T? {
+        val detached = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val job = detached.async { runCatching { block() }.getOrNull() }
+        return withTimeoutOrNull(timeoutMs) { job.await() }
+    }
+
     suspend fun fetchPersonDetail(
         name: String,
         fallbackPhoto: String? = null,
@@ -208,13 +225,13 @@ object TmdbPersonClient {
 
         // 1. Official TMDB API v3 if key configured
         if (key.isNotBlank()) {
-            val tmdbRes = runCatching { fetchFromTmdbApi(cleanName, key) }.getOrNull()
+            val tmdbRes = boundedFetch(8_000L) { fetchFromTmdbApi(cleanName, key) }
             if (tmdbRes != null) {
                 // Cross-addon search used to await EVERY addon here, which
                 // kept the person page on a spinner for 10-15s. The actor
                 // bio/photo/filmography from TMDB is already complete; cap
                 // the optional addon cross-match so the page appears fast.
-                val crossMatched = withTimeoutOrNull(3_000L) {
+                val crossMatched = boundedFetch(3_000L) {
                     enrichAcrossAddons(cleanName, tmdbRes, addons)
                 } ?: tmdbRes
                 return@coroutineScope crossMatched
@@ -226,18 +243,16 @@ object TmdbPersonClient {
         // slow Wikipedia/TVMaze response alone kept the page spinning for tens
         // of seconds. Missing sources degrade to the tapped cast member's data.
         val wikiJob = async {
-            withTimeoutOrNull(5_000L) { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
+            boundedFetch(4_000L) { fetchWikipediaSummary(cleanName) }
         }
         val tvMazeJob = async {
-            withTimeoutOrNull(5_000L) { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
+            boundedFetch(4_000L) { fetchTvMazePerson(cleanName) }
         }
         val wikidataJob = async {
-            withTimeoutOrNull(6_000L) { runCatching { fetchWikidataPerson(cleanName) }.getOrNull() }
+            boundedFetch(6_000L) { fetchWikidataPerson(cleanName) }
         }
         val addonSearchJob = async {
-            withTimeoutOrNull(5_000L) {
-                runCatching { searchMediaAcrossAddons(cleanName, addons) }.getOrDefault(emptyList())
-            } ?: emptyList()
+            boundedFetch(4_000L) { searchMediaAcrossAddons(cleanName, addons) } ?: emptyList()
         }
 
         val wiki = wikiJob.await()
@@ -562,7 +577,7 @@ object TmdbPersonClient {
               OPTIONAL { ?work wdt:P345 ?imdb . }
               OPTIONAL { ?work wdt:P577 ?date . }
               OPTIONAL { ?work wdt:P31 ?type . }
-              SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+              SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
             } LIMIT 600
         """.trimIndent()
         val queryUrl = "https://query.wikidata.org/sparql?format=json&query=${URLEncoder.encode(sparql, "UTF-8")}"
