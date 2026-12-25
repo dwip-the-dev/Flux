@@ -161,7 +161,11 @@ object SubdlSubsSource {
                             ?: parentLang ?: "eng"
                         val id = firstString(file, "file_n_id") ?: parentId
                         out += SubtitleTrack(
-                            url = resolved, lang = lang, id = id, source = SOURCE_LABEL,
+                            url = resolved,
+                            lang = lang,
+                            id = id,
+                            source = SOURCE_LABEL,
+                            format = normalizeFormat(firstString(file, "format")),
                         )
                         emittedFromPack = true
                     }
@@ -178,6 +182,7 @@ object SubdlSubsSource {
                     lang = parentLang ?: "eng",
                     id = parentId,
                     source = SOURCE_LABEL,
+                    format = normalizeFormat(firstString(sub, "format")),
                 )
             }
         }
@@ -237,6 +242,12 @@ object SubdlSubsSource {
      */
     internal fun normalizeLang(raw: String?): String? =
         raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" }
+
+    /** Normalizes an upstream subtitle format token to the player MIME hint vocabulary. */
+    internal fun normalizeFormat(raw: String?): String? =
+        raw?.trim()?.lowercase()?.takeIf {
+            it in setOf("srt", "vtt", "ass", "ssa", "ttml", "dfxp", "sub")
+        }
 
     private fun firstString(obj: JSONObject, vararg keys: String): String? {
         for (key in keys) {

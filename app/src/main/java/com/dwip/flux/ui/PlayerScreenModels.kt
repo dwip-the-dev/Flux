@@ -349,8 +349,16 @@ object AiSyncSubtitlePolicy {
         preferredLanguage: String?,
     ): List<SubtitleTrack> {
         val usable = all.filter { it.url.isNotBlank() }
-        val langOrdered = SubtitleLanguagePreference.orderByPreferred(usable, preferredLanguage)
-        val head = activeExternal?.takeIf { it.url.isNotBlank() }
+        // Never re-sync an already AI-rewritten local file when the original
+        // online track is available: the rewritten file already contains the
+        // offset, so feeding it back would shift the subtitles twice.
+        fun isSynced(track: SubtitleTrack): Boolean =
+            track.url.startsWith("file://", ignoreCase = true) ||
+                track.source.contains("VAD Synced", ignoreCase = true)
+        val originals = usable.filterNot(::isSynced)
+        if (originals.isEmpty()) return usable.distinctBy { it.url }
+        val langOrdered = SubtitleLanguagePreference.orderByPreferred(originals, preferredLanguage)
+        val head = activeExternal?.takeIf { it.url.isNotBlank() && !isSynced(it) }
         return (listOfNotNull(head) + langOrdered).distinctBy { it.url }
     }
 }

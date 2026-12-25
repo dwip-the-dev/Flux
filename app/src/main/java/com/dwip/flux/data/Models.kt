@@ -210,6 +210,8 @@ data class SubtitleTrack(
     val lang: String = "eng",
     val id: String? = null,
     val source: String = "Built-in",
+    /** Upstream-declared subtitle format ("srt", "vtt", "ass", "ttml") when the URL has no extension. */
+    val format: String? = null,
 )
 
 data class FileLink(
@@ -302,6 +304,7 @@ data class PersistedStreamRef(
                     put("lang", sub.lang)
                     put("id", sub.id ?: JSONObject.NULL)
                     put("source", sub.source)
+                    sub.format?.takeIf { it.isNotBlank() }?.let { put("format", it) }
                 })
             }
         })
@@ -352,6 +355,7 @@ data class PersistedStreamRef(
                         lang = so.optString("lang").takeIf { it.isNotBlank() } ?: "und",
                         id = so.optString("id").takeIf { it.isNotBlank() && it != "null" },
                         source = so.optString("source").takeIf { it.isNotBlank() } ?: "Built-in",
+                        format = so.optString("format").takeIf { it.isNotBlank() && it != "null" },
                     )
                 }
             }

@@ -73,6 +73,7 @@ object AutoSubSyncEngine {
     private const val MAX_OFFSET_SEC = 300.0
     private const val MAX_TIMESTAMP_MS = 24L * 3_600_000L
     private const val AUTO_SYNC_TIMEOUT_MS = 180_000L
+    private const val HLS_AUTO_SYNC_TIMEOUT_MS = 60_000L
 
     // Absolute correlation floor: below this, the best (offset, speed) over the
     // whole search grid is noise-level (maximizing over ~600 offsets x 5 speeds
@@ -81,8 +82,9 @@ object AutoSubSyncEngine {
     private const val MIN_CORRELATION_FLOOR = 0.15
     private const val CHUNK_DECODE_TIMEOUT_MS = 20_000L
 
+    // Accepts both HH:MM:SS.mmm and hour-less MM:SS.mmm WebVTT timestamps.
     private val srtVttRegex = Regex(
-        """(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{2,3})""",
+        """(?:(?:(\d{1,2}):)?(\d{1,2}):)?(\d{1,2})[.,](\d{2,3})\s*-->\s*(?:(?:(\d{1,2}):)?(\d{1,2}):)?(\d{1,2})[.,](\d{2,3})""",
     )
     private val assDialogueRegex = Regex("""Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2}),""")
     private val ttmlBeginEndRegex = Regex(
@@ -615,6 +617,7 @@ object AutoSubSyncEngine {
     /** File extension matching the subtitle format actually present in [body]. */
     fun subtitleFileExtension(body: String): String = when {
         isAssSubtitle(body) -> "ass"
+        isTtmlSubtitle(body) -> "ttml"
         isVttSubtitle(body) -> "vtt"
         else -> "srt"
     }
@@ -624,6 +627,12 @@ object AutoSubSyncEngine {
             body.lineSequence().any { it.trimStart().startsWith("Dialogue:") }
 
     fun isVttSubtitle(body: String): Boolean = body.trimStart().startsWith("WEBVTT")
+
+    fun isTtmlSubtitle(body: String): Boolean {
+        val trimmed = body.trimStart()
+        return trimmed.contains("<tt", ignoreCase = true) &&
+            (trimmed.contains("</tt>", ignoreCase = true) || trimmed.contains("<tt xmlns", ignoreCase = true))
+    }
 
     /**
      * Rewrites cue timestamps when an FPS drift speed ratio (!= 1.0) or fixed
@@ -638,6 +647,7 @@ object AutoSubSyncEngine {
         if (!offsetSec.isFinite() || !speedRatio.isFinite() || speedRatio <= 0.0) return rawSrt
         return when {
             isAssSubtitle(rawSrt) -> rewriteAssTimestamps(rawSrt, offsetSec, speedRatio)
+            isTtmlSubtitle(rawSrt) -> rewriteTtmlTimestamps(rawSrt, offsetSec, speedRatio)
             isVttSubtitle(rawSrt) -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = true)
             else -> rewriteTimingLines(rawSrt, offsetSec, speedRatio, vtt = false)
         }
@@ -658,6 +668,33 @@ object AutoSubSyncEngine {
                 .coerceAtLeast(minOf(s1 + 200L, MAX_TIMESTAMP_MS))
             if (vtt) "${formatVttMs(s1)} --> ${formatVttMs(e1)}" else "${formatSrtMs(s1)} --> ${formatSrtMs(e1)}"
         }
+    }
+
+    private val ttmlBeginClockRegex = Regex("""(\bbegin\s*=\s*["'])([^"']+)(["'])""", RegexOption.IGNORE_CASE)
+    private val ttmlEndClockRegex = Regex("""(\bend\s*=\s*["'])([^"']+)(["'])""", RegexOption.IGNORE_CASE)
+    private val ttmlClockValueRegex = Regex("""^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$""")
+
+    private fun parseTtmlClockMs(raw: String): Long? {
+        val m = ttmlClockValueRegex.matchEntire(raw.trim()) ?: return null
+        return toMillis(
+            m.groupValues[1],
+            m.groupValues[2],
+            m.groupValues[3],
+            m.groupValues[4].ifEmpty { "0" },
+        )
+    }
+
+    /** Rewrites TTML `begin`/`end` clock attributes in place, preserving all other markup. */
+    private fun rewriteTtmlTimestamps(body: String, offsetSec: Double, speedRatio: Double): String {
+        fun rewriteAttr(input: String, regex: Regex): String = regex.replace(input) { m ->
+            val ms = parseTtmlClockMs(m.groupValues[2])
+            if (ms == null) {
+                m.value
+            } else {
+                m.groupValues[1] + formatVttMs(shiftMs(ms, offsetSec, speedRatio)) + m.groupValues[3]
+            }
+        }
+        return rewriteAttr(rewriteAttr(body, ttmlBeginClockRegex), ttmlEndClockRegex)
     }
 
     private val assTimeRegex = Regex("""^(\d+):(\d{2}):(\d{2})\.(\d{2})$""")
@@ -759,10 +796,11 @@ object AutoSubSyncEngine {
         onProgress: (String) -> Unit = {},
     ): Result<VadSyncResult> = withContext(Dispatchers.IO) {
         runCatching {
-            // HLS window materialization does several network fetches; cap it
-            // well below the old 180s so a slow CDN cannot keep the player on
-            // a spinner for ~20s before failing or producing a result.
-            withTimeout(if (isHlsHint == true) 12_000L else AUTO_SYNC_TIMEOUT_MS) {
+            // HLS window materialization fetches playlist + several segments
+            // per window; 12s was too tight for real CDNs (most syncs timed out
+            // before four windows finished). 60s keeps it bounded while letting
+            // a normal 4-window HLS analysis complete.
+            withTimeout(if (isHlsHint == true) HLS_AUTO_SYNC_TIMEOUT_MS else AUTO_SYNC_TIMEOUT_MS) {
                 val cues = parseSubtitleCues(subtitleText)
                 if (cues.size < 6) {
                     error("Subtitle track has too few dialogue cues (${cues.size}) for VAD matching.")
@@ -796,6 +834,13 @@ object AutoSubSyncEngine {
                 }
                 sync
             }
+        }.recoverCatching { t ->
+            if (t is kotlinx.coroutines.TimeoutCancellationException) {
+                throw IllegalStateException(
+                    "Subtitle sync timed out while reading this stream's audio. Try another source or Sync by Ear.",
+                )
+            }
+            throw t
         }
     }
 

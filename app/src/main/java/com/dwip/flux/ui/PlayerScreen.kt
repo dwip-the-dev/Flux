@@ -474,7 +474,17 @@ fun PlayerScreen(
     var stillWatchingAccumMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(0L) }
     var stillWatchingPrompted by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
     var showStillWatching by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
-    var activeExternalSub by remember(currentOption.url) { mutableStateOf<SubtitleTrack?>(null) }
+    // Keyed per episode (like preferredSubHint above) so failover to another
+    // source of the same episode keeps the chosen external subtitle instead of
+    // silently dropping captions. AI-synced files are cleared on source change.
+    var activeExternalSub by remember(session.item.id, session.episodeLabel) { mutableStateOf<SubtitleTrack?>(null) }
+    // A VAD-synced file was timed for the previous stream URL; never apply it
+    // blindly to a different source after failover.
+    LaunchedEffect(currentOption.url) {
+        if (activeExternalSub?.source?.contains("VAD Synced", ignoreCase = true) == true) {
+            activeExternalSub = null
+        }
+    }
     var showAdvisoriesBanner by remember(session.item.id) { mutableStateOf(false) }
     var advisoriesShownOnce by remember(session.item.id) { mutableStateOf(false) }
     var showPauseCurtain by remember { mutableStateOf(false) }
@@ -716,8 +726,12 @@ fun PlayerScreen(
     val latestPlayIntent by rememberUpdatedState(playIntent)
     val latestApplyPausedIntent by rememberUpdatedState({ paused: Boolean -> applyPausedIntent(paused) })
 
-    val allSubtitles = remember(currentOption.subtitles, session.externalSubtitles) {
-        (currentOption.subtitles + session.externalSubtitles).distinctBy { it.url }
+    val allSubtitles = remember(currentOption.subtitles, session.externalSubtitles, activeExternalSub) {
+        // Put the active external/AI-synced track first so the 32-track cap in
+        // the engines can never trim the subtitle the user is actually using.
+        (listOfNotNull(activeExternalSub) + currentOption.subtitles + session.externalSubtitles)
+            .filter { it.url.isNotBlank() }
+            .distinctBy { it.url }
     }
 
     // Updated-state holders so helpers captured by the long-lived

@@ -448,7 +448,13 @@ internal fun MpvEngineView(
     }
 
     LaunchedEffect(hostView, url) {
-        hostView.loadUrl(url, headers, subtitles, latestStartPaused)
+        hostView.loadUrl(
+            url,
+            headers,
+            subtitles,
+            latestStartPaused,
+            selectedSubtitleUrl = latestActiveExternalSub?.url,
+        )
         // Fallback poll so durationMs & positionMs stay populated on streams where initial property events race setup
         while (true) {
             delay(500L)
@@ -462,6 +468,15 @@ internal fun MpvEngineView(
                 // entirely for a stuck libmpv load.
                 latestOnStateUpdate(true, true, 0L, 0L)
             }
+        }
+    }
+
+    // External subtitles are fetched asynchronously after playback starts;
+    // add newly arriving tracks to the already-loaded stream so they are
+    // available in the picker and to preferred-language auto-selection.
+    LaunchedEffect(hostView, subtitles) {
+        hostView.addMissingExternalSubtitles(subtitles) { updated ->
+            scope.launch(Dispatchers.Main) { latestOnTracksChanged(updated) }
         }
     }
 
@@ -668,6 +683,7 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         headers: Map<String, String>,
         subtitles: List<SubtitleTrack> = emptyList(),
         startPaused: Boolean = false,
+        selectedSubtitleUrl: String? = null,
     ) {
         surfaceReady.await()
         exec {
@@ -687,11 +703,39 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
             // Cap side-loaded subtitles: every entry is a sub-add (and, for
             // Exo, a prepare-time fetch). A hostile addon response with
             // thousands of entries would otherwise trigger a fetch storm.
-            subtitles.take(MAX_EXTERNAL_SUBTITLES).forEachIndexed { idx, sub ->
-                val flag = if (idx == 0) "select" else "auto"
+            // Only the actually chosen external track is selected at load;
+            // otherwise mpv forced the first listed subtitle on every stream.
+            EnginePlaybackPolicy.limitSubtitles(
+                subtitles,
+                selectedUrl = selectedSubtitleUrl,
+                max = MAX_EXTERNAL_SUBTITLES,
+            ).forEach { sub ->
+                val flag = if (!selectedSubtitleUrl.isNullOrBlank() && sub.url == selectedSubtitleUrl) {
+                    "select"
+                } else {
+                    "auto"
+                }
                 mpv.command("sub-add", sub.url, flag, sub.lang.uppercase(), sub.lang)
             }
         }
+    }
+
+    /** Adds newly fetched external subtitle tracks to an already-loaded stream. */
+    fun addMissingExternalSubtitles(
+        subtitles: List<SubtitleTrack>,
+        onUpdated: (List<PlayerTrackInfo>) -> Unit = {},
+    ) = exec {
+        val loaded = readTracks().mapNotNull { it.externalSub?.url }.toSet()
+        var added = false
+        var count = loaded.size
+        for (sub in subtitles) {
+            if (count >= MAX_EXTERNAL_SUBTITLES) break
+            if (sub.url.isBlank() || sub.url in loaded) continue
+            mpv.command("sub-add", sub.url, "auto", sub.lang.uppercase(), sub.lang)
+            count++
+            added = true
+        }
+        if (added) onUpdated(readTracks())
     }
 
     fun readTracks(): List<PlayerTrackInfo> {
