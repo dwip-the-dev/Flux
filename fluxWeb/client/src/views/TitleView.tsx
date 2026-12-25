@@ -25,6 +25,7 @@ import type {
 import { MediaRow } from '../components/MediaRow';
 import { SmartImage } from '../components/SmartImage';
 import { StreamPickerModal } from '../components/StreamPickerModal';
+import { safeHref } from '../lib/safeHref';
 
 interface TitleViewProps {
   type: MediaKind;
@@ -254,7 +255,7 @@ export const TitleView: React.FC<TitleViewProps> = ({
 
   const handlePlayStream = async (s: StreamCandidate, idx: number, startOver = false) => {
     if (!detail) return;
-    if (s.embedUrl) {
+    if (s.embedUrl && safeHref(s.embedUrl) !== '#') {
       setStreamModalOpen(false);
       onPlay({
         media: detail,
@@ -273,7 +274,8 @@ export const TitleView: React.FC<TitleViewProps> = ({
       return;
     }
     if (s.externalUrl && !s.url && !s.infoHash) {
-      window.open(s.externalUrl, '_blank', 'noopener,noreferrer');
+      const safeExternal = safeHref(s.externalUrl);
+      if (safeExternal !== '#') window.open(safeExternal, '_blank', 'noopener,noreferrer');
       return;
     }
     setResolvingIdx(idx);

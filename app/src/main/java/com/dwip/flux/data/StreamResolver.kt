@@ -109,8 +109,9 @@ class StreamResolver {
             // loopback media; every later hop (attacker-decoded) must resolve
             // only to public hosts already validated by Http guards.
             if (hop.depth > 0) {
-                val parsedHop = url.toHttpUrlOrNull() ?: continue
-                if (parsedHop.scheme != "http" && parsedHop.scheme != "https") continue
+                // Attacker-decoded hops must be public http(s): reject
+                // loopback/link-local/metadata and non-http schemes.
+                if (!Http.isAcceptableContentUrl(url)) continue
             }
 
             if (Util.isDirectMedia(url)) {

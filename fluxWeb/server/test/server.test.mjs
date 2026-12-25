@@ -16,7 +16,13 @@ import {
 } from '../directSources.mjs';
 import { normalizeInfoHash, buildMagnetUri } from '../debrid.mjs';
 import { TransferStore } from '../transferStore.mjs';
-import { isPrivateOrReservedIp, sanitizeForwardHeaders, validateHttpUrl } from '../urlSafety.mjs';
+import {
+  isMetadataOrLinkLocal,
+  isPrivateOrReservedIp,
+  sanitizeForwardHeaders,
+  validateHttpUrl,
+  validateHttpUrlForFetch,
+} from '../urlSafety.mjs';
 
 test('CORS only allows same-host browser origins', () => {
   assert.equal(corsOriginAllowed('http://192.168.1.5:5173', '192.168.1.5:3200'), true);
@@ -81,6 +87,19 @@ test('urlSafety blocks private/metadata hosts by default and sanitizes headers',
     'X-Test': 'ok\r\nInjected: bad',
   });
   assert.deepEqual(safe, { Referer: 'https://example.com' });
+});
+
+test('urlSafety blocks IPv6-mapped IPv4 loopback and metadata targets', async () => {
+  assert.equal(isPrivateOrReservedIp('::ffff:7f00:1'), true);
+  assert.equal(isPrivateOrReservedIp('::ffff:a9fe:a9fe'), true);
+  assert.equal(isPrivateOrReservedIp('[::ffff:192.168.1.1]'), true);
+  assert.equal(isPrivateOrReservedIp('64:ff9b::7f00:1'), true);
+  assert.equal(isPrivateOrReservedIp('::ffff:8.8.8.8'), false);
+  assert.equal(isMetadataOrLinkLocal('::ffff:a9fe:a9fe'), true);
+  assert.equal(validateHttpUrl('http://[::ffff:7f00:1]/'), null);
+  assert.equal(validateHttpUrl('http://[::ffff:a9fe:a9fe]/', { allowPrivate: true }), null);
+  assert.equal(await validateHttpUrlForFetch('http://[::ffff:a9fe:a9fe]/', { allowPrivate: true }), null);
+  assert.equal(await validateHttpUrlForFetch('http://[::1]/', { allowPrivate: true }), null);
 });
 
 test('buildAddonEndpoint preserves addon config path and query params', () => {

@@ -214,7 +214,7 @@ object TmdbPersonClient {
                 // kept the person page on a spinner for 10-15s. The actor
                 // bio/photo/filmography from TMDB is already complete; cap
                 // the optional addon cross-match so the page appears fast.
-                val crossMatched = withTimeoutOrNull(1_500L) {
+                val crossMatched = withTimeoutOrNull(3_000L) {
                     enrichAcrossAddons(cleanName, tmdbRes, addons)
                 } ?: tmdbRes
                 return@coroutineScope crossMatched
@@ -226,23 +226,28 @@ object TmdbPersonClient {
         // slow Wikipedia/TVMaze response alone kept the page spinning for tens
         // of seconds. Missing sources degrade to the tapped cast member's data.
         val wikiJob = async {
-            withTimeoutOrNull(2_000L) { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
+            withTimeoutOrNull(5_000L) { runCatching { fetchWikipediaSummary(cleanName) }.getOrNull() }
         }
         val tvMazeJob = async {
-            withTimeoutOrNull(2_000L) { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
+            withTimeoutOrNull(5_000L) { runCatching { fetchTvMazePerson(cleanName) }.getOrNull() }
+        }
+        val wikidataJob = async {
+            withTimeoutOrNull(6_000L) { runCatching { fetchWikidataPerson(cleanName) }.getOrNull() }
         }
         val addonSearchJob = async {
-            withTimeoutOrNull(2_000L) {
+            withTimeoutOrNull(5_000L) {
                 runCatching { searchMediaAcrossAddons(cleanName, addons) }.getOrDefault(emptyList())
             } ?: emptyList()
         }
 
         val wiki = wikiJob.await()
         val tvm = tvMazeJob.await()
+        val wikidataCredits = wikidataJob.await().orEmpty()
         val addonItems = addonSearchJob.await()
 
         val combinedCredits = buildList {
             if (tvm != null) addAll(tvm.credits)
+            addAll(wikidataCredits)
             addonItems.forEach { mi ->
                 if (none { it.mediaItem.id == mi.id || it.mediaItem.title.equals(mi.title, true) }) {
                     val yr = mi.year ?: ""
@@ -251,8 +256,12 @@ object TmdbPersonClient {
             }
         }
 
-        val popular = combinedCredits.sortedByDescending { it.popularity }.take(20)
-        val latest = combinedCredits.sortedByDescending { it.releaseDate ?: it.mediaItem.year.orEmpty() }.take(20)
+        val dedupedCredits = combinedCredits.distinctBy {
+            val mi = it.mediaItem
+            (mi.imdbId ?: mi.id).lowercase(Locale.US) + "|" + mi.kind.name
+        }
+        val popular = dedupedCredits.sortedByDescending { it.popularity }.take(24)
+        val latest = dedupedCredits.sortedByDescending { it.releaseDate ?: it.mediaItem.year.orEmpty() }.take(24)
 
         PersonDetail(
             name = cleanName,
@@ -264,7 +273,7 @@ object TmdbPersonClient {
             biography = wiki?.extract,
             popularCredits = popular,
             latestCredits = latest,
-            allCreditsCount = combinedCredits.size,
+            allCreditsCount = dedupedCredits.size,
         )
     }
 
@@ -518,5 +527,111 @@ object TmdbPersonClient {
             country = country,
             credits = credits,
         )
+    }
+
+    /**
+     * Keyless full filmography from Wikidata (movies + TV + streaming films):
+     * resolves the actor's Q-id, then pulls every work where they appear as
+     * cast/director/writer with an IMDb id, title, date and type. This is what
+     * makes the actor page show movies even when no TMDB API key is set
+     * (TVMaze alone only returns TV series and drops shows without an IMDb id).
+     */
+    private suspend fun fetchWikidataPerson(name: String): List<PersonCreditItem> {
+        val searchUrl = "https://www.wikidata.org/w/api.php?action=wbsearchentities" +
+            "&search=${URLEncoder.encode(name, "UTF-8")}&language=en&format=json&limit=8"
+        val searchRes = Http.request(searchUrl, headers = mapOf("Accept" to "application/json"))
+        if (searchRes.code !in 200..299 || searchRes.body.isBlank()) return emptyList()
+        val searchObj = runCatching { JSONObject(searchRes.body) }.getOrNull() ?: return emptyList()
+        val hits = searchObj.optJSONArray("search") ?: return emptyList()
+        var qid: String? = null
+        var firstQid: String? = null
+        for (i in 0 until minOf(hits.length(), 8)) {
+            val hit = hits.optJSONObject(i) ?: continue
+            val id = hit.optCleanString("id")?.takeIf { it.startsWith("Q") } ?: continue
+            if (firstQid == null) firstQid = id
+            if (hit.optCleanString("label")?.equals(name.trim(), ignoreCase = true) == true) {
+                qid = id
+                break
+            }
+        }
+        val personQid = qid ?: firstQid ?: return emptyList()
+        val sparql = """
+            SELECT ?work ?workLabel ?imdb ?date ?type WHERE {
+              VALUES ?person { wd:$personQid }
+              { ?work wdt:P161 ?person . } UNION { ?work wdt:P57 ?person . } UNION { ?work wdt:P58 ?person . }
+              OPTIONAL { ?work wdt:P345 ?imdb . }
+              OPTIONAL { ?work wdt:P577 ?date . }
+              OPTIONAL { ?work wdt:P31 ?type . }
+              SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+            } LIMIT 600
+        """.trimIndent()
+        val queryUrl = "https://query.wikidata.org/sparql?format=json&query=${URLEncoder.encode(sparql, "UTF-8")}"
+        val res = Http.request(
+            queryUrl,
+            headers = mapOf("Accept" to "application/sparql-results+json"),
+        )
+        if (res.code !in 200..299 || res.body.isBlank()) return emptyList()
+        return parseWikidataCredits(res.body)
+    }
+
+    internal fun parseWikidataCredits(rawJson: String): List<PersonCreditItem> {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val bindings = root.optJSONObject("results")?.optJSONArray("bindings") ?: return emptyList()
+        data class Entry(
+            val qid: String,
+            val imdb: String?,
+            val title: String,
+            val date: String?,
+            val typeQids: MutableSet<String>,
+        )
+        val byKey = LinkedHashMap<String, Entry>()
+        for (i in 0 until minOf(bindings.length(), 2000)) {
+            val row = bindings.optJSONObject(i) ?: continue
+            fun value(field: String): String? = row.optJSONObject(field)?.optString("value")
+                ?.trim()?.takeIf { it.isNotBlank() }
+            val workUri = value("work") ?: continue
+            val workQid = workUri.substringAfterLast('/').takeIf { it.startsWith("Q") } ?: continue
+            val imdb = value("imdb")?.takeIf { it.startsWith("tt") && it.length <= 20 }
+            val title = value("workLabel")?.takeIf { !it.startsWith("Q", ignoreCase = true) }
+                ?: imdb ?: continue
+            val date = TmdbSource.validIsoDateOrNull(value("date")?.take(10))
+            val typeQid = value("type")?.substringAfterLast('/')
+            val key = imdb ?: "wd:$workQid"
+            val existing = byKey[key]
+            if (existing == null) {
+                byKey[key] = Entry(
+                    qid = workQid,
+                    imdb = imdb,
+                    title = title,
+                    date = date,
+                    typeQids = mutableSetOf<String>().also { if (typeQid != null) it += typeQid },
+                )
+            } else {
+                if (typeQid != null) existing.typeQids += typeQid
+            }
+        }
+        val tvTypes = setOf("Q5398426", "Q1259759", "Q15416", "Q581714", "Q117467246")
+        return byKey.values.mapNotNull { e ->
+            val isTv = e.typeQids.any { it in tvTypes }
+            val id = e.imdb ?: e.qid
+            val poster = e.imdb?.let { "https://images.metahub.space/poster/medium/$it/img" }
+            val backdrop = e.imdb?.let { "https://images.metahub.space/background/medium/$it/img" }
+            val mi = MediaItem(
+                id = id,
+                title = e.title,
+                poster = poster,
+                source = SourceId.CINEMETA,
+                year = e.date?.take(4),
+                kind = if (isTv) MediaKind.SERIES else MediaKind.MOVIE,
+                backdrop = backdrop,
+                imdbId = e.imdb,
+                addonName = "Wikidata Credits",
+            )
+            PersonCreditItem(
+                mediaItem = mi,
+                releaseDate = e.date,
+                popularity = if (e.date != null) 35.0 else 20.0,
+            )
+        }
     }
 }

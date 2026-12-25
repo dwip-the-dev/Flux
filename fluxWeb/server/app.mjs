@@ -27,7 +27,12 @@ import { resolveProvider } from './providers.mjs';
 import { buildEmbedUrl, getServer, listServers } from './servers.mjs';
 import { resolveStreamflix, listStreamflixSources } from './streamflix.mjs';
 import { MAX_TRANSFER_BYTES, TransferStore } from './transferStore.mjs';
-import { sanitizeForwardHeaders, validateHttpUrl } from './urlSafety.mjs';
+import {
+  isPrivateOrReservedIp,
+  sanitizeForwardHeaders,
+  validateHttpUrl,
+  validateHttpUrlForFetch,
+} from './urlSafety.mjs';
 
 const CINEMETA_META = 'https://v3-cinemeta.strem.io';
 const JSON_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -320,7 +325,7 @@ export function createFluxServer({
   tvDir = path.resolve(import.meta.dirname, './tv'),
   transferStore = new TransferStore(),
   hlsManager = new FfmpegHlsManager(),
-  imageCache = new ImageCache(),
+  imageCache = new ImageCache({ validateUrl: (raw) => validateHttpUrlForFetch(raw) }),
   publicPort = 3200,
 } = {}) {
   const server = http.createServer(async (req, res) => {
@@ -671,7 +676,7 @@ export function createFluxServer({
 
       // ---------- Image proxy with disk & memory cache ----------
       if (pathname === '/api/img' && req.method === 'GET') {
-        const target = validateHttpUrl(reqUrl.searchParams.get('url') || '');
+        const target = await validateHttpUrlForFetch(reqUrl.searchParams.get('url') || '');
         if (!target) return sendText(res, 400, 'Invalid image URL');
         const img = await imageCache.getOrFetch(target);
         if (!img) return sendText(res, 404, 'Image upstream failed');
@@ -687,8 +692,11 @@ export function createFluxServer({
 
       // ---------- Direct media / HLS / Subtitle proxy ----------
       if (pathname === '/api/stream' && (req.method === 'GET' || req.method === 'HEAD')) {
-        const target = validateHttpUrl(reqUrl.searchParams.get('url') || '', { allowPrivate: true });
+        const target = await validateHttpUrlForFetch(reqUrl.searchParams.get('url') || '', { allowPrivate: true });
         if (!target) return sendText(res, 400, 'Invalid stream URL');
+        const initialHost = new URL(target).hostname;
+        const initialLocalName = initialHost === 'localhost' || initialHost.endsWith('.local') ||
+          initialHost.endsWith('.localhost') || !initialHost.includes('.');
 
         let customHeaders = {};
         const rawHeaders = reqUrl.searchParams.get('headers');
@@ -727,7 +735,12 @@ export function createFluxServer({
             // ignore
           }
           const next = loc ? new URL(loc, currentUrl).toString() : null;
-          const safeNext = next ? validateHttpUrl(next, { allowPrivate: true }) : null;
+          // Only a private/local initial target may redirect within private
+          // space; a public URL may never bounce to LAN/loopback/metadata.
+          const nextAllowPrivate = initialLocalName || isPrivateOrReservedIp(initialHost);
+          const safeNext = next
+            ? await validateHttpUrlForFetch(next, { allowPrivate: nextAllowPrivate })
+            : null;
           if (!safeNext) {
             return sendText(res, 502, 'Upstream redirect rejected');
           }

@@ -10,8 +10,10 @@ const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
 
 export class ImageCache {
-  constructor({ dir = CACHE_DIR } = {}) {
+  constructor({ dir = CACHE_DIR, validateUrl = null, maxRedirects = 5 } = {}) {
     this.dir = dir;
+    this.validateUrl = validateUrl;
+    this.maxRedirects = Math.max(0, Math.min(10, Number(maxRedirects) || 5));
     fs.mkdirSync(this.dir, { recursive: true });
     /** @type {Map<string, { buf: Buffer, contentType: string, expiresAt: number }>} */
     this.mem = new Map();
@@ -121,15 +123,33 @@ export class ImageCache {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 7_500);
       try {
-        const res = await fetch(fetchUrl, {
-          signal: ctrl.signal,
-          redirect: 'follow',
-          headers: {
-            Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
-            'User-Agent':
-              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-          },
-        });
+        let currentUrl = fetchUrl;
+        let res = null;
+        for (let hop = 0; hop <= this.maxRedirects; hop++) {
+          const safeUrl = this.validateUrl ? await this.validateUrl(currentUrl) : currentUrl;
+          if (!safeUrl) return null;
+          currentUrl = safeUrl;
+          res = await fetch(currentUrl, {
+            signal: ctrl.signal,
+            redirect: 'manual',
+            headers: {
+              Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
+              'User-Agent':
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            },
+          });
+          if (![301, 302, 303, 307, 308].includes(res.status)) break;
+          const loc = res.headers.get('location');
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore
+          }
+          if (!loc || hop === this.maxRedirects) return null;
+          currentUrl = new URL(loc, currentUrl).toString();
+          res = null;
+        }
+        if (!res) return null;
         const ctype = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (!res.ok || !ctype.startsWith('image/')) {
           return null;

@@ -229,20 +229,18 @@ fun PersonDetailScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
-                                text = state.error ?: "No credits found across installed addons for $displayName.",
+                                text = state.error ?: "No filmography found for $displayName yet.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textMuted,
                                 textAlign = TextAlign.Center,
                             )
-                            if (state.error != null) {
-                                Spacer(modifier = Modifier.height(14.dp))
-                                LiquidGlassChip(
-                                    label = "Retry",
-                                    selected = false,
-                                    onClick = onRetry,
-                                    backdrop = backdrop,
-                                )
-                            }
+                            Spacer(modifier = Modifier.height(14.dp))
+                            LiquidGlassChip(
+                                label = "Retry",
+                                selected = false,
+                                onClick = onRetry,
+                                backdrop = backdrop,
+                            )
                         }
                     }
                 }
