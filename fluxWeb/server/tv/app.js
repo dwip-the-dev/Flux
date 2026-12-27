@@ -1235,17 +1235,90 @@
   var pauseCardTimer = 0;
   var progressSaveTimer = 0;
   var hudVisible = true;
+  var lastPlayerFocus = null;
+  var HUD_TIMEOUT_MS = 5000;
   var videoEl = $('tvVideo');
 
-  function setHudVisible(vis) {
-    hudVisible = vis;
-    $('tvPlayerHud').style.display = vis ? 'block' : 'none';
-    if (vis && hudHideTimer) clearTimeout(hudHideTimer);
-    if (vis && !videoEl.paused) {
-      hudHideTimer = setTimeout(function () {
-        if (playerOpen && !videoEl.paused) setHudVisible(false);
-      }, 4500);
+  function isPlayerFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement ||
+      document.msFullscreenElement || document.mozFullScreenElement);
+  }
+
+  function updateFullscreenBtn() {
+    var btn = $('tvBtnFullscreen');
+    if (!btn) return;
+    btn.textContent = isPlayerFullscreen() ? 'Exit Fullscreen' : 'Fullscreen';
+  }
+
+  function toggleFullscreen() {
+    var targetEl = $('tvPlayer') || videoEl;
+    if (isPlayerFullscreen()) {
+      var exitFn = document.exitFullscreen || document.webkitExitFullscreen ||
+        document.msExitFullscreen || document.mozCancelFullScreen;
+      if (exitFn) { try { exitFn.call(document); } catch (e) {} }
+    } else {
+      var reqFn = targetEl.requestFullscreen || targetEl.webkitRequestFullscreen ||
+        targetEl.webkitRequestFullScreen || targetEl.msRequestFullscreen ||
+        targetEl.mozRequestFullScreen;
+      if (reqFn) {
+        try {
+          var res = reqFn.call(targetEl);
+          if (res && res.catch) res.catch(function () {});
+        } catch (e) {}
+      } else {
+        showPlayerMsg('Fullscreen is not supported on this device.');
+      }
     }
+    updateFullscreenBtn();
+  }
+
+  function clearHudTimer() {
+    if (hudHideTimer) { clearTimeout(hudHideTimer); hudHideTimer = 0; }
+  }
+
+  function armHudTimer() {
+    clearHudTimer();
+    if (!playerOpen || videoEl.paused) return;
+    hudHideTimer = setTimeout(function () {
+      if (playerOpen && !videoEl.paused) setHudVisible(false);
+    }, HUD_TIMEOUT_MS);
+  }
+
+  function rememberPlayerFocus() {
+    var f = getFocusedEl();
+    if (f && f.id !== 'tvVideo') lastPlayerFocus = f;
+  }
+
+  function setHudVisible(vis) {
+    if (!vis) {
+      rememberPlayerFocus();
+      hudVisible = false;
+      clearHudTimer();
+      $('tvPlayerHud').style.display = 'none';
+      if (lastFocused && hasClass(lastFocused, 'tv-focusable')) {
+        removeClass(lastFocused, 'tv-focused');
+      }
+      return;
+    }
+    hudVisible = true;
+    hidePauseCard();
+    $('tvPlayerHud').style.display = 'block';
+    clearHudTimer();
+    var focusTarget = lastPlayerFocus;
+    if (!focusTarget || !isElementVisible(focusTarget)) focusTarget = $('tvBtnPlay');
+    if (playerOpen) focusEl(focusTarget);
+    armHudTimer();
+  }
+
+  function pokeHud() {
+    if (!hudVisible) { setHudVisible(true); return; }
+    hidePauseCard();
+    armHudTimer();
+  }
+
+  function toggleHud() {
+    if (hudVisible) setHudVisible(false);
+    else setHudVisible(true);
   }
 
   function showPlayerMsg(msg) {
@@ -1293,6 +1366,8 @@
     $('tvPlayerTitle').textContent = target.media.title || 'Playing';
     $('tvPlayerEp').textContent = target.episodeLabel || target.streamTitle || '';
     $('tvBtnPlay').textContent = 'Pause';
+    lastPlayerFocus = $('tvBtnPlay');
+    updateFullscreenBtn();
     setHudVisible(true);
     focusEl($('tvBtnPlay'));
 
@@ -1361,12 +1436,15 @@
     if (activePlayerTarget && videoEl.currentTime > 2) {
       saveProgress(activePlayerTarget, videoEl.currentTime, videoEl.duration);
     }
+    clearHudTimer();
     hidePauseCard();
     stopHlsSession();
     try { videoEl.pause(); } catch (e) {}
     videoEl.removeAttribute('src');
     try { videoEl.load(); } catch (e) {}
     playerOpen = false;
+    lastPlayerFocus = null;
+    if (isPlayerFullscreen()) toggleFullscreen();
     $('tvPlayer').style.display = 'none';
     showPlayerMsg('');
     if (currentRoute === 'home') renderHomeRows();
@@ -1434,18 +1512,36 @@
   }
 
   videoEl.addEventListener('playing', function () {
+    if (!playerOpen) return;
     showPlayerMsg('');
     hidePauseCard();
     $('tvBtnPlay').textContent = 'Pause';
-    setHudVisible(hudVisible);
+    if (hudVisible) setHudVisible(true);
   });
   videoEl.addEventListener('pause', function () {
+    if (!playerOpen) return;
     $('tvBtnPlay').textContent = 'Play';
     setHudVisible(true);
-    if (playerOpen && activePlayerTarget && videoEl.currentTime > 2) {
+    if (activePlayerTarget && videoEl.currentTime > 2) {
       saveProgress(activePlayerTarget, videoEl.currentTime, videoEl.duration);
     }
     armPauseCard();
+  });
+  videoEl.addEventListener('click', function () {
+    if (playerOpen) toggleHud();
+  });
+  if (window.addEventListener) {
+    window.addEventListener('mousemove', function () {
+      if (playerOpen) pokeHud();
+    });
+    window.addEventListener('touchstart', function () {
+      if (playerOpen) pokeHud();
+    });
+  }
+  $('tvPlayerHud').addEventListener('click', function (e) {
+    if (!playerOpen) return;
+    if (closestByClass(e.target, 'tv-btn')) { pokeHud(); return; }
+    toggleHud();
   });
   videoEl.addEventListener('waiting', function () {
     if (playerOpen) showPlayerMsg('Buffering...');
@@ -2465,6 +2561,19 @@
     closePlayer();
     if (media) openStreamPicker(media, ep);
   };
+  if ($('tvBtnFullscreen')) {
+    $('tvBtnFullscreen').onclick = function () {
+      toggleFullscreen();
+      setHudVisible(true);
+    };
+  }
+  var fsChangeEvents = ['fullscreenchange', 'webkitfullscreenchange', 'msfullscreenchange', 'mozfullscreenchange'];
+  for (var fsIdx = 0; fsIdx < fsChangeEvents.length; fsIdx++) {
+    document.addEventListener(fsChangeEvents[fsIdx], function () {
+      updateFullscreenBtn();
+      if (playerOpen) setHudVisible(true);
+    });
+  }
 
   /* Keyboard + Smart TV remote key handler (Samsung Tizen 10009, LG webOS 461, media keys) */
   document.addEventListener('keydown', function (e) {
@@ -2480,8 +2589,32 @@
       return;
     }
 
-    // Media transport keys
+    // Media transport keys + TV player remote controls
     if (playerOpen) {
+      // Any key while hidden brings the HUD back first
+      if (!hudVisible) {
+        if (code === 37 || code === 38 || code === 39 || code === 40) {
+          e.preventDefault();
+          setHudVisible(true);
+          focusEl($('tvBtnPlay'));
+          if (code === 37) moveFocus('left');
+          else if (code === 39) moveFocus('right');
+          return;
+        }
+        if (code === 13 || key === 'Enter' || key === 'Select') {
+          e.preventDefault();
+          setHudVisible(true);
+          focusEl($('tvBtnPlay'));
+          return;
+        }
+      }
+      pokeHud();
+
+      if (key === 'f' || key === 'F') {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
+      }
       if (key === 'MediaPlayPause' || key === ' ' || code === 179 || code === 10252) {
         e.preventDefault();
         $('tvBtnPlay').click();
@@ -2515,11 +2648,15 @@
         $('tvBtnFwd').click();
         return;
       }
-      if (!hudVisible && (code === 37 || code === 38 || code === 39 || code === 40 || code === 13)) {
+      if (code === 13 || key === 'Enter' || key === 'Select') {
         e.preventDefault();
-        if (code === 37) $('tvBtnRew').click();
-        else if (code === 39) $('tvBtnFwd').click();
-        else { setHudVisible(true); focusEl($('tvBtnPlay')); }
+        var focusedBtn = getFocusedEl();
+        if (focusedBtn && focusedBtn.id !== 'tvVideo' && focusedBtn.click) {
+          focusedBtn.click();
+        } else {
+          setHudVisible(true);
+          focusEl($('tvBtnPlay'));
+        }
         return;
       }
     }
