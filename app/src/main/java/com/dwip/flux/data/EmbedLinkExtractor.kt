@@ -156,7 +156,9 @@ object EmbedLinkExtractor {
                 unpacked += parsed
                 from = start + 1
             } else {
-                from = start + 1
+                // Skip past this marker instead of advancing one char, which
+                // made the scan O(n^2) on bodies without a valid packed script.
+                from = marker + 3
             }
             if (unpacked.size >= 8) break
         }
