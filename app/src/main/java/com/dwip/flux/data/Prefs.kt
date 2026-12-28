@@ -418,7 +418,7 @@ class Prefs(context: Context) {
 
     private fun pKey(base: String): String = ProfileKeyPolicy.scopedKey(activeProfileId, base)
 
-    var activeProfileId: String
+    @Volatile var activeProfileId: String
         get() = safeGetString(KEY_ACTIVE_PROFILE, "main").orEmpty().ifBlank { "main" }
         set(value) = prefs.edit().putString(KEY_ACTIVE_PROFILE, value.trim().ifBlank { "main" }).apply()
 
@@ -557,7 +557,7 @@ class Prefs(context: Context) {
             .sortedByDescending { it.lastWatchedAtMs }
 
     fun saveWatchedRecords(records: List<WatchedMediaRecord>): List<WatchedMediaRecord> =
-        saveWatchedRecordsForKey(pKey(KEY_WATCHED_RECORDS), records)
+        synchronized(rwLock) { saveWatchedRecordsForKey(pKey(KEY_WATCHED_RECORDS), records) }
 
     private fun saveWatchedRecordsForKey(
         key: String,
@@ -674,22 +674,22 @@ class Prefs(context: Context) {
         trimmed
     }
 
-    fun replaceWatchlist(items: List<MediaItem>): List<MediaItem> {
+    fun replaceWatchlist(items: List<MediaItem>): List<MediaItem> = synchronized(rwLock) {
         val trimmed = items.take(150)
         prefs.edit().putString(pKey(KEY_WATCHLIST), MediaItem.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
     /** Mixed-type favourites (ITEM/PERSON/QUERY pins), profile-scoped like the watchlist. */
     fun getFavoritePins(): List<FavoritePin> =
         favoritePinsCache.get(safeGetString(pKey(KEY_FAVORITE_PINS), null))
 
-    fun saveFavoritePins(pins: List<FavoritePin>): List<FavoritePin> {
+    fun saveFavoritePins(pins: List<FavoritePin>): List<FavoritePin> = synchronized(rwLock) {
         val trimmed = pins.mapNotNull { FavoritePinPolicy.normalize(it) }
             .distinctBy { it.key }
             .take(FavoritePinPolicy.MAX_PINS)
         prefs.edit().putString(pKey(KEY_FAVORITE_PINS), FavoritePin.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
     fun toggleFavoritePin(pin: FavoritePin): List<FavoritePin> = synchronized(rwLock) {
@@ -770,9 +770,9 @@ class Prefs(context: Context) {
         next
     }
 
-    fun replaceWatchedIds(ids: Set<String>): Set<String> {
+    fun replaceWatchedIds(ids: Set<String>): Set<String> = synchronized(rwLock) {
         prefs.edit().putStringSet(pKey(KEY_WATCHED_IDS), ids).apply()
-        return ids
+        ids
     }
 
     fun getWatchedEpisodes(): Map<String, Set<String>> =
@@ -819,7 +819,7 @@ class Prefs(context: Context) {
         out
     }
 
-    fun saveWatchedEpisodes(map: Map<String, Set<String>>) {
+    fun saveWatchedEpisodes(map: Map<String, Set<String>>) = synchronized(rwLock) {
         saveWatchedEpisodesForKey(pKey(KEY_WATCHED_EPISODES), map)
     }
 
@@ -852,7 +852,7 @@ class Prefs(context: Context) {
         next
     }
 
-    fun saveUserRatings(map: Map<String, Int>) {
+    fun saveUserRatings(map: Map<String, Int>) = synchronized(rwLock) {
         saveUserRatingsForKey(pKey(KEY_USER_RATINGS), map)
     }
 
@@ -878,10 +878,10 @@ class Prefs(context: Context) {
         trimmed
     }
 
-    fun replaceHistory(items: List<HistoryEntry>): List<HistoryEntry> {
+    fun replaceHistory(items: List<HistoryEntry>): List<HistoryEntry> = synchronized(rwLock) {
         val trimmed = items.sortedByDescending { it.updatedAt }.take(50)
         prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(trimmed)).apply()
-        return trimmed
+        trimmed
     }
 
     fun saveHistory(
@@ -1284,8 +1284,26 @@ class Prefs(context: Context) {
                 safe[k] = result
             }
         }
+        // Preserve security-critical keys across restore: a backup must never
+        // be able to wipe or overwrite PIN hashes, launch/settings PIN gates,
+        // or the active profile pointer (crafted-backup PIN bypass).
+        val protectedKeys = listOf(
+            "require_pin_on_launch_v1", "lock_settings_with_pin_v1",
+            "active_profile_id_v1", "household_profiles_v1",
+        ) + prefs.all.keys.filter { it.startsWith("profile_password_pin_v1") }
+        val preserved = protectedKeys.associateWith { prefs.all[it] }
         val editor = prefs.edit()
         editor.clear()
+        for ((k, v) in preserved) {
+            when (v) {
+                is String -> editor.putString(k, v)
+                is Boolean -> editor.putBoolean(k, v)
+                is Int -> editor.putInt(k, v)
+                is Long -> editor.putLong(k, v)
+                is Float -> editor.putFloat(k, v)
+                is Set<*> -> editor.putStringSet(k, v.filterIsInstance<String>().toSet())
+            }
+        }
         var written = 0
         for ((key, value) in safe) {
             when (value) {
