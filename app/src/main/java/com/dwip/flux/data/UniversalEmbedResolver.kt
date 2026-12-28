@@ -95,7 +95,12 @@ object UniversalEmbedResolver {
     ): List<StreamOption> {
         if (urls.isEmpty()) return emptyList()
         val headers = LinkedHashMap<String, String>()
-        headers.putAll(extraHeaders)
+        // Never forward caller-supplied sensitive headers (Cookie, Authorization,
+        // tokens) to URLs mined from untrusted embed pages.
+        for ((k, v) in extraHeaders) {
+            if (Http.isSensitiveHeader(k)) continue
+            headers[k] = v
+        }
         if (headers.keys.none { it.equals("Referer", ignoreCase = true) }) {
             headers["Referer"] = sourcePageUrl
         }
