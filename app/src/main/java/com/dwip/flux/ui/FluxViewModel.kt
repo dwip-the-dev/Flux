@@ -157,7 +157,7 @@ class FluxViewModel : ViewModel() {
     // Monotonic search generation: a cancelled-but-still-returning search
     // for the SAME query must not publish over a newer same-query search
     // (the query-equality check alone passes for both).
-    private var searchSeq = 0
+    @Volatile private var searchSeq = 0
     private var lastSearchedQuery: String? = null
     private var lastSearchedMode: SearchMode? = null
     // Tracked full-sync jobs (cancel-and-replace): overlapping Trakt/Simkl
@@ -184,7 +184,7 @@ class FluxViewModel : ViewModel() {
     // Bumped on every profile switch: the startup snapshot and any reload
     // captured under the previous profile must not publish over the new
     // profile's state (their reads are scoped by the then-active profile).
-    private var profileGeneration = 0
+    @Volatile private var profileGeneration = 0
     private var traktPollSeq = 0
     private var simklPollSeq = 0
     // Separate from syncGeneration (Trakt's): disconnecting Simkl must not
@@ -194,7 +194,7 @@ class FluxViewModel : ViewModel() {
     private var personFetchSeq = 0
     private var debridVerifySeq = 0
     private var customListSeq = 0
-    private var calendarSeq = 0
+    @Volatile private var calendarSeq = 0
     // Serializes switchProfile IO reloads: Dispatchers.IO is pooled, so
     // two rapid switches could otherwise interleave their prefs reads
     // (mixed-profile snapshot, wrong final activeProfileId in prefs).
@@ -4602,6 +4602,13 @@ class FluxViewModel : ViewModel() {
         prefetchedNextEpisode = null
         detailTargetOverride = null
         streamFetchJob?.cancel()
+        detailFetchJob?.cancel()
+        detailEnrichJob?.cancel()
+        searchDebounceJob?.cancel()
+        searchExecJob?.cancel()
+        searchPaginationJob?.cancel()
+        detailState = null
+        searchState = SearchUiState()
         profileSwitcherOpen = false
         viewModelScope.launch {
             val data = profileReloadMutex.withLock {
@@ -5182,8 +5189,13 @@ class FluxViewModel : ViewModel() {
                 ) {
                     return@withLock
                 }
-                runCatching { write() }.onSuccess {
+                try {
+                    write()
                     libraryPersistedSeq[domain] = mySeq
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // swallow non-cancellation errors; persist is best-effort
                 }
             }
         }

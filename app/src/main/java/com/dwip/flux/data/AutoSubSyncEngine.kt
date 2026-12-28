@@ -1115,7 +1115,9 @@ object AutoSubSyncEngine {
             try {
                 val out = ByteArrayOutputStream()
                 first.mapUri?.let { mapUri ->
-                    fetchBytes(mapUri).first?.let { out.write(it) }
+                    val initBytes = fetchBytes(mapUri).first
+                    if (initBytes == null) return@forEachIndexed
+                    out.write(initBytes)
                 }
                 for (i in segIndices) {
                     if (out.size() > HlsAudioWindow.MAX_WINDOW_BYTES) break
@@ -1124,7 +1126,9 @@ object AutoSubSyncEngine {
                     val data = when {
                         seg.key == null -> raw
                         seg.key.method.equals("AES-128", true) -> {
-                            val key = keyCache.getOrPut(seg.key.uri) { fetchBytes(seg.key.uri, cap = 1024).first }
+                            val key = keyCache[seg.key.uri] ?: fetchBytes(seg.key.uri, cap = 1024).first.also { fetched ->
+                                if (fetched != null) keyCache[seg.key.uri] = fetched
+                            }
                             if (key == null) null
                             else HlsAudioWindow.decryptAes128(raw, key, seg.key.ivHex, seg.sequence)
                         }
@@ -1202,7 +1206,7 @@ object AutoSubSyncEngine {
                     if (decoded != null) {
                         // Many HLS packagers reset segment PTS to 0 instead of stream time;
                         // restore timeline position from the playlist segment startMs.
-                        val normalized = if (decoded.startMs < 5_000L && first.startMs > 15_000L) {
+                        val normalized = if (first.startMs > 0L && decoded.startMs + 5_000L < first.startMs) {
                             decoded.copy(startMs = first.startMs)
                         } else {
                             decoded
@@ -1606,11 +1610,13 @@ object AutoSubSyncEngine {
                             val out = ByteArrayOutputStream(expected)
                             val tmp = ByteArray(8192)
                             var total = 0
-                            while (total <= expected) {
+                            while (total < expected) {
                                 val read = input.read(tmp)
-                                if (read == -1) break
-                                total += read
-                                if (total <= expected) out.write(tmp, 0, read)
+                                if (read <= 0) break
+                                val take = minOf(read, expected - total)
+                                out.write(tmp, 0, take)
+                                total += take
+                                if (read > take) break
                             }
                             if (total == expected) out.toByteArray() else null
                         }
