@@ -57,6 +57,7 @@ import com.kashif_e.backdrop.Backdrop
 
 data class PersonUiState(
     val loading: Boolean = false,
+    val enriching: Boolean = false,
     val queryName: String = "",
     val fallbackPhoto: String? = null,
     val person: PersonDetail? = null,
@@ -219,7 +220,7 @@ fun PersonDetailScreen(
                     }
                 }
 
-                if (popular.isEmpty() && latest.isEmpty() && !state.loading) {
+                if (popular.isEmpty() && latest.isEmpty() && !state.loading && !state.enriching) {
                     item(key = "person_empty") {
                         Spacer(modifier = Modifier.height(28.dp))
                         Column(

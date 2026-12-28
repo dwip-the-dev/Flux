@@ -405,7 +405,7 @@ fun EmbedPlayerScreen(
 
                         override fun onHideCustomView() {
                             val view = customView ?: return
-                            (view.parent as? FrameLayout)?.removeView(view)
+                            (view.parent as? android.view.ViewGroup)?.removeView(view)
                             customViewCallback?.onCustomViewHidden()
                             customView = null
                             customViewCallback = null

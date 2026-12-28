@@ -4960,10 +4960,11 @@ class FluxViewModel : ViewModel() {
                 knownFor = roleHint?.let { "Known for: $it" } ?: "Known for: Acting",
             )
             if (mySeq == personFetchSeq) {
-                personState = personState.copy(loading = false, person = instant, error = null)
+                personState = personState.copy(loading = false, enriching = true, person = instant, error = null)
             }
             // The instant page is already visible; allow the full TMDB/keyless
             // filmography fetch enough time to finish on mobile networks.
+            val expectedName = member.name
             val detail = withTimeoutOrNull(20_000L) {
                 TmdbPersonClient.fetchPersonDetail(
                     name = member.name,
@@ -4973,13 +4974,14 @@ class FluxViewModel : ViewModel() {
                     addons = addons,
                 )
             }
-            if (mySeq == personFetchSeq && personState.queryName == member.name) {
+            if (mySeq == personFetchSeq && personState.queryName == expectedName) {
                 if (detail != null) {
-                    personState = personState.copy(loading = false, person = detail, error = null)
+                    personState = personState.copy(loading = false, enriching = false, person = detail, error = null)
                 } else {
-                    // Enrichment timed out: keep the instant page; a later tap
-                    // can retry the enrichment.
-                    personState = personState.copy(loading = false, person = instant)
+                    // Enrichment timed out: keep the instant page; surface the
+                    // failure so the empty state + Retry affordance is accurate.
+                    personState = personState.copy(loading = false, enriching = false, person = instant,
+                        error = "Could not load filmography. Tap Retry.")
                 }
             }
         }
