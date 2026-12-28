@@ -322,7 +322,7 @@ fun PlayerScreen(
     var activeEngine by remember(currentOption.url, session.activeIndex, session.engineMode) {
         mutableStateOf(initialEngine)
     }
-    var showControls by remember { mutableStateOf(true) }
+    var showControls by remember(session.item.id, session.episodeLabel) { mutableStateOf(true) }
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showServerPicker by remember { mutableStateOf(false) }
     var showTrackPicker by remember { mutableStateOf(false) }

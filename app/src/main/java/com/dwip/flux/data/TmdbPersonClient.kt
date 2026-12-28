@@ -208,9 +208,21 @@ object TmdbPersonClient {
      * already loaded from another).
      */
     private suspend fun <T> boundedFetch(timeoutMs: Long, block: suspend () -> T): T? {
-        val detached = CoroutineScope(Dispatchers.IO + SupervisorJob())
-        val job = detached.async { runCatching { block() }.getOrNull() }
-        return withTimeoutOrNull(timeoutMs) { job.await() }
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val job = scope.async {
+            try { block() } catch (e: CancellationException) { throw e }
+        }
+        return try {
+            withTimeout(timeoutMs) { job.await() }
+        } catch (e: TimeoutCancellationException) {
+            job.cancel()
+            scope.cancel()
+            null
+        } catch (e: CancellationException) {
+            job.cancel()
+            scope.cancel()
+            throw e
+        }
     }
 
     suspend fun fetchPersonDetail(
@@ -227,13 +239,19 @@ object TmdbPersonClient {
         if (key.isNotBlank()) {
             val tmdbRes = boundedFetch(8_000L) { fetchFromTmdbApi(cleanName, key) }
             if (tmdbRes != null) {
+                // Preserve the tapped cast portrait when TMDB has no profile
+                // photo so the enriched page never loses the image the
+                // instant page already showed.
+                val withPhoto = if (tmdbRes.photo.isNullOrBlank()) {
+                    tmdbRes.copy(photo = fallbackPhoto)
+                } else tmdbRes
                 // Cross-addon search used to await EVERY addon here, which
                 // kept the person page on a spinner for 10-15s. The actor
                 // bio/photo/filmography from TMDB is already complete; cap
                 // the optional addon cross-match so the page appears fast.
                 val crossMatched = boundedFetch(3_000L) {
-                    enrichAcrossAddons(cleanName, tmdbRes, addons)
-                } ?: tmdbRes
+                    enrichAcrossAddons(cleanName, withPhoto, addons)
+                } ?: withPhoto
                 return@coroutineScope crossMatched
             }
         }
@@ -497,9 +515,17 @@ object TmdbPersonClient {
     private suspend fun fetchTvMazePerson(name: String): TvMazePersonResult? {
         val search = Http.request("https://api.tvmaze.com/search/people?q=${URLEncoder.encode(name, "UTF-8")}")
         if (search.code !in 200..299 || search.body.isBlank()) return null
-        val arr = JSONArray(search.body)
+        val arr = runCatching { JSONArray(search.body) }.getOrNull() ?: return null
         if (arr.length() == 0) return null
-        val person = arr.optJSONObject(0)?.optJSONObject("person") ?: return null
+        // Prefer an exact (case-insensitive) name match over TVMaze's first hit,
+        // which may be a different person with a similar name.
+        var person: JSONObject? = null
+        for (i in 0 until minOf(arr.length(), 10)) {
+            val cand = arr.optJSONObject(i)?.optJSONObject("person") ?: continue
+            if (cand.optCleanString("name")?.equals(name.trim(), ignoreCase = true) == true) { person = cand; break }
+        }
+        if (person == null) person = arr.optJSONObject(0)?.optJSONObject("person")
+        if (person == null) return null
         val pid = person.optTolerantInt("id", -1).takeIf { it > 0 } ?: return null
         val photo = httpUrlOrNull(person.optJSONObject("image")?.optString("original"))
             ?: httpUrlOrNull(person.optJSONObject("image")?.optString("medium"))
@@ -509,7 +535,7 @@ object TmdbPersonClient {
         val creditsRes = Http.request("https://api.tvmaze.com/people/$pid/castcredits?embed=show")
         val credits = mutableListOf<PersonCreditItem>()
         if (creditsRes.code in 200..299 && creditsRes.body.isNotBlank()) {
-            val cArr = JSONArray(creditsRes.body)
+            val cArr = runCatching { JSONArray(creditsRes.body) }.getOrNull() ?: JSONArray()
             for (i in 0 until cArr.length()) {
                 val show = cArr.optJSONObject(i)?.optJSONObject("_embedded")?.optJSONObject("show") ?: continue
                 val sName = show.optCleanString("name") ?: continue
