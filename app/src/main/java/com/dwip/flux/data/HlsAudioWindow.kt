@@ -127,9 +127,14 @@ internal object HlsAudioWindow {
      */
     fun windowIndices(segments: List<Segment>, startMs: Long, durationMs: Long, maxSegments: Int = 8): List<Int> {
         if (segments.isEmpty()) return emptyList()
+        val lastEnd = segments.last().startMs + segments.last().durationMs
+        // Past EOF: no segment intersects the requested window.
+        if (startMs >= lastEnd) return emptyList()
         val first = segments.indexOfFirst { it.startMs + it.durationMs > startMs }.let {
             if (it < 0) segments.lastIndex else it
         }
+        // The resolved segment must actually intersect the window.
+        if (segments[first].startMs >= startMs + durationMs) return emptyList()
         val wantEnd = startMs + durationMs
         val out = mutableListOf<Int>()
         var i = first
