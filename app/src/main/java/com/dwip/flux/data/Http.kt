@@ -153,9 +153,11 @@ object Http {
     }
 
     private fun isNonPublicIpv6(host: String): Boolean {
-        // Only treat genuine IPv6 literals (hex + colons) as IP literals;
-        // never trigger DNS resolution for arbitrary colon-containing names.
-        if (!host.matches(Regex("^[0-9a-fA-F:]+$")) || !host.contains(':')) return false
+        // Avoid DNS resolution for arbitrary colon-containing names: only
+        // resolve genuine IPv6 literals (hex + colons) or dotted-quad IPv4.
+        val isIpv6Literal = host.contains(':') && host.matches(Regex("^[0-9a-fA-F:]+$"))
+        val isIpv4Literal = !host.contains(':') && host.count { it == '.' } == 3
+        if (!isIpv6Literal && !isIpv4Literal) return true
         val bytes = try {
             InetAddress.getByName(host).address
         } catch (_: Exception) {
