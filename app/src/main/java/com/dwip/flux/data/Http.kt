@@ -153,6 +153,9 @@ object Http {
     }
 
     private fun isNonPublicIpv6(host: String): Boolean {
+        // Only treat genuine IPv6 literals (hex + colons) as IP literals;
+        // never trigger DNS resolution for arbitrary colon-containing names.
+        if (!host.matches(Regex("^[0-9a-fA-F:]+$")) || !host.contains(':')) return false
         val bytes = try {
             InetAddress.getByName(host).address
         } catch (_: Exception) {
@@ -388,7 +391,9 @@ object Http {
      */
     internal fun hasPrivateDnsAnswer(hostname: String, addresses: List<InetAddress>): Boolean {
         val lower = hostname.lowercase().removeSuffix(".")
-        if (isIpLiteral(lower) || lower.endsWith(".local")) return false
+        val isGenuineIpLiteral = lower.contains(':') || (lower.count { it == '.' } == 3 &&
+            lower.split('.').all { it.isNotEmpty() && it.all { c -> c.isDigit() } && it.toIntOrNull() in 0..255 })
+        if (isGenuineIpLiteral || lower.endsWith(".local")) return false
         if (addresses.isEmpty()) return true // fail closed: no answer is not a public answer
         return addresses.any { address ->
             val literal = address.hostAddress.orEmpty()
@@ -780,6 +785,12 @@ object Http {
                 ?: return@withContext ApiResponse(lastCode, currentUrl.toString(), "", lastHeaders)
             val nextUrl = currentUrl.resolve(loc)
                 ?: return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
+            // Re-validate the resolved redirect target: Location may contain
+            // backslashes/control chars that parse differently between OkHttp
+            // and Uri.parse (open-redirect/SSRF mismatch).
+            if (isAcceptableUrlInput(nextUrl.toString()) == null) {
+                return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
+            }
             if (isPublicToNonPublicRedirect(currentUrl, nextUrl)) {
                 return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
             }
