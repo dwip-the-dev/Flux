@@ -474,6 +474,10 @@ class StreamResolver {
                 // earlier SSRF paths) must not be replayed to the player.
                 val parsed = url.toHttpUrlOrNull() ?: continue
                 if (parsed.scheme != "http" && parsed.scheme != "https") continue
+                // Never replay a cached entry pointing at a non-public host
+                // (loopback/link-local/metadata), even if an earlier SSRF path
+                // produced it.
+                if (Http.isNonPublicHost(parsed.host)) continue
                 val headers = mutableMapOf<String, String>()
                 obj.optJSONObject("headers")?.let { h ->
                     h.keys().forEachRemaining { k ->
@@ -821,16 +825,17 @@ class StreamResolver {
                 val data = decoded.optString("data").trim()
 
                 val blogUrl = decoded.optString("blog_url").trim()
-                if (blogUrl.isNotBlank() && data.isNotBlank() && System.currentTimeMillis() < deadlineMs) {
+                if (blogUrl.isNotBlank() && data.isNotBlank() && Http.isAcceptableContentUrl(blogUrl) &&
+                    System.currentTimeMillis() < deadlineMs) {
                     note("redirector · blog_url")
                     // Percent-encode the token: raw base64 '+'/'&' in a query string corrupts it server-side.
                     val res = runCatching { Http.get(urlWithQueryParam(blogUrl, "re", data), referer = pageUrl) }.getOrNull()
-                    val target = res?.body?.trim()?.takeIf { it.startsWith("http") }
+                    val target = res?.body?.trim()?.takeIf { it.startsWith("http") && Http.isAcceptableContentUrl(it) }
                     if (target != null) return target
                 }
 
                 val wpHttp1 = decoded.optString("wp_http1").trim()
-                if (wpHttp1.isNotBlank() && data.isNotBlank()) {
+                if (wpHttp1.isNotBlank() && data.isNotBlank() && Http.isAcceptableContentUrl(wpHttp1)) {
                     val totalTime = decoded.optString("total_time").toLongOrNull() ?: 0L
                     val capped = totalTime.coerceIn(0L, MAX_TOTAL_TIME_SECONDS)
                     val waitMs = (capped + 3L) * 1000L
@@ -850,9 +855,9 @@ class StreamResolver {
                         val body = res?.body.orEmpty()
                         if (body.isNotBlank() && !body.contains("Invalid Request", ignoreCase = true)) {
                             Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']").find(body)?.groupValues?.get(1)
-                                ?.takeIf { it.startsWith("http") }?.let { return it }
+                                ?.takeIf { it.startsWith("http") && Http.isAcceptableContentUrl(it) }?.let { return it }
                             val trimmed = body.trim()
-                            if (trimmed.startsWith("http")) return trimmed
+                            if (trimmed.startsWith("http") && Http.isAcceptableContentUrl(trimmed)) return trimmed
                         }
                         if (attempt < WP_HTTP_MAX_RETRIES - 1) {
                             // Never sleep past the deadline (the loop-top check
