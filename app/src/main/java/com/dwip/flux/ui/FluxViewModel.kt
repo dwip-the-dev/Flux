@@ -4607,7 +4607,7 @@ class FluxViewModel : ViewModel() {
         searchDebounceJob?.cancel()
         searchExecJob?.cancel()
         searchPaginationJob?.cancel()
-        detailState = null
+        detailState = DetailUiState()
         searchState = SearchUiState()
         profileSwitcherOpen = false
         viewModelScope.launch {
