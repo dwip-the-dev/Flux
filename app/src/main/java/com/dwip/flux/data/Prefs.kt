@@ -418,7 +418,7 @@ class Prefs(context: Context) {
 
     private fun pKey(base: String): String = ProfileKeyPolicy.scopedKey(activeProfileId, base)
 
-    @Volatile var activeProfileId: String
+    var activeProfileId: String
         get() = safeGetString(KEY_ACTIVE_PROFILE, "main").orEmpty().ifBlank { "main" }
         set(value) = prefs.edit().putString(KEY_ACTIVE_PROFILE, value.trim().ifBlank { "main" }).apply()
 
