@@ -3738,6 +3738,14 @@ fun PlayerScreen(
                                                         val safeRatio = sync.speedRatio.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
                                                         val safeOffset = sync.offsetSec.takeIf { it.isFinite() }
                                                             ?.coerceIn(-60.0, 60.0) ?: 0.0
+                                                     // Reject obviously spurious results: a huge offset with
+                                                     // weak confidence is almost always a music/intro
+                                                     // false positive and would shift subs by minutes.
+                                                     if (!AiSyncApplyPolicy.shouldApplyOffset(safeOffset, sync.confidence)) {
+                                                         vadSyncBusy = false
+                                                         vadSyncMessage = "Sync result looked unreliable (${String.format(java.util.Locale.US, "%+.1fs", safeOffset)}, conf ${sync.confidence}) - original track kept."
+                                                         return@onSuccess
+                                                     }
                                                         val rewritten = AutoSubSyncEngine.rewriteSrtWithTransform(
                                                             rawSrt = subBody,
                                                             offsetSec = safeOffset,
@@ -3745,7 +3753,10 @@ fun PlayerScreen(
                                                         )
                                                         // Stable name per source+track: repeated syncs overwrite
                                                         // instead of leaving a file per run in cacheDir.
-                                                        val fileTag = "${currentOption.url.hashCode()}_${chosenSub.url.hashCode()}"
+                                                        // Timestamp in the name so re-syncs get a fresh URL and
+                                                        // force the player to reload the (changed) subtitle file
+                                                        // instead of serving a stale cached copy.
+                                                        val fileTag = "${currentOption.url.hashCode()}_${chosenSub.url.hashCode()}_${System.currentTimeMillis()}"
                                                         val tmpFile = File(
                                                             context.cacheDir,
                                                             "vad_synced_$fileTag." +

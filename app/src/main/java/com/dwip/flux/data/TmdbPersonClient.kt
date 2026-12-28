@@ -551,10 +551,18 @@ object TmdbPersonClient {
      * makes the actor page show movies even when no TMDB API key is set
      * (TVMaze alone only returns TV series and drops shows without an IMDb id).
      */
+    private const val WIKIDATA_UA =
+        "Flux/1.0 (https://github.com/dwip-the-dev/Flux; contact: dwip-the-dev@users.noreply.github.com)"
+
     private suspend fun fetchWikidataPerson(name: String): List<PersonCreditItem> {
         val searchUrl = "https://www.wikidata.org/w/api.php?action=wbsearchentities" +
             "&search=${URLEncoder.encode(name, "UTF-8")}&language=en&format=json&limit=8"
-        val searchRes = Http.request(searchUrl, headers = mapOf("Accept" to "application/json"))
+        val wdHeaders = mapOf("Accept" to "application/json", "User-Agent" to WIKIDATA_UA)
+        var searchRes = Http.request(searchUrl, headers = wdHeaders)
+        if (searchRes.code == 429) {
+            kotlinx.coroutines.delay(1_500L)
+            searchRes = Http.request(searchUrl, headers = wdHeaders)
+        }
         if (searchRes.code !in 200..299 || searchRes.body.isBlank()) return emptyList()
         val searchObj = runCatching { JSONObject(searchRes.body) }.getOrNull() ?: return emptyList()
         val hits = searchObj.optJSONArray("search") ?: return emptyList()
@@ -583,8 +591,17 @@ object TmdbPersonClient {
         val queryUrl = "https://query.wikidata.org/sparql?format=json&query=${URLEncoder.encode(sparql, "UTF-8")}"
         val res = Http.request(
             queryUrl,
-            headers = mapOf("Accept" to "application/sparql-results+json"),
+            headers = mapOf("Accept" to "application/sparql-results+json", "User-Agent" to WIKIDATA_UA),
         )
+        if (res.code == 429) {
+            kotlinx.coroutines.delay(1_500L)
+            val retry = Http.request(
+                queryUrl,
+                headers = mapOf("Accept" to "application/sparql-results+json", "User-Agent" to WIKIDATA_UA),
+            )
+            if (retry.code !in 200..299 || retry.body.isBlank()) return emptyList()
+            return parseWikidataCredits(retry.body)
+        }
         if (res.code !in 200..299 || res.body.isBlank()) return emptyList()
         return parseWikidataCredits(res.body)
     }

@@ -1,6 +1,7 @@
 package com.dwip.flux
 
 import com.dwip.flux.data.SubtitleTrack
+import com.dwip.flux.ui.AiSyncApplyPolicy
 import com.dwip.flux.ui.AiSyncCompletionPolicy
 import com.dwip.flux.ui.AiSyncSubtitlePolicy
 import com.dwip.flux.ui.SubtitleDelayEnginePolicy
@@ -78,6 +79,15 @@ class SubtitleEngineGuardPolicyTest {
         val en = sub("https://subs.test/en.srt", "eng")
         assertEquals(listOf(en, fr), AiSyncSubtitlePolicy.orderedCandidates(null, listOf(fr, en), "en"))
         assertEquals(listOf(fr, en), AiSyncSubtitlePolicy.orderedCandidates(null, listOf(fr, en), null))
+    }
+
+    @Test
+    fun `ai sync apply policy rejects huge offsets only when confidence is weak`() {
+        assertTrue(AiSyncApplyPolicy.shouldApplyOffset(2.0, 0.5f))
+        assertTrue(AiSyncApplyPolicy.shouldApplyOffset(45.0, 0.5f))
+        assertFalse(AiSyncApplyPolicy.shouldApplyOffset(45.0, 0.1f))
+        assertFalse(AiSyncApplyPolicy.shouldApplyOffset(Double.NaN, 0.5f))
+        assertFalse(AiSyncApplyPolicy.shouldApplyOffset(Double.POSITIVE_INFINITY, 0.5f))
     }
 
     @Test

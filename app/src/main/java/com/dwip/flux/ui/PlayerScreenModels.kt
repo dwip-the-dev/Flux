@@ -334,6 +334,20 @@ object AiSyncCompletionPolicy {
 }
 
 /**
+ * Guards which AI auto-sync results are safe to apply. A large offset paired
+ * with weak confidence is almost always a music/intro false positive and would
+ * shift subtitles by minutes; such results are dropped and the original track
+ * is kept.
+ */
+object AiSyncApplyPolicy {
+    fun shouldApplyOffset(offsetSec: Double, confidence: Float): Boolean {
+        if (!offsetSec.isFinite()) return false
+        if (kotlin.math.abs(offsetSec) <= 30.0) return true
+        return confidence >= 0.25f
+    }
+}
+
+/**
  * Download order for AI auto-sync's subtitle text: the currently active
  * external sub first (it is what the user is watching), then preferred-
  * language tracks, then the rest — so when the first URL is dead/403 the
