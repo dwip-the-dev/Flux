@@ -1,11 +1,14 @@
 package com.dwip.flux.data
 
+import com.dwip.flux.data.MediaItem
+import com.dwip.flux.data.MediaKind
+
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.Locale
 
-private fun TraktClient.extractPrimaryId(ids: JSONObject?): String? {
+internal fun TraktClient.extractPrimaryId(ids: JSONObject?): String? {
     if (ids == null) return null
     val imdb = ids.optString("imdb").takeIf { it.isNotBlank() && it != "null" }
     if (imdb != null) return imdb
@@ -199,7 +202,7 @@ internal fun TraktClient.mergePlaybackAndOngoingSeeds(
     return byKey.values.sortedByDescending { it.updatedAt }
 }
 
-private fun TraktClient.parseIsoMs(iso: String?): Long {
+internal fun TraktClient.parseIsoMs(iso: String?): Long {
     if (iso.isNullOrBlank()) return System.currentTimeMillis()
     return runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrElse { System.currentTimeMillis() }
 }
@@ -308,3 +311,18 @@ internal fun TraktClient.traktMediaToItem(obj: JSONObject, kind: MediaKind): Med
 
 fun TraktClient.formatEpisodeKey(season: Int, episode: Int): String =
     "S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}"
+
+
+internal fun TraktClient.buildMediaPayload(kind: MediaKind, idsObj: JSONObject, season: Int?, episode: Int?): JSONObject {
+    val root = JSONObject()
+    if (kind == MediaKind.SERIES && season != null && episode != null) {
+        val epObj = JSONObject().put("number", episode)
+        val seaObj = JSONObject().put("number", season).put("episodes", JSONArray().put(epObj))
+        val showObj = JSONObject().put("ids", idsObj).put("seasons", JSONArray().put(seaObj))
+        root.put("shows", JSONArray().put(showObj))
+    } else {
+        val key = if (kind == MediaKind.SERIES) "shows" else "movies"
+        root.put(key, JSONArray().put(JSONObject().put("ids", idsObj)))
+    }
+    return root
+}
