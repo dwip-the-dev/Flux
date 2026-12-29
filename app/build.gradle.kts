@@ -215,7 +215,7 @@ dependencies {
     // 2.4.21; declaring them explicitly makes the resolved versions a
     // reviewed choice instead of highest-wins drift (HttpHardeningTest and
     // the full suite pass on exactly these in CI).
-    implementation("com.squareup.okio:okio:3.18.2")
+    implementation("com.squareup.okio:okio:3.19.0")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
     implementation("org.jsoup:jsoup:1.18.3")
     implementation("io.github.dokar3:quickjs-kt:1.1.4")
