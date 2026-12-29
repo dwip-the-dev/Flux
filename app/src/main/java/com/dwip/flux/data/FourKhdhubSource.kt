@@ -162,7 +162,7 @@ object FourKhdhubSource : Source {
         // quadratically on a long whitespace run with no episode digit
         // after it (measured ~7s for 20k spaces). `[\s-]*` is linear and
         // accepts the same "EP 05" / "ep-5" / "ep - 5" shapes.
-        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|(?<![A-Za-z0-9])e0?$episode(?![0-9]))")
         if (!epRegex.containsMatchIn(label.take(8192))) return false
         if (season == null) return true
         val explicitSeason = explicitSeasonOf(label) ?: return true

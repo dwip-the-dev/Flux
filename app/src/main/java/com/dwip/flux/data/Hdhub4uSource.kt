@@ -269,7 +269,7 @@ object Hdhub4uSource : Source {
         // Single-class separator run: the old `\s*-?\s*` pair backtracks
         // quadratically on a long whitespace run with no episode digit
         // after it (measured ~7s for 20k spaces). `[\s-]*` is linear.
-        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|e0?$episode(?![0-9]))")
+        val epRegex = Regex("(?i)(?:ep(?:isode)?[\\s-]*0?$episode(?![0-9])|(?<![A-Za-z0-9])e0?$episode(?![0-9]))")
         if (!epRegex.containsMatchIn(scan)) return false
         if (season == null) return true
         val explicitSeason = explicitSeasonOf(scan) ?: return true
