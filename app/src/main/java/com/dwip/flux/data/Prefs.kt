@@ -460,8 +460,11 @@ class Prefs(context: Context) {
             // twice) and no first() crash if a future listFromJson ever
             // returns empty for corrupt input.
             val profiles = getProfiles()
-            return profiles.firstOrNull { it.id == activeProfileId }
-                ?: profiles.firstOrNull()
+            val matched = profiles.firstOrNull { it.id == activeProfileId }
+            if (matched == null && profiles.isNotEmpty()) {
+                activeProfileId = profiles.first().id
+            }
+            return matched ?: profiles.firstOrNull()
                 ?: HouseholdProfile.defaultProfiles().first()
         }
 

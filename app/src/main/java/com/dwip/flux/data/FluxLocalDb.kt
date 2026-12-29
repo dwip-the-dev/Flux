@@ -415,7 +415,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
         val trimmedUrl = url.trim()
         // Cap the TTL: a caller (or hostile future source) must not pin a
         // resolved URL in the cache indefinitely.
-        val cappedTtl = ttlMs.coerceAtMost(FluxDbPolicy.MAX_STREAM_CACHE_TTL_MS)
+        val cappedTtl = if (ttlMs <= 0L) 0L else ttlMs.coerceAtMost(FluxDbPolicy.MAX_STREAM_CACHE_TTL_MS)
         val values = ContentValues().apply {
             put(FluxDbPolicy.COL_STREAM_URL_HASH, FluxDbPolicy.streamCacheKey(trimmedUrl))
             put(FluxDbPolicy.COL_STREAM_URL, trimmedUrl)
@@ -447,7 +447,7 @@ class FluxLocalDb(context: Context) : SQLiteOpenHelper(
                     FluxDbPolicy.TABLE_STREAM_CACHE,
                     "${FluxDbPolicy.COL_STREAM_URL_HASH} IN (" +
                         "SELECT ${FluxDbPolicy.COL_STREAM_URL_HASH} FROM ${FluxDbPolicy.TABLE_STREAM_CACHE} " +
-                        "ORDER BY ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} ASC LIMIT $excess)",
+                        "ORDER BY CASE WHEN ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} <= 0 THEN 1 ELSE 0 END, ${FluxDbPolicy.COL_STREAM_EXPIRES_AT} ASC LIMIT $excess)",
                     null,
                 )
             }
