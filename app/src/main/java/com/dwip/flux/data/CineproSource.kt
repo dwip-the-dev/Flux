@@ -145,7 +145,8 @@ object CineproSource {
 
     internal fun isHttpUrl(raw: String?): Boolean {
         val v = raw?.trim().orEmpty()
-        return v.startsWith("https://", ignoreCase = true) || v.startsWith("http://", ignoreCase = true)
+        return (v.startsWith("https://", ignoreCase = true) || v.startsWith("http://", ignoreCase = true)) &&
+            Http.isAcceptableContentUrl(v)
     }
 
     /** Tolerant scalar read: strings as-is, numbers via toString (status_code arrives both ways). */

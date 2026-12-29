@@ -1361,10 +1361,14 @@ class Prefs(context: Context) {
         if (schemeEnd > 0) {
             val scheme = trimmed.substring(0, schemeEnd).lowercase()
             if (scheme == "http" || scheme == "https") {
-                return scheme + trimmed.substring(schemeEnd)
+                val candidate = scheme + trimmed.substring(schemeEnd)
+                return if (Http.isAcceptableContentUrl(candidate)) candidate else ""
             }
         }
-        return "https://$trimmed"
+        val normalized = "https://$trimmed"
+        // Reject override bases pointing at non-public/unsafe hosts; fall
+        // back to the built-in default by storing an empty value.
+        return if (Http.isAcceptableContentUrl(normalized)) normalized else ""
     }
 
     companion object {
