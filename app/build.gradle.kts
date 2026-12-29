@@ -209,7 +209,7 @@ dependencies {
     // compose BOM above, so pin the known-good 1.0.0 like the other
     // non-compose androidx pins in this block.
     implementation("androidx.palette:palette-ktx:1.1.0")
-    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Intentional pins (transitives would otherwise silently upgrade these):
     // MoonGetter/Ktor were compiled against Okio 3.18.2 and Kotlin stdlib
     // 2.4.21; declaring them explicitly makes the resolved versions a
