@@ -98,30 +98,29 @@ object CinemetaSource {
             val metas = JSONObject(rawJson).optJSONArray("metas") ?: return@runCatching
             for (i in 0 until minOf(metas.length(), MAX_CATALOG_ITEMS)) {
                 val m = metas.optJSONObject(i) ?: continue
-                val imdb = m.optString("imdb_id").takeIf { it.isNotBlank() && it != "null" }
-                    ?: m.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                val name = m.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: continue
-                val typeStr = m.optString("type").takeIf { it != "null" } ?: ""
+                val imdb = (m.optJsonText("imdb_id") ?: m.optJsonText("id"))?.takeIf { it.isNotBlank() } ?: continue
+                val name = m.optJsonText("name")?.takeIf { it.isNotBlank() } ?: continue
+                val typeStr = m.optJsonText("type") ?: ""
                 val kind = when {
                     typeStr.equals("series", true) -> MediaKind.SERIES
                     typeStr.equals("movie", true) -> MediaKind.MOVIE
                     else -> defaultKind
                 }
                 if (!seen.add("$imdb|${kind.name}|$name")) continue
-                val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
+                val releaseInfo = m.optJsonText("releaseInfo")?.takeIf { it.isNotBlank() }
                 val year = catalogYear(releaseInfo)
                 val isTtId = imdb.length <= 12 && TT_ID_REGEX.matches(imdb)
-                val poster = httpUrlOrNull(m.optString("poster"))
+                val poster = httpUrlOrNull(m.optJsonText("poster"))
                     ?: if (isTtId) "https://images.metahub.space/poster/medium/$imdb/img" else null
-                val backdrop = httpUrlOrNull(m.optString("background"))
+                val backdrop = httpUrlOrNull(m.optJsonText("background"))
                     ?: if (isTtId) "https://images.metahub.space/background/medium/$imdb/img" else null
-                val logo = httpUrlOrNull(m.optString("logo"))
+                val logo = httpUrlOrNull(m.optJsonText("logo"))
                     ?: if (isTtId) "https://images.metahub.space/logo/medium/$imdb/img" else null
-                val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" }
+                val rating = m.optJsonText("imdbRating")?.takeIf { it.isNotBlank() }
                 val genres = m.optJSONArray("genres")?.toStringList()
                     ?: m.optJSONArray("genre")?.toStringList()
                     ?: emptyList()
-                val overview = m.optString("description").takeIf { it.isNotBlank() && it != "null" }
+                val overview = m.optJsonText("description")?.takeIf { it.isNotBlank() }
 
                 out += MediaItem(
                     id = imdb,
@@ -169,16 +168,16 @@ object CinemetaSource {
         } else {
             MediaKind.MOVIE
         }
-        val releaseInfo = m.optString("releaseInfo").takeIf { it.isNotBlank() && it != "null" }
+        val releaseInfo = m.optJsonText("releaseInfo")?.takeIf { it.isNotBlank() }
         val year = Util.yearOf(releaseInfo.orEmpty()) ?: fallback.year
-        val poster = httpUrlOrNull(m.optString("poster")) ?: fallback.poster
-        val backdrop = httpUrlOrNull(m.optString("background"))
+        val poster = httpUrlOrNull(m.optJsonText("poster")) ?: fallback.poster
+        val backdrop = httpUrlOrNull(m.optJsonText("background"))
             ?: imdb?.let { "https://images.metahub.space/background/medium/$it/img" }
             ?: fallback.backdrop
-        val logo = httpUrlOrNull(m.optString("logo"))
+        val logo = httpUrlOrNull(m.optJsonText("logo"))
             ?: imdb?.let { "https://images.metahub.space/logo/medium/$it/img" }
             ?: fallback.logo
-        val rating = m.optString("imdbRating").takeIf { it.isNotBlank() && it != "null" } ?: fallback.rating
+        val rating = m.optJsonText("imdbRating")?.takeIf { it.isNotBlank() } ?: fallback.rating
         val runtime = m.optString("runtime").takeIf { it.isNotBlank() && it != "null" }
         val genres = m.optJSONArray("genres")?.toStringList()?.takeIf { it.isNotEmpty() }
             ?: m.optJSONArray("genre")?.toStringList()?.takeIf { it.isNotEmpty() }
