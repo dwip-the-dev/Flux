@@ -133,7 +133,8 @@ fun EmbedPlayerScreen(
         // own <video> element source at poll time) bypasses the extension
         // policy but never the ad/blob guards.
         val blocked = url.isBlank() || url.startsWith("blob:", ignoreCase = true) ||
-            EmbedLinkExtractor.isAdLikeUrl(url)
+            EmbedLinkExtractor.isAdLikeUrl(url) ||
+            EmbedLinkExtractor.isBumperUrl(url)
         if (blocked) return
         // Never let untrusted embed JS hand a loopback/link-local/metadata
         // URL to the app's privileged OkHttp stack.
@@ -158,7 +159,11 @@ fun EmbedPlayerScreen(
         scope.launch {
             val ok = withContext(Dispatchers.IO) { nativeCanFetch(url, merged) }
             if (ok) latestOnMediaFound(url, merged)
-            else handoffBlocked = true
+            else {
+                handoffBlocked = true
+                // Allow future captures instead of latching `found` forever.
+                found.set(false)
+            }
         }
     }
 
@@ -205,7 +210,7 @@ fun EmbedPlayerScreen(
             fun promote(url: String?) {
                 val clean = url?.trim().orEmpty()
                 if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return
-                if (decideNavigation(clean, initialHost, seenHosts)) return
+                if (!Http.isAcceptableContentUrl(clean)) return
                 webView?.post { pendingPromotion = clean }
             }
         }
@@ -379,6 +384,19 @@ fun EmbedPlayerScreen(
                                 view?.post { latestOnEmbedFailed() }
                             }
                         }
+
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: android.webkit.WebResourceResponse?,
+                        ) {
+                            if (request?.isForMainFrame == true &&
+                                (errorResponse?.statusCode ?: 0) >= 400 &&
+                                failedOnce.compareAndSet(false, true)
+                            ) {
+                                view?.post { latestOnEmbedFailed() }
+                            }
+                        }
                     }
 
                     webChromeClient = object : WebChromeClient() {
@@ -409,6 +427,7 @@ fun EmbedPlayerScreen(
                             customViewCallback?.onCustomViewHidden()
                             customView = null
                             customViewCallback = null
+                            root.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
                         }
                     }
                 }
