@@ -279,6 +279,8 @@ object BackupRestore {
             // deeply nested 8M-char payload: catch it explicitly so the
             // restore of a crafted backup cannot crash the whole process.
             null
+        } catch (e: OutOfMemoryError) {
+            null
         } catch (e: Exception) {
             null
         }

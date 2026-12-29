@@ -76,8 +76,17 @@ data class ProfilePinRecord(
  */
 object ProfileKeyPolicy {
 
-    fun scopedKey(profileId: String?, base: String): String =
-        if (profileId.isNullOrBlank() || profileId == "main") base else "p_${profileId}_$base"
+    fun scopedKey(profileId: String?, base: String): String {
+        if (profileId.isNullOrBlank() || profileId == "main") return base
+        val clean = profileId.trim()
+        val safe = clean.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        val idPart = if (safe == clean) safe else {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(clean.toByteArray(Charsets.UTF_8))
+            safe + "_" + digest.take(4).joinToString("") { "%02x".format(it) }
+        }
+        return "p_${idPart}_$base"
+    }
 
     fun pinKey(profileId: String, prefix: String): String? {
         val clean = profileId.trim()
