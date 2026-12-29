@@ -608,14 +608,10 @@ object AutoSubSyncEngine {
      */
     internal fun probeTotalLength(code: Int, contentRange: String?, contentLength: String?): Long? {
         if (code !in 200..299) return null
-        // On a 200 (non-partial) response, prefer Content-Length; only trust
-        // Content-Range when it is a genuine partial response (206).
-        if (code == 206) {
-            val totalFromRange = contentRange?.substringAfter('/')?.trim()?.toLongOrNull()
-            if (totalFromRange != null && totalFromRange > 1024L) return totalFromRange
-            return contentLength?.toLongOrNull()?.takeIf { it > 1024L }
-        }
-        return contentLength?.toLongOrNull()?.takeIf { it > 1024L }
+        val totalFromRange = contentRange?.substringAfter('/')?.trim()?.toLongOrNull()
+        if (totalFromRange != null && totalFromRange > 1024L) return totalFromRange
+        if (code == 206) return contentLength?.toLongOrNull()?.takeIf { it > 1024L }
+        return null
     }
 
     /** File extension matching the subtitle format actually present in [body]. */
