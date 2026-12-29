@@ -134,6 +134,7 @@ object SubdlSubsSource {
         episode: Int? = null,
     ): List<SubtitleTrack> {
         val out = mutableListOf<SubtitleTrack>()
+        if (hasExcessiveJsonDepth(rawJson)) return out
         runCatching {
             val root = JSONObject(rawJson)
             // Documented error shape: {"status":false,"error":"..."}.

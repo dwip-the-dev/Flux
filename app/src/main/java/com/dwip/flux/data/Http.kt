@@ -790,7 +790,7 @@ object Http {
             // Re-validate the resolved redirect target: Location may contain
             // backslashes/control chars that parse differently between OkHttp
             // and Uri.parse (open-redirect/SSRF mismatch).
-            if (isAcceptableUrlInput(nextUrl.toString()) == null) {
+            if (!isAcceptableUrlInput(nextUrl.toString())) {
                 return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
             }
             if (isPublicToNonPublicRedirect(currentUrl, nextUrl)) {

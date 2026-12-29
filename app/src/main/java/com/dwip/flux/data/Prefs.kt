@@ -700,9 +700,9 @@ class Prefs(context: Context) {
         next
     }
 
-    fun clearFavoritePins(): List<FavoritePin> {
+    fun clearFavoritePins(): List<FavoritePin> = synchronized(rwLock) {
         prefs.edit().remove(pKey(KEY_FAVORITE_PINS)).apply()
-        return emptyList()
+        emptyList()
     }
 
     /**
@@ -726,9 +726,9 @@ class Prefs(context: Context) {
     fun getSmartPlaylists(): List<SmartPlaylist> =
         SmartPlaylist.listFromJson(safeGetString(pKey(KEY_SMART_PLAYLISTS), null))
 
-    fun saveSmartPlaylists(list: List<SmartPlaylist>): List<SmartPlaylist> {
+    fun saveSmartPlaylists(list: List<SmartPlaylist>): List<SmartPlaylist> = synchronized(rwLock) {
         prefs.edit().putString(pKey(KEY_SMART_PLAYLISTS), SmartPlaylist.listToJson(list)).apply()
-        return list
+        list
     }
 
     /**
@@ -1292,6 +1292,8 @@ class Prefs(context: Context) {
             "active_profile_id_v1", "household_profiles_v1",
         ) + prefs.all.keys.filter { it.startsWith("profile_password_pin_v1") }
         val preserved = protectedKeys.associateWith { prefs.all[it] }
+        var written = 0
+        synchronized(rwLock) {
         val editor = prefs.edit()
         editor.clear()
         for ((k, v) in preserved) {
@@ -1304,7 +1306,6 @@ class Prefs(context: Context) {
                 is Set<*> -> editor.putStringSet(k, v.filterIsInstance<String>().toSet())
             }
         }
-        var written = 0
         for ((key, value) in safe) {
             when (value) {
                 is String -> editor.putString(key, value)
@@ -1318,6 +1319,7 @@ class Prefs(context: Context) {
             written++
         }
         if (!editor.commit()) throw java.io.IOException("Failed to persist restored preferences")
+        }
         return written
     }
 

@@ -622,6 +622,7 @@ internal fun VlcEngineView(
                     } else {
                         vlcScope.launch {
                             val verified = runCatching {
+                                if (vlcDisposed.get()) return@runCatching false
                                 val before = mediaPlayer.spuTracks?.size ?: 0
                                 val ok = mediaPlayer.addSlave(
                                     IMedia.Slave.Type.Subtitle,
@@ -633,6 +634,7 @@ internal fun VlcEngineView(
                                 } else {
                                     var grew = false
                                     repeat(10) {
+                                        if (vlcDisposed.get()) return@runCatching grew
                                         if ((mediaPlayer.spuTracks?.size ?: 0) > before) {
                                             grew = true
                                             return@repeat

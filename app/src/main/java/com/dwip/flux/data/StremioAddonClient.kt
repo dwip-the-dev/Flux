@@ -32,7 +32,6 @@ object StremioAddonClient {
     const val ROTTEN_TOMATOES = "https://7a82163c306e-rottentomatoes.baby-beamup.club"
     const val TOP_SEEDED = "https://torrent-catalogs.strem.fun"
     const val IMDB_CATALOGS = "https://1fe84bc728af-imdb-catalogs.baby-beamup.club"
-    const val WATCH_ATLAS = "https://watch-atlas.pages.dev"
     const val MUBI_CATALOG = "https://mubi2stremio.adiba.ro"
     const val MCU_TIMELINE = "https://0f9587522331-mcu-timeline-stremio-addon.baby-beamup.club"
 
@@ -198,20 +197,6 @@ object StremioAddonClient {
             catalogs = listOf(
                 StremioCatalogRef("movie", "imdb-movie-catalog", "IMDb Popular Movies"),
                 StremioCatalogRef("series", "imdb-series-catalog", "IMDb Popular Series"),
-            ),
-        ),
-        StremioAddonConfig(
-            id = "community.watchatlas",
-            name = "Watch Atlas",
-            baseUrl = WATCH_ATLAS,
-            description = "New digital releases, new shows & fresh episodes.",
-            enabled = true,
-            builtIn = true,
-            supportsMeta = false,
-            supportsStreams = false,
-            catalogs = listOf(
-                StremioCatalogRef("movie", "wa-new-digital", "New Digital Releases"),
-                StremioCatalogRef("series", "wa-new-shows", "New Shows"),
             ),
         ),
         StremioAddonConfig(
@@ -1183,7 +1168,7 @@ object StremioAddonClient {
      *  player's preference matching canonicalizes them downstream —
      *  while object/number values previously surfaced as "{}"/"123". */
     private fun normalizeSubtitleLang(raw: String?): String =
-        raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" } ?: "eng"
+        raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" } ?: "und"
 
     // Hoisted out of parseStreamsJson's per-stream loop (were recompiled per entry).
     private val infoHashHexRegex = Regex("^[a-fA-F0-9]{40}$")
