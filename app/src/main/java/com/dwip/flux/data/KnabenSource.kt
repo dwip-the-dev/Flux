@@ -244,7 +244,6 @@ object KnabenSource : Source {
     private fun kindOf(title: String, category: String?): MediaKind = when {
         seasonEpisodeRegex.containsMatchIn(title) -> MediaKind.SERIES
         category != null && tvCategoryRegex.containsMatchIn(category) -> MediaKind.SERIES
-        category != null && category.contains("movie", ignoreCase = true) -> MediaKind.MOVIE
         else -> MediaKind.UNKNOWN
     }
 
