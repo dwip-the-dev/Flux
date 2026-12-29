@@ -926,7 +926,7 @@ object TraktClient {
     ) {
         val idsObj = buildTraktIdsObject(item) ?: return
         val endpoint = if (watched) "/sync/history" else "/sync/history/remove"
-        val body = TraktClient.buildMediaPayload(item.kind, idsObj, season, episode).toString()
+        val body = buildMediaPayload(item.kind, idsObj, season, episode).toString()
         runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
@@ -952,7 +952,7 @@ object TraktClient {
     ) {
         val idsObj = buildTraktIdsObject(item) ?: return
         val endpoint = if (add) "/sync/watchlist" else "/sync/watchlist/remove"
-        val body = TraktClient.buildMediaPayload(item.kind, idsObj, null, null).toString()
+        val body = buildMediaPayload(item.kind, idsObj, null, null).toString()
         runSyncWrite {
             executeAuthorized(
                 clientId = clientId,
