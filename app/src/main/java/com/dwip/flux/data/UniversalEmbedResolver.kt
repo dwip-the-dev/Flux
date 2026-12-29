@@ -94,6 +94,8 @@ object UniversalEmbedResolver {
         extraHeaders: Map<String, String>,
     ): List<StreamOption> {
         if (urls.isEmpty()) return emptyList()
+        val safeUrls = urls.filter { Http.isAcceptableContentUrl(it) }
+        if (safeUrls.isEmpty()) return emptyList()
         val headers = LinkedHashMap<String, String>()
         // Never forward caller-supplied sensitive headers (Cookie, Authorization,
         // tokens) to URLs mined from untrusted embed pages.
@@ -105,8 +107,8 @@ object UniversalEmbedResolver {
             headers["Referer"] = sourcePageUrl
         }
         // Playlists first (adaptive, seekable), then direct files.
-        val ordered = urls.filter { EmbedLinkExtractor.isPlaylist(it) } +
-            urls.filterNot { EmbedLinkExtractor.isPlaylist(it) }
+        val ordered = safeUrls.filter { EmbedLinkExtractor.isPlaylist(it) } +
+            safeUrls.filterNot { EmbedLinkExtractor.isPlaylist(it) }
         return ordered.take(MAX_OPTIONS).map { u ->
             StreamOption(
                 label = label,
@@ -119,7 +121,10 @@ object UniversalEmbedResolver {
     }
 
     private fun linksToOptions(links: List<FileLink>, label: String): List<StreamOption> =
-        links.take(MAX_OPTIONS).mapNotNull { link ->
+        links.filter { l ->
+            val u = l.directUrl?.trim().takeIf { !it.isNullOrBlank() } ?: l.url.trim()
+            u.isNotBlank() && Http.isAcceptableContentUrl(u)
+        }.take(MAX_OPTIONS).mapNotNull { link ->
             val u = link.directUrl?.trim().takeIf { !it.isNullOrBlank() }
                 ?: link.url.trim().takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
