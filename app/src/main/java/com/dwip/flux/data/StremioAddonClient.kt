@@ -1168,7 +1168,7 @@ object StremioAddonClient {
      *  player's preference matching canonicalizes them downstream —
      *  while object/number values previously surfaced as "{}"/"123". */
     private fun normalizeSubtitleLang(raw: String?): String =
-        raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" } ?: "und"
+        raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "null" } ?: "eng"
 
     // Hoisted out of parseStreamsJson's per-stream loop (were recompiled per entry).
     private val infoHashHexRegex = Regex("^[a-fA-F0-9]{40}$")
