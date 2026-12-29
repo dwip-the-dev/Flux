@@ -192,6 +192,7 @@ class DownloadService : Service() {
         // resolved through it; stopping it for a debrid/CDN download would kill an
         // unrelated torrent stream the user may be playing in the UI.
         var usedLocalP2P = initial.url.startsWith("http://127.0.0.1:")
+        var didIncrementP2P = usedLocalP2P
         if (usedLocalP2P) localP2PUsers.incrementAndGet()
         // The resolve phase is inside the try: an escaping throw here used to
         // bypass the FAILED handler entirely, leaving the task DOWNLOADING in
@@ -216,7 +217,10 @@ class DownloadService : Service() {
                     downloadUrl = res.options.firstOrNull()?.url ?: downloadUrl
                     val wasLocalP2P = usedLocalP2P
                     usedLocalP2P = downloadUrl.startsWith("http://127.0.0.1:")
-                    if (usedLocalP2P && !wasLocalP2P) localP2PUsers.incrementAndGet()
+                    if (usedLocalP2P && !wasLocalP2P) {
+                        localP2PUsers.incrementAndGet()
+                        didIncrementP2P = true
+                    }
                 }
                 is ResolveResult.Failure -> {
                     updateTask(initial.id) {
@@ -453,11 +457,13 @@ class DownloadService : Service() {
             }
         } finally {
             cancelCallOnCompletion?.dispose()
-            if (usedLocalP2P && localP2PUsers.decrementAndGet() <= 0) {
-                // Other concurrent downloads may still be streaming from the
-                // phone's local P2P server; only stop it when the last one ends.
-                localP2PUsers.set(0)
-                runCatching { TorrentStreamEngine.stop() }
+            if (didIncrementP2P) {
+                val remaining = localP2PUsers.updateAndGet { v -> if (v <= 1) 0 else v - 1 }
+                if (remaining == 0) {
+                    // Other concurrent downloads may still be streaming from the
+                    // phone's local P2P server; only stop it when the last one ends.
+                    runCatching { TorrentStreamEngine.stop() }
+                }
             }
         }
     }
