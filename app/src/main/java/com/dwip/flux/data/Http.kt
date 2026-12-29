@@ -393,7 +393,8 @@ object Http {
      */
     internal fun hasPrivateDnsAnswer(hostname: String, addresses: List<InetAddress>): Boolean {
         val lower = hostname.lowercase().removeSuffix(".")
-        val isGenuineIpLiteral = lower.contains(':') || (lower.count { it == '.' } == 3 &&
+        val isGenuineIpLiteral = (lower.contains(':') && lower.matches(Regex("^[0-9a-fA-F:]+$"))) ||
+            (lower.count { it == '.' } == 3 &&
             lower.split('.').all { it.isNotEmpty() && it.all { c -> c.isDigit() } && it.toIntOrNull() in 0..255 })
         if (isGenuineIpLiteral || lower.endsWith(".local")) return false
         if (addresses.isEmpty()) return true // fail closed: no answer is not a public answer
@@ -611,7 +612,9 @@ object Http {
             if (raw.location != null) {
                 val nextUrl = parsed.resolve(raw.location)
                     ?: return@withContext Page(current, "", raw.code, lastType)
-                if (isPublicToNonPublicRedirect(parsed, nextUrl)) {
+                if (isPublicToNonPublicRedirect(parsed, nextUrl) ||
+                    (parsed.scheme.equals("https", true) && nextUrl.scheme.equals("http", true))
+                ) {
                     return@withContext Page(current, "", raw.code, lastType)
                 }
                 val next = nextUrl.toString()
@@ -678,7 +681,9 @@ object Http {
 
             if (!location.isNullOrBlank()) {
                 val nextUrl = parsed.resolve(location) ?: break
-                if (isPublicToNonPublicRedirect(parsed, nextUrl)) break
+                if (isPublicToNonPublicRedirect(parsed, nextUrl) ||
+                    (parsed.scheme.equals("https", true) && nextUrl.scheme.equals("http", true))
+                ) break
                 current = nextUrl.toString()
                 ref = refererForNextHop(parsed, nextUrl)
                 continue
@@ -793,7 +798,9 @@ object Http {
             if (!isAcceptableUrlInput(nextUrl.toString())) {
                 return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
             }
-            if (isPublicToNonPublicRedirect(currentUrl, nextUrl)) {
+            if (isPublicToNonPublicRedirect(currentUrl, nextUrl) ||
+                (currentUrl.scheme.equals("https", true) && nextUrl.scheme.equals("http", true))
+            ) {
                 return@withContext ApiResponse(redirectCode, currentUrl.toString(), "", lastHeaders)
             }
             if (!sameOrigin(currentUrl, nextUrl)) {
