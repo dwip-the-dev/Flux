@@ -41,7 +41,7 @@ object KnabenSource : Source {
     private val seedsCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*seeds")
     // "leeches" and "leechers" both occur (our own overview writer emits
     // "leechers"); matching only one silently dropped the other form.
-    private val leechesCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*leech(?:er)?s")
+    private val leechesCountRegex = Regex("(?i)([0-9][0-9,]{0,18})\\s*leech(?:er)?e?s")
     private const val MAX_HITS = 1000
     private const val MAX_OVERVIEW_SCAN_CHARS = 4096
 
@@ -244,6 +244,7 @@ object KnabenSource : Source {
     private fun kindOf(title: String, category: String?): MediaKind = when {
         seasonEpisodeRegex.containsMatchIn(title) -> MediaKind.SERIES
         category != null && tvCategoryRegex.containsMatchIn(category) -> MediaKind.SERIES
+        category != null && category.contains("movie", ignoreCase = true) -> MediaKind.MOVIE
         else -> MediaKind.UNKNOWN
     }
 

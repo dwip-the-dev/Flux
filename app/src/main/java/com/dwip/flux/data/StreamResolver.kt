@@ -538,20 +538,21 @@ class StreamResolver {
         val head = runCatching { Http.head(url, referer = referer) }.getOrNull()
         if (head != null) {
             val finalUrl = head.finalUrl
-            finalUrl.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") }?.let {
+            finalUrl.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") && Http.isAcceptableContentUrl(it) }?.let {
                 return it
             }
-            if (Util.isDirectMedia(finalUrl) || head.contentType?.startsWith("video/") == true || head.contentType?.contains("octet-stream") == true) {
+            if ((Util.isDirectMedia(finalUrl) || head.contentType?.startsWith("video/") == true || head.contentType?.contains("octet-stream") == true) &&
+                Http.isAcceptableContentUrl(finalUrl)) {
                 return finalUrl
             }
-            if (finalUrl != url) return finalUrl
+            if (finalUrl != url && Http.isAcceptableContentUrl(finalUrl)) return finalUrl
         }
         val page = runCatching { Http.get(url, referer = referer) }.getOrNull()
-        page?.directUrl?.let { return it }
-        page?.url?.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") }?.let {
+        page?.directUrl?.takeIf { Http.isAcceptableContentUrl(it) }?.let { return it }
+        page?.url?.toHttpUrlOrNull()?.queryParameter("link")?.takeIf { it.startsWith("http") && Http.isAcceptableContentUrl(it) }?.let {
             return it
         }
-        return page?.body?.let { extractVideoFromHtml(it) }
+        return page?.body?.let { extractVideoFromHtml(it) }?.takeIf { Http.isAcceptableContentUrl(it) }
     }
 
     /**
@@ -589,6 +590,9 @@ class StreamResolver {
         // lift arbitrary schemes/hosts into options without a fetch.
         val parsed = option.url.toHttpUrlOrNull() ?: return
         if (parsed.scheme != "http" && parsed.scheme != "https") return
+        // Drop options pointing at non-public hosts (loopback/link-local/
+        // metadata), keeping RFC1918 content hosts (TorrServe, local debrid).
+        if (Http.isNonPublicHost(parsed.host)) return
         if (!map.containsKey(option.url)) map[option.url] = option
     }
 
@@ -819,7 +823,7 @@ class StreamResolver {
                 val o = decoded.optString("o").trim()
                 if (o.isNotBlank()) {
                     val direct = o.decodeBase64()?.utf8()?.trim()
-                    if (!direct.isNullOrBlank() && direct.startsWith("http")) return direct
+                    if (!direct.isNullOrBlank() && direct.startsWith("http") && Http.isAcceptableContentUrl(direct)) return direct
                 }
 
                 val data = decoded.optString("data").trim()
@@ -873,10 +877,10 @@ class StreamResolver {
         }
 
         Regex("var\\s+reurl\\s*=\\s*[\"']([^\"']+)[\"']").find(html)?.groupValues?.get(1)
-            ?.takeIf { it.startsWith("http") }?.let { return it }
+            ?.takeIf { it.startsWith("http") && Http.isAcceptableContentUrl(it) }?.let { return it }
 
         val hubMatches = HUB_URL_RE.findAll(html).toList()
-        return hubMatches.lastOrNull()?.value
+        return hubMatches.lastOrNull()?.value?.takeIf { Http.isAcceptableContentUrl(it) }
     }
 
     internal fun extractEncryptedCandidates(html: String): List<String> {

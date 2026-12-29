@@ -4592,7 +4592,12 @@ class FluxViewModel : ViewModel() {
         // newer switch (or the startup snapshot) supersedes it.
         val gen = ++profileGeneration
         calendarSeq++
-        // Cross-profile playback state must not survive the switch: a pending
+        detailFetchSeq++
+        streamFetchSeq++
+        resolveSeq++
+        previewSeq++
+        enqueueSeq++
+        personFetchSeq++        // Cross-profile playback state must not survive the switch: a pending
         // Continue Watching resume (with the old profile's stream headers),
         // prefetched options, and detail-target overrides are profile-scoped.
         pendingResumeStream = null
@@ -4607,8 +4612,24 @@ class FluxViewModel : ViewModel() {
         searchDebounceJob?.cancel()
         searchExecJob?.cancel()
         searchPaginationJob?.cancel()
+        homeLoadJob?.cancel()
+        bingePrefetchJob?.cancel()
+        manualStreamJob?.cancel()
+        debridStreamJob?.cancel()
+        resolveJob?.cancel()
+        previewJob?.cancel()
+        enqueueJob?.cancel()
+        traktSyncJob?.cancel()
+        simklSyncJob?.cancel()
+        stremioSyncJob?.cancel()
         detailState = DetailUiState()
         searchState = SearchUiState()
+        traktSyncBusy = false
+        simklSyncBusy = false
+        stremioCoreBusy = false
+        lastProgressPersistMs = 0L
+        lastHistoryPersistMs = 0L
+        lastAdvanceKey = ""
         profileSwitcherOpen = false
         viewModelScope.launch {
             val data = profileReloadMutex.withLock {
