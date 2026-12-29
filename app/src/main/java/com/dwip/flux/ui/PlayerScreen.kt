@@ -1407,7 +1407,7 @@ fun PlayerScreen(
                     headers = currentOption.headers,
                     subtitles = allSubtitles,
                     subtitleStyle = subtitleStyle,
-                    resumePositionMs = if (session.activeIndex == 0 || positionMs > 5_000L) positionMs else 0L,
+                    resumePositionMs = positionMs,
                     resizeMode = resizeMode,
                     speed = speed,
                     startPaused = !playIntent,
