@@ -306,6 +306,5 @@ internal fun TraktClient.traktMediaToItem(obj: JSONObject, kind: MediaKind): Med
     )
 }
 
-fun formatEpisodeKey(season: Int, episode: Int): String =
+fun TraktClient.formatEpisodeKey(season: Int, episode: Int): String =
     "S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}"
-}
