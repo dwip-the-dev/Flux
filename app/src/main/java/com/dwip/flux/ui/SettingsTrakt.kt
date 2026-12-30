@@ -312,287 +312,71 @@ internal fun TraktPanel(
 
         // Card 1: Trakt (folded by default)
         item {
-            LiquidGlassCard(
+            TraktCardSection(
+                connected = connected,
+                username = username,
+                busy = busy,
+                statusMessage = statusMessage,
+                deviceCode = deviceCode,
                 backdrop = backdrop,
-                cornerRadius = 22.dp,
-                lightweight = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp)),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { traktCardOpen = !traktCardOpen },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (connected) "Trakt · Connected (@${username.ifBlank { "user" }})" else "Trakt.tv Sync",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (connected) Color(0xFF6EE7B7) else Color.White,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = if (connected) "Tap to sync or manage account" else "Tap to sign in cleanly (no API key needed)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.textMuted,
-                            )
-                        }
-                        Icon(if (traktCardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = Color.White)
-                    }
-
-                    AnimatedVisibility(visible = traktCardOpen) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (connected) {
-                                LiquidGlassButton(
-                                    onClick = onSyncNow,
-                                    backdrop = backdrop,
-                                    primaryWhite = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Sync & Replace Local from Trakt", color = Color.Black, fontWeight = FontWeight.Bold)
-                                }
-                                LiquidGlassButton(
-                                    onClick = onDisconnect,
-                                    backdrop = backdrop,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Disconnect Trakt", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
-                                }
-                            } else {
-                                val fieldColors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Color.White,
-                                    unfocusedBorderColor = palette.border,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White,
-                                )
-                                Text(
-                                    text = "Create a Trakt app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI}, then paste its Client ID (Secret is optional — without it, sign-in uses PKCE):",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textMuted,
-                                )
-                                OutlinedTextField(value = idText, onValueChange = { idText = it }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(
-                                    value = secretText,
-                                    onValueChange = { secretText = it },
-                                    label = { Text("Trakt Client Secret") },
-                                    singleLine = true,
-                                    colors = fieldColors,
-                                    visualTransformation = if (traktSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                    trailingIcon = {
-                                        IconButton(onClick = { traktSecretVisible = !traktSecretVisible }) {
-                                            Icon(
-                                                imageVector = if (traktSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                contentDescription = if (traktSecretVisible) "Hide Trakt Client Secret" else "Show Trakt Client Secret",
-                                                tint = palette.textMuted,
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                LiquidGlassButton(
-                                    onClick = {
-                                        val cid = idText.trim()
-                                        val sec = secretText.trim()
-                                        if (cid.isBlank()) {
-                                            traktBrowserError = "Enter your Trakt Client ID first (the Secret is optional)."
-                                        } else {
-                                            val url = onPrepareTraktBrowserAuth(cid, sec)
-                                            if (url.isNullOrBlank()) {
-                                                traktBrowserError = "Could not start Trakt sign-in. Check your Client ID."
-                                            } else {
-                                                traktBrowserError = null
-                                                launchTraktAuthInBrowser(context, url)
-                                            }
-                                        }
-                                    },
-                                    backdrop = backdrop,
-                                    primaryWhite = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                    Text("Sign in with Trakt in browser", color = Color.Black, fontWeight = FontWeight.Bold)
-                                }
-                                traktBrowserError?.let { err ->
-                                    Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
-                                }
-                                LiquidGlassButton(
-                                    onClick = onConnectOneTap,
-                                    backdrop = backdrop,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("1-tap in-app sign-in (no API key needed)", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                }
-                                TextButton(onClick = { traktManualOpen = !traktManualOpen }) {
-                                    Text(if (traktManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
-                                }
-                                AnimatedVisibility(visible = traktManualOpen) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                            Text("Pair via trakt.tv/activate", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                        if (deviceCode != null) {
-                                            Text("Code: ${deviceCode.userCode} (${deviceCode.verificationUrl})", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                                        }
-                                        OutlinedTextField(
-                                            value = tokenText,
-                                            onValueChange = { tokenText = it },
-                                            label = { Text("Or Access Token") },
-                                            singleLine = true,
-                                            colors = fieldColors,
-                                            visualTransformation = if (traktTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                            trailingIcon = {
-                                                IconButton(onClick = { traktTokenVisible = !traktTokenVisible }) {
-                                                    Icon(
-                                                        imageVector = if (traktTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                        contentDescription = if (traktTokenVisible) "Hide Trakt Access Token" else "Show Trakt Access Token",
-                                                        tint = palette.textMuted,
-                                                    )
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        LiquidGlassButton(onClick = { if (idText.isNotBlank() && tokenText.isNotBlank()) onConnectToken(idText, secretText, tokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            Text("Connect with Token", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-                            }
-
-                            statusMessage?.let { msg ->
-                                Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
-                            }
-                        }
-                    }
-                }
-            }
+                palette = palette,
+                context = context,
+                traktCardOpen = traktCardOpen,
+                onTraktCardOpenChange = { traktCardOpen = it },
+                traktManualOpen = traktManualOpen,
+                onTraktManualOpenChange = { traktManualOpen = it },
+                idText = idText,
+                onIdTextChange = { idText = it },
+                secretText = secretText,
+                onSecretTextChange = { secretText = it },
+                tokenText = tokenText,
+                onTokenTextChange = { tokenText = it },
+                traktSecretVisible = traktSecretVisible,
+                onTraktSecretVisibleChange = { traktSecretVisible = it },
+                traktTokenVisible = traktTokenVisible,
+                onTraktTokenVisibleChange = { traktTokenVisible = it },
+                traktBrowserError = traktBrowserError,
+                onTraktBrowserErrorChange = { traktBrowserError = it },
+                onPrepareTraktBrowserAuth = onPrepareTraktBrowserAuth,
+                onStartAuth = onStartAuth,
+                onConnectToken = onConnectToken,
+                onConnectOneTap = onConnectOneTap,
+                onSyncNow = onSyncNow,
+                onDisconnect = onDisconnect,
+            )
         }
 
         // Card 2: Simkl Two-Way Sync (folded by default)
         item {
-            LiquidGlassCard(
+            SimklCardSection(
+                simklConnected = simklConnected,
+                simklBusy = simklBusy,
+                simklStatusMessage = simklStatusMessage,
+                simklPinCode = simklPinCode,
                 backdrop = backdrop,
-                cornerRadius = 22.dp,
-                lightweight = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp)),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { simklCardOpen = !simklCardOpen },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (simklConnected) "Simkl Two-Way Sync Connected" else "Simkl Sync",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (simklConnected) Color(0xFF6EE7B7) else Color.White,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text("Tap to pair or manage Simkl", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
-                        }
-                        Icon(if (simklCardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = Color.White)
-                    }
-
-                    AnimatedVisibility(visible = simklCardOpen) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (simklConnected) {
-                                LiquidGlassButton(onClick = onSyncSimklNow, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                                    Text("Sync Library with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
-                                }
-                                LiquidGlassButton(onClick = onDisconnectSimkl, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                    Text("Disconnect Simkl", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
-                                }
-                            } else {
-                                val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                                OutlinedTextField(value = simklIdText, onValueChange = { simklIdText = it }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                                LiquidGlassButton(onClick = {
-                                    if (simklIdText.isNotBlank()) {
-                                        simklWebAuthError = null
-                                        simklWebAuthOpen = true
-                                    } else {
-                                        simklWebAuthError = "Enter your Simkl Client ID first."
-                                    }
-                                }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
-                                    if (simklBusy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                    Text("Sign in with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
-                                }
-                                simklWebAuthError?.let { err ->
-                                    Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
-                                }
-                                TextButton(onClick = { simklManualOpen = !simklManualOpen }) {
-                                    Text(if (simklManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
-                                }
-                                AnimatedVisibility(visible = simklManualOpen) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedTextField(
-                                            value = simklSecretText,
-                                            onValueChange = { simklSecretText = it },
-                                            label = { Text("Simkl Client Secret (optional)") },
-                                            singleLine = true,
-                                            colors = fieldColors,
-                                            visualTransformation = if (simklSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                            trailingIcon = {
-                                                IconButton(onClick = { simklSecretVisible = !simklSecretVisible }) {
-                                                    Icon(
-                                                        imageVector = if (simklSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                        contentDescription = if (simklSecretVisible) "Hide Simkl Client Secret" else "Show Simkl Client Secret",
-                                                        tint = palette.textMuted,
-                                                    )
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                        OutlinedTextField(
-                                            value = simklTokenText,
-                                            onValueChange = { simklTokenText = it },
-                                            label = { Text("Or Simkl Access Token") },
-                                            singleLine = true,
-                                            colors = fieldColors,
-                                            visualTransformation = if (simklTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                            trailingIcon = {
-                                                IconButton(onClick = { simklTokenVisible = !simklTokenVisible }) {
-                                                    Icon(
-                                                        imageVector = if (simklTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                        contentDescription = if (simklTokenVisible) "Hide Simkl Access Token" else "Show Simkl Access Token",
-                                                        tint = palette.textMuted,
-                                                    )
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
-                                            Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-                            }
-                            simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = authStatusColor(it)) }
-                        }
-                    }
-                }
-            }
+                palette = palette,
+                simklCardOpen = simklCardOpen,
+                onSimklCardOpenChange = { simklCardOpen = it },
+                simklManualOpen = simklManualOpen,
+                onSimklManualOpenChange = { simklManualOpen = it },
+                simklIdText = simklIdText,
+                onSimklIdTextChange = { simklIdText = it },
+                simklSecretText = simklSecretText,
+                onSimklSecretTextChange = { simklSecretText = it },
+                simklTokenText = simklTokenText,
+                onSimklTokenTextChange = { simklTokenText = it },
+                simklSecretVisible = simklSecretVisible,
+                onSimklSecretVisibleChange = { simklSecretVisible = it },
+                simklTokenVisible = simklTokenVisible,
+                onSimklTokenVisibleChange = { simklTokenVisible = it },
+                simklWebAuthError = simklWebAuthError,
+                onSimklWebAuthErrorChange = { simklWebAuthError = it },
+                onSimklWebAuthOpenChange = { simklWebAuthOpen = it },
+                onStartSimklAuth = onStartSimklAuth,
+                onConnectSimklToken = onConnectSimklToken,
+                onSyncSimklNow = onSyncSimklNow,
+                onDisconnectSimkl = onDisconnectSimkl,
+            )
         }
 
         // Card 2b: Stremio Account (optional core sync)
@@ -954,6 +738,352 @@ internal fun TraktPanel(
                             fontWeight = FontWeight.Bold,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun TraktCardSection(
+    connected: Boolean,
+    username: String,
+    busy: Boolean,
+    statusMessage: String?,
+    deviceCode: TraktDeviceCode?,
+    backdrop: Backdrop,
+    palette: FluxPalette,
+    context: android.content.Context,
+    traktCardOpen: Boolean,
+    onTraktCardOpenChange: (Boolean) -> Unit,
+    traktManualOpen: Boolean,
+    onTraktManualOpenChange: (Boolean) -> Unit,
+    idText: String,
+    onIdTextChange: (String) -> Unit,
+    secretText: String,
+    onSecretTextChange: (String) -> Unit,
+    tokenText: String,
+    onTokenTextChange: (String) -> Unit,
+    traktSecretVisible: Boolean,
+    onTraktSecretVisibleChange: (Boolean) -> Unit,
+    traktTokenVisible: Boolean,
+    onTraktTokenVisibleChange: (Boolean) -> Unit,
+    traktBrowserError: String?,
+    onTraktBrowserErrorChange: (String?) -> Unit,
+    onPrepareTraktBrowserAuth: (String, String) -> String?,
+    onStartAuth: (String, String) -> Unit,
+    onConnectToken: (String, String, String) -> Unit,
+    onConnectOneTap: () -> Unit,
+    onSyncNow: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    LiquidGlassCard(
+        backdrop = backdrop,
+        cornerRadius = 22.dp,
+        lightweight = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onTraktCardOpenChange(!traktCardOpen) },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (connected) "Trakt · Connected (@${username.ifBlank { "user" }})" else "Trakt.tv Sync",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (connected) Color(0xFF6EE7B7) else Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = if (connected) "Tap to sync or manage account" else "Tap to sign in cleanly (no API key needed)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted,
+                    )
+                }
+                Icon(if (traktCardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = Color.White)
+            }
+
+            AnimatedVisibility(visible = traktCardOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (connected) {
+                        LiquidGlassButton(
+                            onClick = onSyncNow,
+                            backdrop = backdrop,
+                            primaryWhite = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Sync & Replace Local from Trakt", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                        LiquidGlassButton(
+                            onClick = onDisconnect,
+                            backdrop = backdrop,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Disconnect Trakt", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        val fieldColors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = palette.border,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        )
+                        Text(
+                            text = "Create a Trakt app at trakt.tv/oauth/applications with redirect URI ${TraktClient.REDIRECT_URI}, then paste its Client ID (Secret is optional — without it, sign-in uses PKCE):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted,
+                        )
+                        OutlinedTextField(value = idText, onValueChange = { onIdTextChange(it) }, label = { Text("Trakt Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(
+                            value = secretText,
+                            onValueChange = { onSecretTextChange(it) },
+                            label = { Text("Trakt Client Secret") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            visualTransformation = if (traktSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { onTraktSecretVisibleChange(!traktSecretVisible) }) {
+                                    Icon(
+                                        imageVector = if (traktSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (traktSecretVisible) "Hide Trakt Client Secret" else "Show Trakt Client Secret",
+                                        tint = palette.textMuted,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        LiquidGlassButton(
+                            onClick = {
+                                val cid = idText.trim()
+                                val sec = secretText.trim()
+                                if (cid.isBlank()) {
+                                    onTraktBrowserErrorChange("Enter your Trakt Client ID first (the Secret is optional).")
+                                } else {
+                                    val url = onPrepareTraktBrowserAuth(cid, sec)
+                                    if (url.isNullOrBlank()) {
+                                        onTraktBrowserErrorChange("Could not start Trakt sign-in. Check your Client ID.")
+                                    } else {
+                                        onTraktBrowserErrorChange(null)
+                                        launchTraktAuthInBrowser(context, url)
+                                    }
+                                }
+                            },
+                            backdrop = backdrop,
+                            primaryWhite = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (busy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Text("Sign in with Trakt in browser", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                        traktBrowserError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                        }
+                        LiquidGlassButton(
+                            onClick = onConnectOneTap,
+                            backdrop = backdrop,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("1-tap in-app sign-in (no API key needed)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = { onTraktManualOpenChange(!traktManualOpen) }) {
+                            Text(if (traktManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
+                        }
+                        AnimatedVisibility(visible = traktManualOpen) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                LiquidGlassButton(onClick = { if (idText.isNotBlank() && secretText.isNotBlank()) onStartAuth(idText, secretText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                    if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                    Text("Pair via trakt.tv/activate", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                                if (deviceCode != null) {
+                                    Text("Code: ${deviceCode.userCode} (${deviceCode.verificationUrl})", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                                }
+                                OutlinedTextField(
+                                    value = tokenText,
+                                    onValueChange = { onTokenTextChange(it) },
+                                    label = { Text("Or Access Token") },
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    visualTransformation = if (traktTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { onTraktTokenVisibleChange(!traktTokenVisible) }) {
+                                            Icon(
+                                                imageVector = if (traktTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (traktTokenVisible) "Hide Trakt Access Token" else "Show Trakt Access Token",
+                                                tint = palette.textMuted,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                LiquidGlassButton(onClick = { if (idText.isNotBlank() && tokenText.isNotBlank()) onConnectToken(idText, secretText, tokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                    Text("Connect with Token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    statusMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = authStatusColor(msg))
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun SimklCardSection(
+    simklConnected: Boolean,
+    simklBusy: Boolean,
+    simklStatusMessage: String?,
+    simklPinCode: SimklPinCode?,
+    backdrop: Backdrop,
+    palette: FluxPalette,
+    simklCardOpen: Boolean,
+    onSimklCardOpenChange: (Boolean) -> Unit,
+    simklManualOpen: Boolean,
+    onSimklManualOpenChange: (Boolean) -> Unit,
+    simklIdText: String,
+    onSimklIdTextChange: (String) -> Unit,
+    simklSecretText: String,
+    onSimklSecretTextChange: (String) -> Unit,
+    simklTokenText: String,
+    onSimklTokenTextChange: (String) -> Unit,
+    simklSecretVisible: Boolean,
+    onSimklSecretVisibleChange: (Boolean) -> Unit,
+    simklTokenVisible: Boolean,
+    onSimklTokenVisibleChange: (Boolean) -> Unit,
+    simklWebAuthError: String?,
+    onSimklWebAuthErrorChange: (String?) -> Unit,
+    onSimklWebAuthOpenChange: (Boolean) -> Unit,
+    onStartSimklAuth: (String) -> Unit,
+    onConnectSimklToken: (String, String) -> Unit,
+    onSyncSimklNow: () -> Unit,
+    onDisconnectSimkl: () -> Unit,
+) {
+    LiquidGlassCard(
+        backdrop = backdrop,
+        cornerRadius = 22.dp,
+        lightweight = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onSimklCardOpenChange(!simklCardOpen) },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (simklConnected) "Simkl Two-Way Sync Connected" else "Simkl Sync",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (simklConnected) Color(0xFF6EE7B7) else Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text("Tap to pair or manage Simkl", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
+                }
+                Icon(if (simklCardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = Color.White)
+            }
+
+            AnimatedVisibility(visible = simklCardOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (simklConnected) {
+                        LiquidGlassButton(onClick = onSyncSimklNow, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                            Text("Sync Library with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                        LiquidGlassButton(onClick = onDisconnectSimkl, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                            Text("Disconnect Simkl", color = Color(0xFFFF7A7A), fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color.White, unfocusedBorderColor = palette.border, focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                        OutlinedTextField(value = simklIdText, onValueChange = { onSimklIdTextChange(it) }, label = { Text("Simkl Client ID") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                        LiquidGlassButton(onClick = {
+                            if (simklIdText.isNotBlank()) {
+                                onSimklWebAuthErrorChange(null)
+                                onSimklWebAuthOpenChange(true)
+                            } else {
+                                onSimklWebAuthErrorChange("Enter your Simkl Client ID first.")
+                            }
+                        }, backdrop = backdrop, primaryWhite = true, modifier = Modifier.fillMaxWidth()) {
+                            if (simklBusy) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Text("Sign in with Simkl", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                        simklWebAuthError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFF7A7A))
+                        }
+                        TextButton(onClick = { onSimklManualOpenChange(!simklManualOpen) }) {
+                            Text(if (simklManualOpen) "Advanced (manual) ▴" else "Advanced (manual) ▾", color = Color.White)
+                        }
+                        AnimatedVisibility(visible = simklManualOpen) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedTextField(
+                                    value = simklSecretText,
+                                    onValueChange = { onSimklSecretTextChange(it) },
+                                    label = { Text("Simkl Client Secret (optional)") },
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    visualTransformation = if (simklSecretVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { onSimklSecretVisibleChange(!simklSecretVisible) }) {
+                                            Icon(
+                                                imageVector = if (simklSecretVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (simklSecretVisible) "Hide Simkl Client Secret" else "Show Simkl Client Secret",
+                                                tint = palette.textMuted,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                LiquidGlassButton(onClick = { if (simklIdText.isNotBlank()) onStartSimklAuth(simklIdText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (simklPinCode != null) "Enter ${simklPinCode.userCode} at simkl.com/pin" else "Pair via simkl.com/pin", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                                OutlinedTextField(
+                                    value = simklTokenText,
+                                    onValueChange = { onSimklTokenTextChange(it) },
+                                    label = { Text("Or Simkl Access Token") },
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    visualTransformation = if (simklTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { onSimklTokenVisibleChange(!simklTokenVisible) }) {
+                                            Icon(
+                                                imageVector = if (simklTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (simklTokenVisible) "Hide Simkl Access Token" else "Show Simkl Access Token",
+                                                tint = palette.textMuted,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                LiquidGlassButton(onClick = { if (simklIdText.isNotBlank() && simklTokenText.isNotBlank()) onConnectSimklToken(simklIdText, simklTokenText) }, backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                                    Text("Connect Simkl Token", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                    simklStatusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = authStatusColor(it)) }
                 }
             }
         }

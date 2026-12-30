@@ -27,7 +27,6 @@ import {
   proxyStreamUrl,
   resolveDebridTorrent,
   simklScrobble,
-  startFfmpegHls,
   stopFfmpegHls,
   traktScrobble,
 } from '../lib/api';
@@ -35,6 +34,8 @@ import { useFluxStore } from '../store/fluxStore';
 import { safeHref } from '../lib/safeHref';
 import type { IntroSkipSegment, PlayerTarget } from '../types/flux';
 import { SmartImage } from './SmartImage';
+import { formatTime, looksUnfriendlyForBrowser, getNextEpisode } from './playerHelpers';
+import { usePlayerMediaEffect } from './playerMediaEffect';
 
 interface PlayerOverlayProps {
   target: PlayerTarget;
@@ -43,23 +44,6 @@ interface PlayerOverlayProps {
 }
 
 type PlaybackMode = 'direct' | 'remux' | 'transcode';
-
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '0:00';
-  const s = Math.floor(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-  }
-  return `${m}:${String(rem).padStart(2, '0')}`;
-}
-
-function looksUnfriendlyForBrowser(url: string, notWebReady?: boolean): boolean {
-  if (notWebReady) return true;
-  return /\.(mkv|avi|ts|m2ts)(\?|$)/i.test(url);
-}
 
 export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarget, onClose }) => {
   const { state, recordHistory, advanceNextUp, setLiveError } = useFluxStore();
@@ -98,15 +82,7 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
   const [autoAdvanceCount, setAutoAdvanceCount] = useState(0);
   const [showStillWatching, setShowStillWatching] = useState(false);
 
-  const nextEpisode = useMemo(() => {
-    if (!target.episodes || target.episodes.length === 0 || target.season == null || target.episode == null) {
-      return null;
-    }
-    const sorted = [...target.episodes].sort((a, b) => a.season - b.season || a.episode - b.episode);
-    const idx = sorted.findIndex((e) => e.season === target.season && e.episode === target.episode);
-    if (idx >= 0 && idx + 1 < sorted.length) return sorted[idx + 1];
-    return sorted.find((e) => e.season > target.season! || (e.season === target.season && e.episode > target.episode!)) || null;
-  }, [target.episodes, target.season, target.episode]);
+  const nextEpisode = useMemo(() => getNextEpisode(target), [target]);
 
   const activeSkipSegment = useMemo(() => {
     return skipSegments.find((seg) => currentTime >= seg.startSec && currentTime <= seg.endSec) || null;
@@ -227,97 +203,19 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
     };
   }, [playing, chromeVisible, showStillWatching, target.embedUrl]);
 
-  useEffect(() => {
-    if (target.embedUrl) return;
-    let cancelled = false;
-    const video = videoRef.current;
-    const sourceUrl = target.url;
-    if (!video || !sourceUrl) return;
-
-    cleanupPlayback();
-
-    const attachMediaSource = (mediaUrl: string, isHlsUrl: boolean) => {
-      if (cancelled) return;
-      if (isHlsUrl && Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-        });
-        hlsRef.current = hls;
-        hls.loadSource(mediaUrl);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          setStatusText('');
-          if (state.settings.autoplay) {
-            void video.play().catch(() => {});
-          }
-        });
-        hls.on(Hls.Events.ERROR, (_, data) => {
-          if (data.fatal) {
-            if (mode === 'direct') {
-              setMode('remux');
-            } else if (mode === 'remux') {
-              setMode('transcode');
-            } else {
-              setLiveError(`Playback error: ${data.details}`);
-            }
-          }
-        });
-      } else {
-        video.src = mediaUrl;
-        setStatusText('');
-        if (state.settings.autoplay) {
-          void video.play().catch(() => {});
-        }
-      }
-    };
-
-    const start = async () => {
-      if (mode === 'direct') {
-        const proxied = proxyStreamUrl(sourceUrl, target.headers);
-        const isHls = /\.m3u8(\?|$)/i.test(sourceUrl);
-        setStatusText('Loading stream…');
-        attachMediaSource(proxied, isHls);
-      } else {
-        setStatusText(
-          mode === 'transcode'
-            ? 'Starting ffmpeg H.264 transcode…'
-            : 'Starting ffmpeg HLS remux…'
-        );
-        try {
-          const sess = await startFfmpegHls({
-            url: sourceUrl,
-            headers: target.headers,
-            startSec: currentTime > 5 ? currentTime : 0,
-            mode,
-          });
-          if (cancelled) {
-            void stopFfmpegHls(sess.sessionId);
-            return;
-          }
-          ffmpegSessionRef.current = sess.sessionId;
-          attachMediaSource(sess.playlistUrl, true);
-        } catch (err) {
-          if (!cancelled) {
-            const msg = err instanceof Error ? err.message : 'ffmpeg failed';
-            if (mode === 'remux') {
-              setMode('transcode');
-            } else {
-              setStatusText(`Playback failed: ${msg}`);
-              setLiveError(msg);
-            }
-          }
-        }
-      }
-    };
-
-    void start();
-    return () => {
-      cancelled = true;
-      cleanupPlayback();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target.url, target.embedUrl, mode]);
+  usePlayerMediaEffect({
+    target,
+    mode,
+    setMode,
+    videoRef,
+    hlsRef,
+    ffmpegSessionRef,
+    cleanupPlayback,
+    currentTime,
+    autoplay: state.settings.autoplay,
+    setLiveError,
+    setStatusText,
+  });
 
   // Save watch progress every 5s while playing (and stamp embed history on open)
   useEffect(() => {

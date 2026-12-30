@@ -1796,71 +1796,68 @@
     }
   }
 
-  function applyTransferPayload(payload) {
-    if (!isObj(payload)) throw new Error('Invalid transfer payload');
-    var importedAddons = 0;
-    var importedPlugins = 0;
-    var importedLibrary = 0;
-    var importedWatchlist = 0;
-    var importedHistory = 0;
-    var i;
-
-    if (payload.addons instanceof Array) {
-      var seenAddon = {};
-      for (i = 0; i < state.addons.length; i++) {
-        if (state.addons[i] && state.addons[i].manifestUrl) seenAddon[state.addons[i].manifestUrl] = true;
-        if (state.addons[i] && state.addons[i].id) seenAddon[state.addons[i].id] = true;
-      }
-      for (i = 0; i < payload.addons.length; i++) {
-        var a = payload.addons[i];
-        if (!a || typeof a !== 'object') continue;
-        var mUrl = typeof a.manifestUrl === 'string' ? trimStr(a.manifestUrl) : (typeof a.url === 'string' ? trimStr(a.url) : '');
-        if (!mUrl && typeof a.baseUrl !== 'string') continue;
-        var baseUrl = (typeof a.baseUrl === 'string' && a.baseUrl) ? a.baseUrl : mUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
-        var id = a.id || mUrl || baseUrl;
-        if (seenAddon[mUrl] || seenAddon[id]) continue;
-        seenAddon[mUrl] = true;
-        seenAddon[id] = true;
-        state.addons.push({
-          id: id,
-          name: a.name || 'Addon',
-          baseUrl: baseUrl,
-          manifestUrl: mUrl || (baseUrl + '/manifest.json'),
-          description: cleanText(a.description),
-          enabled: a.enabled !== false,
-          supportsMeta: !!a.supportsMeta,
-          supportsStreams: a.supportsStreams !== false,
-          catalogs: (a.catalogs instanceof Array) ? a.catalogs : []
-        });
-        importedAddons += 1;
-      }
-      writeJson(KEYS.addons, state.addons);
+  function importAddonsFromTransfer(payload) {
+    var imported = 0;
+    if (!(payload.addons instanceof Array)) return 0;
+    var seenAddon = {};
+    for (var i = 0; i < state.addons.length; i++) {
+      if (state.addons[i] && state.addons[i].manifestUrl) seenAddon[state.addons[i].manifestUrl] = true;
+      if (state.addons[i] && state.addons[i].id) seenAddon[state.addons[i].id] = true;
     }
-
-    if (payload.plugins instanceof Array) {
-      writeJson(KEYS.plugins, payload.plugins);
-      importedPlugins = payload.plugins.length;
+    for (var i = 0; i < payload.addons.length; i++) {
+      var a = payload.addons[i];
+      if (!a || typeof a !== 'object') continue;
+      var mUrl = typeof a.manifestUrl === 'string' ? trimStr(a.manifestUrl) : (typeof a.url === 'string' ? trimStr(a.url) : '');
+      if (!mUrl && typeof a.baseUrl !== 'string') continue;
+      var baseUrl = (typeof a.baseUrl === 'string' && a.baseUrl) ? a.baseUrl : mUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
+      var id = a.id || mUrl || baseUrl;
+      if (seenAddon[mUrl] || seenAddon[id]) continue;
+      seenAddon[mUrl] = true;
+      seenAddon[id] = true;
+      state.addons.push({
+        id: id,
+        name: a.name || 'Addon',
+        baseUrl: baseUrl,
+        manifestUrl: mUrl || (baseUrl + '/manifest.json'),
+        description: cleanText(a.description),
+        enabled: a.enabled !== false,
+        supportsMeta: !!a.supportsMeta,
+        supportsStreams: a.supportsStreams !== false,
+        catalogs: (a.catalogs instanceof Array) ? a.catalogs : []
+      });
+      imported += 1;
     }
+    writeJson(KEYS.addons, state.addons);
+    return imported;
+  }
 
-    if (isObj(payload.accounts)) {
-      for (var ak in payload.accounts) {
-        if (payload.accounts.hasOwnProperty(ak) && payload.accounts[ak] !== undefined && payload.accounts[ak] !== null && payload.accounts[ak] !== '') {
-          state.accounts[ak] = payload.accounts[ak];
-        }
+  function importPluginsFromTransfer(payload) {
+    if (!(payload.plugins instanceof Array)) return 0;
+    writeJson(KEYS.plugins, payload.plugins);
+    return payload.plugins.length;
+  }
+
+  function importAccountsFromTransfer(payload) {
+    if (!isObj(payload.accounts)) return;
+    for (var ak in payload.accounts) {
+      if (payload.accounts.hasOwnProperty(ak) && payload.accounts[ak] !== undefined && payload.accounts[ak] !== null && payload.accounts[ak] !== '') {
+        state.accounts[ak] = payload.accounts[ak];
       }
-      writeJson(KEYS.accounts, state.accounts);
     }
+    writeJson(KEYS.accounts, state.accounts);
+  }
 
-    if (isObj(payload.settings)) {
-      for (var sk in payload.settings) {
-        if (payload.settings.hasOwnProperty(sk)) {
-          state.settings[sk] = payload.settings[sk];
-        }
+  function importSettingsFromTransfer(payload) {
+    if (!isObj(payload.settings)) return;
+    for (var sk in payload.settings) {
+      if (payload.settings.hasOwnProperty(sk)) {
+        state.settings[sk] = payload.settings[sk];
       }
-      writeJson(KEYS.settings, state.settings);
     }
+    writeJson(KEYS.settings, state.settings);
+  }
 
-    // Preserve extra v2 fields so switching to Modern UI retains everything synced
+  function importExtrasFromTransfer(payload) {
     var extras = readJson(KEYS.extras, {});
     if (!isObj(extras)) extras = {};
     var extraKeys = [
@@ -1869,90 +1866,112 @@
       'dismissedContinueWatchingKeys', 'watchedIds', 'watchedEpisodes',
       'watchedRecords', 'userRatings'
     ];
-    for (i = 0; i < extraKeys.length; i++) {
+    for (var i = 0; i < extraKeys.length; i++) {
       var ek = extraKeys[i];
       if (payload[ek] !== undefined && payload[ek] !== null) {
         extras[ek] = payload[ek];
       }
     }
     writeJson(KEYS.extras, extras);
+  }
 
-    if (payload.library instanceof Array) {
-      var seenLib = {};
-      for (i = 0; i < state.library.length; i++) {
-        if (state.library[i] && state.library[i].id) seenLib[state.library[i].id] = true;
-      }
-      for (i = 0; i < payload.library.length; i++) {
-        var li = payload.library[i];
-        if (!li || !li.id || seenLib[li.id]) continue;
-        seenLib[li.id] = true;
-        state.library.push(li);
-        importedLibrary += 1;
-      }
-      writeJson(KEYS.library, state.library);
+  function importLibraryFromTransfer(payload) {
+    var imported = 0;
+    if (!(payload.library instanceof Array)) return 0;
+    var seenLib = {};
+    for (var i = 0; i < state.library.length; i++) {
+      if (state.library[i] && state.library[i].id) seenLib[state.library[i].id] = true;
     }
+    for (var i = 0; i < payload.library.length; i++) {
+      var li = payload.library[i];
+      if (!li || !li.id || seenLib[li.id]) continue;
+      seenLib[li.id] = true;
+      state.library.push(li);
+      imported += 1;
+    }
+    writeJson(KEYS.library, state.library);
+    return imported;
+  }
 
-    if (payload.watchlist instanceof Array) {
-      var seenWl = {};
-      for (i = 0; i < state.watchlist.length; i++) {
-        var existingWl = state.watchlist[i];
-        var wId = typeof existingWl === 'string' ? existingWl : (existingWl && existingWl.id);
-        if (wId) seenWl[wId] = true;
-      }
-      for (i = 0; i < payload.watchlist.length; i++) {
-        var nw = payload.watchlist[i];
-        var nwId = typeof nw === 'string' ? nw : (nw && nw.id);
-        if (!nwId || seenWl[nwId]) continue;
-        seenWl[nwId] = true;
-        state.watchlist.push(nw);
-        importedWatchlist += 1;
-      }
-      writeJson(KEYS.watchlist, state.watchlist);
+  function importWatchlistFromTransfer(payload) {
+    var imported = 0;
+    if (!(payload.watchlist instanceof Array)) return 0;
+    var seenWl = {};
+    for (var i = 0; i < state.watchlist.length; i++) {
+      var existingWl = state.watchlist[i];
+      var wId = typeof existingWl === 'string' ? existingWl : (existingWl && existingWl.id);
+      if (wId) seenWl[wId] = true;
     }
+    for (var i = 0; i < payload.watchlist.length; i++) {
+      var nw = payload.watchlist[i];
+      var nwId = typeof nw === 'string' ? nw : (nw && nw.id);
+      if (!nwId || seenWl[nwId]) continue;
+      seenWl[nwId] = true;
+      state.watchlist.push(nw);
+      imported += 1;
+    }
+    writeJson(KEYS.watchlist, state.watchlist);
+    return imported;
+  }
 
-    if (payload.history instanceof Array) {
-      var hMap = {};
-      for (i = 0; i < state.history.length; i++) {
-        var eh = state.history[i];
-        if (eh && eh.id) hMap[historyKey(eh.id, eh.episodeId)] = eh;
-      }
-      for (i = 0; i < payload.history.length; i++) {
-        var nh = payload.history[i];
-        if (!nh || !nh.id) continue;
-        var hKey = historyKey(nh.id, nh.episodeId);
-        if (!hMap[hKey] || (nh.at || 0) > (hMap[hKey].at || 0)) {
-          hMap[hKey] = {
-            id: nh.id,
-            imdbId: nh.imdbId || '',
-            type: nh.type || 'movie',
-            title: nh.title || nh.id,
-            poster: nh.poster || '',
-            backdrop: nh.backdrop || '',
-            episodeId: nh.episodeId || '',
-            episodeLabel: nh.episodeLabel || '',
-            season: nh.season !== undefined ? nh.season : null,
-            episode: nh.episode !== undefined ? nh.episode : null,
-            positionSec: nh.positionSec !== undefined ? nh.positionSec : Math.floor((nh.positionMs || 0) / 1000),
-            durationSec: nh.durationSec !== undefined ? nh.durationSec : Math.floor((nh.durationMs || 0) / 1000),
-            at: nh.at || new Date().getTime(),
-            lastStream: nh.lastStream || null
-          };
-          importedHistory += 1;
-        }
-      }
-      var mergedHist = [];
-      for (var hk in hMap) {
-        if (hMap.hasOwnProperty(hk)) mergedHist.push(hMap[hk]);
-      }
-      mergedHist.sort(function (x, y) { return (y.at || 0) - (x.at || 0); });
-      state.history = mergedHist.slice(0, MAX_HISTORY);
-      writeJson(KEYS.history, state.history);
+  function importHistoryFromTransfer(payload) {
+    var imported = 0;
+    if (!(payload.history instanceof Array)) return 0;
+    var hMap = {};
+    for (var i = 0; i < state.history.length; i++) {
+      var eh = state.history[i];
+      if (eh && eh.id) hMap[historyKey(eh.id, eh.episodeId)] = eh;
     }
+    for (var i = 0; i < payload.history.length; i++) {
+      var nh = payload.history[i];
+      if (!nh || !nh.id) continue;
+      var hKey = historyKey(nh.id, nh.episodeId);
+      if (!hMap[hKey] || (nh.at || 0) > (hMap[hKey].at || 0)) {
+        hMap[hKey] = {
+          id: nh.id,
+          imdbId: nh.imdbId || '',
+          type: nh.type || 'movie',
+          title: nh.title || nh.id,
+          poster: nh.poster || '',
+          backdrop: nh.backdrop || '',
+          episodeId: nh.episodeId || '',
+          episodeLabel: nh.episodeLabel || '',
+          season: nh.season !== undefined ? nh.season : null,
+          episode: nh.episode !== undefined ? nh.episode : null,
+          positionSec: nh.positionSec !== undefined ? nh.positionSec : Math.floor((nh.positionMs || 0) / 1000),
+          durationSec: nh.durationSec !== undefined ? nh.durationSec : Math.floor((nh.durationMs || 0) / 1000),
+          at: nh.at || new Date().getTime(),
+          lastStream: nh.lastStream || null
+        };
+        imported += 1;
+      }
+    }
+    var mergedHist = [];
+    for (var hk in hMap) {
+      if (hMap.hasOwnProperty(hk)) mergedHist.push(hMap[hk]);
+    }
+    mergedHist.sort(function (x, y) { return (y.at || 0) - (x.at || 0); });
+    state.history = mergedHist.slice(0, MAX_HISTORY);
+    writeJson(KEYS.history, state.history);
+    return imported;
+  }
+
+  function applyTransferPayload(payload) {
+    if (!isObj(payload)) throw new Error('Invalid transfer payload');
+    var importedAddons = importAddonsFromTransfer(payload);
+    var importedPlugins = importPluginsFromTransfer(payload);
+    importAccountsFromTransfer(payload);
+    importSettingsFromTransfer(payload);
+    importExtrasFromTransfer(payload);
+    var importedLibrary = importLibraryFromTransfer(payload);
+    var importedWatchlist = importWatchlistFromTransfer(payload);
+    var importedHistory = importHistoryFromTransfer(payload);
 
     homeLoaded = false;
     return 'Imported ' + importedAddons + ' addon(s), ' + importedPlugins + ' plugin(s), ' +
       importedLibrary + ' library, ' + importedWatchlist + ' watchlist, and ' + importedHistory + ' history item(s).';
   }
+
 
   function startQrSession() {
     stopQrPolling();

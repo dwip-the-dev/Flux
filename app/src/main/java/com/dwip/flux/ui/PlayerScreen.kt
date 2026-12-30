@@ -367,9 +367,10 @@ fun PlayerScreen(
     val holdSpeedActiveState = remember { mutableStateOf(false) }
     // Exo-only selected video format for the stream-info panel; keyed so an
     // engine/source switch clears the previous engine's stale values.
-    var selectedVideoFormat by remember(currentOption.url, activeEngine) {
+    val selectedVideoFormatState = remember(currentOption.url, activeEngine) {
         mutableStateOf<SelectedVideoFormat?>(null)
     }
+    var selectedVideoFormat by selectedVideoFormatState
     // Back closes only the topmost open picker (sync > track > server), playback
     // continues. Disabled when no picker is open, so MainActivity's PLAYER-layer
     // BackHandler still exits the player. Locked exception: the first back
@@ -504,9 +505,12 @@ fun PlayerScreen(
     // Keyed per episode, NOT per source url: a failover mid-episode must not
     // reset the accumulator (flaky sources would otherwise never reach the
     // prompt threshold) or dismiss a showing prompt unanswered.
-    var stillWatchingAccumMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(0L) }
-    var stillWatchingPrompted by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
-    var showStillWatching by remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    val stillWatchingAccumMsState = remember(session.item.id, session.episodeLabel) { mutableLongStateOf(0L) }
+    var stillWatchingAccumMs by stillWatchingAccumMsState
+    val stillWatchingPromptedState = remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    var stillWatchingPrompted by stillWatchingPromptedState
+    val showStillWatchingState = remember(session.item.id, session.episodeLabel) { mutableStateOf(false) }
+    var showStillWatching by showStillWatchingState
     // Keyed per episode (like preferredSubHint above) so failover to another
     // source of the same episode keeps the chosen external subtitle instead of
     // silently dropping captions. AI-synced files are cleared on source change.
@@ -544,20 +548,27 @@ fun PlayerScreen(
     var sleepTimerMinutes by sleepTimerMinutesState
     val sleepTimerAccumMsState = remember { mutableLongStateOf(0L) }
     var sleepTimerAccumMs by sleepTimerAccumMsState
-    var showSleepEndedChip by remember { mutableStateOf(false) }
+    val showSleepEndedChipState = remember { mutableStateOf(false) }
+    var showSleepEndedChip by showSleepEndedChipState
     // Shared by the double-tap seek zones and the +/-10s transport orbs so a
     // streak can continue across either surface.
     val escalatingSkipTracker = remember { EscalatingSkipTracker() }
-    var lastProgressAtMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    var firedStallKey by remember { mutableStateOf<String?>(null) }
-    var firedStallPosMs by remember { mutableLongStateOf(-1L) }
-    var firedStallAtMs by remember { mutableLongStateOf(0L) }
+    val lastProgressAtMsState = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var lastProgressAtMs by lastProgressAtMsState
+    val firedStallKeyState = remember { mutableStateOf<String?>(null) }
+    var firedStallKey by firedStallKeyState
+    val firedStallPosMsState = remember { mutableLongStateOf(-1L) }
+    var firedStallPosMs by firedStallPosMsState
+    val firedStallAtMsState = remember { mutableLongStateOf(0L) }
+    var firedStallAtMs by firedStallAtMsState
     // Consecutive reported positions (not the displayed positionMs, which
     // is deliberately held at the resume target/scrub position while the
     // engine catches up) drive stall-progress detection.
-    var lastReportedPosMs by remember(currentOption.url, activeEngine) { mutableStateOf<Long?>(null) }
+    val lastReportedPosMsState = remember(currentOption.url, activeEngine) { mutableStateOf<Long?>(null) }
+    var lastReportedPosMs by lastReportedPosMsState
     // Last position actually persisted by the throttled progress save.
-    var lastSavedProgressPosMs by remember(session.item.id, session.episodeLabel) { mutableStateOf<Long?>(null) }
+    val lastSavedProgressPosMsState = remember(session.item.id, session.episodeLabel) { mutableStateOf<Long?>(null) }
+    var lastSavedProgressPosMs by lastSavedProgressPosMsState
     // Last automatic-failover signature/time, debouncing error flapping.
     var lastFailoverKey by remember { mutableStateOf<String?>(null) }
     var lastFailoverAtMs by remember { mutableLongStateOf(0L) }
@@ -565,19 +576,25 @@ fun PlayerScreen(
 
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
     val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
-    var gestureHudIsBrightness by remember { mutableStateOf(false) }
-    var gestureHudVisible by remember { mutableStateOf(false) }
-    var gestureHudValue by remember { mutableFloatStateOf(0.5f) }
-    var brightnessLevel by remember {
+    val gestureHudIsBrightnessState = remember { mutableStateOf(false) }
+    var gestureHudIsBrightness by gestureHudIsBrightnessState
+    val gestureHudVisibleState = remember { mutableStateOf(false) }
+    var gestureHudVisible by gestureHudVisibleState
+    val gestureHudValueState = remember { mutableFloatStateOf(0.5f) }
+    var gestureHudValue by gestureHudValueState
+    val brightnessLevelState = remember {
         mutableFloatStateOf(
             activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.5f,
         )
     }
-    var volumeLevel by remember {
+    var brightnessLevel by brightnessLevelState
+    val volumeLevelState = remember {
         mutableFloatStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat())
     }
+    var volumeLevel by volumeLevelState
 
-    var togglePlayPause by remember { mutableStateOf<() -> Unit>({}) }
+    val togglePlayPauseState = remember { mutableStateOf<() -> Unit>({}) }
+    var togglePlayPause by togglePlayPauseState
     val seekToFnState = remember { mutableStateOf<(Long) -> Unit>({}) }
     var seekToFn by seekToFnState
     val setSpeedFnState = remember { mutableStateOf<(Float) -> Unit>({}) }
@@ -586,7 +603,8 @@ fun PlayerScreen(
     var selectTrackFn by selectTrackFnState
     val selectExternalSubFnState = remember { mutableStateOf<(SubtitleTrack) -> Unit>({}) }
     var selectExternalSubFn by selectExternalSubFnState
-    var setPausedFn by remember { mutableStateOf<(Boolean) -> Unit>({}) }
+    val setPausedFnState = remember { mutableStateOf<(Boolean) -> Unit>({}) }
+    var setPausedFn by setPausedFnState
 
     // Intent-first play/pause: record the intent synchronously (engine polls
     // lag up to 500ms and would otherwise resurrect the old intent), then
@@ -980,120 +998,32 @@ fun PlayerScreen(
         }
     }
 
-    // Stall watchdog: both engines report buffering+position via onStateUpdate, so a
-    // polling parent loop can fail over when intended playback makes no progress.
-    // lastProgressAtMs is refreshed on real progress (onStateUpdate) and whenever we
-    // are not in buffering+playing, so the 20s window measures continuous intended buffering.
-    LaunchedEffect(currentOption.url) {
-        firedStallKey = null
-        firedStallPosMs = -1L
-        lastProgressAtMs = SystemClock.elapsedRealtime()
-        // The progress clock is refreshed by real position progress (in
-        // onStateUpdate), never by merely leaving the buffering+playing
-        // state: engines flap the buffering flag around cache/underrun
-        // boundaries, and resetting on every 1s sample outside the state
-        // would let a permanently stuck position ride those flaps forever
-        // without ever reaching the stall threshold. A fresh window is
-        // granted only when playback was actually paused (or at start):
-        // leaving buffering while still playing keeps the existing clock,
-        // which real progress keeps refreshing.
-        var wasStallCandidate = false
-        var stallWindowResetPending = true
-        while (true) {
-            delay(1_000L)
-            val stallCandidate = isPlaying && isBuffering
-            if (stallCandidate && !wasStallCandidate && stallWindowResetPending) {
-                lastProgressAtMs = SystemClock.elapsedRealtime()
-                stallWindowResetPending = false
-            }
-            if (!stallCandidate && wasStallCandidate && !isPlaying) {
-                stallWindowResetPending = true
-            }
-            wasStallCandidate = stallCandidate
-            if (!stallCandidate) {
-                continue
-            }
-            val nowMs = SystemClock.elapsedRealtime()
-            val stallAfterMs = PlayerStallWatchdog.stallAfterMsFor(currentOption.url)
-            if (PlayerStallWatchdog.isStalled(
-                    isBuffering, isPlaying, nowMs, lastProgressAtMs, stallAfterMs,
-                )
-            ) {
-                val stallKey = "${currentOption.url}@${positionMs / 2_000L}"
-                // Re-arm if a previous firing was swallowed (e.g. the VM's
-                // failover dedupe guard blocked it): without this, the latch
-                // would suppress every later firing at this frozen position
-                // and playback would spin forever.
-                if (firedStallKey == stallKey && firedStallAtMs > 0L &&
-                    nowMs - firedStallAtMs > stallAfterMs
-                ) {
-                    firedStallKey = null
-                    firedStallPosMs = -1L
-                    firedStallAtMs = 0L
-                }
-                if (firedStallKey != stallKey && playerError == null && !latestSession.switchingSource) {
-                    firedStallKey = stallKey
-                    firedStallPosMs = positionMs
-                    firedStallAtMs = nowMs
-                    latestHandleEngineFatalError("Playback stalled — switching…")
-                }
-            }
-        }
-    }
-
-    // Still-watching prompt: accumulate actual playing time (not buffering)
-    // and pause once the threshold is crossed until the user confirms.
-    // The pause is intent-based: if the user paused within the last engine
-    // poll (<500ms ago, isPlaying still reports playing) a toggle here would
-    // RESUME behind the dialog and Continue would then re-pause. Guarding
-    // on the optimistic playIntent (and applying via setPaused) makes the
-    // prompt a no-op in that window; accumulation also requires intent so
-    // the lag tick doesn't count paused time.
-    LaunchedEffect(currentOption.url) {
-        while (true) {
-            delay(1_000L)
-            if (isPlaying && playIntent && !isBuffering && !showStillWatching && !controlsLocked) {
-                stillWatchingAccumMs += 1_000L
-                if (StillWatchingPolicy.shouldPrompt(stillWatchingAccumMs, stillWatchingPrompted) &&
-                    PlaybackIntentPolicy.shouldPauseForStillWatching(playIntent, showStillWatching)
-                ) {
-                    stillWatchingPrompted = true
-                    showStillWatching = true
-                    latestApplyPausedIntent(true)
-                }
-            }
-        }
-    }
-
-    // Sleep timer: counts playing time only (paused/buffering suspends the
-    // countdown without cancelling; picking a new timer resets it). On
-    // expiry playback pauses intent-first and a dismissible chip shows —
-    // the next 5s pause curtain does not cancel the timer interpretation,
-    // and resuming playback clears the chip (see applyPausedIntent).
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(1_000L)
-            val minutes = sleepTimerMinutes
-            if (minutes > 0 && SleepTimerPolicy.shouldCount(isPlaying, isBuffering, playIntent)) {
-                sleepTimerAccumMs = SleepTimerPolicy.advanceAccumulated(
-                    sleepTimerAccumMs, 1_000L, counts = true,
-                )
-                if (SleepTimerPolicy.shouldExpire(
-                        SleepTimerPolicy.durationMsForMinutes(minutes), sleepTimerAccumMs,
-                    )
-                ) {
-                    sleepTimerMinutes = 0
-                    sleepTimerAccumMs = SleepTimerPolicy.accumulatedAfterPick()
-                    showSleepTimerPicker = false
-                    showTrackPicker = false
-                    showSleepEndedChip = true
-                    showControls = true
-                    controlsInteractionTick++
-                    latestApplyPausedIntent(true)
-                }
-            }
-        }
-    }
+    PlayerTimers(
+        currentOption = currentOption,
+        positionMsState = positionMsState,
+        isPlayingState = isPlayingState,
+        isBufferingState = isBufferingState,
+        playIntentState = playIntentState,
+        playerErrorState = playerErrorState,
+        controlsLockedState = controlsLockedState,
+        showStillWatchingState = showStillWatchingState,
+        stillWatchingAccumMsState = stillWatchingAccumMsState,
+        stillWatchingPromptedState = stillWatchingPromptedState,
+        sleepTimerMinutesState = sleepTimerMinutesState,
+        sleepTimerAccumMsState = sleepTimerAccumMsState,
+        showSleepTimerPickerState = showSleepTimerPickerState,
+        showTrackPickerState = showTrackPickerState,
+        showSleepEndedChipState = showSleepEndedChipState,
+        showControlsState = showControlsState,
+        controlsInteractionTickState = controlsInteractionTickState,
+        lastProgressAtMsState = lastProgressAtMsState,
+        firedStallKeyState = firedStallKeyState,
+        firedStallPosMsState = firedStallPosMsState,
+        firedStallAtMsState = firedStallAtMsState,
+        session = session,
+        handleEngineFatalError = handleEngineFatalError,
+        applyPausedIntent = ::applyPausedIntent,
+    )
 
     // Re-apply the built-in subtitle choice / subs-off when tracks arrive on
     // a fresh engine (or source). External subs take precedence: MPV
@@ -1430,198 +1360,46 @@ fun PlayerScreen(
     ) {
         // Live playing TextureView video + ambient fallback inside layerBackdrop so ALL glass overlays & menus refract live video.
         // Gated by glassCaptureActive above: no visible glass -> no per-frame capture of the video surface.
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (glassCaptureActive) Modifier.layerBackdrop(glassBackdrop) else Modifier),
-        ) {
-            // An engine view (Exo/MPV/VLC, all fillMaxSize) is always composed
-            // in this Box below, so backdrop/poster artwork under it is never
-            // visible — don't decode/draw it (artworkUrl = null). The
-            // wallpaper's black gradient still shows through any transparent
-            // letterbox, exactly as before.
-            AmbientAuroraWallpaper(
-                artworkUrl = null,
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            if (activeEngine == ActiveEngine.EXO) {
-                ExoEngineView(
-                    url = currentOption.url,
-                    isHls = currentOption.isHls,
-                    headers = currentOption.headers,
-                    subtitles = allSubtitles,
-                    subtitleStyle = subtitleStyle,
-                    resumePositionMs = positionMs,
-                    resizeMode = resizeMode,
-                    speed = speed,
-                    startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
-                    onStateUpdate = { playing, buffering, pos, buf, dur ->
-                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
-                        lastReportedPosMs = pos
-                        if (playing && progressed) {
-                            lastProgressAtMs = SystemClock.elapsedRealtime()
-                            val firedPos = firedStallPosMs
-                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
-                                firedStallKey = null
-                                firedStallPosMs = -1L
-                                firedStallAtMs = 0L
-                            }
-                        }
-                        isPlaying = playing
-                        playIntent = PlaybackIntentPolicy.reconciledIntent(
-                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
-                        )
-                        isBuffering = buffering
-                        if (acceptReportedPosition(pos, buffering)) {
-                            positionMs = pos.coerceAtLeast(0L)
-                        }
-                        bufferedMs = buf.coerceAtLeast(0L)
-                        if (dur > 0L) durationMs = dur
-                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
-                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
-                        }
-                    },
-                    onTracksChanged = { tracks = it },
-                    onVideoFormatChanged = { selectedVideoFormat = it },
-                    onChaptersChanged = { chapters = it },
-                    onDecoderUnsupported = { audioHint ->
-                        Log.w("FluxPlayer", "ExoPlayer unsupported codec/audio ($audioHint), switching to libmpv automatically")
-                        if (!audioHint.isNullOrBlank()) preferredAudioHint = audioHint
-                        playerError = null
-                        isBuffering = true
-                        resetStallWatchdog()
-                        activeEngine = ActiveEngine.MPV
-                    },
-                    onFatalError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
-                        togglePlayPause = toggle
-                        seekToFn = seek
-                        setSpeedFn = spd
-                        selectTrackFn = selectTrk
-                        selectExternalSubFn = selectExt
-                        setPausedFn = setPaused
-                    },
-                )
-            } else if (activeEngine == ActiveEngine.MPV) {
-                MpvEngineView(
-                    url = currentOption.url,
-                    headers = currentOption.headers,
-                    subtitles = allSubtitles,
-                    subtitleStyle = subtitleStyle,
-                    subDelaySec = subDelaySec,
-                    playerAudioConfig = playerAudioConfig,
-                    resumePositionMs = positionMs,
-                    preferredAudioHint = preferredAudioHint,
-                    activeExternalSub = activeExternalSub,
-                    resizeMode = resizeMode,
-                    speed = speed,
-                    startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
-                    onStateUpdate = { playing, buffering, pos, dur ->
-                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
-                        lastReportedPosMs = pos
-                        if (playing && progressed) {
-                            lastProgressAtMs = SystemClock.elapsedRealtime()
-                            val firedPos = firedStallPosMs
-                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
-                                firedStallKey = null
-                                firedStallPosMs = -1L
-                                firedStallAtMs = 0L
-                            }
-                        }
-                        isPlaying = playing
-                        playIntent = PlaybackIntentPolicy.reconciledIntent(
-                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
-                        )
-                        isBuffering = buffering
-                        if (acceptReportedPosition(pos, buffering)) {
-                            positionMs = pos.coerceAtLeast(0L)
-                        }
-                        // libmpv reports no cache-ahead position here; mirror the
-                        // played position so a previous engine's bufferedMs
-                        // (e.g. ExoPlayer near-end) doesn't stay stuck on screen.
-                        bufferedMs = pos.coerceAtLeast(0L)
-                        if (dur > 0L) durationMs = dur
-                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
-                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
-                        }
-                    },
-                    onTracksChanged = { tracks = it },
-                    onChaptersChanged = { chapters = it },
-                    onError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
-                        togglePlayPause = toggle
-                        seekToFn = seek
-                        setSpeedFn = spd
-                        selectTrackFn = selectTrk
-                        selectExternalSubFn = selectExt
-                        setPausedFn = setPaused
-                    },
-                )
-            } else {
-                VlcEngineView(
-                    url = currentOption.url,
-                    headers = currentOption.headers,
-                    subtitles = allSubtitles,
-                    resumePositionMs = positionMs,
-                    speed = speed,
-                    startPaused = !playIntent,
-                    audioOnly = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying,
-                    muted = lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && !lanCastUi.audioToPhone,
-                    activeExternalSub = activeExternalSub,
-                    onExternalSubUnsupported = {
-                        // VLC addSlave didn't stick; libmpv hot-adds instead.
-                        if (activeEngine == ActiveEngine.VLC) activeEngine = ActiveEngine.MPV
-                    },
-                    onStateUpdate = { playing, buffering, pos, dur ->
-                        val progressed = StallProgressPolicy.isProgress(lastReportedPosMs, pos)
-                        lastReportedPosMs = pos
-                        if (playing && progressed) {
-                            lastProgressAtMs = SystemClock.elapsedRealtime()
-                            val firedPos = firedStallPosMs
-                            if (firedStallKey != null && firedPos >= 0L && abs(pos - firedPos) > 2_000L) {
-                                firedStallKey = null
-                                firedStallPosMs = -1L
-                                firedStallAtMs = 0L
-                            }
-                        }
-                        isPlaying = playing
-                        playIntent = PlaybackIntentPolicy.reconciledIntent(
-                            playIntent, playing, playIntentChangedAtMs, SystemClock.elapsedRealtime(),
-                        )
-                        isBuffering = buffering
-                        if (acceptReportedPosition(pos, buffering)) {
-                            positionMs = pos.coerceAtLeast(0L)
-                        }
-                        // libVLC reports no cache-ahead position here; mirror
-                        // the played position (see the libmpv note above).
-                        bufferedMs = pos.coerceAtLeast(0L)
-                        if (dur > 0L) durationMs = dur
-                        if (ProgressSavePolicy.shouldSave(lastSavedProgressPosMs, pos, playing)) {
-                            lastSavedProgressPosMs = pos.coerceAtLeast(0L)
-                            onSaveProgress(session.item, pos.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), session.episodeLabel)
-                        }
-                    },
-                    onTracksChanged = { tracks = it },
-                    onChaptersChanged = { chapters = it },
-                    onFatalError = handleEngineFatalError,
-                    onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
-                        togglePlayPause = toggle
-                        seekToFn = seek
-                        setSpeedFn = spd
-                        selectTrackFn = selectTrk
-                        selectExternalSubFn = selectExt
-                        setPausedFn = setPaused
-                    },
-                )
-            }
-        }
+        PlayerEngineHost(
+            glassCaptureActive = glassCaptureActive,
+            glassBackdrop = glassBackdrop,
+            activeEngineState = activeEngineState,
+            currentOption = currentOption,
+            allSubtitles = allSubtitles,
+            subtitleStyle = subtitleStyle,
+            resizeModeState = resizeModeState,
+            speedState = speedState,
+            playIntentState = playIntentState,
+            lanCastUi = lanCastUi,
+            positionMsState = positionMsState,
+            preferredAudioHintState = preferredAudioHintState,
+            isPlayingState = isPlayingState,
+            isBufferingState = isBufferingState,
+            lastReportedPosMsState = lastReportedPosMsState,
+            lastProgressAtMsState = lastProgressAtMsState,
+            firedStallKeyState = firedStallKeyState,
+            firedStallPosMsState = firedStallPosMsState,
+            firedStallAtMsState = firedStallAtMsState,
+            bufferedMsState = bufferedMsState,
+            durationMsState = durationMsState,
+            lastSavedProgressPosMsState = lastSavedProgressPosMsState,
+            tracksState = tracksState,
+            chaptersState = chaptersState,
+            selectedVideoFormatState = selectedVideoFormatState,
+            playerErrorState = playerErrorState,
+            togglePlayPauseState = togglePlayPauseState,
+            seekToFnState = seekToFnState,
+            setSpeedFnState = setSpeedFnState,
+            selectTrackFnState = selectTrackFnState,
+            selectExternalSubFnState = selectExternalSubFnState,
+            setPausedFnState = setPausedFnState,
+            activeExternalSubState = activeExternalSubState,
+            acceptReportedPosition = ::acceptReportedPosition,
+            resetStallWatchdog = ::resetStallWatchdog,
+            handleEngineFatalError = handleEngineFatalError,
+            session = session,
+            onSaveProgress = onSaveProgress,
+        )
 
         // LAN-cast mirror: while the PC page is connected the phone screen
         // stays black (VLC-style) — engines also disable their video track in
@@ -1630,13 +1408,7 @@ fun PlayerScreen(
         // against this phone's sound by 100ms steps (tap the value to
         // re-zero). The rest of the black surface stays non-clickable, so
         // taps still reach the gesture layer.
-        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-            )
-        }
+        LanCastBlackMirror(lanCastUi = lanCastUi)
 
         // Gesture layer (Tap = show/hide HUD · Double-tap L/R = escalating
         // -10s..-180s / +10s..+180s · Press-and-hold = temporary 2x ·
@@ -1646,233 +1418,50 @@ fun PlayerScreen(
         // do nothing. The full-screen unlock blocker near the end of this Box
         // normally intercepts locked touches first; these checks are the
         // handler-level gate for anything that still reaches this layer.
-        val latestMaxVolume by rememberUpdatedState(maxVolume)
-        val latestControlsLocked by rememberUpdatedState(controlsLocked)
-        // Full-screen modals own their touches (their own handlers above this
-        // layer still fire). Without this gate, taps/drags on areas that do
-        // not consume them (sources drawer card, dim backdrop outside a
-        // panel) fall through and seek / change volume or brightness behind
-        // the modal; the error card gets the same guard. The pause curtain
-        // is deliberately excluded: it is the idle paused state (its own
-        // tap-to-show-controls still owns taps), not a modal the user opened.
-        val latestGesturesBlocked by rememberUpdatedState(
-            showServerPicker || showTrackPicker || showChapters || showStreamInfo ||
-                showSleepTimerPicker || showStillWatching || playerError != null,
-        )
-        var dragZone by remember { mutableStateOf(GestureZonePolicy.Zone.NONE) }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        // Release of the press restores the pre-hold speed. A
-                        // short tap/double-tap releases before any long-press
-                        // fired, so stopHoldSpeed() is a no-op there and tap /
-                        // double-tap recognition is unaffected; the long-press
-                        // timeout (~500ms stationary) is what separates a hold
-                        // from the first half of a double-tap.
-                        onPress = {
-                            // finally guarantees the restore even if the
-                            // detector cancels this press scope on up/cancel.
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                stopHoldSpeed()
-                            }
-                        },
-                        onLongPress = {
-                            if (!latestControlsLocked && !latestGesturesBlocked) startHoldSpeed()
-                        },
-                        onTap = {
-                            if (latestControlsLocked) {
-                                // Locked: single tap does nothing — the lock
-                                // blocker requires a double-tap (see
-                                // tryUnlockOnDoubleTap); onDoubleTap below
-                                // unlocks if a gesture ever reaches here.
-                            } else if (!latestGesturesBlocked) {
-                                showControls = !showControls
-                            }
-                        },
-                        onDoubleTap = { offset ->
-                            if (latestControlsLocked) {
-                                setControlsLocked(false)
-                            } else if (!latestGesturesBlocked) {
-                                // Escalating steps (10s -> 30s -> 60s -> 180s
-                                // on rapid same-side taps) via the shared
-                                // tracker; the pulse label shows the step used.
-                                performEscalatingSkip(if (offset.x < size.width / 2f) -1 else 1)
-                            }
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragStart = { startOffset ->
-                            if (!latestControlsLocked && !latestGesturesBlocked) {
-                                // A real drag wins over a hold in progress:
-                                // end the 2x boost before brightness/volume.
-                                stopHoldSpeed()
-                                // Only the outer quarters are brightness/volume
-                                // zones (see GestureZonePolicy); a drag starting
-                                // in the middle band stays inert — no HUD, no
-                                // value change, no accidental wake.
-                                val zone = GestureZonePolicy.zoneFor(startOffset.x, size.width.toFloat())
-                                dragZone = zone
-                                if (zone == GestureZonePolicy.Zone.NONE) return@detectVerticalDragGestures
-                                controlsInteractionTick++
-                                gestureHudIsBrightness = zone == GestureZonePolicy.Zone.BRIGHTNESS
-                                if (zone == GestureZonePolicy.Zone.BRIGHTNESS) {
-                                    val current = activity?.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: brightnessLevel
-                                    brightnessLevel = current
-                                    gestureHudValue = current
-                                } else {
-                                    val volFrac = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / latestMaxVolume.toFloat()
-                                    volumeLevel = volFrac
-                                    gestureHudValue = volFrac
-                                    // Muted at gesture start: auto-enable subs.
-                                    if (volFrac <= 0f) {
-                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
-                                    }
-                                }
-                                gestureHudVisible = true
-                            }
-                        },
-                        onVerticalDrag = { _, dragAmount ->
-                            if (dragZone != GestureZonePolicy.Zone.NONE && !latestControlsLocked && !latestGesturesBlocked) {
-                                val delta = -dragAmount / (size.height * 0.62f).coerceAtLeast(1f)
-                                if (dragZone == GestureZonePolicy.Zone.BRIGHTNESS) {
-                                    val next = (brightnessLevel + delta).coerceIn(0.02f, 1f)
-                                    brightnessLevel = next
-                                    gestureHudValue = next
-                                    activity?.window?.let { w ->
-                                        val lp = w.attributes
-                                        lp.screenBrightness = next
-                                        w.attributes = lp
-                                    }
-                                } else {
-                                    val next = (volumeLevel + delta).coerceIn(0f, 1f)
-                                    volumeLevel = next
-                                    gestureHudValue = next
-                                    val targetInt = (next * latestMaxVolume).roundToInt().coerceIn(0, latestMaxVolume)
-                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
-                                    // Dragged to muted: auto-enable subs (Apple TV-style).
-                                    if (targetInt == 0) {
-                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
-                                    }
-                                }
-                                gestureHudVisible = true
-                            }
-                        },
-                        // Reset the zone when the gesture ends, or the NEXT
-                        // drag (e.g. one starting in the middle band) would
-                        // inherit this zone and keep changing the value.
-                        // Also hide the HUD so it does not linger.
-                        onDragEnd = {
-                            dragZone = GestureZonePolicy.Zone.NONE
-                            gestureHudVisible = false
-                        },
-                        onDragCancel = {
-                            dragZone = GestureZonePolicy.Zone.NONE
-                            gestureHudVisible = false
-                        },
-                    )
-                },
+        PlayerGestureLayer(
+            maxVolume = maxVolume,
+            controlsLockedState = controlsLockedState,
+            showServerPickerState = showServerPickerState,
+            showTrackPickerState = showTrackPickerState,
+            showChaptersState = showChaptersState,
+            showStreamInfoState = showStreamInfoState,
+            showSleepTimerPickerState = showSleepTimerPickerState,
+            showStillWatchingState = showStillWatchingState,
+            playerErrorState = playerErrorState,
+            showControlsState = showControlsState,
+            brightnessLevelState = brightnessLevelState,
+            volumeLevelState = volumeLevelState,
+            gestureHudIsBrightnessState = gestureHudIsBrightnessState,
+            gestureHudVisibleState = gestureHudVisibleState,
+            gestureHudValueState = gestureHudValueState,
+            startHoldSpeed = ::startHoldSpeed,
+            stopHoldSpeed = ::stopHoldSpeed,
+            performEscalatingSkip = ::performEscalatingSkip,
+            maybeAutoEnableSubtitles = ::maybeAutoEnableSubtitles,
+            activity = activity,
+            audioManager = audioManager,
+            controlsInteractionTickState = controlsInteractionTickState,
         )
 
         // A/V sync stepper: composed AFTER the gesture layer so its taps
         // win hit-testing (the black overlay itself stays above).
-        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying && lanCastUi.audioToPhone) {
-                    LiquidGlassCard(
-                        backdrop = glassBackdrop,
-                        cornerRadius = 100.dp,
-                        frosted = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 108.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            LiquidGlassOrb(
-                                onClick = {
-                                    onLanManualSyncAdjust(-100)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                modifier = Modifier.semantics { contentDescription = "Picture earlier" },
-                                size = 36.dp,
-                                enabled = lanCastUi.manualSyncMs > -3_000,
-                            ) {
-                                Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White.copy(alpha = if (lanCastUi.manualSyncMs <= -3_000) 0.35f else 1f))
-                            }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .semantics { contentDescription = "Reset A/V sync" }
-                                    .clickable {
-                                        onLanManualSyncAdjust(-lanCastUi.manualSyncMs)
-                                        controlsInteractionTick++
-                                    },
-                            ) {
-                                Text(
-                                    text = String.format(Locale.US, "%+dms", lanCastUi.manualSyncMs),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = Color.White,
-                                )
-                                Text(
-                                    text = "A/V sync",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.65f),
-                                )
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    onLanManualSyncAdjust(100)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                modifier = Modifier.semantics { contentDescription = "Picture later" },
-                                size = 36.dp,
-                                enabled = lanCastUi.manualSyncMs < 3_000,
-                            ) {
-                                Text("+", style = MaterialTheme.typography.titleLarge, color = Color.White.copy(alpha = if (lanCastUi.manualSyncMs >= 3_000) 0.35f else 1f))
-                            }
-                        }
-                    }
-        }
+        LanCastAvSyncStepper(
+            lanCastUi = lanCastUi,
+            glassBackdrop = glassBackdrop,
+            controlsInteractionTickState = controlsInteractionTickState,
+            onLanManualSyncAdjust = onLanManualSyncAdjust,
+        )
 
         // Black cast-screen status pill (same active condition as the black
         // overlay + A/V stepper above). pcBufferingNow() is read during
         // composition; position polls recompose this ~1/sec anyway.
-        if (lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying) {
-            val pcBuffering = lanServer?.pcBufferingNow() == true
-            LiquidGlassCard(
-                backdrop = glassBackdrop,
-                cornerRadius = 100.dp,
-                frosted = true,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 18.dp)
-                    .clickable(interactionSource = null, indication = null) {
-                        showControls = !showControls
-                        controlsInteractionTick++
-                    }
-                    .semantics {
-                        contentDescription = if (pcBuffering) "Browser buffering…" else "Playing in browser. Tap for controls."
-                    },
-            ) {
-                Text(
-                    text = if (pcBuffering) "Browser buffering…" else "Playing in browser · tap for controls",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                )
-            }
-        }
+        LanCastStatusPill(
+            lanCastUi = lanCastUi,
+            lanServer = lanServer,
+            glassBackdrop = glassBackdrop,
+            showControlsState = showControlsState,
+            controlsInteractionTickState = controlsInteractionTickState,
+        )
 
         // Top-Middle Liquid Glass Brightness & Volume Value Meter HUD
         val hudTopMargin by animateDpAsState(if (showControls) 66.dp else 18.dp, label = "hudTopMargin")
