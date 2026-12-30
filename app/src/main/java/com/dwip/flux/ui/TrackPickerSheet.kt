@@ -220,7 +220,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
-fun TrackPickerSheet(
+internal fun TrackPickerSheet(
     showTrackPickerState: MutableState<Boolean>,
     controlsInteractionTickState: MutableState<Int>,
     tracksState: MutableState<List<PlayerTrackInfo>>,
