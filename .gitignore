@@ -39,3 +39,4 @@ docs/superpowers/
 fluxWeb/node_modules/
 fluxWeb/client/dist/
 fluxWeb/.vite/
+.ai/
