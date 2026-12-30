@@ -309,9 +309,12 @@ fun PlayerScreen(
     var vadSyncMessage by vadSyncMessageState
     val aiHintDismissedState = remember { mutableStateOf(false) }
     var aiHintDismissed by aiHintDismissedState
-    var songIdBusy by remember(currentOption.url) { mutableStateOf(false) }
-    var songIdStatus by remember(currentOption.url) { mutableStateOf<String?>(null) }
-    var identifiedSong by remember(currentOption.url) { mutableStateOf<IdentifiedSong?>(null) }
+    val songIdBusyState = remember(currentOption.url) { mutableStateOf(false) }
+    var songIdBusy by songIdBusyState
+    val songIdStatusState = remember(currentOption.url) { mutableStateOf<String?>(null) }
+    var songIdStatus by songIdStatusState
+    val identifiedSongState = remember(currentOption.url) { mutableStateOf<IdentifiedSong?>(null) }
+    var identifiedSong by identifiedSongState
 
     val initialEngine = remember(session.engineMode, currentOption.url) {
         when (session.engineMode) {
@@ -334,9 +337,12 @@ fun PlayerScreen(
     var showServerPicker by showServerPickerState
     val showTrackPickerState = remember { mutableStateOf(false) }
     var showTrackPicker by showTrackPickerState
-    var showChapters by remember { mutableStateOf(false) }
-    var showStreamInfo by remember { mutableStateOf(false) }
-    var showSleepTimerPicker by remember { mutableStateOf(false) }
+    val showChaptersState = remember { mutableStateOf(false) }
+    var showChapters by showChaptersState
+    val showStreamInfoState = remember { mutableStateOf(false) }
+    var showStreamInfo by showStreamInfoState
+    val showSleepTimerPickerState = remember { mutableStateOf(false) }
+    var showSleepTimerPicker by showSleepTimerPickerState
     val syncByEarOpenState = remember { mutableStateOf(false) }
     var syncByEarOpen by syncByEarOpenState
     // Player lock (Nuvio-style): while true, the transport overlay is hidden,
@@ -344,14 +350,17 @@ fun PlayerScreen(
     // and every gesture handler below checks this flag first. The small
     // "Locked · double-tap to unlock" chip rendered with that blocker is the
     // only visible affordance besides double-tapping anywhere.
-    var controlsLocked by remember { mutableStateOf(false) }
+    val controlsLockedState = remember { mutableStateOf(false) }
+    var controlsLocked by controlsLockedState
     // Double-tap-to-unlock timing (local only): timestamp of the first tap
     // on the lock blocker/chip; a second tap within 500ms unlocks.
     var lastLockTapAtMs by remember { mutableLongStateOf(0L) }
     // Seekbar time label mode (tap the time text to cycle) and the ticking
     // wall clock shown in the top bar while controls are visible.
-    var seekbarTimeMode by remember { mutableStateOf(SeekbarTimeMode.ELAPSED) }
-    var wallClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val seekbarTimeModeState = remember { mutableStateOf(SeekbarTimeMode.ELAPSED) }
+    var seekbarTimeMode by seekbarTimeModeState
+    val wallClockMsState = remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var wallClockMs by wallClockMsState
     // Press-and-hold speed state held in explicit state objects so the
     // long-lived gesture detectors (pointerInput(Unit)) always see the
     // current value instead of a stale captured Boolean.
@@ -387,26 +396,36 @@ fun PlayerScreen(
     // buffering until it first reports otherwise, so the previous engine's
     // flag must not drive the spinner or the playing-time counters
     // (sleep timer / still-watching both gate on !isBuffering) across a switch.
-    var isBuffering by remember(currentOption.url, activeEngine) { mutableStateOf(true) }
-    var isPlaying by remember { mutableStateOf(false) }
+    val isBufferingState = remember(currentOption.url, activeEngine) { mutableStateOf(true) }
+    var isBuffering by isBufferingState
+    val isPlayingState = remember { mutableStateOf(false) }
+    var isPlaying by isPlayingState
     // Intended playback across engine/source switches; defaults to autoplay
     // (isPlaying starts false, so it cannot serve as the initial intent).
-    var playIntent by remember { mutableStateOf(true) }
+    val playIntentState = remember { mutableStateOf(true) }
+    var playIntent by playIntentState
     // Elapsed-realtime time of the last intent change; engine reports that
     // disagree with the intent inside the confirm window are stale polls
     // of the pre-change state and must not revert it (see
     // PlaybackIntentPolicy.reconciledIntent).
     var playIntentChangedAtMs by remember { mutableLongStateOf(0L) }
-    var playerError by remember(currentOption.url) { mutableStateOf<String?>(null) }
-    var positionMs by remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
-    var bufferedMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var isScrubbing by remember(currentOption.url) { mutableStateOf(false) }
-    var scrubFraction by remember(currentOption.url) { mutableFloatStateOf(0f) }
+    val playerErrorState = remember(currentOption.url) { mutableStateOf<String?>(null) }
+    var playerError by playerErrorState
+    val positionMsState = remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
+    var positionMs by positionMsState
+    val bufferedMsState = remember { mutableLongStateOf(0L) }
+    var bufferedMs by bufferedMsState
+    val durationMsState = remember { mutableLongStateOf(0L) }
+    var durationMs by durationMsState
+    val isScrubbingState = remember(currentOption.url) { mutableStateOf(false) }
+    var isScrubbing by isScrubbingState
+    val scrubFractionState = remember(currentOption.url) { mutableFloatStateOf(0f) }
+    var scrubFraction by scrubFractionState
     // Timestamp of the last user-initiated seek (skip orbs, seekbar, chapter,
     // segment). The resume guard below lets a genuine seek to the start win
     // over the anti-restart hold for a short grace window.
-    var lastExplicitSeekAtMs by remember { mutableLongStateOf(0L) }
+    val lastExplicitSeekAtMsState = remember { mutableLongStateOf(0L) }
+    var lastExplicitSeekAtMs by lastExplicitSeekAtMsState
 
     // Accept a reported position unless it is a fresh engine's near-zero
     // pre-resume report about to clobber a real held position (the
@@ -503,12 +522,16 @@ fun PlayerScreen(
     var showAdvisoriesBanner by remember(session.item.id) { mutableStateOf(false) }
     var advisoriesShownOnce by remember(session.item.id) { mutableStateOf(false) }
     var showPauseCurtain by remember { mutableStateOf(false) }
-    var speed by remember { mutableFloatStateOf(1.0f) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var landscape by remember { mutableStateOf(true) }
+    val speedState = remember { mutableFloatStateOf(1.0f) }
+    var speed by speedState
+    val resizeModeState = remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var resizeMode by resizeModeState
+    val landscapeState = remember { mutableStateOf(true) }
+    var landscape by landscapeState
     val tracksState = remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerTrackInfo>>(emptyList()) }
     var tracks by tracksState
-    var chapters by remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerChapter>>(emptyList()) }
+    val chaptersState = remember(currentOption.url, activeEngine) { mutableStateOf<List<PlayerChapter>>(emptyList()) }
+    var chapters by chaptersState
     var seekPulseLabel by remember { mutableStateOf<String?>(null) }
     // Bumped on every skip so back-to-back identical pulses (e.g. capped
     // 180s taps) restart the pulse timeout instead of expiring mid-streak.
@@ -517,8 +540,10 @@ fun PlayerScreen(
     // SleepTimerPolicy); survives engine/source switches within this
     // player session, dies with the screen. Manual pause/seek does not
     // cancel it — the countdown simply suspends while not playing.
-    var sleepTimerMinutes by remember { mutableIntStateOf(0) }
-    var sleepTimerAccumMs by remember { mutableLongStateOf(0L) }
+    val sleepTimerMinutesState = remember { mutableIntStateOf(0) }
+    var sleepTimerMinutes by sleepTimerMinutesState
+    val sleepTimerAccumMsState = remember { mutableLongStateOf(0L) }
+    var sleepTimerAccumMs by sleepTimerAccumMsState
     var showSleepEndedChip by remember { mutableStateOf(false) }
     // Shared by the double-tap seek zones and the +/-10s transport orbs so a
     // streak can continue across either surface.
@@ -553,8 +578,10 @@ fun PlayerScreen(
     }
 
     var togglePlayPause by remember { mutableStateOf<() -> Unit>({}) }
-    var seekToFn by remember { mutableStateOf<(Long) -> Unit>({}) }
-    var setSpeedFn by remember { mutableStateOf<(Float) -> Unit>({}) }
+    val seekToFnState = remember { mutableStateOf<(Long) -> Unit>({}) }
+    var seekToFn by seekToFnState
+    val setSpeedFnState = remember { mutableStateOf<(Float) -> Unit>({}) }
+    var setSpeedFn by setSpeedFnState
     val selectTrackFnState = remember { mutableStateOf<(PlayerTrackInfo?, Boolean) -> Unit>({ _, _ -> }) }
     var selectTrackFn by selectTrackFnState
     val selectExternalSubFnState = remember { mutableStateOf<(SubtitleTrack) -> Unit>({}) }
@@ -2386,575 +2413,57 @@ fun PlayerScreen(
         // Apple Liquid Glass Transport Controls Overlay. While locked it is
         // hidden entirely (the unlock blocker below takes its touches); a
         // player error still reappears as soon as the user unlocks.
-        AnimatedVisibility(
-            visible = (showControls || playerError != null) && !controlsLocked,
-            enter = fadeIn(tween(280)),
-            exit = fadeOut(tween(280)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(playerScrim),
-            ) {
-                // Floating Glass Top Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    LiquidGlassOrb(onClick = onBack, backdrop = glassBackdrop, size = 42.dp) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = session.item.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            torrentStats?.let { st ->
-                                SmallBadge(st.compactBadge(), Color(0xFF1F4D36), Color(0xFF6EE7B7))
-                            }
-                            Text(
-                                text = session.episodeLabel ?: currentOption.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            // Wall-clock time while controls are visible
-                            // (this whole top bar only composes then).
-                            Text(
-                                text = SeekbarTimePolicy.formatClockTime(wallClockMs),
-                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                color = Color.White.copy(alpha = 0.72f),
-                                maxLines = 1,
-                            )
-                        }
-                    }
-
-                    // Portrait (!landscape): hide secondary orbs (engine cycle,
-                    // Song ID, External Player) so PiP + Rotate are never clipped.
-                    if (landscape) {
-                    LiquidGlassOrb(
-                        onClick = { cycleEngine(fromErrorOverlay = false) },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                        active = activeEngine != ActiveEngine.EXO,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Memory,
-                            contentDescription = when (activeEngine) {
-                                ActiveEngine.MPV -> "libmpv active"
-                                ActiveEngine.VLC -> "VLC active"
-                                ActiveEngine.EXO -> "ExoPlayer active"
-                            },
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    }
-
-                    LiquidGlassOrb(
-                        onClick = { showTrackPicker = true },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                    ) {
-                        Icon(Icons.Rounded.Subtitles, contentDescription = "Subtitles & Audio", tint = Color.White, modifier = Modifier.size(19.dp))
-                    }
-
-                    LiquidGlassOrb(
-                        onClick = { showServerPicker = true },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                    ) {
-                        Icon(Icons.Rounded.Dns, contentDescription = "Servers", tint = Color.White, modifier = Modifier.size(19.dp))
-                    }
-
-                    if (landscape) {
-                    LiquidGlassOrb(
-                        onClick = {
-                            if (!songIdBusy) {
-                                controlsInteractionTick++
-                                songIdBusy = true
-                                songIdStatus = "Listening to scene audio…"
-                                playerScope.launch {
-                                    SongIdClient.identifyPlayingSong(
-                                        context = context,
-                                        mediaUrl = currentOption.url,
-                                        headers = currentOption.headers,
-                                        positionMs = positionMs,
-                                        mediaTitle = session.item.title,
-                                        auddApiToken = auddApiToken,
-                                        onProgress = { msg -> songIdStatus = msg },
-                                    ).onSuccess { song ->
-                                        songIdBusy = false
-                                        songIdStatus = null
-                                        identifiedSong = song
-                                    }.onFailure { err ->
-                                        songIdBusy = false
-                                        songIdStatus = err.message ?: "Song recognition failed"
-                                    }
-                                }
-                            }
-                        },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                        active = songIdBusy || identifiedSong != null,
-                    ) {
-                        if (songIdBusy) {
-                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        } else {
-                            Icon(Icons.Rounded.MusicNote, contentDescription = "Identify Song", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    }
-
-                    LiquidGlassOrb(
-                        onClick = {
-                            controlsInteractionTick++
-                            onDockPip(positionMs)
-                        },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                    ) {
-                        Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Mini-Player PiP", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-
-                    if (landscape) {
-                    LiquidGlassOrb(
-                        onClick = {
-                            controlsInteractionTick++
-                            // Forward the currently selected/preferred subtitle and
-                            // IntroDB segments so external players keep context.
-                            val preferredSub = activeExternalSub
-                                ?: allSubtitles.firstOrNull {
-                                    SubtitleLanguagePreference.matches(it.lang, preferredSubtitleLanguage)
-                                }
-                            val introSeg = session.introSkipData.intro
-                            val outroSeg = session.introSkipData.outro
-                            val playerSpecs = listOf(
-                                ExternalPlayerIntents.vlcSpec(
-                                    title = session.item.title,
-                                    startMs = positionMs,
-                                    subtitleUrl = preferredSub?.url,
-                                    subtitleLanguage = preferredSub?.lang,
-                                    introStartMs = introSeg?.startMs,
-                                    introEndMs = introSeg?.endMs,
-                                    outroStartMs = outroSeg?.startMs,
-                                    outroEndMs = outroSeg?.endMs,
-                                ),
-                                ExternalPlayerIntents.mxSpec(
-                                    title = session.item.title,
-                                    startMs = positionMs,
-                                    subtitleUrl = preferredSub?.url,
-                                    subtitleLanguage = preferredSub?.lang,
-                                    introStartMs = introSeg?.startMs,
-                                    introEndMs = introSeg?.endMs,
-                                    outroStartMs = outroSeg?.startMs,
-                                    outroEndMs = outroSeg?.endMs,
-                                ),
-                                ExternalPlayerIntents.mxSpec(
-                                    title = session.item.title,
-                                    startMs = positionMs,
-                                    subtitleUrl = preferredSub?.url,
-                                    subtitleLanguage = preferredSub?.lang,
-                                    introStartMs = introSeg?.startMs,
-                                    introEndMs = introSeg?.endMs,
-                                    outroStartMs = outroSeg?.startMs,
-                                    outroEndMs = outroSeg?.endMs,
-                                ).copy(packageName = ExternalPlayerIntents.MX_PRO_PACKAGE),
-                                ExternalPlayerIntents.mpvSpec(
-                                    title = session.item.title,
-                                    startMs = positionMs,
-                                    subtitleUrl = preferredSub?.url,
-                                    subtitleLanguage = preferredSub?.lang,
-                                    introStartMs = introSeg?.startMs,
-                                    introEndMs = introSeg?.endMs,
-                                    outroStartMs = outroSeg?.startMs,
-                                    outroEndMs = outroSeg?.endMs,
-                                ),
-                            )
-                            var launched = false
-                            for (spec in playerSpecs) {
-                                val pkg = spec.packageName ?: continue
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(currentOption.url), "video/*")
-                                    setPackage(pkg)
-                                    spec.extras.forEach { (k, v) ->
-                                        // VLC/MX expect "position" as a numeric extra; String extras are ignored.
-                                        if (k == "position") putExtra(k, v.toLongOrNull() ?: 0L) else putExtra(k, v)
-                                    }
-                                    // MX/mpv take subtitles as Uri-array extras (the
-                                    // string map can't express them; VLC already got
-                                    // "subtitles_location" via spec extras above).
-                                    if (pkg != ExternalPlayerIntents.VLC_PACKAGE && !spec.subtitleUrl.isNullOrBlank()) {
-                                        val subUri = Uri.parse(spec.subtitleUrl)
-                                        putExtra("subs", arrayOf(subUri))
-                                        putExtra("subs.enable", arrayOf(subUri))
-                                    }
-                                }
-                                if (runCatching { context.startActivity(intent) }.isSuccess) {
-                                    launched = true
-                                    break
-                                }
-                            }
-                            if (!launched) {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(currentOption.url), "video/*")
-                                }
-                                runCatching { context.startActivity(Intent.createChooser(intent, "Open in player")) }
-                            }
-                        },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "External Player", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                    }
-
-                    LiquidGlassOrb(
-                        onClick = {
-                            landscape = !landscape
-                            controlsInteractionTick++
-                        },
-                        backdrop = glassBackdrop,
-                        size = 40.dp,
-                    ) {
-                        Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                // Center Error Card or Liquid Glass Transport Orbs
-                if (playerError != null) {
-                    LiquidGlassCard(
-                        backdrop = glassBackdrop,
-                        cornerRadius = 24.dp,
-                        frosted = true,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(24.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text(playerError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF7A7A))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                LiquidGlassButton(
-                                    onClick = { cycleEngine(fromErrorOverlay = true) },
-                                    backdrop = glassBackdrop,
-                                    primaryWhite = true,
-                                ) {
-                                    Text(
-                                        text = when (activeEngine) {
-                                            ActiveEngine.EXO -> "Switch to libmpv"
-                                            ActiveEngine.MPV -> "Switch to VLC"
-                                            ActiveEngine.VLC -> "Retry ExoPlayer"
-                                        },
-                                        color = Color.Black,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                                if (session.options.size > 1) {
-                                    LiquidGlassButton(
-                                        onClick = {
-                                            val optionCount = session.options.size
-                                            if (optionCount > 0) {
-                                                playerError = null
-                                                isBuffering = true
-                                                showControls = true
-                                                controlsInteractionTick++
-                                                onSwitchOption((session.activeIndex + 1).coerceAtLeast(0) % optionCount)
-                                            }
-                                        },
-                                        backdrop = glassBackdrop,
-                                    ) {
-                                        Text("Next Server", color = Color.White)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(26.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LiquidGlassOrb(
-                            onClick = {
-                                // Same escalating ladder as the double-tap zones.
-                                performEscalatingSkip(-1)
-                            },
-                            backdrop = glassBackdrop,
-                            size = 54.dp,
-                        ) {
-                            Icon(Icons.Rounded.Replay10, contentDescription = "-10s", tint = Color.White, modifier = Modifier.size(28.dp))
-                        }
-
-                        LiquidGlassOrb(
-                            onClick = {
-                                // Resuming while muted: auto-enable subs first.
-                                if (!playIntent) {
-                                    maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
-                                }
-                                togglePlayPauseIntent()
-                            },
-                            backdrop = glassBackdrop,
-                            size = 72.dp,
-                            active = true,
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = "Play/Pause",
-                                tint = Color.White,
-                                modifier = Modifier.size(40.dp),
-                            )
-                        }
-
-                        LiquidGlassOrb(
-                            onClick = {
-                                // Same escalating ladder as the double-tap zones;
-                                // performEscalatingSkip clamps to the duration
-                                // like the old fixed +10s orb did.
-                                performEscalatingSkip(1)
-                            },
-                            backdrop = glassBackdrop,
-                            size = 54.dp,
-                        ) {
-                            Icon(Icons.Rounded.Forward10, contentDescription = "+10s", tint = Color.White, modifier = Modifier.size(28.dp))
-                        }
-                    }
-                }
-
-                // Bare Clean Timeline + Icon-Only Liquid Glass Buttons (no bulky dock box!)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                ) {
-                    val safeDur = durationMs.coerceAtLeast(1L).toFloat()
-                    val bufFraction = (bufferedMs.toFloat() / safeDur).coerceIn(0f, 1f)
-                    val shownFraction = if (isScrubbing) scrubFraction else if (durationMs > 0L) (positionMs.toFloat() / safeDur).coerceIn(0f, 1f) else 0f
-                    val shownPositionMs = if (isScrubbing && durationMs > 0L) (scrubFraction * durationMs).toLong() else positionMs
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        if (bufFraction > 0.01f) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .fillMaxWidth(bufFraction)
-                                    .height(3.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.28f)),
-                            )
-                        }
-                        Slider(
-                            value = shownFraction,
-                            onValueChange = { frac ->
-                                // Unknown duration: the release seek below is a
-                                // no-op, so never enter the scrubbing state
-                                // (which freezes the displayed position while
-                                // the engine keeps playing) for a futile drag.
-                                if (SeekbarTimePolicy.canScrub(durationMs)) {
-                                    isScrubbing = true
-                                    scrubFraction = frac.coerceIn(0f, 1f)
-                                }
-                            },
-                            onValueChangeFinished = {
-                                if (SeekbarTimePolicy.canScrub(durationMs)) {
-                                    val target = (scrubFraction * durationMs).toLong()
-                                    positionMs = target
-                                    lastExplicitSeekAtMs = SystemClock.elapsedRealtime()
-                                    seekToFn(target)
-                                }
-                                isScrubbing = false
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White,
-                                activeTrackColor = Color.White,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.16f),
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(42.dp),
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // Tap cycles elapsed -> remaining -> estimated finish
-                        // (speed-aware ends-at uses the hold-to-speed boost
-                        // while a press-and-hold is active).
-                        Text(
-                            text = SeekbarTimePolicy.label(
-                                mode = seekbarTimeMode,
-                                positionMs = shownPositionMs,
-                                durationMs = durationMs,
-                                speed = HoldSpeedPolicy.effectiveSpeed(holdSpeedActiveState.value, speed),
-                                nowEpochMs = wallClockMs,
-                            ),
-                            style = FluxTextStyles.labelTimer,
-                            color = Color.White.copy(alpha = 0.90f),
-                            maxLines = 1,
-                            modifier = Modifier
-                                .semantics { contentDescription = "Time display. Tap to change time display." }
-                                .clickable(interactionSource = null, indication = null) {
-                                    if (!controlsLocked) {
-                                        seekbarTimeMode = SeekbarTimePolicy.next(seekbarTimeMode)
-                                        controlsInteractionTick++
-                                    }
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                        )
-                        // Sleep-timer remaining-time indicator (tap reopens the picker).
-                        if (sleepTimerMinutes > 0) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .clickable {
-                                        showSleepTimerPicker = true
-                                        controlsInteractionTick++
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
-                                    Text(
-                                        text = SleepTimerPolicy.formatRemainingLabel(
-                                            SleepTimerPolicy.remainingMs(
-                                                SleepTimerPolicy.durationMsForMinutes(sleepTimerMinutes),
-                                                sleepTimerAccumMs,
-                                            ),
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                        color = Color.White,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            LiquidGlassOrb(
-                                onClick = {
-                                    setControlsLocked(true)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                            ) {
-                                Icon(Icons.Rounded.Lock, contentDescription = "Lock controls", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    showStreamInfo = true
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = showStreamInfo,
-                            ) {
-                                Icon(Icons.Rounded.Info, contentDescription = "Stream info", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    showSleepTimerPicker = true
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = sleepTimerMinutes > 0,
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Bedtime,
-                                    contentDescription = if (sleepTimerMinutes > 0) {
-                                        "Sleep timer, ${SleepTimerPolicy.formatRemainingLabel(SleepTimerPolicy.remainingMs(SleepTimerPolicy.durationMsForMinutes(sleepTimerMinutes), sleepTimerAccumMs))} left"
-                                    } else {
-                                        "Sleep timer"
-                                    },
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    speed = when (speed) {
-                                        1.0f -> 1.25f
-                                        1.25f -> 1.5f
-                                        1.5f -> 2.0f
-                                        else -> 1.0f
-                                    }
-                                    setSpeedFn(speed)
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = speed != 1.0f,
-                            ) {
-                                Icon(Icons.Rounded.Speed, contentDescription = "Speed ${speed}x", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            LiquidGlassOrb(
-                                onClick = { showTrackPicker = true },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = tracks.isNotEmpty(),
-                            ) {
-                                Icon(Icons.Rounded.Subtitles, contentDescription = "Tracks", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            LiquidGlassOrb(
-                                onClick = { showChapters = true },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = chapters.isNotEmpty(),
-                            ) {
-                                Icon(Icons.Rounded.Menu, contentDescription = "Chapters", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            LiquidGlassOrb(
-                                onClick = {
-                                    resizeMode = when (resizeMode) {
-                                        AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                    }
-                                    controlsInteractionTick++
-                                },
-                                backdrop = glassBackdrop,
-                                size = 36.dp,
-                                active = resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT,
-                            ) {
-                                val aspectIcon = when (resizeMode) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> Icons.Rounded.ZoomOutMap
-                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> Icons.Rounded.CropFree
-                                    else -> Icons.Rounded.FitScreen
-                                }
-                                Icon(aspectIcon, contentDescription = "Aspect Ratio", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        PlayerControlsOverlay(
+            activeEngineState = activeEngineState,
+            activeExternalSubState = activeExternalSubState,
+            allSubtitles = allSubtitles,
+            auddApiToken = auddApiToken,
+            bufferedMsState = bufferedMsState,
+            chaptersState = chaptersState,
+            controlsInteractionTickState = controlsInteractionTickState,
+            controlsLockedState = controlsLockedState,
+            currentOption = currentOption,
+            cycleEngine = ::cycleEngine,
+            durationMsState = durationMsState,
+            holdSpeedActiveState = holdSpeedActiveState,
+            identifiedSongState = identifiedSongState,
+            isBufferingState = isBufferingState,
+            isPlayingState = isPlayingState,
+            isScrubbingState = isScrubbingState,
+            landscapeState = landscapeState,
+            lastExplicitSeekAtMsState = lastExplicitSeekAtMsState,
+            maybeAutoEnableSubtitles = ::maybeAutoEnableSubtitles,
+            onBack = onBack,
+            onDockPip = onDockPip,
+            onSwitchOption = onSwitchOption,
+            performEscalatingSkip = ::performEscalatingSkip,
+            playIntentState = playIntentState,
+            playerErrorState = playerErrorState,
+            positionMsState = positionMsState,
+            preferredSubtitleLanguage = preferredSubtitleLanguage,
+            resizeModeState = resizeModeState,
+            scrubFractionState = scrubFractionState,
+            seekToFnState = seekToFnState,
+            seekbarTimeModeState = seekbarTimeModeState,
+            session = session,
+            setControlsLocked = ::setControlsLocked,
+            setSpeedFnState = setSpeedFnState,
+            showChaptersState = showChaptersState,
+            showControlsState = showControlsState,
+            showServerPickerState = showServerPickerState,
+            showSleepTimerPickerState = showSleepTimerPickerState,
+            showStreamInfoState = showStreamInfoState,
+            showTrackPickerState = showTrackPickerState,
+            sleepTimerAccumMsState = sleepTimerAccumMsState,
+            sleepTimerMinutesState = sleepTimerMinutesState,
+            songIdBusyState = songIdBusyState,
+            songIdStatusState = songIdStatusState,
+            speedState = speedState,
+            togglePlayPauseIntent = ::togglePlayPauseIntent,
+            torrentStats = torrentStats,
+            tracksState = tracksState,
+            wallClockMsState = wallClockMsState,
+        )
 
         ServerPickerDrawer(
             showServerPickerState = showServerPickerState,
