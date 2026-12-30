@@ -294,6 +294,5 @@ showTrackPickerState: MutableState<Boolean>,
             onRefreshSources,
             onClose,
         )
-        )
     }
 }

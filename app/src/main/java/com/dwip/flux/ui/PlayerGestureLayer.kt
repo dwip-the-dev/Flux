@@ -242,6 +242,7 @@ internal fun PlayerGestureLayer(
     gestureHudValueState: MutableFloatState,
     startHoldSpeed: () -> Unit,
     stopHoldSpeed: () -> Unit,
+    setControlsLocked: (Boolean) -> Unit,
     performEscalatingSkip: (Int) -> Unit,
     maybeAutoEnableSubtitles: (Long, Boolean) -> Unit,
     activity: Activity?,
@@ -342,7 +343,7 @@ internal fun PlayerGestureLayer(
                                     gestureHudValue = volFrac
                                     // Muted at gesture start: auto-enable subs.
                                     if (volFrac <= 0f) {
-                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                                        maybeAutoEnableSubtitles(0L, true)
                                     }
                                 }
                                 gestureHudVisible = true
@@ -368,7 +369,7 @@ internal fun PlayerGestureLayer(
                                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
                                     // Dragged to muted: auto-enable subs (Apple TV-style).
                                     if (targetInt == 0) {
-                                        maybeAutoEnableSubtitles(backSeekDeltaMs = 0L, mutedTrigger = true)
+                                        maybeAutoEnableSubtitles(0L, true)
                                     }
                                 }
                                 gestureHudVisible = true

@@ -409,7 +409,8 @@ fun PlayerScreen(
     // disagree with the intent inside the confirm window are stale polls
     // of the pre-change state and must not revert it (see
     // PlaybackIntentPolicy.reconciledIntent).
-    var playIntentChangedAtMs by remember { mutableLongStateOf(0L) }
+    val playIntentChangedAtMsState = remember { mutableLongStateOf(0L) }
+    var playIntentChangedAtMs by playIntentChangedAtMsState
     val playerErrorState = remember(currentOption.url) { mutableStateOf<String?>(null) }
     var playerError by playerErrorState
     val positionMsState = remember(session.item.id, session.episodeLabel) { mutableLongStateOf(session.resumePositionMs) }
@@ -1367,9 +1368,12 @@ fun PlayerScreen(
             currentOption = currentOption,
             allSubtitles = allSubtitles,
             subtitleStyle = subtitleStyle,
+            subDelaySecState = subDelaySecState,
+            playerAudioConfig = playerAudioConfig,
             resizeModeState = resizeModeState,
             speedState = speedState,
             playIntentState = playIntentState,
+            playIntentChangedAtMsState = playIntentChangedAtMsState,
             lanCastUi = lanCastUi,
             positionMsState = positionMsState,
             preferredAudioHintState = preferredAudioHintState,
@@ -1436,6 +1440,7 @@ fun PlayerScreen(
             gestureHudValueState = gestureHudValueState,
             startHoldSpeed = ::startHoldSpeed,
             stopHoldSpeed = ::stopHoldSpeed,
+            setControlsLocked = ::setControlsLocked,
             performEscalatingSkip = ::performEscalatingSkip,
             maybeAutoEnableSubtitles = ::maybeAutoEnableSubtitles,
             activity = activity,

@@ -222,7 +222,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.MutableFloatState
-import com.dwip.flux.data.LanCastUiState
 
 @Composable
 internal fun PlayerEngineHost(
@@ -232,9 +231,12 @@ internal fun PlayerEngineHost(
     currentOption: StreamOption,
     allSubtitles: List<SubtitleTrack>,
     subtitleStyle: SubtitleStyleConfig,
+    subDelaySecState: MutableState<Double>,
+    playerAudioConfig: PlayerAudioConfig,
     resizeModeState: MutableIntState,
     speedState: MutableFloatState,
     playIntentState: MutableState<Boolean>,
+    playIntentChangedAtMsState: MutableLongState,
     lanCastUi: LanCastUiState,
     positionMsState: MutableLongState,
     preferredAudioHintState: MutableState<String?>,
@@ -269,6 +271,7 @@ internal fun PlayerEngineHost(
     var activeEngine by activeEngineState
     var isPlaying by isPlayingState
     var playIntent by playIntentState
+    var playIntentChangedAtMs by playIntentChangedAtMsState
     var isBuffering by isBufferingState
     var positionMs by positionMsState
     var preferredAudioHint by preferredAudioHintState
@@ -291,6 +294,7 @@ internal fun PlayerEngineHost(
     var selectExternalSubFn by selectExternalSubFnState
     var setPausedFn by setPausedFnState
     var activeExternalSub by activeExternalSubState
+    var subDelaySec by subDelaySecState
     var resizeMode by resizeModeState
     var speed by speedState
 

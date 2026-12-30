@@ -35,13 +35,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dwip.flux.data.AutoSubSyncEngine
-import com.dwip.flux.data.AiSyncApplyPolicy
-import com.dwip.flux.data.AiSyncCompletionPolicy
-import com.dwip.flux.data.AiSyncSubtitlePolicy
 import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.StreamOption
 import com.dwip.flux.data.SubtitleTrack
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
