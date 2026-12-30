@@ -330,7 +330,8 @@ fun PlayerScreen(
     var showControls by showControlsState
     val controlsInteractionTickState = remember { mutableIntStateOf(0) }
     var controlsInteractionTick by controlsInteractionTickState
-    var showServerPicker by remember { mutableStateOf(false) }
+    val showServerPickerState = remember { mutableStateOf(false) }
+    var showServerPicker by showServerPickerState
     val showTrackPickerState = remember { mutableStateOf(false) }
     var showTrackPicker by showTrackPickerState
     var showChapters by remember { mutableStateOf(false) }
@@ -2955,207 +2956,16 @@ fun PlayerScreen(
             }
         }
 
-        // Right-Drawer Liquid Glass Sources Switcher Menu (Screenshot 4)
-        AnimatedVisibility(
-            visible = showServerPicker,
-            enter = playerOverlayEnter,
-            exit = playerOverlayExit,
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            var selectedProviderFilter by remember(session.sourceFiles) { mutableStateOf("All") }
-            val availableProviders = remember(session.sourceFiles) {
-                listOf("All") + session.sourceFiles.map { it.sourceLabel.ifBlank { it.host } }
-                    .filter { it.isNotBlank() }
-                    .distinct()
-            }
-            val visibleFiles = remember(session.sourceFiles, selectedProviderFilter) {
-                if (selectedProviderFilter == "All") session.sourceFiles
-                else session.sourceFiles.filter { (it.sourceLabel.ifBlank { it.host }) == selectedProviderFilter }
-            }
-            val maxSeeds = remember(session.sourceFiles) { session.sourceFiles.mapNotNull { it.seeders }.maxOrNull() ?: 0 }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f)),
-            ) {
-                // Left video/details showcase area (tap to close)
-                Box(
-                    modifier = Modifier
-                        .weight(0.42f)
-                        .fillMaxHeight()
-                        .clickable(interactionSource = null, indication = null) { showServerPicker = false },
-                ) {
-                    PauseDetailInfoBlock(
-                        session = session,
-                        currentOption = currentOption,
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .navigationBarsPadding()
-                            .padding(start = 26.dp, end = 16.dp, bottom = 26.dp),
-                    )
-                }
-
-                // Right floating Liquid Glass Sources drawer refracting live playing video
-                LiquidGlassCard(
-                    backdrop = glassBackdrop,
-                    cornerRadius = 28.dp,
-                    frosted = true,
-                    modifier = Modifier
-                        .weight(0.58f)
-                        .fillMaxHeight()
-                        .padding(top = 12.dp, bottom = 12.dp, end = 12.dp)
-                        .clickable(enabled = false) {},
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Sources", style = MaterialTheme.typography.headlineSmall, color = Color.White, fontWeight = FontWeight.Bold)
-                                Text(
-                                    text = session.episodeLabel ?: session.item.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (session.switchingSource) {
-                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .border(0.8.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                                    .clickable { showServerPicker = false }
-                                    .padding(horizontal = 16.dp, vertical = 7.dp),
-                            ) {
-                                Text("Close", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                            }
-                        }
-
-                        if (availableProviders.size > 1) {
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                item {
-                                    LiquidGlassOrb(onClick = onRefreshSources, backdrop = glassBackdrop, size = 34.dp) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Sources", tint = Color.White, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                items(availableProviders.withIndex().toList(), key = { "p_${it.index}_${it.value}" }) { (_, prov) ->
-                                    val sel = selectedProviderFilter == prov
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(if (sel) Color.White else Color.White.copy(alpha = 0.10f))
-                                            .border(0.7.dp, Color.White.copy(alpha = if (sel) 0.9f else 0.22f), CircleShape)
-                                            .clickable { selectedProviderFilter = prov }
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Text(
-                                            text = prov,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = if (sel) Color.Black else Color.White,
-                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        LazyColumn(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (visibleFiles.isNotEmpty()) {
-                                items(visibleFiles.withIndex().toList(), key = { "${it.index}_${it.value.sourceLabel}_${it.value.url}" }) { (_, file) ->
-                                    val isCur = currentOption.url == file.directUrl || currentOption.label.contains(file.label.take(18))
-                                    val isFast = maxSeeds >= 10 && file.seeders == maxSeeds
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(18.dp))
-                                            .background(Color.White.copy(alpha = if (isCur) 0.18f else 0.08f))
-                                            .border(
-                                                width = if (isCur) 1.1.dp else 0.75.dp,
-                                                color = Color.White.copy(alpha = if (isCur) 0.55f else 0.18f),
-                                                shape = RoundedCornerShape(18.dp),
-                                            )
-                                            .clickable {
-                                                resetStallWatchdog()
-                                                onSwitchSourceFile(file, positionMs)
-                                                showServerPicker = false
-                                            }
-                                            .padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(
-                                                text = file.label,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = Color.White,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (isFast) {
-                                                SmallBadge("⚡ Fastest", Color(0xFF473308), Color(0xFFFCD34D))
-                                            }
-                                        }
-                                        Text(
-                                            text = "Source: ${file.sourceLabel.ifBlank { file.host }}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.textMuted,
-                                        )
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            file.quality?.let { q -> SmallBadge(q, Color.White.copy(alpha = 0.14f), Color.White) }
-                                            file.size?.let { sz -> SmallBadge("SIZE $sz", Color.White.copy(alpha = 0.14f), Color.White) }
-                                            file.seeders?.let { s -> SmallBadge("${s}S / ${file.leechers ?: 0}L", Color(0xFF1F4D36), Color(0xFF6EE7B7)) }
-                                        }
-                                    }
-                                }
-                            } else {
-                                items(session.options.indices.toList(), key = { it }) optionsItem@{ idx ->
-                                    val opt = session.options.getOrNull(idx) ?: return@optionsItem
-                                    val active = idx == session.activeIndex
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(Color.White.copy(alpha = if (active) 0.16f else 0.07f))
-                                            .border(0.8.dp, Color.White.copy(alpha = if (active) 0.45f else 0.16f), RoundedCornerShape(14.dp))
-                                            .clickable {
-                                                resetStallWatchdog()
-                                                onSwitchOption(idx)
-                                                showServerPicker = false
-                                            }
-                                            .padding(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        Text(opt.label, style = MaterialTheme.typography.titleMedium, color = Color.White, modifier = Modifier.weight(1f))
-                                        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF6EE7B7))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        ServerPickerDrawer(
+            showServerPickerState = showServerPickerState,
+            session = session,
+            currentOption = currentOption,
+            positionMs = positionMs,
+            onResetStallWatchdog = { resetStallWatchdog() },
+            onSwitchSourceFile = onSwitchSourceFile,
+            onSwitchOption = onSwitchOption,
+            onRefreshSources = onRefreshSources,
+        )
 
         // 3-Column Subtitles & Audio Picker Menu (Screenshot 2)
         if (showStillWatching && !controlsLocked) {
