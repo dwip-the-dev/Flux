@@ -102,6 +102,7 @@ import com.dwip.flux.ui.SettingsDestination
 import com.dwip.flux.ui.SettingsScreen
 import com.dwip.flux.ui.UpdatePopupDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
+import com.dwip.flux.data.FluxTelemetry
 import com.dwip.flux.ui.WhosWatchingFullScreen
 import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
@@ -111,10 +112,18 @@ import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
 class MainActivity : ComponentActivity() {
     private var incomingDeepLink by mutableStateOf<String?>(null)
     private var activeFullscreenPlayer = false
+    private val heartbeatHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            FluxTelemetry.heartbeat(this@MainActivity)
+            heartbeatHandler.postDelayed(this, 120_000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        FluxTelemetry.onAppOpen(this)
         incomingDeepLink = intent?.dataString
         setContent {
             FluxRoot(
@@ -136,6 +145,17 @@ class MainActivity : ComponentActivity() {
         intent.dataString?.let { uri ->
             incomingDeepLink = uri
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        heartbeatHandler.removeCallbacks(heartbeatRunnable)
+        heartbeatRunnable.run()
+    }
+
+    override fun onPause() {
+        heartbeatHandler.removeCallbacks(heartbeatRunnable)
+        super.onPause()
     }
 
     override fun onUserLeaveHint() {
