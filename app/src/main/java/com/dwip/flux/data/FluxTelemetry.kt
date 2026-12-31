@@ -6,34 +6,34 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.util.UUID
 
 /**
- * Minimal anonymous usage counter for the public store build:
- * live users, total users, and download count. No PII, no device identifiers,
- * no crash reports; a random install id is generated locally once.
+ * Minimal anonymous usage counter backed by the user's Datalytics instance:
+ * live users, total users, and download count. No PII collected — Datalytics
+ * derives its own cookieless visitor hash server-side.
  */
 object FluxTelemetry {
-    private const val ENDPOINT = "https://flux-metrics.dwipbiswas22972.workers.dev"
-    private const val KEY_INSTALL_ID = "flux_telemetry_install_id_v1"
+    private const val BASE = "https://dwipdata.vercel.app"
+    private const val SITE = "flux.app"
+    private const val STORE = "orion-store"
     private const val KEY_DOWNLOAD_SENT = "flux_telemetry_download_sent_v1"
+    private const val LIVE_WINDOW_SEC = 300L
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    private fun installId(context: Context): String {
-        val prefs = context.applicationContext.getSharedPreferences("flux_telemetry", Context.MODE_PRIVATE)
-        val existing = prefs.getString(KEY_INSTALL_ID, null)
-        if (!existing.isNullOrBlank()) return existing
-        val fresh = UUID.randomUUID().toString().replace("-", "")
-        prefs.edit().putString(KEY_INSTALL_ID, fresh).apply()
-        return fresh
-    }
-
-    private fun send(context: Context, event: String) {
+    private fun hit(context: Context, path: String, campaign: String = "") {
         scope.launch {
             runCatching {
-                val body = JSONObject().put("id", installId(context)).put("event", event).toString()
+                val body = JSONObject()
+                    .put("s", SITE)
+                    .put("p", path)
+                    .put("r", STORE)
+                    .put("u", campaign)
+                    .put("l", 0)
+                    .put("bv", 0)
+                    .put("w", "")
+                    .toString()
                 Http.request(
-                    url = "$ENDPOINT/event",
+                    url = "$BASE/api/hit",
                     method = "POST",
                     headers = mapOf("Content-Type" to "application/json"),
                     body = body,
@@ -43,24 +43,35 @@ object FluxTelemetry {
         }
     }
 
-    /** Call on app start: registers the install, counts the download once, and starts presence. */
+    /** Call on app start: counts the download once, then registers presence. */
     fun onAppOpen(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences("flux_telemetry", Context.MODE_PRIVATE)
-        send(context, "open")
         if (!prefs.getBoolean(KEY_DOWNLOAD_SENT, false)) {
-            send(context, "download")
+            hit(context, "/download", "install")
             prefs.edit().putBoolean(KEY_DOWNLOAD_SENT, true).apply()
         }
+        hit(context, "/open")
     }
 
-    /** Heartbeat while the app is in the foreground (live user window is 5 minutes). */
-    fun heartbeat(context: Context) = send(context, "heartbeat")
+    /** Heartbeat while the app is in the foreground (Datalytics live window ~5 min). */
+    fun heartbeat(context: Context) = hit(context, "/heartbeat")
 
-    /** Read-only stats for the in-app debug readout. */
+    /** Read-only (liveUsers, totalUsers, downloads) from Datalytics' public data feed. */
     suspend fun stats(): Triple<Int, Int, Int>? = runCatching {
-        val res = Http.request("$ENDPOINT/stats")
+        val res = Http.request("$BASE/data/analytics.json")
         if (res.code !in 200..299) return@runCatching null
-        val o = JSONObject(res.body)
-        Triple(o.optInt("liveUsers"), o.optInt("totalUsers"), o.optInt("downloads"))
+        val arr = JSONObject(res.body).optJSONArray("hits") ?: return@runCatching null
+        val nowSec = System.currentTimeMillis() / 1000L
+        val visitors = HashSet<String>()
+        var live = 0
+        var downloads = 0
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (SITE != o.optString("s")) continue
+            o.optString("v").takeIf { it.isNotBlank() }?.let { visitors += it }
+            if (nowSec - o.optLong("t") <= LIVE_WINDOW_SEC) live++
+            if ("/download" == o.optString("p")) downloads++
+        }
+        Triple(live, visitors.size, downloads)
     }.getOrNull()
 }

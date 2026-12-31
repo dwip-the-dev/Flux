@@ -6,6 +6,7 @@
 
 package com.dwip.flux.ui
 
+import com.dwip.flux.data.FluxTelemetry
 import androidx.compose.material3.Slider
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.DisposableEffect
