@@ -6,7 +6,6 @@
 
 package com.dwip.flux.ui
 
-import com.dwip.flux.data.FluxTelemetry
 import androidx.compose.material3.Slider
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.DisposableEffect
@@ -43,12 +42,6 @@ import com.dwip.flux.data.SubtitleStyleConfig
 import com.dwip.flux.data.TraktDeviceCode
 import com.dwip.flux.data.WatchedMediaRecord
 import com.kashif_e.backdrop.Backdrop
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
 
 enum class SettingsDestination {
     HUB,
@@ -221,8 +214,6 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     var activePanel by rememberSaveable { mutableStateOf(SettingsDestination.HUB) }
-    var usageStats by remember { androidx.compose.runtime.mutableStateOf<Triple<Int, Int, Int>?>(null) }
-    androidx.compose.runtime.LaunchedEffect(Unit) { usageStats = FluxTelemetry.stats() }
 
     androidx.compose.runtime.LaunchedEffect(requestedDestination) {
         if (requestedDestination != null) {
@@ -235,7 +226,6 @@ fun SettingsScreen(
         activePanel = SettingsDestination.HUB
     }
 
-    androidx.compose.foundation.layout.Box(modifier = modifier.fillMaxSize()) {
     AnimatedContent(
         targetState = activePanel,
         transitionSpec = {
@@ -248,7 +238,7 @@ fun SettingsScreen(
             }
         },
         label = "settingsPanel",
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
     ) { panel ->
         when (panel) {
             SettingsDestination.HUB -> SettingsHubPanel(
@@ -498,16 +488,4 @@ fun SettingsScreen(
             )
         }
     }
-    usageStats?.let { (live, total, downloads) ->
-        Text(
-            text = "LIVE $live · USERS $total · DOWNLOADS $downloads",
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.55f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 72.dp)
-        )
-    }
-    }
-
 }
