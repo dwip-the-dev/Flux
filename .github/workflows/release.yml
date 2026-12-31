@@ -5,11 +5,6 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      publish_release:
-        description: "Publish a GitHub Release (false = build signed APK artifact only)"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -109,14 +104,14 @@ jobs:
           PY
 
       - name: Upload signed APK artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_release }}
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v7
         with:
           name: flux-signed-apk
           path: app/build/outputs/apk/release/app-release.apk
 
       - name: Publish GitHub release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v3
         with:
           name: Flux ${{ github.ref_name }}
