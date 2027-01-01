@@ -490,6 +490,10 @@ internal fun PlayerEngineHost(
                     },
                 )
             }
+
+            // Ambient light glow: drawn ABOVE the engine (the PlayerView is
+            // opaque across the whole box) but masked out over the picture
+            // rect, so only the blurred spill around the video is visible.
             AmbientLightOverlay(
                 enabled = ambientLightEnabled && isPlaying && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
                 modifier = Modifier.fillMaxSize(),

@@ -7,8 +7,10 @@ name: Publish announcement
 #   1. Actions -> "Publish announcement" -> Run workflow.
 #   2. Fill in the message (and optional title / minimum version / important),
 #      and enter the ANNOUNCE_KEY password (repository secret of the same name).
-#   3. Run it. The job publishes `fluxStream/announcement.json`, syncs
-#      `fluxWeb/shared/announcement.json`, and users get it on their next poll.
+#   3. Run it. The job writes the ONE source file `.github/workflows/announcement.json`
+#      and `scripts/format_announcement.py` generates every mirror from it
+#      (`fluxStream/announcement.json`, `fluxWeb/shared/announcement.json`),
+#      so one file + one run updates the app, FluxWeb and FluxStream.
 #
 # SECURITY — three independent gates, all must pass:
 #   1. The actor must be the repository owner (`github.repository_owner`).
@@ -142,7 +144,10 @@ jobs:
           message = (os.environ.get("MESSAGE") or "").strip()
           if not message:
               raise SystemExit("Message is required")
-          path = pathlib.Path("fluxStream/announcement.json")
+          # Single source of truth: .github/workflows/announcement.json.
+          # The mirrors (fluxStream/ + fluxWeb/shared/) are generated from it
+          # by scripts/format_announcement.py on the next step.
+          path = pathlib.Path(".github/workflows/announcement.json")
           data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
           data["message"] = message
           data["title"] = (os.environ.get("TITLE") or "").strip() or "Flux update notice"
@@ -174,7 +179,7 @@ jobs:
           set -euo pipefail
           git config user.name "dwip-the-dev"
           git config user.email "dwipbiswas@yahoo.com"
-          git add fluxStream/announcement.json fluxWeb/shared/announcement.json
+          git add .github/workflows/announcement.json fluxStream/announcement.json fluxWeb/shared/announcement.json
           if git diff --cached --quiet; then
             echo "Announcement unchanged; nothing to publish."
             exit 0

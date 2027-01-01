@@ -1,12 +1,16 @@
 # Admin announcements (notify all users)
 
 Flux can broadcast a short notice to every user without shipping a new
-version. The feed is a single JSON file in this repo:
+version. You edit ONE file and run the workflow; every service is generated
+from it:
 
-- `fluxStream/announcement.json` — source of truth (served by raw GitHub to
-  the Android app and FluxStream).
-- `fluxWeb/shared/announcement.json` — kept in sync automatically and served
-  by the FluxWeb server at `GET /api/announcement`.
+- **Source of truth:** `.github/workflows/announcement.json`
+- Generated mirrors (never edit by hand — `scripts/format_announcement.py`
+  rewrites them from the source):
+  - `fluxStream/announcement.json` — served by raw GitHub to the Android app
+    and FluxStream.
+  - `fluxWeb/shared/announcement.json` — served by the FluxWeb server at
+    `GET /api/announcement`.
 
 ## Where users see it
 
@@ -29,9 +33,10 @@ The app polls on launch, every 6 hours while open, and a background
      `BUILD_CHANNEL=ci`),
    - `release` — only formal release builds (`BUILD_CHANNEL=release`).
 4. Enter the **ANNOUNCE_KEY** password (the repository secret `ANNOUNCE_KEY`).
-5. Run it. The job writes `fluxStream/announcement.json` with a fresh `id`,
-   syncs the FluxWeb copy, and commits to `main`. Users pick it up on their
-   next poll.
+5. Run it. The job writes the single source
+   `.github/workflows/announcement.json` with a fresh `id`, runs
+   `scripts/format_announcement.py` to regenerate every mirror (FluxStream,
+   FluxWeb), and commits to `main`. Users pick it up on their next poll.
 
 The **CI APK** artifact (`flux-signed-apk`, built by Android CI) is signed with
 the release key and carries the `ci` channel tag, so it installs over any

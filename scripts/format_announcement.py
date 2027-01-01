@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Normalize the admin announcement file before it is published.
+"""Validate and publish the admin announcement from ONE source file.
 
-The announcement is authored in two places that must stay in sync:
+The single source of truth is `.github/workflows/announcement.json`. Every
+place that serves the notice is generated from it:
 
-* `fluxStream/announcement.json` — fetched by the Android app and FluxWeb
-  (from raw GitHub, cached by the app).
-* `fluxWeb/shared/announcement.json` — served by the FluxWeb server.
+* `fluxStream/announcement.json`        — fetched by the Android app and FluxStream
+  (raw GitHub).
+* `fluxWeb/shared/announcement.json`     — served by the FluxWeb server
+  (`GET /api/announcement`).
 
-Run as `python3 scripts/format_announcement.py` from the repo root. It copies
-one to the other and validates the shape, exiting non-zero on a bad payload so
-the publish workflow fails instead of pushing a broken feed.
+Run as `python3 scripts/format_announcement.py` from the repo root (the
+Publish announcement workflow does this). It validates the shape and writes
+every mirror, exiting non-zero on a bad payload so the workflow fails instead
+of pushing a broken feed.
 """
 
 from __future__ import annotations
@@ -19,8 +22,11 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-APP_FEED = ROOT / "fluxStream" / "announcement.json"
-WEB_FEED = ROOT / "fluxWeb" / "shared" / "announcement.json"
+SOURCE = ROOT / ".github" / "workflows" / "announcement.json"
+MIRRORS = (
+    ROOT / "fluxStream" / "announcement.json",
+    ROOT / "fluxWeb" / "shared" / "announcement.json",
+)
 
 ALLOWED = {
     "id", "title", "message", "publishedAt", "expiresAt",
@@ -31,15 +37,11 @@ REQUIRED = ("id", "title", "message")
 
 
 def main() -> int:
-    app_raw = APP_FEED.read_text(encoding="utf-8") if APP_FEED.exists() else ""
-    web_raw = WEB_FEED.read_text(encoding="utf-8") if WEB_FEED.exists() else ""
-    # The app feed is the authoring source of truth when both exist.
-    source = app_raw.strip() or web_raw.strip()
-    if not source:
-        print("No announcement file found", file=sys.stderr)
+    if not SOURCE.exists():
+        print(f"Missing source announcement: {SOURCE}", file=sys.stderr)
         return 1
     try:
-        data = json.loads(source)
+        data = json.loads(SOURCE.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         print(f"Announcement JSON is invalid: {exc}", file=sys.stderr)
         return 1
@@ -50,7 +52,7 @@ def main() -> int:
         if not isinstance(data.get(key), str) or not data[key].strip():
             print(f"Announcement is missing required text field '{key}'", file=sys.stderr)
             return 1
-    if data.get("important") and not isinstance(data.get("important"), bool):
+    if not isinstance(data.get("important", False), bool):
         print("'important' must be a boolean", file=sys.stderr)
         return 1
     audience = data.get("audience", "all")
@@ -60,10 +62,12 @@ def main() -> int:
     data["audience"] = audience.strip().lower()
     cleaned = {k: v for k, v in data.items() if k in ALLOWED}
     formatted = json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
-    for path in (APP_FEED, WEB_FEED):
+    # Keep the canonical file normalized too.
+    SOURCE.write_text(formatted, encoding="utf-8")
+    for path in MIRRORS:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(formatted, encoding="utf-8")
-    print(f"Synced announcement '{cleaned['id']}' to both feeds")
+    print(f"Published announcement '{cleaned['id']}' to {len(MIRRORS)} mirrors")
     return 0
 
 

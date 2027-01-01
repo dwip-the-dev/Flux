@@ -663,8 +663,8 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
       onMouseMove={bumpChrome}
       onClick={bumpChrome}
     >
-      <canvas ref={ambientCanvasRef} className="player-ambient-canvas" aria-hidden="true" />
       <div className="player-video-wrap" style={{ position: 'relative' }}>
+        <canvas ref={ambientCanvasRef} className="player-ambient-canvas" aria-hidden="true" />
         <video
           ref={videoRef}
           className="player-video"

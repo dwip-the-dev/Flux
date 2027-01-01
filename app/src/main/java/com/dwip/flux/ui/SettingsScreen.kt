@@ -56,6 +56,7 @@ enum class SettingsDestination {
     SUBTITLES,
     MIRRORS,
     LEGAL,
+    DEVELOPER,
 }
 
 @Composable
@@ -482,6 +483,11 @@ fun SettingsScreen(
                 backdrop = backdrop,
                 anonymousAnalyticsEnabled = anonymousAnalyticsEnabled,
                 onAnonymousAnalyticsChange = onAnonymousAnalyticsChange,
+                onBack = { activePanel = SettingsDestination.HUB },
+            )
+
+            SettingsDestination.DEVELOPER -> DeveloperPanel(
+                backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
             )
 

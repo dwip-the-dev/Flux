@@ -1,16 +1,17 @@
-/* Ambient glow canvas: covers the whole player overlay. The hook paints glow
-   only in the letterbox/pillarbox bars around the contained video, so the
-   picture itself is never covered. A slight blur softens the bar gradients. */
+/* Ambient glow canvas (videoglow-style): a small copy of the video placed
+   BEHIND it, positioned to the video's contained picture rect, scaled 1.15x
+   and blurred with a CSS filter on the compositor (blur 80px, saturate 300%,
+   opacity 0.5 — set inline by playerAmbient.ts). The video paints above it,
+   so the picture itself is never covered. */
 .player-ambient-canvas {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
+  left: 0;
+  top: 0;
   z-index: 0;
   pointer-events: none;
-  filter: blur(18px) saturate(1.25);
-  opacity: 0.95;
-  will-change: transform;
+  display: block;
+  will-change: transform, filter;
+  transform: translateZ(0);
 }
 
 /* Buffering spinner overlay */

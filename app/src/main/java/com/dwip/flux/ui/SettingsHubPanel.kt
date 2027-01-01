@@ -328,6 +328,15 @@ internal fun SettingsHubPanel(
                     badge = "Details",
                     onClick = { onOpen(SettingsDestination.LEGAL) },
                 )
+                SettingsHairline()
+                SettingsHubTile(
+                    icon = Icons.Rounded.Code,
+                    iconTint = Color(0xFFC4B5FD),
+                    title = "Developer",
+                    subtitle = "Dwip Biswas · GitHub, Telegram, email & portfolio",
+                    badge = "dwip-the-dev",
+                    onClick = { onOpen(SettingsDestination.DEVELOPER) },
+                )
             }
         }
 
