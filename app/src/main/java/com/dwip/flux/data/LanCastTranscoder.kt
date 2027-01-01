@@ -77,6 +77,7 @@ class LanCastTranscoder(
     private var encoder: MediaCodec? = null
 
     private var thread: Thread? = null
+    private var watchdogThread: Thread? = null
 
     @Volatile
     private var audioThread: Thread? = null
@@ -94,9 +95,9 @@ class LanCastTranscoder(
         // Independent watchdog: extractor reads can block indefinitely inside
         // setDataSource/readSampleData, so the stall check must not depend on
         // the worker thread reaching its next loop iteration.
-        thread(name = "FluxLanWatchdog", isDaemon = true) {
+        watchdogThread = thread(name = "FluxLanWatchdog", isDaemon = true) {
             while (running.get()) {
-                Thread.sleep(5_000L)
+                try { Thread.sleep(5_000L) } catch (_: InterruptedException) { break }
                 if (!running.get()) break
                 checkStalled()
             }
@@ -108,14 +109,21 @@ class LanCastTranscoder(
         val exToRelease = extractor
         val audioToRelease = audioExtractor
         val subToRelease = subtitleExtractor
-        // Release off-thread: MediaExtractor.release() can block while a read
-        // is in flight on the worker; never stall the caller (UI) on it.
+        val decToRelease = decoder
+        val encToRelease = encoder
+        // Release off-thread: release() can block while a read is in flight
+        // on the worker; never stall the caller (UI) on it.
         thread(name = "FluxLanTranscodeStop", isDaemon = true) {
+            runCatching { decToRelease?.stop() }
+            runCatching { decToRelease?.release() }
+            runCatching { encToRelease?.stop() }
+            runCatching { encToRelease?.release() }
             runCatching { subToRelease?.release() }
             runCatching { audioToRelease?.release() }
             runCatching { exToRelease?.release() }
         }
         runCatching { thread?.interrupt() }
+        runCatching { watchdogThread?.interrupt() }
     }
 
     fun isRunning(): Boolean = running.get()

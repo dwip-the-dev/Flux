@@ -115,6 +115,8 @@
     return connBanner;
   }
   function updateConn() {
+    /* app.js owns the offline banner (#fluxOfflineBanner); avoid duplicates. */
+    return;
     var b = ensureConnBanner();
     if (!b) return;
     var online = (typeof navigator === 'undefined') ? true : !!navigator.onLine;
@@ -291,26 +293,6 @@
       var pm = q('pairModal');
       if (pm) pm.hidden = true;
       try { e.preventDefault(); } catch (err) {}
-      return;
-    }
-    if (k === 'ArrowRight' || k === 'ArrowDown') {
-      if (moveCardFocus(1)) {
-        try { e.preventDefault(); e.stopPropagation(); } catch (err) {}
-      }
-      return;
-    }
-    if (k === 'ArrowLeft' || k === 'ArrowUp') {
-      if (moveCardFocus(-1)) {
-        try { e.preventDefault(); e.stopPropagation(); } catch (err) {}
-      }
-      return;
-    }
-    if (k === 'Enter') {
-      var ae = document.activeElement;
-      if (ae && ae.classList && (ae.classList.contains('card') || ae.classList.contains('cast-card'))) {
-        try { ae.click(); } catch (err) {}
-        try { e.preventDefault(); } catch (err) {}
-      }
       return;
     }
   }, true);

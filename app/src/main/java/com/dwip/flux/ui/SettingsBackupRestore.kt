@@ -6,6 +6,7 @@
 
 package com.dwip.flux.ui
 
+import com.dwip.flux.data.DownloadService
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -285,6 +286,7 @@ internal fun BackupRestoreSection(backdrop: Backdrop) {
                             onSuccess = {
                                 confirmRestore = false
                                 pendingRestore = null
+                                runCatching { DownloadService.reloadFromPrefs(context.applicationContext) }
                                 statusIsError = false
                                 statusText = "Restored — restarting…"
                                 runCatching {

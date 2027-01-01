@@ -31,6 +31,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -50,6 +53,7 @@ internal fun AmbientLightOverlay(
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val window = remember(view) { view.context.findActivityWindow() }
     val canSample = window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
     var sizePx by remember { mutableStateOf(IntArray(2)) }
@@ -63,16 +67,20 @@ internal fun AmbientLightOverlay(
         val w = sizePx[0]
         val h = sizePx[1]
         if (w <= 0 || h <= 0) return@LaunchedEffect
-        val targetWindow = window ?: return@LaunchedEffect
         while (true) {
-            val rects = sampleRects(w, h)
-            val sampled = withContext(Dispatchers.Main) {
-                rects.map { rect -> sampleRect(targetWindow, rect) }
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                val targetWindow = view.context.findActivityWindow()
+                if (targetWindow != null) {
+                    val rects = sampleRects(w, h)
+                    val sampled = withContext(Dispatchers.Main) {
+                        rects.map { rect -> sampleRect(targetWindow, rect) }
+                    }
+                    sampled.getOrNull(0)?.let { left = lerpColor(left, it, 0.35f) }
+                    sampled.getOrNull(1)?.let { right = lerpColor(right, it, 0.35f) }
+                    sampled.getOrNull(2)?.let { top = lerpColor(top, it, 0.35f) }
+                    sampled.getOrNull(3)?.let { bottom = lerpColor(bottom, it, 0.35f) }
+                }
             }
-            sampled.getOrNull(0)?.let { left = lerpColor(left, it, 0.35f) }
-            sampled.getOrNull(1)?.let { right = lerpColor(right, it, 0.35f) }
-            sampled.getOrNull(2)?.let { top = lerpColor(top, it, 0.35f) }
-            sampled.getOrNull(3)?.let { bottom = lerpColor(bottom, it, 0.35f) }
             delay(220L)
         }
     }
@@ -155,25 +163,28 @@ private suspend fun sampleRect(window: Window, rect: Rect): Color? {
     val w = rect.width()
     val h = rect.height()
     if (w <= 0 || h <= 0) return null
+    var bmp: Bitmap? = null
     return try {
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val code = suspendCancellableCoroutine<Int> { cont ->
-            val handler = Handler(Looper.getMainLooper())
-            try {
-                PixelCopy.request(window, rect, bmp, { result ->
-                    if (cont.isActive) cont.resume(result)
-                }, handler)
-            } catch (_: Throwable) {
-                if (cont.isActive) cont.resume(PixelCopy.ERROR_SOURCE_INVALID)
+        bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val target = bmp
+        val code = withTimeoutOrNull(350L) {
+            suspendCancellableCoroutine<Int> { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                cont.invokeOnCancellation { runCatching { target.recycle() } }
+                try {
+                    PixelCopy.request(window, rect, target, { result ->
+                        if (cont.isActive) cont.resume(result)
+                    }, handler)
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(PixelCopy.ERROR_SOURCE_INVALID)
+                }
             }
-        }
+        } ?: PixelCopy.ERROR_SOURCE_INVALID
         if (code != PixelCopy.SUCCESS) {
-            bmp.recycle()
             return null
         }
         val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-        bmp.recycle()
+        target.getPixels(pixels, 0, w, 0, 0, w, h)
         var r = 0f
         var g = 0f
         var b = 0f
@@ -201,6 +212,8 @@ private suspend fun sampleRect(window: Window, rect: Rect): Color? {
         }
     } catch (_: Throwable) {
         null
+    } finally {
+        runCatching { if (bmp != null && !bmp!!.isRecycled) bmp!!.recycle() }
     }
 }
 

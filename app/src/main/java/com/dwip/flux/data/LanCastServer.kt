@@ -433,6 +433,7 @@ class FluxLanServer(
             } catch (e: Exception) {
                 running.set(false)
                 runCatching { serverSocket?.close() }
+                runCatching { executor?.shutdownNow() }
                 serverSocket = null
                 boundIp = null
                 port = -1

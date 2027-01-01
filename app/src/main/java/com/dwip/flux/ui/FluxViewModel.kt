@@ -131,7 +131,9 @@ internal fun homeVisibleRows(rows: List<CatalogRow>, filter: HomeFilter): List<C
 class FluxViewModel : ViewModel() {
     private val prefs = FluxApp.instance.prefs
     private val resolver = FluxApp.instance.resolver
-    private val detailCache = mutableMapOf<String, MediaDetail>()
+    private val detailCache = object : LinkedHashMap<String, MediaDetail>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MediaDetail>?): Boolean = size > 64
+    }
     private var streamFetchJob: Job? = null
     private var subtitleFetchJob: Job? = null
     private var introFetchJob: Job? = null
@@ -272,7 +274,13 @@ class FluxViewModel : ViewModel() {
                 ensureActive()
                 if (mySeq != calendarSeq) return@launch
                 val key = seriesItem.imdbId?.takeIf { it.isNotBlank() } ?: seriesItem.id
-                val detail = runCatching { CinemetaSource.detail(seriesItem) }.getOrNull() ?: continue
+                val detail = try {
+                    CinemetaSource.detail(seriesItem)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                } ?: continue
                 refs += EpisodeReleaseNotifier.refsFromEpisodes(key, seriesItem.title, detail.episodes)
                 items[key] = seriesItem
             }
@@ -1015,8 +1023,15 @@ class FluxViewModel : ViewModel() {
     override fun onCleared() {
         lanPollJob?.cancel()
         lanStartJob?.cancel()
-        runCatching { lanServer.stop() }
-        TorrentStreamEngine.stop()
+        try {
+            Thread {
+                runCatching { lanServer.stop() }
+                runCatching { TorrentStreamEngine.stop() }
+            }.apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
+            runCatching { lanServer.stop() }
+            TorrentStreamEngine.stop()
+        }
         super.onCleared()
     }
 
@@ -4091,6 +4106,7 @@ class FluxViewModel : ViewModel() {
     }
 
     private suspend fun advanceNextUpAfterEpisode(item: MediaItem, season: Int, episode: Int) {
+        if (playbackProfileGeneration != profileGeneration) return
         val cacheKey = "${item.source.key}:${item.id}"
         val detail = detailCache[cacheKey] ?: runCatching { StremioAddonClient.fetchDetail(item) }.getOrNull()?.also {
             detailCache[cacheKey] = it
@@ -4104,6 +4120,7 @@ class FluxViewModel : ViewModel() {
         }
         if (nextEp == null && eps.isNotEmpty()) {
             // Finished the entire series! Remove from Continue Watching so completed show doesn't clutter Home
+            if (playbackProfileGeneration != profileGeneration) return
             val candidateHistory = history.filterNot { it.item.id == item.id }
             history = candidateHistory
             enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
@@ -4597,7 +4614,17 @@ class FluxViewModel : ViewModel() {
         resolveSeq++
         previewSeq++
         enqueueSeq++
-        personFetchSeq++        // Cross-profile playback state must not survive the switch: a pending
+        personFetchSeq++
+        traktPollSeq++
+        simklPollSeq++
+        debridVerifySeq++
+        customListSeq++
+        stremioLinkSeq++
+        stremioSyncSeq++
+        updateCheckSeq++
+        updateDownloadSeq++
+        lanCastGeneration++
+        // Cross-profile playback state must not survive the switch: a pending
         // Continue Watching resume (with the old profile's stream headers),
         // prefetched options, and detail-target overrides are profile-scoped.
         pendingResumeStream = null
@@ -4622,8 +4649,25 @@ class FluxViewModel : ViewModel() {
         traktSyncJob?.cancel()
         simklSyncJob?.cancel()
         stremioSyncJob?.cancel()
+        traktPollJob?.cancel()
+        simklPollJob?.cancel()
+        stremioLinkJob?.cancel()
+        debridVerifyJob?.cancel()
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
+        personFetchJob?.cancel()
+        introFetchJob?.cancel()
+        subtitleFetchJob?.cancel()
+        playerSourceJob?.cancel()
+        lanPollJob?.cancel()
+        lanStartJob?.cancel()
         detailState = DetailUiState()
         searchState = SearchUiState()
+        detailCache.clear()
+        subscribedItemCache.clear()
+        calendarRefs = emptyList()
+        calendarItems = emptyMap()
+        failedFailoverKeys.clear()
         traktSyncBusy = false
         simklSyncBusy = false
         stremioCoreBusy = false
@@ -6487,7 +6531,7 @@ class FluxViewModel : ViewModel() {
                 )
                 val cachedSig = prefs.traktLastActivitiesSig
                 if (!remoteSig.isNullOrBlank() && remoteSig == cachedSig && (watchedRecords.isNotEmpty() || history.isNotEmpty())) {
-                    if (mySeq == traktSyncSeq) traktSyncBusy = false
+                    if (mySeq == traktSyncSeq && gen == syncGeneration.get()) traktSyncBusy = false
                     return@launch
                 }
             }

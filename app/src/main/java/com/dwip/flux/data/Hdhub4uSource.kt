@@ -171,7 +171,7 @@ object Hdhub4uSource : Source {
         var homeResult: Result<List<MediaItem>>? = null
         suspend fun homeOnce(): List<MediaItem> {
             val r = homeResult ?: runCatching { home() }.also { homeResult = it }
-            return r.getOrThrow()
+            return r.getOrElse { emptyList() }
         }
         if (htmlPage != null && htmlPage.code in 200..299 && !isCloudflareChallenge(htmlPage.body)) {
             val doc = Jsoup.parse(htmlPage.body, htmlPage.url)

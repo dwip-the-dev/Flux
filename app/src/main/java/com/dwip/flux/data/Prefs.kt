@@ -442,12 +442,13 @@ class Prefs(context: Context) {
         // stored value means defaults were synthesized, never a deletion),
         // and purge keys are built per known scoped base — never by raw
         // prefix, which would match a longer sibling id (`kids` vs `kids_2`).
-        val removedIds = if (previousRaw.isNullOrBlank()) {
-            emptySet()
+        val previousProfiles = if (previousRaw.isNullOrBlank()) {
+            HouseholdProfile.defaultProfiles()
         } else {
-            HouseholdProfile.listFromJson(previousRaw).map { it.id }.toSet() -
-                nonEmpty.map { it.id }.toSet()
+            HouseholdProfile.listFromJson(previousRaw)
         }
+        val removedIds = previousProfiles.map { it.id }.toSet() -
+            nonEmpty.map { it.id }.toSet()
         val editor = prefs.edit().putString(KEY_PROFILES, json)
         removedIds.forEach { removedId ->
             ProfileKeyPolicy.keysForProfile(removedId, SCOPED_BASE_KEYS, KEY_PROFILE_PIN_PREFIX)
@@ -680,8 +681,9 @@ class Prefs(context: Context) {
     }
 
     fun replaceWatchlist(items: List<MediaItem>): List<MediaItem> = synchronized(rwLock) {
+        val scopedKey = pKey(KEY_WATCHLIST)
         val trimmed = items.take(150)
-        prefs.edit().putString(pKey(KEY_WATCHLIST), MediaItem.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, MediaItem.listToJson(trimmed)).apply()
         trimmed
     }
 
@@ -690,10 +692,11 @@ class Prefs(context: Context) {
         favoritePinsCache.get(safeGetString(pKey(KEY_FAVORITE_PINS), null))
 
     fun saveFavoritePins(pins: List<FavoritePin>): List<FavoritePin> = synchronized(rwLock) {
+        val scopedKey = pKey(KEY_FAVORITE_PINS)
         val trimmed = pins.mapNotNull { FavoritePinPolicy.normalize(it) }
             .distinctBy { it.key }
             .take(FavoritePinPolicy.MAX_PINS)
-        prefs.edit().putString(pKey(KEY_FAVORITE_PINS), FavoritePin.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, FavoritePin.listToJson(trimmed)).apply()
         trimmed
     }
 
@@ -706,7 +709,8 @@ class Prefs(context: Context) {
     }
 
     fun clearFavoritePins(): List<FavoritePin> = synchronized(rwLock) {
-        prefs.edit().remove(pKey(KEY_FAVORITE_PINS)).apply()
+        val scopedKey = pKey(KEY_FAVORITE_PINS)
+        prefs.edit().remove(scopedKey).apply()
         emptyList()
     }
 
@@ -732,7 +736,8 @@ class Prefs(context: Context) {
         SmartPlaylist.listFromJson(safeGetString(pKey(KEY_SMART_PLAYLISTS), null))
 
     fun saveSmartPlaylists(list: List<SmartPlaylist>): List<SmartPlaylist> = synchronized(rwLock) {
-        prefs.edit().putString(pKey(KEY_SMART_PLAYLISTS), SmartPlaylist.listToJson(list)).apply()
+        val scopedKey = pKey(KEY_SMART_PLAYLISTS)
+        prefs.edit().putString(scopedKey, SmartPlaylist.listToJson(list)).apply()
         list
     }
 
@@ -776,7 +781,8 @@ class Prefs(context: Context) {
     }
 
     fun replaceWatchedIds(ids: Set<String>): Set<String> = synchronized(rwLock) {
-        prefs.edit().putStringSet(pKey(KEY_WATCHED_IDS), ids).apply()
+        val scopedKey = pKey(KEY_WATCHED_IDS)
+        prefs.edit().putStringSet(scopedKey, ids).apply()
         ids
     }
 
@@ -884,8 +890,9 @@ class Prefs(context: Context) {
     }
 
     fun replaceHistory(items: List<HistoryEntry>): List<HistoryEntry> = synchronized(rwLock) {
+        val scopedKey = pKey(KEY_HISTORY)
         val trimmed = items.sortedByDescending { it.updatedAt }.take(50)
-        prefs.edit().putString(pKey(KEY_HISTORY), HistoryEntry.listToJson(trimmed)).apply()
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(trimmed)).apply()
         trimmed
     }
 
@@ -1292,13 +1299,13 @@ class Prefs(context: Context) {
         // Preserve security-critical keys across restore: a backup must never
         // be able to wipe or overwrite PIN hashes, launch/settings PIN gates,
         // or the active profile pointer (crafted-backup PIN bypass).
+        var written = 0
+        synchronized(rwLock) {
         val protectedKeys = listOf(
             "require_pin_on_launch_v1", "lock_settings_with_pin_v1",
             "active_profile_id_v1", "household_profiles_v1",
         ) + prefs.all.keys.filter { it.startsWith("profile_password_pin_v1") }
         val preserved = protectedKeys.associateWith { prefs.all[it] }
-        var written = 0
-        synchronized(rwLock) {
         val editor = prefs.edit()
         editor.clear()
         for ((k, v) in preserved) {

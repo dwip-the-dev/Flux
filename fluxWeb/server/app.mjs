@@ -155,6 +155,7 @@ function sendJson(res, status, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ETag: etag,
+    Vary: 'Accept-Encoding',
   };
   if (body.length > 512 && /\bgzip\b/.test(accept)) {
     const gz = zlib.gzipSync(body);
@@ -457,7 +458,10 @@ export function createFluxServer({
 
     // Rate limiting (per client IP, separate buckets for API vs static).
     const clientIp = String(req.socket?.remoteAddress || req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
-    const isApiPath = pathname.startsWith('/api/');
+    const isApiPath = pathname.startsWith('/api/') &&
+      !pathname.startsWith('/api/img') &&
+      !pathname.startsWith('/api/stream') &&
+      !pathname.startsWith('/api/hls');
     const rl = checkRateLimit(clientIp, isApiPath);
     res.setHeader('X-RateLimit-Limit', String(isApiPath ? RATE_LIMIT_API : RATE_LIMIT_STATIC));
     res.setHeader('X-RateLimit-Remaining', String(rl.remaining ?? 0));
@@ -1110,7 +1114,8 @@ export function createFluxServer({
 
       const safeRel = safeDecodePath(pathname);
       let filePath = path.join(distDir, safeRel === '/' ? 'index.html' : safeRel);
-      if (!filePath.startsWith(distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      const relFromDist = path.relative(distDir, filePath);
+      if (relFromDist.startsWith('..') || path.isAbsolute(relFromDist) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         filePath = path.join(distDir, 'index.html');
       }
       const ext = path.extname(filePath).toLowerCase();

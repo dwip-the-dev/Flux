@@ -769,7 +769,7 @@ internal fun PlayerControlsOverlay(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Icon(Icons.Rounded.Bedtime, contentDescription = "Sleep timer", tint = Color.White, modifier = Modifier.size(16.dp))
                                     Text(
                                         text = SleepTimerPolicy.formatRemainingLabel(
                                             SleepTimerPolicy.remainingMs(

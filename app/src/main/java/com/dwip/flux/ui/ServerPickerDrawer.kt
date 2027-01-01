@@ -330,7 +330,7 @@ internal fun ServerPickerDrawer(
                             ) {
                                 item {
                                     LiquidGlassOrb(onClick = onRefreshSources, backdrop = glassBackdrop, size = 34.dp) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Sources", tint = Color.White, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Sources", tint = Color.White, modifier = Modifier.size(20.dp))
                                     }
                                 }
                                 items(availableProviders.withIndex().toList(), key = { "p_${it.index}_${it.value}" }) { (_, prov) ->

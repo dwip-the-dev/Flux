@@ -191,7 +191,7 @@ class DownloadService : Service() {
         // Only stop the shared P2P engine in `finally` when this task actually
         // resolved through it; stopping it for a debrid/CDN download would kill an
         // unrelated torrent stream the user may be playing in the UI.
-        var usedLocalP2P = initial.url.startsWith("http://127.0.0.1:")
+        var usedLocalP2P = initial.isTorrent && initial.url.startsWith("http://127.0.0.1:")
         var didIncrementP2P = usedLocalP2P
         if (usedLocalP2P) localP2PUsers.incrementAndGet()
         // The resolve phase is inside the try: an escaping throw here used to
@@ -531,6 +531,11 @@ class DownloadService : Service() {
             if (_downloadsFlow.value.isEmpty()) {
                 _downloadsFlow.value = Prefs(context).getDownloads()
             }
+        }
+
+        /** Re-reads the persisted queue after an in-process restore. */
+        fun reloadFromPrefs(context: Context) {
+            runCatching { _downloadsFlow.value = Prefs(context).getDownloads() }
         }
 
         fun enqueue(context: Context, task: DownloadTask) {

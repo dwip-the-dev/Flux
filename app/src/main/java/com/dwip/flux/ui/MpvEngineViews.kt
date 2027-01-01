@@ -258,7 +258,11 @@ internal fun MpvEngineView(
     val urlVars = remember(url) { MpvSessionVars(posMs = resumePositionMs) }
     val latestUrlVars by rememberUpdatedState(urlVars)
 
-    val mpvAudioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager } ?: return
+    val mpvAudioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+    if (mpvAudioManager == null) {
+        LaunchedEffect(Unit) { latestOnErrorInit("libmpv audio unavailable") }
+        return
+    }
     val legacyFocusListener = remember { AudioManager.OnAudioFocusChangeListener { } }
     var audioFocusRequest by remember { mutableStateOf<AudioFocusRequest?>(null) }
 

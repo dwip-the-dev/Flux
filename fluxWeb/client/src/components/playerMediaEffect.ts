@@ -109,6 +109,7 @@ export function usePlayerMediaEffect(args: Args): void {
           });
           if (cancelled) {
             void stopFfmpegHls(sess.sessionId);
+            ffmpegSessionRef.current = null;
             return;
           }
           ffmpegSessionRef.current = sess.sessionId;

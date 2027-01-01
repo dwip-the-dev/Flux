@@ -1,5 +1,5 @@
 /* FluxWeb service worker — offline-ready shell caching. */
-const CACHE_NAME = 'fluxweb-shell-v1';
+const CACHE_NAME = 'fluxweb-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -30,6 +30,11 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  // Transfer polling and stream proxies must never be served from cache.
+  if (url.pathname.startsWith('/api/transfer/') || url.pathname.startsWith('/api/stream') || url.pathname.startsWith('/api/hls')) {
+    event.respondWith(fetch(req));
+    return;
+  }
   // API: network-first, fall back to cache
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(

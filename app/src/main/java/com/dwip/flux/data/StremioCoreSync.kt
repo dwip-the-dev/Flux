@@ -308,6 +308,8 @@ object StremioCoreSync {
         if (dumpJson != null && dumpJson.length > MAX_STORED_TEXT_CHARS) return null
         val root = try {
             if (dumpJson.isNullOrBlank() || hasExcessiveJsonDepth(dumpJson)) null else JSONObject(dumpJson)
+        } catch (_: StackOverflowError) {
+            null
         } catch (_: Exception) {
             null
         } ?: return extractSessionFromStoredText(dumpJson)

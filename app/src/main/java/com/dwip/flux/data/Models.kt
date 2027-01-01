@@ -778,7 +778,6 @@ data class HouseholdProfile(
         put("avatarColorHex", avatarColorHex)
         put("avatarId", avatarId)
         put("customAvatarUrl", customAvatarUrl)
-        put("pinCode", pinCode)
         put("biometricEnabled", biometricEnabled)
         put("usePrimaryAddons", usePrimaryAddons)
         put("isKids", isKids)

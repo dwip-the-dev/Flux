@@ -138,7 +138,15 @@ object AutoSubSyncEngine {
         val clean = url.trim()
         if (clean.isBlank()) return@withContext null to "empty subtitle URL"
         if (clean.startsWith("file://", ignoreCase = true) || clean.startsWith("/")) {
-            val text = runCatching { File(clean.removePrefix("file://")).readText() }.getOrNull()
+            if (!clean.startsWith("file://", ignoreCase = true)) {
+                return@withContext null to "unsupported local subtitle path"
+            }
+            val path = clean.removePrefix("file://")
+            val ext = path.substringAfterLast('.', "").lowercase(Locale.US)
+            if (ext !in setOf("srt", "vtt", "ass", "ssa", "sub", "ttml")) {
+                return@withContext null to "unsupported local subtitle type"
+            }
+            val text = runCatching { File(path).readText() }.getOrNull()
             return@withContext text?.takeIf { it.isNotBlank() } to
                 if (text.isNullOrBlank()) "subtitle file not readable" else null
         }

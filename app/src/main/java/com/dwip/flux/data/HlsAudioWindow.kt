@@ -127,7 +127,8 @@ internal object HlsAudioWindow {
      */
     fun windowIndices(segments: List<Segment>, startMs: Long, durationMs: Long, maxSegments: Int = 8): List<Int> {
         if (segments.isEmpty()) return emptyList()
-        val first = segments.indexOfFirst { it.startMs + it.durationMs > startMs }.let {
+        fun segEnd(seg: Segment) = seg.startMs + if (seg.durationMs > 0L) seg.durationMs else 1L
+        val first = segments.indexOfFirst { segEnd(it) > startMs }.let {
             if (it < 0) segments.lastIndex else it
         }
         val wantEnd = startMs + durationMs
@@ -135,7 +136,7 @@ internal object HlsAudioWindow {
         var i = first
         while (i < segments.size && out.size < maxSegments) {
             out += i
-            if (segments[i].startMs + segments[i].durationMs >= wantEnd) break
+            if (segEnd(segments[i]) >= wantEnd) break
             i++
         }
         return out

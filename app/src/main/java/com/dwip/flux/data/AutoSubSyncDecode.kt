@@ -260,9 +260,11 @@ internal object AutoSubSyncDecode {
             val firstBin = (startSample / 1600L).toInt()
             val lastBin = ((startSample + 512L - 1L) / 1600L).toInt()
             for (b in firstBin..lastBin) {
-                if (b in 0 until numBins && clamped > out[b]) out[b] = clamped
+                if (b in 0 until numBins && clamped > out[b]) {
+                    out[b] = clamped
+                    if (clamped > 0f) anyUsable = true
+                }
             }
-            anyUsable = true
         }
         return if (anyUsable) out else null
     }

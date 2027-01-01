@@ -80,10 +80,11 @@ object HubUpdater {
             // bumping on a partial download would make the next launch skip
             // the retry (version <= stored) and leave a stale/missing asset
             // served (or 404'd) until the following manifest version.
-            if (updatedAny && validCount > 0 && okCount == validCount) {
+            val fullyUpdated = updatedAny && validCount > 0 && okCount == validCount
+            if (fullyUpdated) {
                 File(dir, "version.txt").writeText(version.toString())
             }
-            updatedAny
+            fullyUpdated
         } catch (e: Exception) {
             false
         }

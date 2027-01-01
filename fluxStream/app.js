@@ -227,7 +227,7 @@ function setHeroItem(idx) {
   var gen = ++heroReqGen;
   var img = $('heroImg');
   var nextSrc = item.backdrop || item.poster || '';
-  if (nextSrc && img.getAttribute('src') !== nextSrc) {
+  if (img && nextSrc && img.getAttribute('src') !== nextSrc) {
     var loader = new Image();
     loader.onload = function () {
       if (gen !== heroReqGen) return;
@@ -244,7 +244,7 @@ function setHeroItem(idx) {
       img.src = nextSrc;
       img.style.opacity = '1';
     }
-  } else if (nextSrc) {
+  } else if (img && nextSrc) {
     img.style.opacity = '1';
   }
   // Silently preload the next slide so auto-advance is instant.
@@ -252,7 +252,8 @@ function setHeroItem(idx) {
     var upcoming = heroItems[(heroIdx + 1) % heroItems.length];
     preloadImg(upcoming.backdrop || upcoming.poster || '');
   }
-  $('heroKicker').textContent = (item.type === 'series' ? 'Series' : 'Film') + (item.year ? ' · ' + item.year : '');
+  var kickerEl = $('heroKicker');
+  if (kickerEl) kickerEl.textContent = (item.type === 'series' ? 'Series' : 'Film') + (item.year ? ' · ' + item.year : '');
   var logoEl = $('heroLogo');
   var titleEl = $('heroTitle');
   if (item.logo && logoEl) {
@@ -266,12 +267,15 @@ function setHeroItem(idx) {
     titleEl.style.display = 'block';
     titleEl.textContent = item.title || '';
   }
-  $('heroOverview').textContent = item.overview || '';
+  var ovEl = $('heroOverview');
+  if (ovEl) ovEl.textContent = item.overview || '';
   var meta = '';
   if (item.rating) meta += '<span>' + ICON.star + ' ' + esc(item.rating) + '</span>';
   (item.genres || []).slice(0, 4).forEach(function (g) { meta += '<span>' + esc(g) + '</span>'; });
-  $('heroMeta').innerHTML = meta;
-  $('heroPlay').onclick = function () { location.hash = '#/title/' + (item.type || 'movie') + '/' + item.id; };
+  var metaEl = $('heroMeta');
+  if (metaEl) metaEl.innerHTML = meta;
+  var playEl = $('heroPlay');
+  if (playEl) playEl.onclick = function () { location.hash = '#/title/' + (item.type || 'movie') + '/' + item.id; };
   var rb = $('heroRequest');
   var key = item.id + '|';
   rb.innerHTML = requested[key] ? (ICON.check + ' Requested') : 'Request this show';
@@ -1040,6 +1044,13 @@ window.addEventListener('unhandledrejection', function (e) {
     var obs = new MutationObserver(function (mutations) {
       for (var mi = 0; mi < mutations.length; mi++) {
         var m = mutations[mi];
+        if (m.removedNodes) {
+          for (var ri2 = 0; ri2 < m.removedNodes.length; ri2++) {
+            var rn = m.removedNodes[ri2];
+            if (!rn || rn.nodeType !== 1) continue;
+            if (rn.tagName === 'VIDEO') detachAmbient(rn);
+          }
+        }
         if (!m.addedNodes) continue;
         for (var ni = 0; ni < m.addedNodes.length; ni++) {
           var n = m.addedNodes[ni];

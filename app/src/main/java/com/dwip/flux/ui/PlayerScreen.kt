@@ -738,7 +738,7 @@ fun PlayerScreen(
                 isBuffering = true
                 onTryAutoFailover(err, positionMs)
             }
-        } else {
+        } else if (!session.switchingSource) {
             playerError = err
             isBuffering = false
         }

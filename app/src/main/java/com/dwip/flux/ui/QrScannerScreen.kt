@@ -267,9 +267,7 @@ private fun CameraPreview(
             runCatching { imageAnalysis?.clearAnalyzer() }
             runCatching { cameraProvider?.unbindAll() }
             runCatching { executor.shutdownNow() }
-            if (inFlightFrames.get() == 0) {
-                runCatching { scanner?.close() }
-            }
+            runCatching { scanner?.close() }
         }
     }
 

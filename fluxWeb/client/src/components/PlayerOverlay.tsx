@@ -65,6 +65,13 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
   const speedMenuRef = useRef<HTMLDivElement | null>(null);
   const qualityMenuRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (pauseCurtainTimerRef.current) window.clearTimeout(pauseCurtainTimerRef.current);
+    };
+  }, []);
+
   const initialMode: PlaybackMode =
     target.url &&
     (state.settings.preferFfmpegTranscode ||
@@ -73,6 +80,11 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
       : 'direct';
 
   const [mode, setMode] = useState<PlaybackMode>(initialMode);
+
+  // Reset playback mode when the target or transcode preference changes.
+  useEffect(() => {
+    setMode(initialMode);
+  }, [target.url, target.notWebReady, state.settings.preferFfmpegTranscode]);
   const [statusText, setStatusText] = useState<string>('Preparing stream…');
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
