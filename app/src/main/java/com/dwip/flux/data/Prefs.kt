@@ -410,10 +410,12 @@ class Prefs(context: Context) {
         get() = PlayerAudioConfig(
             delayMs = safeGetInt(KEY_PLAYER_AUDIO_DELAY_MS, 0),
             nightMode = safeGetBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, false),
+            ambientLight = safeGetBoolean(KEY_PLAYER_AUDIO_AMBIENT, true),
         )
         set(value) = prefs.edit()
             .putInt(KEY_PLAYER_AUDIO_DELAY_MS, value.delayMs)
             .putBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, value.nightMode)
+            .putBoolean(KEY_PLAYER_AUDIO_AMBIENT, value.ambientLight)
             .apply()
 
     private fun pKey(base: String): String = ProfileKeyPolicy.scopedKey(activeProfileId, base)
@@ -1427,6 +1429,7 @@ class Prefs(context: Context) {
         private const val KEY_SUB_FONT = "sub_font_family"
         private const val KEY_PLAYER_AUDIO_DELAY_MS = "player_audio_delay_ms"
         private const val KEY_PLAYER_AUDIO_NIGHT_MODE = "player_audio_night_mode"
+        private const val KEY_PLAYER_AUDIO_AMBIENT = "player_audio_ambient_v1"
         private const val KEY_WATCHED_IDS = "watched_ids_v1"
         private const val KEY_WATCHED_EPISODES = "watched_episodes_v1"
         private const val KEY_USER_RATINGS = "user_ratings_v1"

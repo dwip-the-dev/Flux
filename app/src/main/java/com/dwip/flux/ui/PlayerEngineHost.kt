@@ -233,6 +233,7 @@ internal fun PlayerEngineHost(
     subtitleStyle: SubtitleStyleConfig,
     subDelaySecState: MutableState<Double>,
     playerAudioConfig: PlayerAudioConfig,
+    ambientLightEnabled: Boolean,
     resizeModeState: MutableIntState,
     speedState: MutableFloatState,
     playIntentState: MutableState<Boolean>,
@@ -489,5 +490,9 @@ internal fun PlayerEngineHost(
                     },
                 )
             }
+            AmbientLightOverlay(
+                enabled = ambientLightEnabled && isPlaying && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
+                modifier = Modifier.fillMaxSize(),
+            )
     }
 }

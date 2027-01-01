@@ -66,6 +66,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.BrightnessLow
 import androidx.compose.material.icons.rounded.Check
@@ -817,6 +818,30 @@ showTrackPickerState: MutableState<Boolean>,
                                         text = if (playerAudioConfig.nightMode) "On" else "Off",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = if (playerAudioConfig.nightMode) Color(0xFF6EE7B7) else palette.textMuted,
+                                    )
+                                }
+                                val ambientOn = playerAudioConfig.ambientLight
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.White.copy(alpha = if (ambientOn) 0.22f else 0.12f))
+                                        .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            val updated = playerAudioConfig.copy(ambientLight = !ambientOn)
+                                            onPlayerAudioConfigChange(updated)
+                                            controlsInteractionTick++
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Text("Ambient light", style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = if (ambientOn) "On" else "Off",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (ambientOn) Color(0xFF6EE7B7) else palette.textMuted,
                                     )
                                 }
                                 LazyColumn(

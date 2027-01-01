@@ -1370,6 +1370,7 @@ fun PlayerScreen(
             subtitleStyle = subtitleStyle,
             subDelaySecState = subDelaySecState,
             playerAudioConfig = playerAudioConfig,
+            ambientLightEnabled = playerAudioConfig.ambientLight,
             resizeModeState = resizeModeState,
             speedState = speedState,
             playIntentState = playIntentState,

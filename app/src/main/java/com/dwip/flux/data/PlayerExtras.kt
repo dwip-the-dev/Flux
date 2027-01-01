@@ -195,6 +195,7 @@ object StillWatchingPolicy {
 data class PlayerAudioConfig(
     val delayMs: Int = 0,
     val nightMode: Boolean = false,
+    val ambientLight: Boolean = true,
 ) {
     fun clampedDelayMs(): Int = delayMs.coerceIn(-2000, 2000)
 
