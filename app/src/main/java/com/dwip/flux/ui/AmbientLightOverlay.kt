@@ -22,17 +22,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
@@ -55,14 +54,12 @@ import kotlin.coroutines.resume
  *
  *  1. The video frame is captured at a small resolution (long edge ~160 px)
  *     every ~33 ms while playing.
- *  2. That low-res copy is drawn slightly larger than the picture (1.15x),
- *     saturation 3x, opacity 0.5, and blurred (80 px) so it bleeds outward
- *     around the video's own bounds as a soft halo.
- *  3. The picture rect is computed from the real video aspect ratio: in Fit
- *     mode the glow hugs the picture (letterbox/pillarbox aware), so the
- *     halo follows the video's aspect and never paints over the picture.
- *  4. The overlay sits above the opaque engine view but masks out the
- *     picture rect, leaving only the blurred spill visible around the video.
+ *  2. That low-res copy is drawn BEHIND the picture, scaled well past the
+ *     picture rect (1.25x) so the blurred spill reaches every screen edge —
+ *     left, right, top and bottom — not just the letterbox bars.
+ *  3. Only the centre (the picture itself) is masked out, so the video is
+ *     never covered while the glow bleeds onto all four sides.
+ *  4. Brightness & sensitivity come from Appearance → Ambient light.
  */
 @Composable
 internal fun AmbientLightOverlay(
@@ -71,6 +68,10 @@ internal fun AmbientLightOverlay(
     resizeMode: Int = RESIZE_FIT,
     videoAspect: Float = 16f / 9f,
 ) {
+    // Brightness & sensitivity live in Appearance → Ambient light.
+    val appearance = LocalAppearance.current
+    val brightness = appearance.ambientBrightness
+    val sensitivity = appearance.ambientSensitivity
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val window = remember(view) { view.context.findActivityWindow() }
@@ -84,6 +85,9 @@ internal fun AmbientLightOverlay(
         animationSpec = tween(durationMillis = 320, easing = LinearEasing),
         label = "ambientMasterAlpha",
     )
+
+    val bright = brightness.coerceIn(0f, 100f) / 100f
+    val sensitive = sensitivity.coerceIn(0f, 100f) / 100f
 
     LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1], resizeMode, videoAspect) {
         if (!enabled || !canSample) {
@@ -102,7 +106,12 @@ internal fun AmbientLightOverlay(
                     val sampled = withContext(Dispatchers.Main) {
                         sampleVideoFrame(targetWindow, video)
                     }
-                    if (sampled != null) frame = sampled
+                    if (sampled != null) {
+                        // Sensitivity boosts the frame's contrast before the
+                        // glow is drawn: higher sensitivity = dim scenes still
+                        // cast a visible glow (gamma < 1 lifts shadows).
+                        frame = if (sensitive > 0.01f) brightenFrame(sampled, sensitive) else sampled
+                    }
                 }
             }
             delay(33L)
@@ -134,17 +143,13 @@ internal fun AmbientLightOverlay(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
         val video = videoBoundsPx(w, h, resizeMode, videoAspect)
-        drawVideoGlow(currentFrame, video, masterAlpha)
+        drawVideoGlow(currentFrame, video, masterAlpha, bright)
     }
 }
 
 /**
  * Visible picture rectangle inside a [w]x[h] player box for the given resize
  * mode, computed from the picture aspect ratio.
- *
- *  - FILL (2) / ZOOM (4): picture fills the whole box (cropped) → full box.
- *  - FIT (1): letterbox or pillarbox bars; the glow follows the picture's
- *    own aspect ratio, never the screen's.
  */
 private fun videoBounds(w: Int, h: Int, resizeMode: Int, videoAspect: Float): Rect {
     val aspect = videoAspect.takeIf { it > 0.1f && it < 10f } ?: (16f / 9f)
@@ -173,17 +178,16 @@ private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int, videoAspect: Floa
 )
 
 /**
- * Draws the glow layer with videoglow defaults:
- * scale 1.15 around the picture rect, blur 80 px, opacity 0.5, saturation 3x.
- *
- * The glow is drawn on a full-size offscreen layer (so the blur spill is
- * unrestricted), then composited with the picture rect punched out of the
- * mask — so the picture itself is never covered, only the halo around it.
+ * Draws the glow with videoglow-style defaults (scale, opacity, blur via the
+ * Canvas layer). The glow is drawn around the picture rect and only the
+ * picture itself is masked out — the spill reaches all four screen edges
+ * (left, right, top, bottom) since the frame is scaled to cover them.
  */
 private fun DrawScope.drawVideoGlow(
     frame: ImageBitmap,
     video: Rect,
     masterAlpha: Float,
+    bright: Float,
 ) {
     val vx = video.left.toFloat()
     val vy = video.top.toFloat()
@@ -191,15 +195,18 @@ private fun DrawScope.drawVideoGlow(
     val vh = video.height().toFloat()
     if (vw <= 0f || vh <= 0f) return
 
-    val scale = 1.15f
-    val drawW = vw * scale
-    val drawH = vh * scale
+    // Scale the glow so it always fills the screen edges: at least 1.6x the
+    // picture on the shorter axis (and 1.25x the longer), so the blurred spill
+    // reaches the top/bottom and left/right edges of the player.
+    val scaleX = maxOf(1.25f, (size.width / vw) * 1.02f)
+    val scaleY = maxOf(1.25f, (size.height / vh) * 1.02f)
+    val drawW = vw * scaleX
+    val drawH = vh * scaleY
     val dx = vx - (drawW - vw) / 2f
     val dy = vy - (drawH - vh) / 2f
 
-    // Exclude the picture rect via an even-odd clip so the glow never covers
-    // the video; the blur is applied to the whole Canvas via graphicsLayer
-    // (BlurEffect, API 31+ — older builds keep the soft low-res upscale).
+    // Exclude only the picture rect (even-odd clip) — the blurred glow bleeds
+    // over every bar/edge around it (left, right, top and bottom).
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
         val path = android.graphics.Path().apply {
@@ -218,11 +225,46 @@ private fun DrawScope.drawVideoGlow(
                 drawW.roundToInt().coerceAtLeast(1),
                 drawH.roundToInt().coerceAtLeast(1),
             ),
-            alpha = (masterAlpha * 0.5f).coerceIn(0f, 1f),
+            alpha = (masterAlpha * (0.35f + bright * 0.75f)).coerceIn(0f, 1f),
             filterQuality = FilterQuality.Low,
         )
         native.restoreToCount(save)
     }
+}
+
+/**
+ * Sensitivity: lifts the frame's shadows (gamma curve) so dim scenes still
+ * produce a visible glow. Done on the small 160px frame, cheap.
+ */
+private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
+    return runCatching {
+        val w = src.width
+        val h = src.height
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        val paint = android.graphics.Paint().apply {
+            // sensitivity 0..1 → gamma 1.0..0.45 (lower gamma = brighter shadows)
+            val gamma = 1f - 0.55f * sensitivity
+            val table = IntArray(256) { i ->
+                val v = (i / 255f)
+                val lifted = Math.pow(v.toDouble(), gamma.toDouble()).toFloat()
+                (lifted * 255f).roundToInt().coerceIn(0, 255)
+            }
+            colorFilter = android.graphics.ColorMatrixColorFilter(
+                android.graphics.ColorMatrix(
+                    floatArrayOf(
+                        table[128] / 128f, 0f, 0f, 0f, 0f,
+                        0f, table[128] / 128f, 0f, 0f, 0f,
+                        0f, 0f, table[128] / 128f, 0f, 0f,
+                        0f, 0f, 0f, 1f, 0f,
+                    ),
+                ),
+            )
+            isFilterBitmap = true
+        }
+        canvas.drawBitmap(src.asAndroidBitmap(), 0f, 0f, paint)
+        bmp.asImageBitmap()
+    }.getOrDefault(src)
 }
 
 /**

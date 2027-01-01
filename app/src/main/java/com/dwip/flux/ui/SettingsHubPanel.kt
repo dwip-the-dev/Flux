@@ -250,6 +250,19 @@ internal fun SettingsHubPanel(
         }
 
         item {
+            SettingsGroupSection(title = "Appearance", backdrop = backdrop) {
+                SettingsHubTile(
+                    icon = Icons.Rounded.Palette,
+                    iconTint = Color(0xFFF0ABFC),
+                    title = "Appearance",
+                    subtitle = "Liquid glass style, blur, opacity & enter animation",
+                    badge = "Theme",
+                    onClick = { onOpen(SettingsDestination.APPEARANCE) },
+                )
+            }
+        }
+
+        item {
             SettingsGroupSection(title = "Streaming & Playback", backdrop = backdrop) {
                 SettingsHubTile(
                     icon = Icons.Rounded.Download,
@@ -347,19 +360,6 @@ internal fun SettingsHubPanel(
                     subtitle = "Open-source libraries Flux is built on",
                     badge = "Credits",
                     onClick = { onOpen(SettingsDestination.CREDITS) },
-                )
-            }
-        }
-
-        item {
-            SettingsGroupSection(title = "Appearance", backdrop = backdrop) {
-                SettingsHubTile(
-                    icon = Icons.Rounded.Palette,
-                    iconTint = Color(0xFFF0ABFC),
-                    title = "Appearance",
-                    subtitle = "Liquid glass style, blur, opacity & enter animation",
-                    badge = "Theme",
-                    onClick = { onOpen(SettingsDestination.APPEARANCE) },
                 )
             }
         }

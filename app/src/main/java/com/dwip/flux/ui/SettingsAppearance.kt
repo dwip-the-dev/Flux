@@ -53,6 +53,8 @@ internal fun AppearancePanel(
     config: AppearanceConfig,
     supportsLiquidGlass: Boolean,
     supportsBlur: Boolean,
+    ambientLightEnabled: Boolean,
+    onAmbientLightChange: (Boolean) -> Unit,
     backdrop: Backdrop,
     onUpdate: (AppearanceConfig) -> Unit,
     onBack: () -> Unit,
@@ -211,6 +213,45 @@ internal fun AppearancePanel(
                             value = config.tintOpacity,
                             onChange = { onUpdate(config.copy(tintOpacity = it)) },
                             visible = style != GlassStyle.LIQUID_GLASS,
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Ambient light", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Text(
+                                "Edge glow around the video in the player.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        LiquidGlassToggle(
+                            checked = ambientLightEnabled,
+                            onCheckedChange = onAmbientLightChange,
+                            backdrop = backdrop,
+                        )
+                    }
+                    if (ambientLightEnabled) {
+                        SettingsHairline()
+                        GlassSliderRow(
+                            title = "Glow brightness",
+                            value = config.ambientBrightness,
+                            onChange = { onUpdate(config.copy(ambientBrightness = it)) },
+                        )
+                        GlassSliderRow(
+                            title = "Glow sensitivity",
+                            value = config.ambientSensitivity,
+                            onChange = { onUpdate(config.copy(ambientSensitivity = it)) },
                         )
                     }
                 }

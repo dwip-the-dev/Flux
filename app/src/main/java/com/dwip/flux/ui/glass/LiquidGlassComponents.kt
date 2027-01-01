@@ -974,7 +974,14 @@ fun LiquidBottomTabs(
                 .then(interactiveHighlight.gestureModifier)
                 .then(drag.modifier)
                 .drawBackdrop(
-                    backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
+                    // In BLUR mode the droplet must not sample tabsBackdrop (the
+                    // crisp icon row) — blurring it turned the active icon into a
+                    // white blob. Only the liquid lens refracts the icons.
+                    backdrop = if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
+                        rememberCombinedBackdrop(backdrop, tabsBackdrop)
+                    } else {
+                        backdrop
+                    },
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress

@@ -44,7 +44,7 @@ import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.kashif_e.backdrop.Backdrop
 
 private const val GITHUB_PROFILE = "https://github.com/dwip-the-dev"
-private const val GITHUB_AVATAR = "https://github.com/dwip-the-dev.png?size=256"
+private const val GITHUB_AVATAR = "https://avatars.githubusercontent.com/u/212593294?v=4"
 private const val CONTACT_EMAIL = "dwipbiswas@yahoo.com"
 private const val TELEGRAM_URL = "https://t.me/dwip_thedev"
 private const val PORTFOLIO_URL = "https://dwip.is-a.dev"

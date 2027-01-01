@@ -501,6 +501,8 @@ fun SettingsScreen(
                 config = appearanceConfig,
                 supportsLiquidGlass = supportsLiquidGlass,
                 supportsBlur = supportsBlurGlass,
+                ambientLightEnabled = ambientLightEnabled,
+                onAmbientLightChange = onAmbientLightChange,
                 backdrop = backdrop,
                 onUpdate = onUpdateAppearance,
                 onBack = { activePanel = SettingsDestination.HUB },

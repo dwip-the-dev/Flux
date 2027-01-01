@@ -423,6 +423,9 @@ internal fun PlayerEngineHost(
                     },
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
+                    onVideoSizeChanged = { w, h ->
+                        selectedVideoFormat = SelectedVideoFormat(width = w, height = h)
+                    },
                     onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
                         togglePlayPause = toggle

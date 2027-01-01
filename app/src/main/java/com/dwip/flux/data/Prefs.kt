@@ -424,6 +424,8 @@ class Prefs(context: Context) {
                 lensDepth = safeGetFloat(KEY_GLASS_LENS_DEPTH, d.lensDepth),
                 chromaticAberration = safeGetFloat(KEY_GLASS_CHROMATIC, d.chromaticAberration),
                 enterAnimation = safeGetBoolean(KEY_ENTER_ANIMATION, d.enterAnimation),
+                ambientBrightness = safeGetFloat(KEY_AMBIENT_BRIGHTNESS, d.ambientBrightness),
+                ambientSensitivity = safeGetFloat(KEY_AMBIENT_SENSITIVITY, d.ambientSensitivity),
             ).clamped()
         }
         set(value) = prefs.edit()
@@ -435,6 +437,8 @@ class Prefs(context: Context) {
             .putFloat(KEY_GLASS_LENS_DEPTH, value.lensDepth.coerceIn(0f, 100f))
             .putFloat(KEY_GLASS_CHROMATIC, value.chromaticAberration.coerceIn(0f, 100f))
             .putBoolean(KEY_ENTER_ANIMATION, value.enterAnimation)
+            .putFloat(KEY_AMBIENT_BRIGHTNESS, value.ambientBrightness.coerceIn(0f, 100f))
+            .putFloat(KEY_AMBIENT_SENSITIVITY, value.ambientSensitivity.coerceIn(0f, 100f))
             .apply()
 
     /** Device-default appearance for this install (computed once per prefs instance). */
@@ -1486,6 +1490,8 @@ class Prefs(context: Context) {
         private const val KEY_GLASS_LENS_DEPTH = "glass_lens_depth_v1"
         private const val KEY_GLASS_CHROMATIC = "glass_chromatic_v1"
         private const val KEY_ENTER_ANIMATION = "enter_animation_v1"
+        private const val KEY_AMBIENT_BRIGHTNESS = "ambient_brightness_v1"
+        private const val KEY_AMBIENT_SENSITIVITY = "ambient_sensitivity_v1"
         private const val KEY_WATCHLIST = "watchlist_json"
         private const val KEY_HISTORY = "history_json"
         private const val KEY_ADDONS_V2 = "stremio_addons_v2"

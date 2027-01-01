@@ -212,6 +212,7 @@ internal fun MpvEngineView(
     onTracksChanged: (List<PlayerTrackInfo>) -> Unit,
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
     onError: (String) -> Unit,
+    onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
     onBindControls: (
         togglePlay: () -> Unit,
         seekTo: (Long) -> Unit,
@@ -238,6 +239,7 @@ internal fun MpvEngineView(
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
     val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
+    val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
     val latestOnError by rememberUpdatedState(onError)
     val latestOnBindControls by rememberUpdatedState(onBindControls)
     val latestPreferredAudioHint by rememberUpdatedState(preferredAudioHint)
@@ -379,9 +381,14 @@ internal fun MpvEngineView(
                         if (loadedDurMs > 0L) vars.durMs = loadedDurMs
                         val extracted = hostView.readTracks()
                         val loadedChapters = hostView.readChapters(vars.durMs)
+                        // Video dimensions for the ambient glow geometry (the
+                        // centred picture rect follows the file's own aspect).
+                        val dw = runCatching { hostView.mpv.getPropertyInt("dwidth") }.getOrNull() ?: 0
+                        val dh = runCatching { hostView.mpv.getPropertyInt("dheight") }.getOrNull() ?: 0
                         scope.launch(Dispatchers.Main) {
                             latestOnTracksChanged(extracted)
                             latestOnChaptersChanged(loadedChapters)
+                            if (dw > 0 && dh > 0) latestOnVideoSizeChanged(dw, dh)
                             latestOnStateUpdate(!vars.paused, false, vars.posMs, vars.durMs)
                         }
                     }
