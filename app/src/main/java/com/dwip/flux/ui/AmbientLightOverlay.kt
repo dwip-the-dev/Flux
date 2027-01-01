@@ -23,10 +23,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -212,12 +211,15 @@ private fun DrawScope.drawVideoGlow(
         native.clipPath(path)
         drawImage(
             image = frame,
-            topLeft = Offset(dx, dy),
-            size = Size(drawW, drawH),
-            alpha = masterAlpha * 0.5f,
-            colorFilter = ColorFilter.colorMatrix(
-                ColorMatrix().apply { setSaturation(3f) },
+            srcOffset = IntOffset.Zero,
+            srcSize = IntSize(frame.width, frame.height),
+            dstOffset = IntOffset(dx.roundToInt(), dy.roundToInt()),
+            dstSize = IntSize(
+                drawW.roundToInt().coerceAtLeast(1),
+                drawH.roundToInt().coerceAtLeast(1),
             ),
+            alpha = (masterAlpha * 0.5f).coerceIn(0f, 1f),
+            filterQuality = FilterQuality.Low,
         )
         native.restoreToCount(save)
     }
