@@ -100,6 +100,7 @@ import com.dwip.flux.ui.ProfileScreen
 import com.dwip.flux.ui.SearchScreen
 import com.dwip.flux.ui.SettingsDestination
 import com.dwip.flux.ui.SettingsScreen
+import com.dwip.flux.ui.AdminAnnouncementDialog
 import com.dwip.flux.ui.UpdatePopupDialog
 import com.dwip.flux.ui.TraktWebAuthDialog
 import com.dwip.flux.data.FluxTelemetry
@@ -241,6 +242,7 @@ private fun FluxRoot(
             var firstCheck = true
             while (true) {
                 vm.checkForAppUpdate(bypassThrottle = firstCheck)
+                vm.checkAdminAnnouncement()
                 firstCheck = false
                 delay(6L * 60L * 60L * 1000L)
             }
@@ -925,6 +927,8 @@ private fun FluxRoot(
                                             onUpdateLockSettingsWithPin = vm::updateLockSettingsWithPin,
                                             onLockActiveProfileNow = vm::lockActiveProfileForSession,
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
+                                            ambientLightEnabled = vm.playerAudioConfig.ambientLight,
+                                            onAmbientLightChange = vm::setAmbientLightEnabled,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
                                             lanCastServerRunning = vm.lanCastUi.running,
@@ -1077,6 +1081,23 @@ private fun FluxRoot(
                         backdrop = ambientBackdrop,
                     )
                 }
+            }
+
+            // Admin broadcast: shown as a normal Android notification (posted
+            // from the 6h poll) and as this in-app dialog. Forced notices
+            // (minimumVersion > current) cannot be dismissed.
+            val adminAnnouncement = vm.adminAnnouncement
+            if (adminAnnouncement != null) {
+                val appContext = LocalContext.current.applicationContext
+                LaunchedEffect(adminAnnouncement.id) {
+                    com.dwip.flux.data.AdminAnnouncementNotifier.cancel(appContext)
+                }
+                AdminAnnouncementDialog(
+                    announcement = adminAnnouncement,
+                    forced = vm.adminAnnouncementForced,
+                    onDismiss = vm::dismissAdminAnnouncement,
+                    onAction = vm::openAdminAnnouncementAction,
+                )
             }
 
             if (playerSession != null && playerSession.isPipDocked) {

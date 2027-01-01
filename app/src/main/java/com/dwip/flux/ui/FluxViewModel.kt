@@ -10,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import coil.Coil
 import com.dwip.flux.BuildConfig
 import com.dwip.flux.FluxApp
+import com.dwip.flux.data.AdminAnnouncement
+import com.dwip.flux.data.AdminAnnouncementNotifier
 import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.ArtworkTintExtractor
 import com.dwip.flux.data.ArtworkTintRoles
@@ -565,6 +567,21 @@ class FluxViewModel : ViewModel() {
 
     var updateDownloadError by mutableStateOf<String?>(null)
         private set
+
+    /**
+     * Admin broadcast from fluxStream/announcement.json (published by the
+     * announce workflow). null until a check lands or when the current id was
+     * already dismissed. [adminAnnouncementForced] is true when the notice
+     * declares a minimumVersion newer than the installed build.
+     */
+    var adminAnnouncement by mutableStateOf<AdminAnnouncement?>(null)
+        private set
+
+    var adminAnnouncementForced by mutableStateOf(false)
+        private set
+
+    private var announcementJob: Job? = null
+    private var announcementSeq = 0
 
     private var downloadedUpdateFile: File? = null
     private var updateDownloadJob: Job? = null
@@ -6143,6 +6160,11 @@ class FluxViewModel : ViewModel() {
         playerAudioConfig = clamped
     }
 
+    /** Settings-level toggle for the player's ambient edge glow. */
+    fun setAmbientLightEnabled(enabled: Boolean) {
+        updatePlayerAudioConfig(playerAudioConfig.copy(ambientLight = enabled))
+    }
+
     fun updateSubtitleStyle(style: SubtitleStyleConfig) {
         prefs.subtitleStyle = style
         subtitleStyle = style
@@ -6889,6 +6911,56 @@ class FluxViewModel : ViewModel() {
                 if (mySeq == updateCheckSeq) appUpdateChecking = false
             }
         }
+    }
+
+    /**
+     * Polls the admin announcement feed. A notice is shown when its id has
+     * not been dismissed for this app version, and is forced when its
+     * minimumVersion is newer than the installed build (dismissal is ignored
+     * then — only installing the update clears it).
+     */
+    fun checkAdminAnnouncement() {
+        if (announcementJob?.isActive == true) return
+        val mySeq = ++announcementSeq
+        announcementJob = viewModelScope.launch {
+            try {
+                val current = withContext(Dispatchers.IO) { currentAppVersion() }
+                // Poll the feed and post the standard Android notification for
+                // a new notice (id-keyed, so the same announcement notifies
+                // once per install). Also returns the announcement for the
+                // in-app dialog.
+                val ann = withContext(Dispatchers.IO) {
+                    AdminAnnouncementNotifier.checkAndNotify(FluxApp.instance)
+                        ?: AdminAnnouncement.fetch()
+                } ?: return@launch
+                if (mySeq != announcementSeq) return@launch
+                if (ann.expiresAt.isNotBlank()) {
+                    val expiresMs = runCatching { java.time.Instant.parse(ann.expiresAt).toEpochMilli() }.getOrNull()
+                    if (expiresMs != null && System.currentTimeMillis() > expiresMs) return@launch
+                }
+                val forced = ann.forcesUpdate(current)
+                val dismissedKey = prefs.adminAnnouncementDismissedId
+                if (!forced && dismissedKey == ann.id) return@launch
+                adminAnnouncementForced = forced
+                adminAnnouncement = ann
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun dismissAdminAnnouncement() {
+        val ann = adminAnnouncement ?: return
+        if (adminAnnouncementForced) return
+        prefs.adminAnnouncementDismissedId = ann.id
+        adminAnnouncement = null
+        adminAnnouncementForced = false
+    }
+
+    fun openAdminAnnouncementAction() {
+        val url = adminAnnouncement?.actionUrl.orEmpty()
+        if (url.isNotBlank()) openUpdateUrl(url)
     }
 
     fun dismissAppUpdate() {

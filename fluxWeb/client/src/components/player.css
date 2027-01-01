@@ -1,15 +1,16 @@
-/* Ambient edge glow canvas */
+/* Ambient edge glow canvas. Bleeds just outside the player; the canvas's own
+   radial glows fade to zero in the middle, so the video itself is untouched. */
 .player-ambient-canvas {
   position: absolute;
-  inset: -6vh -6vw;
+  inset: -8vh -6vw;
   width: calc(100% + 12vw);
-  height: calc(100% + 12vh);
+  height: calc(100% + 16vh);
   z-index: 0;
   pointer-events: none;
-  filter: blur(48px) saturate(1.7) brightness(1.05);
-  opacity: 0.55;
-  transform: scale(1.05);
+  filter: blur(38px) saturate(1.35);
+  opacity: 0.85;
   will-change: transform;
+  transition: opacity 0.32s ease;
 }
 
 /* Buffering spinner overlay */

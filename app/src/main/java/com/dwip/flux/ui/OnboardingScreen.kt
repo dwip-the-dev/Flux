@@ -111,7 +111,7 @@ fun FirstLaunchOnboardingScreen(
     onComplete: (name: String, avatarId: String, customUrl: String) -> Unit,
 ) {
     val palette = LocalFluxPalette.current
-    var name by remember { mutableStateOf("Dwip") }
+    var name by remember { mutableStateOf("") }
     var selectedAvatarId by remember { mutableStateOf("bram") }
     var customUrl by remember { mutableStateOf("") }
     val debouncedCustomUrl = rememberDebouncedAvatarUrl(customUrl)

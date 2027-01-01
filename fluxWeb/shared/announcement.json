@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-28-ambient-light-v2",
+  "title": "Update to Flux v0.1.0-beta.46",
+  "message": "Ambient light has been rebuilt: smooth crossfades, no black corners, and an on/off switch in Settings → Playback. Please update now.",
+  "publishedAt": "2026-12-28T00:00:00Z",
+  "expiresAt": "2027-01-31T00:00:00Z",
+  "minimumVersion": "0.1.0-beta.46",
+  "important": true,
+  "actionUrl": "https://github.com/dwip-the-dev/Flux/releases/latest"
+}

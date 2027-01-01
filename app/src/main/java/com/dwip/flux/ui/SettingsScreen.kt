@@ -203,6 +203,8 @@ fun SettingsScreen(
     lockSettingsWithPin: Boolean = false,
     requirePinOnLaunch: Boolean = false,
     autoPlayNextEpisode: Boolean = false,
+    ambientLightEnabled: Boolean = false,
+    onAmbientLightChange: (Boolean) -> Unit = {},
     onSetProfilePin: (String) -> Unit = {},
     onClearProfilePin: () -> Unit = {},
     onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
@@ -436,6 +438,8 @@ fun SettingsScreen(
             SettingsDestination.PLAYBACK -> PlaybackPanel(
                 autoPlayBest = autoPlayBest,
                 autoPlayNextEpisode = autoPlayNextEpisode,
+                ambientLightEnabled = ambientLightEnabled,
+                onAmbientLightChange = onAmbientLightChange,
                 engineMode = engineMode,
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },

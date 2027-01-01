@@ -493,6 +493,7 @@ internal fun PlayerEngineHost(
             AmbientLightOverlay(
                 enabled = ambientLightEnabled && isPlaying && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
                 modifier = Modifier.fillMaxSize(),
+                resizeMode = resizeMode,
             )
     }
 }

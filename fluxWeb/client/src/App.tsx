@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { FluxStoreProvider, useFluxStore } from './store/fluxStore';
 import { TopBar, type RouteName } from './components/TopBar';
 import { QrTransferModal } from './components/QrTransferModal';
+import { AnnouncementBanner } from './components/Announcement';
 import { PlayerOverlay } from './components/PlayerOverlay';
 import { HomeView } from './views/HomeView';
 import { SearchView } from './views/SearchView';
@@ -167,6 +168,7 @@ const FluxShell: React.FC = () => {
     <>
       <div className="aurora-bg" />
       <div className="app-shell">
+        <AnnouncementBanner />
         {route.name !== 'title' && route.name !== 'person' && (
           <TopBar
             activeRoute={route.name}

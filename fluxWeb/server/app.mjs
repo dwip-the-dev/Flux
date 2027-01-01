@@ -746,6 +746,20 @@ export function createFluxServer({
       if (pathname === '/api/servers' && req.method === 'GET') {
         return sendJson(res, 200, { servers: listServers() });
       }
+      // Admin announcement pushed to clients (same file the Android app and
+      // FluxStream poll from raw GitHub). Read fresh on each request so an
+      // edited announcement.json takes effect without a server restart.
+      if (pathname === '/api/announcement' && req.method === 'GET') {
+        try {
+          const sharedAnnouncement = path.resolve(import.meta.dirname, '../shared/announcement.json');
+          const raw = fs.readFileSync(sharedAnnouncement, 'utf8');
+          const parsed = JSON.parse(raw);
+          res.setHeader('Cache-Control', 'no-cache');
+          return sendJson(res, 200, parsed || {});
+        } catch {
+          return sendJson(res, 200, {});
+        }
+      }
       if (pathname === '/api/servers/embed' && req.method === 'POST') {
         const body = await readJsonBody(req, 16 * 1024);
         const server = getServer(body?.serverId);

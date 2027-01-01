@@ -42,6 +42,8 @@ class FluxApp : Application(), ImageLoaderFactory {
             // instead of blocking the first frame on it. Sources fall back
             // to their built-in base URLs until this lands.
             runCatching { prefs.syncSources() }
+            runCatching { AdminAnnouncementScheduler.schedule(this@FluxApp) }
+            runCatching { com.dwip.flux.data.AdminAnnouncementNotifier.checkAndNotify(this@FluxApp) }
             runCatching { EpisodeReleaseNotifier.checkAndNotify(this@FluxApp, prefs) }
             // Same IO hop: initFromPrefs parses the persisted downloads JSON,
             // which must not block Application.onCreate on the main thread.

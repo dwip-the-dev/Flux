@@ -51,6 +51,8 @@ internal fun PlaybackPanel(
     onBack: () -> Unit,
     onAutoPlayChange: (Boolean) -> Unit,
     onAutoPlayNextEpisodeChange: (Boolean) -> Unit = {},
+    ambientLightEnabled: Boolean = false,
+    onAmbientLightChange: (Boolean) -> Unit = {},
     onEngineChange: (PlaybackEngineMode) -> Unit,
 ) {
     val palette = LocalFluxPalette.current
@@ -128,6 +130,26 @@ internal fun PlaybackPanel(
                         LiquidGlassToggle(
                             checked = autoPlayNextEpisode,
                             onCheckedChange = onAutoPlayNextEpisodeChange,
+                            backdrop = backdrop,
+                        )
+                    }
+                    SettingsHairline()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Ambient light", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Text(
+                                "Edge glow that follows the video while playing. Turn off for a plain picture.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        LiquidGlassToggle(
+                            checked = ambientLightEnabled,
+                            onCheckedChange = onAmbientLightChange,
                             backdrop = backdrop,
                         )
                     }

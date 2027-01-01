@@ -358,6 +358,11 @@ class Prefs(context: Context) {
         get() = safeGetLong(KEY_APP_UPDATE_LAST_CHECK_AT, 0L)
         set(value) = prefs.edit().putLong(KEY_APP_UPDATE_LAST_CHECK_AT, value).apply()
 
+    /** Id of the last admin announcement the user dismissed ("Got it"). */
+    var adminAnnouncementDismissedId: String
+        get() = safeGetString(KEY_ADMIN_ANNOUNCEMENT_DISMISSED_ID, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_ADMIN_ANNOUNCEMENT_DISMISSED_ID, value.trim()).apply()
+
     /** App version the last update check ran for; a version change bypasses the 24h throttle. */
     var appUpdateLastCheckedVersion: String
         get() = safeGetString(KEY_APP_UPDATE_LAST_CHECKED_VERSION, "").orEmpty()
@@ -410,7 +415,7 @@ class Prefs(context: Context) {
         get() = PlayerAudioConfig(
             delayMs = safeGetInt(KEY_PLAYER_AUDIO_DELAY_MS, 0),
             nightMode = safeGetBoolean(KEY_PLAYER_AUDIO_NIGHT_MODE, false),
-            ambientLight = safeGetBoolean(KEY_PLAYER_AUDIO_AMBIENT, true),
+            ambientLight = safeGetBoolean(KEY_PLAYER_AUDIO_AMBIENT, false),
         )
         set(value) = prefs.edit()
             .putInt(KEY_PLAYER_AUDIO_DELAY_MS, value.delayMs)
@@ -1409,6 +1414,7 @@ class Prefs(context: Context) {
         private const val KEY_LAN_CAST_TOKEN = "lan_cast_token_v1"
         private const val KEY_DEFAULT_LANGUAGE = "default_language_v1"
         private const val KEY_APP_UPDATE_DISMISSED_VERSION = "app_update_dismissed_version"
+        private const val KEY_ADMIN_ANNOUNCEMENT_DISMISSED_ID = "admin_announcement_dismissed_id"
         private const val KEY_APP_UPDATE_LAST_CHECK_AT = "app_update_last_check_at"
         private const val KEY_APP_UPDATE_LAST_CHECKED_VERSION = "app_update_last_checked_version"
         private const val KEY_ENGINE_MODE = "engine_mode"

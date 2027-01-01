@@ -59,6 +59,8 @@ debrid, torrent streaming, and subtitle superpowers built in.
 - **Integrations** — Stremio addons, Nuvio & CloudStream plugin repositories, Trakt/Simkl sync, debrid accounts, TorrServe/libtorrent streaming
 - **Account sign-in** — Stremio Account (email/password against the official `api.strem.io` transport, optional Core sync) and AniList, backed by `StremioCoreSync`/`AniListClient` cores; Trakt via **browser OAuth** (Chrome → `flux://` deep-link return → code exchange, Nuvio-style) with the in-app WebView 1-tap kept as a no-API-key fallback, Simkl via in-app WebView — plus manual device-code/token methods under *Advanced (manual)*
 - **Self-updating** — built-in update checker against GitHub releases with stable/beta channels, one-tap banner, and per-version dismiss (Settings → Sources)
+- **Ambient light** — Ambilight-style edge glow synced to the video: per-edge color sampling with frame-rate-independent crossfade smoothing, kept outside the video bounds (honours Fit/Fill/Zoom), toggle in Settings → Playback (off by default)
+- **Admin announcements** — broadcasts from `fluxStream/announcement.json` arrive as standard Android notifications (plus an in-app dialog / FluxWeb banner) on launch and every 6 h; optional `minimumVersion` forces an update. See `docs/ANNOUNCEMENTS.md`
 - **Diagnostics** — crash log persisted to `cacheDir/crash.log`, live scraper self-test
 - **UI** — edge-to-edge Compose Material 3 with a custom liquid-glass design system
 

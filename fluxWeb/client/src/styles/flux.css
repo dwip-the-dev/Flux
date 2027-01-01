@@ -1793,3 +1793,58 @@ select:focus-visible,
   }
   .hero-ambient { filter: none; opacity: 0.25; }
 }
+
+/* ---------- Admin announcement banner ---------- */
+.announcement-banner {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 18px;
+  background: rgba(20, 22, 30, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px) saturate(1.4);
+  color: var(--text-primary, #fff);
+}
+.announcement-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.announcement-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+.announcement-message {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.78);
+  overflow-wrap: anywhere;
+}
+.announcement-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.announcement-action {
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: #fff;
+  color: #07070a;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+}
+.announcement-dismiss {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
