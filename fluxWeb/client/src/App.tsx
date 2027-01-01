@@ -178,6 +178,15 @@ const FluxShell: React.FC = () => {
           />
         )}
 
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={`${route.name}|${route.titleId || ''}|${route.searchQuery || ''}|${route.personName || ''}`}
+            className="route-view"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+          >
         {route.name === 'home' && (
           <HomeView
             onOpenTitle={openTitle}
@@ -252,6 +261,8 @@ const FluxShell: React.FC = () => {
             onOpenTitle={openTitle}
           />
         )}
+          </motion.div>
+        </AnimatePresence>
       </div>
 
       <QrTransferModal open={qrOpen} onClose={() => setQrOpen(false)} />

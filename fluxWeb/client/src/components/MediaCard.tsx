@@ -26,6 +26,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
     <button
       type="button"
       className={`card ${variant === 'poster' ? 'poster-card' : ''}`}
+      aria-label={item.title}
       onClick={() => onOpen(item)}
     >
       <SmartImage

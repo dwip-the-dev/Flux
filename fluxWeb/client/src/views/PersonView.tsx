@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Calendar, MapPin, User } from 'lucide-react';
 import { CINEMETA_META_BASE, fetchCatalog, fetchPersonDetail } from '../lib/api';
 import { useFluxStore } from '../store/fluxStore';
@@ -16,18 +16,24 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
   const { state, setLiveError } = useFluxStore();
   const [person, setPerson] = useState<PersonDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<'popular' | 'latest'>('popular');
   const [bioExpanded, setBioExpanded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setError(null);
     fetchPersonDetail(name, state.accounts.tmdbApiKey)
       .then((d) => {
         if (!cancelled) setPerson(d);
       })
       .catch((err) => {
-        if (!cancelled) setLiveError(err instanceof Error ? err.message : 'Failed to load actor profile');
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : 'Failed to load actor profile';
+          setError(msg);
+          setLiveError(msg);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -38,7 +44,6 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
   }, [name, state.accounts.tmdbApiKey, setLiveError]);
 
   const handleCreditClick = async (credit: PersonCreditItem) => {
-    // If credit already has a Cinemeta/IMDb id, open directly
     if (credit.id.startsWith('tt') || credit.imdbId) {
       onOpenTitle({
         ...credit,
@@ -46,7 +51,6 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
       });
       return;
     }
-    // Otherwise resolve via Cinemeta search by title
     try {
       const hits = await fetchCatalog(CINEMETA_META_BASE, credit.type, 'top', {
         search: credit.title,
@@ -63,8 +67,10 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
     onOpenTitle(credit);
   };
 
-  const credits =
-    tab === 'popular' ? person?.popularCredits || [] : person?.latestCredits || [];
+  const credits = useMemo(
+    () => (tab === 'popular' ? person?.popularCredits || [] : person?.latestCredits || []),
+    [tab, person]
+  );
 
   return (
     <main className="page-pad stack" style={{ gap: 24, maxWidth: 1120, margin: '0 auto' }}>
@@ -78,25 +84,52 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
       </div>
 
       {loading && !person ? (
-        <div className="glass-card stack" style={{ padding: 26 }}>
-          <div style={{ display: 'flex', gap: 20, alignItems: 'center' }}>
-            <div className="person-avatar" style={{ position: 'relative', overflow: 'hidden' }}>
+        <div className="glass-card stack" style={{ padding: 26, gap: 18 }}>
+          <div style={{ display: 'flex', gap: 20, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div
+              className="person-avatar"
+              style={{ position: 'relative', overflow: 'hidden', width: 120, height: 120, borderRadius: '50%' }}
+            >
               <div className="img-shimmer" />
             </div>
-            <div className="stack" style={{ flex: 1 }}>
+            <div className="stack" style={{ flex: 1, minWidth: 200 }}>
               <div style={{ fontSize: 24, fontWeight: 800 }}>{name}</div>
               <div className="muted">Loading biography &amp; filmography…</div>
             </div>
           </div>
+          <div className="grid" aria-busy="true" aria-label="Loading credits">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={i} className="skeleton-card" style={{ width: 'auto' }}>
+                <div className="img-shimmer" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : error && !person ? (
+        <div className="glass-card" role="alert" style={{ color: '#fa6863' }}>
+          {error}. Please try again.
         </div>
       ) : person ? (
         <>
-          <section className="glass-card person-header">
-            <div className="person-avatar">
+          <section className="glass-card person-header" style={{ display: 'flex', gap: 20, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+            <div
+              className="person-avatar"
+              style={{
+                width: 128,
+                height: 128,
+                borderRadius: '50%',
+                overflow: 'hidden',
+                flex: '0 0 auto',
+                background: 'linear-gradient(145deg, #20222f, #11121a)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
               {person.photo ? (
                 <SmartImage src={person.photo} alt={person.name} className="person-avatar-img" eager />
               ) : (
-                <User size={40} color="#9ad1ff" />
+                <User size={44} color="#9ad1ff" />
               )}
             </div>
 
@@ -111,13 +144,13 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
               <div className="hero-meta" style={{ marginBottom: 0 }}>
                 {person.birthdayLine && (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <Calendar size={14} className="muted" />
+                    <Calendar size={14} className="muted" aria-hidden="true" />
                     {person.birthdayLine}
                   </span>
                 )}
                 {person.birthPlace && (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <MapPin size={14} className="muted" />
+                    <MapPin size={14} className="muted" aria-hidden="true" />
                     {person.birthPlace}
                   </span>
                 )}
@@ -133,7 +166,7 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
                       lineHeight: 1.55,
                       display: bioExpanded ? 'block' : '-webkit-box',
                       WebkitLineClamp: bioExpanded ? undefined : 3,
-                      WebkitBoxOrient: 'vertical',
+                      WebkitBoxOrient: 'vertical' as React.CSSProperties['WebkitBoxOrient'],
                       overflow: 'hidden',
                     }}
                   >
@@ -144,6 +177,7 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
                       type="button"
                       style={{ color: '#9ad1ff', fontSize: 13, fontWeight: 600, marginTop: 6 }}
                       onClick={() => setBioExpanded((v) => !v)}
+                      aria-expanded={bioExpanded}
                     >
                       {bioExpanded ? 'Show less' : 'Read more'}
                     </button>
@@ -154,24 +188,36 @@ export const PersonView: React.FC<PersonViewProps> = ({ name, onBack, onOpenTitl
           </section>
 
           <section className="stack" style={{ gap: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12,
+              }}
+            >
               <h2 style={{ margin: 0, fontSize: 20 }}>
                 Filmography ({credits.length})
               </h2>
-              <div className="chip-row">
+              <div className="chip-row" role="tablist" aria-label="Filmography sort">
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === 'popular'}
                   className={`chip ${tab === 'popular' ? 'active' : ''}`}
                   onClick={() => setTab('popular')}
                 >
-                  Popular
+                  Popular ({person.popularCredits.length})
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === 'latest'}
                   className={`chip ${tab === 'latest' ? 'active' : ''}`}
                   onClick={() => setTab('latest')}
                 >
-                  Latest
+                  Latest ({person.latestCredits.length})
                 </button>
               </div>
             </div>

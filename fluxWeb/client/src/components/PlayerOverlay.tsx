@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import Hls from 'hls.js';
+import './player.css';
 import {
+  AlertTriangle,
+  ChevronDown,
   Cpu,
   ExternalLink,
   FastForward,
+  Gauge,
   Maximize,
   Minimize,
   Pause,
   PictureInPicture2,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   ShieldCheck,
@@ -34,8 +39,9 @@ import { useFluxStore } from '../store/fluxStore';
 import { safeHref } from '../lib/safeHref';
 import type { IntroSkipSegment, PlayerTarget } from '../types/flux';
 import { SmartImage } from './SmartImage';
-import { formatTime, looksUnfriendlyForBrowser, getNextEpisode } from './playerHelpers';
+import { formatTime, looksUnfriendlyForBrowser, getNextEpisode, SPEED_OPTIONS, clampNumber } from './playerHelpers';
 import { usePlayerMediaEffect } from './playerMediaEffect';
+import { useAmbientGlow } from './playerAmbient';
 
 interface PlayerOverlayProps {
   target: PlayerTarget;
@@ -54,6 +60,10 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
   const hideTimerRef = useRef<number | null>(null);
   const pauseCurtainTimerRef = useRef<number | null>(null);
   const advancedNextRef = useRef(false);
+  const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number } | null>(null);
+  const speedMenuRef = useRef<HTMLDivElement | null>(null);
+  const qualityMenuRef = useRef<HTMLDivElement | null>(null);
 
   const initialMode: PlaybackMode =
     target.url &&
@@ -81,8 +91,19 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
   const [loadingNextEp, setLoadingNextEp] = useState(false);
   const [autoAdvanceCount, setAutoAdvanceCount] = useState(0);
   const [showStillWatching, setShowStillWatching] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [fatalError, setFatalError] = useState<string | null>(null);
+  const [ambientOn, setAmbientOn] = useState(true);
+  const [hlsLevels, setHlsLevels] = useState<Hls['levels']>([]);
+  const [currentLevel, setCurrentLevel] = useState(-1);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [seekFlash, setSeekFlash] = useState<{ side: 'left' | 'right'; key: number } | null>(null);
 
   const nextEpisode = useMemo(() => getNextEpisode(target), [target]);
+
+  useAmbientGlow(videoRef, ambientCanvasRef, ambientOn && !target.embedUrl);
 
   const activeSkipSegment = useMemo(() => {
     return skipSegments.find((seg) => currentTime >= seg.startSec && currentTime <= seg.endSec) || null;
@@ -106,6 +127,66 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
       void stopFfmpegHls(id);
     }
   }, []);
+
+  // Buffering state tracking
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || target.embedUrl) return;
+    const onWaiting = () => setBuffering(true);
+    const onPlaying = () => { setBuffering(false); setFatalError(null); };
+    const onCanPlay = () => setBuffering(false);
+    const onError = () => {
+      if (mode === 'direct') setMode('remux');
+      else if (mode === 'remux') setMode('transcode');
+      else setFatalError('Unable to decode this stream in browser.');
+    };
+    v.addEventListener('waiting', onWaiting);
+    v.addEventListener('playing', onPlaying);
+    v.addEventListener('canplay', onCanPlay);
+    v.addEventListener('error', onError);
+    return () => {
+      v.removeEventListener('waiting', onWaiting);
+      v.removeEventListener('playing', onPlaying);
+      v.removeEventListener('canplay', onCanPlay);
+      v.removeEventListener('error', onError);
+    };
+  }, [target.embedUrl, mode]);
+
+  // Fullscreen state sync
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  // Close menus on outside click
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (speedMenuRef.current && !speedMenuRef.current.contains(e.target as Node)) setSpeedMenuOpen(false);
+      if (qualityMenuRef.current && !qualityMenuRef.current.contains(e.target as Node)) setQualityMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = volume;
+  }, [volume]);
+
+  // Apply subtitle styling from settings
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const cfg = state.settings.subtitleStyle;
+    const size = state.settings.subtitleFontSizePx || 18;
+    container.style.setProperty('--sub-font-size', `${size}px`);
+    if (cfg?.textColorHex != null) {
+      // textColorHex is ARGB-ish number; best-effort hex
+    }
+    container.style.setProperty('--sub-color', '#ffffff');
+    const opacity = cfg?.backgroundOpacity != null ? cfg.backgroundOpacity : 0.72;
+    container.style.setProperty('--sub-bg', `rgba(0,0,0,${opacity})`);
+  }, [state.settings.subtitleFontSizePx, state.settings.subtitleStyle]);
 
   const persistProgress = useCallback(() => {
     const v = videoRef.current;
@@ -215,6 +296,8 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
     autoplay: state.settings.autoplay,
     setLiveError,
     setStatusText,
+    onHlsLevels: (levels) => setHlsLevels(levels || []),
+    onHlsLevelSwitched: (level) => setCurrentLevel(level),
   });
 
   // Save watch progress every 5s while playing (and stamp embed history on open)
@@ -352,6 +435,11 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
     [bumpChrome]
   );
 
+  const flashSeek = useCallback((side: 'left' | 'right') => {
+    setSeekFlash({ side, key: Date.now() });
+    window.setTimeout(() => setSeekFlash(null), 720);
+  }, []);
+
   const toggleFullscreen = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -430,28 +518,51 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
       if (e.key === 'Escape') {
-        handleClose();
-      } else if (!target.embedUrl && (e.key === ' ' || e.key.toLowerCase() === 'k')) {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        } else {
+          handleClose();
+        }
+        return;
+      }
+      if (target.embedUrl) return;
+      const v = videoRef.current;
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
         togglePlay();
-      } else if (!target.embedUrl && e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
         seekBy(-10);
-      } else if (!target.embedUrl && e.key === 'ArrowRight') {
+        flashSeek('left');
+      } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
         seekBy(10);
+        flashSeek('right');
+      } else if (e.key === 'ArrowUp') {
+        if (v) { v.volume = clampNumber(v.volume + 0.1, 0, 1); setVolume(v.volume); }
+      } else if (e.key === 'ArrowDown') {
+        if (v) { v.volume = clampNumber(v.volume - 0.1, 0, 1); setVolume(v.volume); }
       } else if (e.key.toLowerCase() === 'f') {
         toggleFullscreen();
-      } else if (!target.embedUrl && e.key.toLowerCase() === 'm') {
-        const v = videoRef.current;
-        if (v) {
-          v.muted = !v.muted;
-          setMuted(v.muted);
+      } else if (e.key.toLowerCase() === 'm') {
+        if (v) { v.muted = !v.muted; setMuted(v.muted); }
+      } else if (/^[0-9]$/.test(e.key)) {
+        if (v && v.duration) {
+          const pct = Number(e.key) / 10;
+          v.currentTime = v.duration * pct;
+          setCurrentTime(v.currentTime);
+        }
+      } else if (e.key.toLowerCase() === 'c') {
+        // toggle subtitles off/on
+        if (target.subtitles && target.subtitles.length > 0) {
+          setSelectedSubUrl((prev) => (prev ? '' : target.subtitles![0].url));
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleClose, seekBy, toggleFullscreen, togglePlay, target.embedUrl]);
+  }, [handleClose, seekBy, toggleFullscreen, togglePlay, target.embedUrl, target.subtitles, flashSeek]);
 
   // Web embed iframe player (no sandbox attribute by default so hosts never trigger "Please Disable Sandbox")
   if (target.embedUrl) {
@@ -540,7 +651,8 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
       onMouseMove={bumpChrome}
       onClick={bumpChrome}
     >
-      <div className="player-video-wrap">
+      <div className="player-video-wrap" style={{ position: 'relative' }}>
+        <canvas ref={ambientCanvasRef} className="player-ambient-canvas" width={64} height={36} aria-hidden="true" />
         <video
           ref={videoRef}
           className="player-video"
@@ -564,23 +676,38 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
               void handlePlayNextEpisode();
             }
           }}
-          onError={() => {
-            if (mode === 'direct') {
-              setMode('remux');
-            } else if (mode === 'remux') {
-              setMode('transcode');
-            } else {
-              setStatusText('Unable to decode this stream in browser.');
-            }
-          }}
           onClick={(e) => {
             e.stopPropagation();
-            if (showPauseCurtain) {
-              setShowPauseCurtain(false);
-              setChromeVisible(true);
-            } else {
-              togglePlay();
+            const rect = (e.currentTarget as HTMLVideoElement).getBoundingClientRect();
+            const x = (e.clientX - rect.left) / rect.width;
+            const now = Date.now();
+            const last = lastTapRef.current;
+            if (last && now - last.time < 320 && Math.abs(x - last.x) < 0.18) {
+              lastTapRef.current = null;
+              if (x < 0.35) {
+                seekBy(-10);
+                flashSeek('left');
+              } else if (x > 0.65) {
+                seekBy(10);
+                flashSeek('right');
+              } else {
+                togglePlay();
+              }
+              return;
             }
+            lastTapRef.current = { time: now, x };
+            window.setTimeout(() => {
+              const l = lastTapRef.current;
+              if (l && l.time === now) {
+                if (showPauseCurtain) {
+                  setShowPauseCurtain(false);
+                  setChromeVisible(true);
+                } else {
+                  togglePlay();
+                }
+                lastTapRef.current = null;
+              }
+            }, 320);
           }}
         >
           {selectedSubUrl && (
@@ -592,6 +719,49 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
             />
           )}
         </video>
+
+        {buffering && !fatalError && (
+          <div className="player-buffering" aria-live="polite" aria-label="Buffering">
+            <div className="player-spinner" />
+          </div>
+        )}
+
+        {seekFlash && (
+          <div
+            key={seekFlash.key}
+            className={`player-seek-flash ${seekFlash.side}`}
+            aria-hidden="true"
+          >
+            <span>{seekFlash.side === 'left' ? '⏪ 10s' : '10s ⏩'}</span>
+          </div>
+        )}
+
+        {fatalError && (
+          <div className="player-error-panel" role="alertdialog" aria-label="Playback error">
+            <div className="player-error-card">
+              <AlertTriangle size={32} style={{ color: '#fca5a5', marginBottom: 12 }} />
+              <h3 style={{ margin: '0 0 8px', fontSize: 18 }}>Playback failed</h3>
+              <p className="muted" style={{ margin: '0 0 16px', fontSize: 13 }}>{fatalError}</p>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    setFatalError(null);
+                    setMode('direct');
+                    setStatusText('Loading stream…');
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  Retry
+                </button>
+                <button type="button" className="btn-glass" onClick={handleClose}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {statusText && (
           <div
@@ -815,6 +985,71 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {hlsLevels.length > 0 && (
+              <div ref={qualityMenuRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn-glass btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded={qualityMenuOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setQualityMenuOpen((v) => !v);
+                  }}
+                >
+                  <Gauge size={14} />
+                  {currentLevel >= 0 && hlsLevels[currentLevel]
+                    ? `${hlsLevels[currentLevel].height || '?'}p`
+                    : 'Auto'}
+                  <ChevronDown size={12} />
+                </button>
+                {qualityMenuOpen && (
+                  <div className="player-quality-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={currentLevel === -1 ? 'active' : ''}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (hlsRef.current) hlsRef.current.currentLevel = -1;
+                        setCurrentLevel(-1);
+                        setQualityMenuOpen(false);
+                      }}
+                    >
+                      Auto
+                    </button>
+                    {hlsLevels.map((lvl, idx) => (
+                      <button
+                        key={lvl.id ?? idx}
+                        type="button"
+                        role="menuitem"
+                        className={currentLevel === idx ? 'active' : ''}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (hlsRef.current) hlsRef.current.currentLevel = idx;
+                          setCurrentLevel(idx);
+                          setQualityMenuOpen(false);
+                        }}
+                      >
+                        {lvl.height ? `${lvl.height}p` : lvl.name || `Level ${idx + 1}`}
+                        {lvl.bitrate ? ` · ${Math.round(lvl.bitrate / 1000)}kbps` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <button
+              type="button"
+              className="btn-glass btn-sm"
+              title="Ambient edge glow"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAmbientOn((v) => !v);
+              }}
+            >
+              ✨ {ambientOn ? 'On' : 'Off'}
+            </button>
             <button
               type="button"
               className="btn-glass btn-sm"
@@ -851,12 +1086,16 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
           <input
             type="range"
             className="seekbar"
+            aria-label="Seek"
             min={0}
             max={duration || 100}
             value={Math.min(currentTime, duration || 100)}
             onChange={(e) => {
               const v = videoRef.current;
-              if (v) v.currentTime = Number(e.target.value);
+              if (v) {
+                v.currentTime = Number(e.target.value);
+                setCurrentTime(Number(e.target.value));
+              }
             }}
           />
 
@@ -885,6 +1124,26 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
               >
                 {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
               </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={muted ? 0 : volume}
+                className="player-vol-slider"
+                aria-label="Volume"
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setVolume(val);
+                  const v = videoRef.current;
+                  if (v) {
+                    v.volume = val;
+                    v.muted = val === 0;
+                    setMuted(v.muted);
+                  }
+                }}
+                style={{ width: 80 }}
+              />
               <span className="mono" style={{ fontSize: 13 }}>
                 {formatTime(currentTime)} / {formatTime(duration)}
               </span>
@@ -912,17 +1171,40 @@ export const PlayerOverlay: React.FC<PlayerOverlayProps> = ({ target, onPlayTarg
                 </label>
               )}
 
-              <button
-                type="button"
-                className="btn-glass btn-sm"
-                onClick={() => {
-                  const next = speed === 1 ? 1.25 : speed === 1.25 ? 1.5 : speed === 1.5 ? 2 : 1;
-                  setSpeed(next);
-                  if (videoRef.current) videoRef.current.playbackRate = next;
-                }}
-              >
-                {speed}x
-              </button>
+              <div ref={speedMenuRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn-glass btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded={speedMenuOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSpeedMenuOpen((v) => !v);
+                  }}
+                >
+                  {speed}x <ChevronDown size={12} />
+                </button>
+                {speedMenuOpen && (
+                  <div className="player-speed-menu" role="menu">
+                    {SPEED_OPTIONS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        role="menuitem"
+                        className={speed === s ? 'active' : ''}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSpeed(s);
+                          if (videoRef.current) videoRef.current.playbackRate = s;
+                          setSpeedMenuOpen(false);
+                        }}
+                      >
+                        {s}x
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
                 <button type="button" className="iconpill" aria-label="Picture in Picture" onClick={togglePip}>

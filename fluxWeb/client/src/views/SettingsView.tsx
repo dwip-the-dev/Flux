@@ -278,19 +278,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
 
       {/* QR Transfer & Local Node Status */}
       <section className="grid-2">
-        <div className="glass-card stack">
+        <div className="glass-card stack" style={{ position: 'relative', overflow: 'hidden' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <QrCode size={20} color="#9ad1ff" />
-            <h2 style={{ margin: 0, fontSize: 18 }}>Phone QR Transfer</h2>
+            <h2 style={{ margin: 0, fontSize: 18 }}>Phone QR Pairing</h2>
+            <span className="badge badge-accent">Recommended</span>
           </div>
           <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>
-            Scan a one-time QR with the Flux Android app to transfer addons, plugins, Trakt/Simkl/AniList logins, debrid keys, and settings.
+            Scan a one-time QR with the Flux Android app to transfer addons, plugins, Trakt/Simkl/AniList logins, debrid keys, and settings in one step.
           </p>
-          <div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <button type="button" className="btn-primary btn-sm" onClick={onOpenQr}>
               <QrCode size={15} />
-              Start QR Transfer
+              Start QR Pairing
             </button>
+            <span className="muted" style={{ fontSize: 12 }}>
+              One-time code · expires automatically
+            </span>
           </div>
         </div>
 
@@ -788,23 +792,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onOpenQr }) => {
           </div>
         </div>
 
-        <div className="chip-row">
-          <button
-            type="button"
-            className={`chip ${state.settings.autoplay ? 'active' : ''}`}
-            onClick={() => updateSettings({ autoplay: !state.settings.autoplay })}
-          >
-            Autoplay: {state.settings.autoplay ? 'On' : 'Off'}
-          </button>
-          <button
-            type="button"
-            className={`chip ${state.settings.preferFfmpegTranscode ? 'active' : ''}`}
-            onClick={() =>
-              updateSettings({ preferFfmpegTranscode: !state.settings.preferFfmpegTranscode })
-            }
-          >
-            Prefer ffmpeg HLS Remux/Transcode: {state.settings.preferFfmpegTranscode ? 'On' : 'Off'}
-          </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {[
+            {
+              label: 'Autoplay next episode',
+              value: state.settings.autoplay,
+              onChange: (v: boolean) => updateSettings({ autoplay: v }),
+            },
+            {
+              label: 'Prefer ffmpeg HLS remux/transcode',
+              value: state.settings.preferFfmpegTranscode,
+              onChange: (v: boolean) => updateSettings({ preferFfmpegTranscode: v }),
+            },
+          ].map((opt) => (
+            <div
+              key={opt.label}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 13.5, fontWeight: 600 }}>{opt.label}</span>
+              <div
+                role="group"
+                aria-label={opt.label}
+                style={{
+                  display: 'inline-flex',
+                  borderRadius: 100,
+                  background: 'rgba(255,255,255,0.08)',
+                  border: '1px solid rgba(255,255,255,0.16)',
+                  padding: 3,
+                  gap: 2,
+                }}
+              >
+                {[false, true].map((v) => (
+                  <button
+                    key={String(v)}
+                    type="button"
+                    aria-pressed={opt.value === v}
+                    onClick={() => opt.onChange(v)}
+                    style={{
+                      padding: '6px 14px',
+                      borderRadius: 100,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      background: opt.value === v ? '#ffffff' : 'transparent',
+                      color: opt.value === v ? '#111111' : 'rgba(255,255,255,0.82)',
+                      border: 0,
+                      cursor: 'pointer',
+                      transition: 'background 0.18s, color 0.18s',
+                    }}
+                  >
+                    {v ? 'On' : 'Off'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
       </section>
 

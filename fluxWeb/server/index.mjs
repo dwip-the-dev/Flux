@@ -11,3 +11,33 @@ server.listen(port, '0.0.0.0', () => {
     console.log(`  LAN:   http://${ip}:${port}`);
   }
 });
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\nReceived ${signal}, shutting down gracefully...`);
+  const forceTimer = setTimeout(() => {
+    console.error('Forced shutdown after timeout');
+    process.exit(1);
+  }, 10_000);
+  forceTimer.unref?.();
+  server.close((err) => {
+    clearTimeout(forceTimer);
+    if (err) {
+      console.error('Shutdown error:', err);
+      process.exit(1);
+    }
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+  shutdown('uncaughtException');
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason);
+});

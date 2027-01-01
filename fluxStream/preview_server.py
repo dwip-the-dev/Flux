@@ -17,7 +17,71 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HERE_REAL = os.path.realpath(HERE)
 TOKEN = "preview-token"
+
+ALLOWED_EXTENSIONS = {
+    ".html", ".htm", ".css", ".js", ".mjs", ".json", ".txt",
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+}
+
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".webp": "image/webp",
+}
+
+
+def resolve_static_path(url_path):
+    """Resolve a URL path to a real file under HERE, or None if unsafe/missing."""
+    if not url_path:
+        return None
+    decoded = urllib.parse.unquote(url_path)
+    # strip query/fragment already removed by caller, but be safe
+    decoded = decoded.split("?", 1)[0].split("#", 1)[0]
+    if "\x00" in decoded:
+        return None
+    decoded = decoded.replace("\\", "/")
+    if "\x00" in decoded:
+        return None
+    if decoded in ("", "/"):
+        decoded = "/index.html"
+    if decoded.startswith("/fluxStream/"):
+        decoded = decoded[len("/fluxStream"):]
+    elif decoded == "/fluxStream":
+        decoded = "/index.html"
+    rel = decoded.lstrip("/")
+    if not rel:
+        rel = "index.html"
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if any(part.startswith(".") for part in parts):
+        return None
+    ext = os.path.splitext(parts[-1])[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return None
+    full = os.path.realpath(os.path.join(HERE_REAL, *parts))
+    try:
+        if os.path.commonpath([HERE_REAL, full]) != HERE_REAL:
+            return None
+    except ValueError:
+        return None
+    if not os.path.isfile(full):
+        return None
+    return full, rel
+
 
 TITLES = [
     # (id, type, title, year, rating, genres, overview)
@@ -127,8 +191,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.end_headers()
+        if getattr(self, "_head_only", False):
+            return
         self.wfile.write(body)
 
     def send_json(self, obj, code=200):
@@ -143,24 +211,29 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "not found"}, 404)
 
+    def do_HEAD(self):
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path in ("/", "/index.html"):
-            body = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
-            body = body.replace("__TOKEN__", TOKEN)
-            self.send_bytes(200, body.encode(), "text/html; charset=utf-8")
-            return
-        if path.startswith("/fluxStream/"):
-            name = path.rsplit("/", 1)[-1]
-            if name in ("style.css", "app.js", "index.html"):
-                body = open(os.path.join(HERE, name), encoding="utf-8").read()
+        resolved = resolve_static_path(path)
+        if resolved is not None:
+            full, rel = resolved
+            ext = os.path.splitext(full)[1].lower()
+            if ext in (".html", ".js", ".css", ".json", ".txt", ".svg"):
+                body = open(full, encoding="utf-8").read()
                 body = body.replace("__TOKEN__", TOKEN)
-                self.send_bytes(200, body.encode(), mimetypes.guess_type(name)[0] or "text/plain")
-                return
-            self.send_json({"error": "not found"}, 404)
+                self.send_bytes(200, body.encode("utf-8"), MIME_TYPES.get(ext, "text/plain; charset=utf-8"))
+            else:
+                body = open(full, "rb").read()
+                self.send_bytes(200, body, MIME_TYPES.get(ext, "application/octet-stream"))
             return
         if path == "/api/home":
             movies = [item_json(t) for t in TITLES if t[1] == "movie"]
@@ -218,7 +291,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-    print(f"Flux hub preview on http://localhost:{port}/")
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    httpd = None
+    for candidate in range(port, port + 50):
+        try:
+            httpd = ReusableThreadingHTTPServer(("0.0.0.0", candidate), Handler)
+            break
+        except OSError:
+            print(f"port {candidate} in use, trying {candidate + 1}...")
+    if httpd is None:
+        raise SystemExit("no free port found")
+    print(f"Flux hub preview on http://localhost:{httpd.server_port}/")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()

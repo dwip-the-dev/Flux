@@ -15,6 +15,8 @@ interface Args {
   autoplay: boolean;
   setLiveError: (msg: string | null) => void;
   setStatusText: React.Dispatch<React.SetStateAction<string>>;
+  onHlsLevels?: (levels: Hls['levels']) => void;
+  onHlsLevelSwitched?: (level: number) => void;
 }
 
 export function usePlayerMediaEffect(args: Args): void {
@@ -30,6 +32,8 @@ export function usePlayerMediaEffect(args: Args): void {
     autoplay,
     setLiveError,
     setStatusText,
+    onHlsLevels,
+    onHlsLevelSwitched,
   } = args;
 
   React.useEffect(() => {
@@ -53,9 +57,16 @@ export function usePlayerMediaEffect(args: Args): void {
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           setStatusText('');
+          if (onHlsLevels) onHlsLevels(hls.levels);
           if (autoplay) {
             void video.play().catch(() => {});
           }
+        });
+        hls.on(Hls.Events.LEVELS_UPDATED, (_, data) => {
+          if (onHlsLevels) onHlsLevels(data.levels as unknown as Hls['levels']);
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_, data) => {
+          if (onHlsLevelSwitched) onHlsLevelSwitched(data.level);
         });
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (data.fatal) {

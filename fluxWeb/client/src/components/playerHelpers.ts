@@ -17,6 +17,12 @@ export function looksUnfriendlyForBrowser(url: string, notWebReady?: boolean): b
   return /\.(mkv|avi|ts|m2ts)(\?|$)/i.test(url);
 }
 
+export const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+
+export function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 export function getNextEpisode(target: PlayerTarget): EpisodeItem | null {
   if (!target.episodes || target.episodes.length === 0 || target.season == null || target.episode == null) {
     return null;

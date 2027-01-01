@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Bookmark, Home, Puzzle, QrCode, Search, Settings, Tv } from 'lucide-react';
 
@@ -27,9 +27,16 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSearchChange,
   onOpenQr,
 }) => {
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 12);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   return (
     <>
-      <header className="topbar">
+      <header className={`topbar ${scrolled ? 'topbar-scrolled' : ''}`}>
         <button
           type="button"
           className="logo-btn"

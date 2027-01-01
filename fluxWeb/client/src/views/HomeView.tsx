@@ -53,7 +53,7 @@ function formatRemaining(posSec: number, durSec: number): string {
   return `${mins}m left`;
 }
 
-export const HomeView: React.FC<HomeViewProps> = ({ onOpenTitle, onResumeHistory }) => {
+export const HomeView: React.FC<HomeViewProps> = ({ onOpenTitle, onResumeHistory, onOpenQr }) => {
   const { state, isInLibrary, toggleLibrary, removeHistory } = useFluxStore();
   const [rows, setRows] = useState<CatalogRowData[]>(() => readHomeCache());
   const [loading, setLoading] = useState<boolean>(() => readHomeCache().length === 0);
@@ -199,6 +199,17 @@ export const HomeView: React.FC<HomeViewProps> = ({ onOpenTitle, onResumeHistory
                 className="hero-bg"
                 eager
               />
+              <div className="hero-ambient" aria-hidden="true">
+                <SmartImage
+                  src={hero.backdrop || hero.poster}
+                  id={hero.id}
+                  imdbId={hero.imdbId}
+                  kind="background"
+                  alt=""
+                  className="hero-ambient-img"
+                  eager
+                />
+              </div>
             </motion.div>
           </AnimatePresence>
           <div className="hero-scrim" />
@@ -418,6 +429,25 @@ export const HomeView: React.FC<HomeViewProps> = ({ onOpenTitle, onResumeHistory
         {rows.map((row) => (
           <MediaRow key={row.id} title={row.title} items={row.items} onOpen={onOpenTitle} />
         ))}
+
+        {!loading && rows.length === 0 && (
+          <section className="empty-state" role="status">
+            <div className="empty-state-icon" aria-hidden="true">🎬</div>
+            <h2 className="empty-state-title">Nothing to show yet</h2>
+            <p className="empty-state-text">
+              Add a Stremio addon or pair your phone to start browsing titles.
+            </p>
+            <button type="button" className="btn-primary" onClick={onOpenQr}>
+              Pair Phone
+            </button>
+          </section>
+        )}
+
+        {!loading && rows.length > 0 && (
+          <div className="kbd-hint" aria-hidden="true">
+            <span>Tip:</span> use ← → to scroll rows · Enter to open · Esc to go back
+          </div>
+        )}
       </div>
     </main>
   );

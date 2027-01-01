@@ -688,10 +688,11 @@
   function runSearch(query) {
     var q = trimStr(query);
     if (!q) {
-      $('tvSearchStatus').textContent = 'Type a movie, series, or anime title and press Search.';
       $('tvSearchGrid').innerHTML = '';
+      renderRecentSearches();
       return;
     }
+    saveRecentSearch(q);
     var gen = ++searchReqGen;
     $('tvSearchStatus').textContent = 'Searching for "' + q + '"...';
     $('tvSearchGrid').innerHTML = '';
@@ -727,11 +728,40 @@
           }
           $('tvSearchGrid').innerHTML = html;
           if (left <= 0) {
-            $('tvSearchStatus').textContent = allItems.length ? (allItems.length + ' result(s)') : 'No results found.';
+            $('tvSearchStatus').textContent = allItems.length ? (allItems.length + ' result(s)') : 'No results found. Try a different spelling.';
           }
         }, { cache: true, timeout: 10000 });
       })(targets[i]);
     }
+  }
+
+  function saveRecentSearch(q) {
+    var list = readJson('fluxweb.tvRecentSearches', []);
+    if (!(list instanceof Array)) list = [];
+    var out = [];
+    var seen = {};
+    out.push(q);
+    seen[q.toLowerCase()] = true;
+    for (var i = 0; i < list.length && out.length < 8; i++) {
+      if (!seen[String(list[i]).toLowerCase()]) {
+        seen[String(list[i]).toLowerCase()] = true;
+        out.push(list[i]);
+      }
+    }
+    try { localStorage.setItem('fluxweb.tvRecentSearches', JSON.stringify(out)); } catch (e) {}
+  }
+
+  function renderRecentSearches() {
+    var list = readJson('fluxweb.tvRecentSearches', []);
+    if (!(list instanceof Array) || !list.length) {
+      $('tvSearchStatus').textContent = 'Type a movie, series, or anime title and press Search.';
+      return;
+    }
+    var html = '<div class="tv-hint" style="margin-bottom:8px">Recent searches:</div>';
+    for (var i = 0; i < list.length; i++) {
+      html += '<button type="button" class="tv-btn tv-btn-small tv-btn-glass tv-focusable" data-recent-q="' + esc(list[i]) + '">' + esc(list[i]) + '</button> ';
+    }
+    $('tvSearchStatus').innerHTML = html;
   }
 
   /* ---------------- Title detail ---------------- */
@@ -1156,6 +1186,10 @@
   var hudVisible = true;
   var lastPlayerFocus = null;
   var HUD_TIMEOUT_MS = 5000;
+  var playerRetryCount = 0;
+  var playerReconnectTimer = 0;
+  var bufferingTimer = 0;
+  var PLAYER_MAX_RETRIES = 3;
   var videoEl = $('tvVideo');
 
   function isPlayerFullscreen() {
@@ -1352,6 +1386,9 @@
 
   function closePlayer() {
     if (progressSaveTimer) { clearInterval(progressSaveTimer); progressSaveTimer = 0; }
+    if (bufferingTimer) { clearTimeout(bufferingTimer); bufferingTimer = 0; }
+    if (playerReconnectTimer) { clearTimeout(playerReconnectTimer); playerReconnectTimer = 0; }
+    playerRetryCount = 0;
     if (activePlayerTarget && videoEl.currentTime > 2) {
       saveProgress(activePlayerTarget, videoEl.currentTime, videoEl.duration);
     }
@@ -1430,8 +1467,38 @@
     }, false);
   }
 
+  function clonePlayerTarget(t) {
+    if (!t) return null;
+    return {
+      media: t.media,
+      episodeId: t.episodeId,
+      episodeLabel: t.episodeLabel,
+      season: t.season,
+      episode: t.episode,
+      streamTitle: t.streamTitle,
+      rawUrl: t.rawUrl,
+      headers: t.headers,
+      resumeSec: (videoEl.currentTime > 5 ? Math.floor(videoEl.currentTime) : (t.resumeSec || 0))
+    };
+  }
+
+  function retryCurrentStream() {
+    if (!playerOpen || !activePlayerTarget) return;
+    if (playerRetryCount > PLAYER_MAX_RETRIES) return;
+    var forceTranscode = !activeHlsSessionId;
+    // alternate strategy on each retry
+    if (playerRetryCount === 2) forceTranscode = true;
+    var nextTarget = clonePlayerTarget(activePlayerTarget);
+    stopHlsSession();
+    activeHlsSessionId = '';
+    startStreamPlayback(nextTarget, forceTranscode);
+  }
+
   videoEl.addEventListener('playing', function () {
     if (!playerOpen) return;
+    if (bufferingTimer) { clearTimeout(bufferingTimer); bufferingTimer = 0; }
+    if (playerReconnectTimer) { clearTimeout(playerReconnectTimer); playerReconnectTimer = 0; }
+    playerRetryCount = 0;
     showPlayerMsg('');
     hidePauseCard();
     $('tvBtnPlay').textContent = 'Pause';
@@ -1463,16 +1530,39 @@
     toggleHud();
   });
   videoEl.addEventListener('waiting', function () {
-    if (playerOpen) showPlayerMsg('Buffering...');
+    if (!playerOpen) return;
+    showPlayerMsg('Buffering...');
+    if (bufferingTimer) clearTimeout(bufferingTimer);
+    bufferingTimer = setTimeout(function () {
+      if (!playerOpen) return;
+      if (playerRetryCount >= PLAYER_MAX_RETRIES) {
+        showPlayerMsg('Playback stalled. Try another source.');
+        setHudVisible(true);
+        return;
+      }
+      playerRetryCount += 1;
+      showPlayerMsg('Reconnecting... (' + playerRetryCount + '/' + PLAYER_MAX_RETRIES + ')');
+      setHudVisible(true);
+      retryCurrentStream();
+    }, 12000);
   });
   videoEl.addEventListener('error', function () {
     if (!playerOpen) return;
-    if (!activeHlsSessionId && activePlayerTarget && activePlayerTarget.rawUrl) {
-      showPlayerMsg('Format not supported natively — try "Compat Stream" below.');
-    } else {
-      showPlayerMsg('Playback failed. Try another source.');
-    }
     setHudVisible(true);
+    if (playerRetryCount >= PLAYER_MAX_RETRIES) {
+      if (!activeHlsSessionId && activePlayerTarget && activePlayerTarget.rawUrl) {
+        showPlayerMsg('Format not supported natively — try "Compat Stream" below.');
+      } else {
+        showPlayerMsg('Playback failed. Try another source.');
+      }
+      return;
+    }
+    playerRetryCount += 1;
+    showPlayerMsg('Playback error — retrying (' + playerRetryCount + '/' + PLAYER_MAX_RETRIES + ')...');
+    if (playerReconnectTimer) clearTimeout(playerReconnectTimer);
+    playerReconnectTimer = setTimeout(function () {
+      if (playerOpen) retryCurrentStream();
+    }, 1500);
   });
   videoEl.addEventListener('timeupdate', function () {
     var cur = videoEl.currentTime || 0;
@@ -2109,6 +2199,7 @@
       var q = safeDecode(m[1] || '');
       $('tvSearchInput').value = q;
       if (q) runSearch(q);
+      else renderRecentSearches();
       focusEl($('tvSearchInput'));
       return;
     }
@@ -2274,6 +2365,13 @@
   /* ---------------- Global events ---------------- */
   document.addEventListener('click', function (e) {
     var target = e.target;
+    var recentBtn = closestByAttr(target, 'data-recent-q');
+    if (recentBtn) {
+      var rq = recentBtn.getAttribute('data-recent-q');
+      $('tvSearchInput').value = rq;
+      runSearch(rq);
+      return;
+    }
     var navBtn = closestByAttr(target, 'data-route');
     if (navBtn) { navigate('#/' + navBtn.getAttribute('data-route')); return; }
 
@@ -2618,6 +2716,45 @@
       if (e && e.message) showStatus('Error: ' + e.message, false);
     });
   }
+
+  /* Debounced live search + recent chips */
+  (function () {
+    var input = $('tvSearchInput');
+    if (!input || !input.addEventListener) return;
+    var timer = 0;
+    input.addEventListener('input', function () {
+      if (timer) clearTimeout(timer);
+      var val = input.value;
+      timer = setTimeout(function () {
+        if (trimStr(val).length >= 3) runSearch(val);
+      }, 500);
+    });
+  })();
+
+  /* Auto-reconnect when network returns */
+  if (window.addEventListener) {
+    window.addEventListener('online', function () {
+      showStatus('Connection restored.', true);
+      if (currentRoute === 'home') { homeLoaded = false; heroItems = []; homeRowsData = []; loadHome(); }
+    });
+    window.addEventListener('offline', function () {
+      showStatus('You are offline. Cached data may still be available.', false);
+    });
+  }
+
+  /* Auto low-effects for very slow devices (one-time heuristic) */
+  try {
+    if (localStorage.getItem(KEYS.lowFx) === null) {
+      var t0 = new Date().getTime();
+      var acc = 0;
+      for (var i = 0; i < 200000; i++) acc += i;
+      var dt = new Date().getTime() - t0;
+      if (dt > 80) {
+        state.lowFx = true;
+        localStorage.setItem(KEYS.lowFx, '1');
+      }
+    }
+  } catch (e) {}
 
   /* Boot */
   loadStore();

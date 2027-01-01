@@ -324,7 +324,20 @@ export const TitleView: React.FC<TitleViewProps> = ({
   };
 
   if (loadingDetail && !detail) {
-    return <main className="page-pad muted">Loading title details…</main>;
+    return (
+      <main className="page-pad stack" style={{ gap: 20 }} aria-busy="true" aria-label="Loading title details">
+        <div className="glass-card" style={{ height: 360, position: 'relative', overflow: 'hidden' }}>
+          <div className="img-shimmer" />
+        </div>
+        <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))' }}>
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="skeleton-card" style={{ width: 'auto', aspectRatio: '2/3' }}>
+              <div className="img-shimmer" />
+            </div>
+          ))}
+        </div>
+      </main>
+    );
   }
 
   if (!detail) {
@@ -382,13 +395,16 @@ export const TitleView: React.FC<TitleViewProps> = ({
               />
             )}
             {(!detail.logo || !logoLoaded) && <h1>{detail.title}</h1>}
-            <div className="hero-meta">
-              <span className="badge">{detail.type.toUpperCase()}</span>
-              {detail.year && <span>{detail.year}</span>}
-              {detail.runtime && <span>{detail.runtime}</span>}
+            <div className="hero-meta" style={{ gap: 8 }}>
+              <span className="badge badge-accent">{detail.type.toUpperCase()}</span>
+              {detail.year && <span className="badge">{detail.year}</span>}
+              {detail.runtime && <span className="badge">{detail.runtime}</span>}
               {detail.rating && (
-                <span style={{ color: '#f5c518', fontWeight: 700 }}>★ {detail.rating}</span>
+                <span className="badge" style={{ color: '#f5c518', borderColor: 'rgba(245,197,24,0.45)' }}>
+                  ★ {detail.rating}
+                </span>
               )}
+              {detail.imdbId && <span className="badge mono">{detail.imdbId}</span>}
             </div>
             {detail.genres && detail.genres.length > 0 && (
               <div className="chip-row" style={{ marginBottom: 14 }}>
@@ -609,9 +625,16 @@ export const TitleView: React.FC<TitleViewProps> = ({
                       </div>
                     )}
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>{ep.title}</div>
+                      <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span>{ep.title}</span>
+                        {ep.released && !Number.isNaN(new Date(ep.released).getTime()) && (
+                          <span className="muted" style={{ fontSize: 12, fontWeight: 500 }}>
+                            {new Date(ep.released).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}
+                          </span>
+                        )}
+                      </div>
                       {ep.overview && (
-                        <div className="muted" style={{ fontSize: 13, marginTop: 3 }}>
+                        <div className="muted" style={{ fontSize: 13, marginTop: 3, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
                           {ep.overview}
                         </div>
                       )}

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 export const TRANSFER_TTL_MS = 5 * 60 * 1000;
 export const MAX_TRANSFER_BYTES = 2 * 1024 * 1024; // 2 MB
+export const MAX_TRANSFER_SESSIONS = 2000;
 
 const TRANSFER_ID_RE = /^[a-f0-9]{16,64}$/;
 
@@ -10,9 +11,10 @@ const TRANSFER_ID_RE = /^[a-f0-9]{16,64}$/;
  * Payloads live in RAM only for at most TTL and are deleted immediately on first read.
  */
 export class TransferStore {
-  constructor({ ttlMs = TRANSFER_TTL_MS, now = () => Date.now() } = {}) {
+  constructor({ ttlMs = TRANSFER_TTL_MS, now = () => Date.now(), maxSessions = MAX_TRANSFER_SESSIONS } = {}) {
     this.ttlMs = ttlMs;
     this.now = now;
+    this.maxSessions = Math.max(1, Number(maxSessions) || MAX_TRANSFER_SESSIONS);
     /** @type {Map<string, { createdAt: number, expiresAt: number, consumed: boolean, payload: object | null }>} */
     this.sessions = new Map();
   }
@@ -24,10 +26,23 @@ export class TransferStore {
         this.sessions.delete(id);
       }
     }
+    // Hard bound: evict oldest sessions if still over limit.
+    if (this.sessions.size > this.maxSessions) {
+      const entries = [...this.sessions.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt);
+      const excess = this.sessions.size - this.maxSessions;
+      for (let i = 0; i < excess && i < entries.length; i++) {
+        this.sessions.delete(entries[i][0]);
+      }
+    }
   }
 
   createSession() {
     this.cleanup();
+    if (this.sessions.size >= this.maxSessions) {
+      // Evict oldest to make room.
+      const oldest = [...this.sessions.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
+      if (oldest) this.sessions.delete(oldest[0]);
+    }
     const id = crypto.randomBytes(16).toString('hex');
     const t = this.now();
     this.sessions.set(id, {

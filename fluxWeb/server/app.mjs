@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import zlib from 'node:zlib';
 import QRCode from 'qrcode';
 import { fetchDebridCloudFiles, resolveTorrentStream, unrestrictDebridCloudItem } from './debrid.mjs';
 import { fetchDirectSources, probeHttpStreamReachable } from './directSources.mjs';
@@ -40,6 +42,44 @@ const MAX_JSON_CACHE = 400;
 
 const jsonCache = new Map();
 const inFlightJson = new Map();
+
+let APP_VERSION = '0.1.0';
+try {
+  APP_VERSION = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8')).version || APP_VERSION;
+} catch {
+  // keep default
+}
+
+// ---------- Rate limiting ----------
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_API = 300;
+const RATE_LIMIT_STATIC = 1000;
+
+// ---------- Provider health / resolve coalescing ----------
+const PROVIDER_CACHE_TTL_MS = 30_000;
+const MAX_PROVIDER_CACHE = 200;
+const providerResolveCache = new Map();
+const providerResolveInFlight = new Map();
+const providerHealth = new Map();
+
+function recordProviderHealth(name, ok, ms, error = null) {
+  const key = String(name || 'unknown');
+  const h = providerHealth.get(key) || {
+    calls: 0, successes: 0, failures: 0, totalMs: 0, lastMs: 0, lastOk: null, lastError: null, lastAt: 0,
+  };
+  h.calls += 1;
+  if (ok) h.successes += 1; else h.failures += 1;
+  h.totalMs += Math.max(0, Number(ms) || 0);
+  h.lastMs = Math.max(0, Number(ms) || 0);
+  h.lastOk = Boolean(ok);
+  h.lastError = error ? String(error).slice(0, 240) : null;
+  h.lastAt = Date.now();
+  if (providerHealth.size > 128 && !providerHealth.has(key)) {
+    const oldest = providerHealth.keys().next().value;
+    if (oldest) providerHealth.delete(oldest);
+  }
+  providerHealth.set(key, h);
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -102,19 +142,56 @@ function scoreLanIp(ip) {
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const req = res.req;
+  const hash = crypto.createHash('sha1').update(body).digest('hex');
+  const etag = `"${hash}"`;
+  if (req?.method === 'GET' && req?.headers?.['if-none-match'] === etag && status === 200) {
+    res.writeHead(304, { ETag: etag, Vary: 'Accept-Encoding' });
+    res.end();
+    return;
+  }
+  const accept = String(req?.headers?.['accept-encoding'] || '');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
+    ETag: etag,
+  };
+  if (body.length > 512 && /\bgzip\b/.test(accept)) {
+    const gz = zlib.gzipSync(body);
+    res.writeHead(status, {
+      ...headers,
+      'Content-Encoding': 'gzip',
+      'Content-Length': String(gz.length),
+      Vary: 'Accept-Encoding',
+    });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
 function sendText(res, status, text) {
-  res.writeHead(status, {
+  const body = String(text ?? '');
+  const req = res.req;
+  const accept = String(req?.headers?.['accept-encoding'] || '');
+  const headers = {
     'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
-  res.end(text);
+  };
+  if (body.length > 512 && /\bgzip\b/.test(accept)) {
+    const gz = zlib.gzipSync(body);
+    res.writeHead(status, {
+      ...headers,
+      'Content-Encoding': 'gzip',
+      'Content-Length': String(gz.length),
+      Vary: 'Accept-Encoding',
+    });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, headers);
+  res.end(body);
 }
 
 /**
@@ -288,15 +365,15 @@ async function fetchJsonWithTimeout(url, timeoutMs = 6_500, { cache = true } = {
     }
   })();
 
-  if (cache) {
+  const trackInFlight = cache && inFlightJson.size < MAX_JSON_CACHE;
+  if (trackInFlight) {
     inFlightJson.set(url, task);
-    try {
-      return await task;
-    } finally {
-      inFlightJson.delete(url);
-    }
   }
-  return task;
+  try {
+    return await task;
+  } finally {
+    if (trackInFlight) inFlightJson.delete(url);
+  }
 }
 
 export function isLegacyTvUserAgent(ua) {
@@ -328,7 +405,37 @@ export function createFluxServer({
   imageCache = new ImageCache({ validateUrl: (raw) => validateHttpUrlForFetch(raw) }),
   publicPort = 3200,
 } = {}) {
+  const rateLimitBuckets = new Map();
+  function checkRateLimit(ip, isApi) {
+    const limit = isApi ? RATE_LIMIT_API : RATE_LIMIT_STATIC;
+    const key = `${ip || 'unknown'}:${isApi ? 'api' : 'static'}`;
+    const now = Date.now();
+    let bucket = rateLimitBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+      rateLimitBuckets.set(key, bucket);
+    }
+    if (bucket.count >= limit) {
+      return { allowed: false, retryAfter: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+    }
+    bucket.count += 1;
+    if (rateLimitBuckets.size > 10_000) {
+      for (const [k, b] of rateLimitBuckets.entries()) {
+        if (b.resetAt <= now) rateLimitBuckets.delete(k);
+        if (rateLimitBuckets.size <= 5_000) break;
+      }
+    }
+    return { allowed: true, remaining: Math.max(0, limit - bucket.count), resetAt: bucket.resetAt };
+  }
+
   const server = http.createServer(async (req, res) => {
+    const requestId = crypto.randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    // Security headers (safe defaults; no HSTS to avoid forcing HTTPS on LAN).
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     // CORS restricted to same-host origins (dev Vite on another port is fine).
     // A wildcard let ANY website the user visited pivot through this server
     // into the LAN via /api/stream (which allows private IP targets).
@@ -348,6 +455,18 @@ export function createFluxServer({
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = reqUrl.pathname;
 
+    // Rate limiting (per client IP, separate buckets for API vs static).
+    const clientIp = String(req.socket?.remoteAddress || req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
+    const isApiPath = pathname.startsWith('/api/');
+    const rl = checkRateLimit(clientIp, isApiPath);
+    res.setHeader('X-RateLimit-Limit', String(isApiPath ? RATE_LIMIT_API : RATE_LIMIT_STATIC));
+    res.setHeader('X-RateLimit-Remaining', String(rl.remaining ?? 0));
+    res.setHeader('X-RateLimit-Reset', String(Math.floor((rl.resetAt || Date.now()) / 1000)));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfter));
+      return sendJson(res, 429, { error: 'Too many requests', retryAfter: rl.retryAfter, requestId });
+    }
+
     try {
       // ---------- Server info ----------
       if (pathname === '/api/server-info' && req.method === 'GET') {
@@ -361,6 +480,43 @@ export function createFluxServer({
           tvUrls: lanIps.map((ip) => `http://${ip}:${activePort}/tv`),
           ffmpegAvailable: hlsManager.isAvailable(),
         });
+      }
+
+      // ---------- Health / version ----------
+      if ((pathname === '/api/health' || pathname === '/api/healthz' || pathname === '/api/ready' || pathname === '/api/ping') && req.method === 'GET') {
+        return sendJson(res, 200, {
+          status: 'ok',
+          ok: true,
+          healthy: true,
+          ready: true,
+          uptime: process.uptime(),
+          version: APP_VERSION,
+          name: 'flux-web',
+          timestamp: new Date().toISOString(),
+          ffmpegAvailable: hlsManager.isAvailable(),
+          requestId,
+        });
+      }
+      if (pathname === '/api/version' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          name: 'flux-web',
+          version: APP_VERSION,
+          node: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          timestamp: new Date().toISOString(),
+          requestId,
+        });
+      }
+
+      // ---------- Provider health ----------
+      if (pathname === '/api/providers/health' && req.method === 'GET') {
+        const providers = Array.from(providerHealth.entries()).map(([name, h]) => ({
+          name,
+          ...h,
+          avgMs: h.calls ? Math.round(h.totalMs / h.calls) : 0,
+        }));
+        return sendJson(res, 200, { providers, count: providers.length, timestamp: new Date().toISOString() });
       }
 
       // ---------- 1-way, 1-time QR transfer ----------
@@ -544,8 +700,42 @@ export function createFluxServer({
       if (pathname === '/api/providers/resolve' && req.method === 'POST') {
         const body = await readJsonBody(req, 16 * 1024);
         const provider = String(body?.provider || '');
-        const streams = await resolveProvider(provider, body || {});
-        return sendJson(res, 200, { streams });
+        const cacheKey = `${provider}:${JSON.stringify(body || {})}`;
+        const cached = providerResolveCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          res.setHeader('X-Flux-Cache', 'HIT');
+          return sendJson(res, 200, cached.data);
+        }
+        if (providerResolveInFlight.has(cacheKey)) {
+          const data = await providerResolveInFlight.get(cacheKey);
+          res.setHeader('X-Flux-Cache', 'COALESCED');
+          return sendJson(res, 200, data);
+        }
+        const task = (async () => {
+          const start = Date.now();
+          try {
+            const streams = await resolveProvider(provider, body || {});
+            const data = { streams: Array.isArray(streams) ? streams : [] };
+            recordProviderHealth(provider, true, Date.now() - start);
+            if (providerResolveCache.size >= MAX_PROVIDER_CACHE) {
+              const oldestKey = providerResolveCache.keys().next().value;
+              if (oldestKey) providerResolveCache.delete(oldestKey);
+            }
+            providerResolveCache.set(cacheKey, { data, expiresAt: Date.now() + PROVIDER_CACHE_TTL_MS });
+            return data;
+          } catch (err) {
+            recordProviderHealth(provider, false, Date.now() - start, err?.message);
+            throw err;
+          }
+        })();
+        providerResolveInFlight.set(cacheKey, task);
+        try {
+          const data = await task;
+          res.setHeader('X-Flux-Cache', 'MISS');
+          return sendJson(res, 200, data);
+        } finally {
+          providerResolveInFlight.delete(cacheKey);
+        }
       }
 
       // Shared embed-server catalog (same as the Android app's FluxServerCatalog).
@@ -719,69 +909,100 @@ export function createFluxServer({
         // Manual redirect handling: `redirect: 'follow'` would let a public
         // URL bounce to a private/link-local one after the initial check
         // above has passed. Each hop is re-validated.
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30_000);
         let upstream = null;
         let currentUrl = target;
-        for (let hop = 0; hop < 6; hop++) {
-          upstream = await fetch(currentUrl, {
-            method: req.method,
-            headers: upstreamHeaders,
-            redirect: 'manual',
-          });
-          if (![301, 302, 303, 307, 308].includes(upstream.status)) break;
-          const loc = upstream.headers.get('location');
-          try {
-            await upstream.body?.cancel();
-          } catch {
-            // ignore
+        const cleanup = () => clearTimeout(timer);
+        try {
+          for (let hop = 0; hop < 6; hop++) {
+            upstream = await fetch(currentUrl, {
+              method: req.method,
+              headers: upstreamHeaders,
+              redirect: 'manual',
+              signal: controller.signal,
+            });
+            if (![301, 302, 303, 307, 308].includes(upstream.status)) break;
+            const loc = upstream.headers.get('location');
+            try {
+              await upstream.body?.cancel();
+            } catch {
+              // ignore
+            }
+            const next = loc ? new URL(loc, currentUrl).toString() : null;
+            // Only a private/local initial target may redirect within private
+            // space; a public URL may never bounce to LAN/loopback/metadata.
+            const nextAllowPrivate = initialLocalName || isPrivateOrReservedIp(initialHost);
+            const safeNext = next
+              ? await validateHttpUrlForFetch(next, { allowPrivate: nextAllowPrivate })
+              : null;
+            if (!safeNext) {
+              cleanup();
+              return sendText(res, 502, 'Upstream redirect rejected');
+            }
+            currentUrl = safeNext;
+            upstream = null;
           }
-          const next = loc ? new URL(loc, currentUrl).toString() : null;
-          // Only a private/local initial target may redirect within private
-          // space; a public URL may never bounce to LAN/loopback/metadata.
-          const nextAllowPrivate = initialLocalName || isPrivateOrReservedIp(initialHost);
-          const safeNext = next
-            ? await validateHttpUrlForFetch(next, { allowPrivate: nextAllowPrivate })
-            : null;
-          if (!safeNext) {
-            return sendText(res, 502, 'Upstream redirect rejected');
+          if (!upstream) {
+            cleanup();
+            return sendText(res, 502, 'Too many upstream redirects');
           }
-          currentUrl = safeNext;
-          upstream = null;
-        }
-        if (!upstream) return sendText(res, 502, 'Too many upstream redirects');
 
-        const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
-        const isM3u8 =
-          ctype.includes('mpegurl') ||
-          new URL(upstream.url || target).pathname.toLowerCase().endsWith('.m3u8');
+          const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+          const isM3u8 =
+            ctype.includes('mpegurl') ||
+            new URL(upstream.url || target).pathname.toLowerCase().endsWith('.m3u8');
 
-        if (isM3u8 && req.method === 'GET' && upstream.ok) {
-          const text = await upstream.text();
-          const rewritten = rewriteM3u8Playlist(text, upstream.url || target, customHeaders);
-          res.writeHead(200, {
-            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-            'Cache-Control': 'no-store',
+          if (isM3u8 && req.method === 'GET' && upstream.ok) {
+            const text = await upstream.text();
+            const rewritten = rewriteM3u8Playlist(text, upstream.url || target, customHeaders);
+            cleanup();
+            res.writeHead(200, {
+              'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+              'Cache-Control': 'no-store',
+            });
+            res.end(rewritten);
+            return;
+          }
+
+          const passHeaders = {};
+          for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+            const v = upstream.headers.get(h);
+            if (v) passHeaders[h] = v;
+          }
+          if (!passHeaders['accept-ranges']) {
+            passHeaders['accept-ranges'] = 'bytes';
+          }
+          res.writeHead(upstream.status, passHeaders);
+          if (req.method === 'HEAD' || !upstream.body) {
+            cleanup();
+            res.end();
+            return;
+          }
+          const stream = Readable.fromWeb(upstream.body);
+          let aborted = false;
+          const destroyAll = () => {
+            if (aborted) return;
+            aborted = true;
+            try { stream.destroy(); } catch { /* ignore */ }
+            try { controller.abort(); } catch { /* ignore */ }
+          };
+          res.on('close', destroyAll);
+          stream.on('error', () => {
+            try { res.destroy(); } catch { /* ignore */ }
           });
-          res.end(rewritten);
+          stream.pipe(res);
+          stream.on('end', cleanup);
+          stream.on('error', cleanup);
           return;
+        } catch (err) {
+          cleanup();
+          if (res.headersSent) {
+            try { res.end(); } catch { /* ignore */ }
+            return;
+          }
+          return sendText(res, 502, err?.name === 'AbortError' ? 'Upstream timeout' : (err?.message || 'Upstream fetch failed'));
         }
-
-        const passHeaders = {};
-        for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-          const v = upstream.headers.get(h);
-          if (v) passHeaders[h] = v;
-        }
-        if (!passHeaders['accept-ranges']) {
-          passHeaders['accept-ranges'] = 'bytes';
-        }
-        res.writeHead(upstream.status, passHeaders);
-        if (req.method === 'HEAD' || !upstream.body) {
-          res.end();
-          return;
-        }
-        const stream = Readable.fromWeb(upstream.body);
-        res.on('close', () => stream.destroy());
-        stream.pipe(res);
-        return;
       }
 
       // ---------- ffmpeg HLS fallback ----------
@@ -893,15 +1114,23 @@ export function createFluxServer({
         filePath = path.join(distDir, 'index.html');
       }
       const ext = path.extname(filePath).toLowerCase();
+      const stat = fs.statSync(filePath);
+      const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { ETag: etag });
+        res.end();
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+        ETag: etag,
       });
       fs.createReadStream(filePath).pipe(res);
     } catch (err) {
       const status = err?.statusCode || 500;
       if (!res.headersSent) {
-        sendJson(res, status, { error: err?.message || 'Internal server error' });
+        sendJson(res, status, { error: err?.message || 'Internal server error', requestId, code: err?.code || null });
       } else {
         res.end();
       }

@@ -23,6 +23,8 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
+type Tab = 'library' | 'watchlist' | 'history' | 'cloud';
+
 export const LibraryView: React.FC<LibraryViewProps> = ({ onOpenTitle, onPlayDirect }) => {
   const {
     state,
@@ -32,7 +34,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onOpenTitle, onPlayDir
     mergeSyncedLists,
     setLiveError,
   } = useFluxStore();
-  const [tab, setTab] = useState<'library' | 'watchlist' | 'history' | 'cloud'>('library');
+  const [tab, setTab] = useState<Tab>('library');
   const [kindFilter, setKindFilter] = useState<'all' | MediaKind>('all');
   const [cloudItems, setCloudItems] = useState<DebridCloudItem[]>([]);
   const [loadingCloud, setLoadingCloud] = useState(false);
@@ -139,81 +141,96 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onOpenTitle, onPlayDir
     return [];
   }, [tab, kindFilter, state.library, state.watchlist, state.history]);
 
+  const tabs: Array<{ id: Tab; label: string; count: number }> = [
+    { id: 'library', label: 'Library', count: state.library.length },
+    { id: 'watchlist', label: 'Watchlist', count: state.watchlist.length },
+    { id: 'history', label: 'Continue Watching', count: state.history.length },
+    { id: 'cloud', label: 'Debrid Cloud', count: cloudItems.length },
+  ];
+
+  const emptyMessage =
+    tab === 'library'
+      ? 'Save titles from Home or Search to build your library.'
+      : tab === 'watchlist'
+        ? 'Add titles to your watchlist to track what to watch next.'
+        : tab === 'history'
+          ? 'Start watching something to see continue-watching entries here.'
+          : hasDebrid
+            ? 'No cloud files returned from your Debrid provider.'
+            : 'Add a Real-Debrid, TorBox, or AllDebrid API key in Settings (or transfer via QR) to browse your Debrid cloud.';
+
   return (
     <main className="page-pad stack" style={{ gap: 20 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
-        <div className="chip-row">
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 14,
+        }}
+      >
+        <h1 style={{ margin: 0, fontSize: 24 }}>Library</h1>
+        {hasAnyTracker && tab !== 'cloud' && (
           <button
             type="button"
-            className={`chip ${tab === 'library' ? 'active' : ''}`}
-            onClick={() => setTab('library')}
+            className="btn-glass btn-sm"
+            disabled={syncing}
+            onClick={() => void handleSyncAll()}
+            aria-busy={syncing}
           >
-            Library ({state.library.length})
+            {syncing ? <Loader2 size={14} /> : <RefreshCw size={14} />}
+            {syncing ? 'Syncing…' : 'Sync Trackers'}
           </button>
-          <button
-            type="button"
-            className={`chip ${tab === 'watchlist' ? 'active' : ''}`}
-            onClick={() => setTab('watchlist')}
-          >
-            Watchlist ({state.watchlist.length})
-          </button>
-          <button
-            type="button"
-            className={`chip ${tab === 'history' ? 'active' : ''}`}
-            onClick={() => setTab('history')}
-          >
-            Continue Watching ({state.history.length})
-          </button>
-          <button
-            type="button"
-            className={`chip ${tab === 'cloud' ? 'active' : ''}`}
-            onClick={() => setTab('cloud')}
-          >
-            <Cloud size={13} style={{ marginRight: 5, verticalAlign: '-2px' }} />
-            Debrid Cloud
-          </button>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          {hasAnyTracker && tab !== 'cloud' && (
-            <button
-              type="button"
-              className="btn-glass btn-sm"
-              disabled={syncing}
-              onClick={() => void handleSyncAll()}
-            >
-              {syncing ? <Loader2 size={14} /> : <RefreshCw size={14} />}
-              {syncing ? 'Syncing…' : 'Sync Trackers'}
-            </button>
-          )}
-          {tab !== 'cloud' && (
-            <div className="chip-row">
-              {(['all', 'movie', 'series', 'anime'] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`chip ${kindFilter === k ? 'active' : ''}`}
-                  onClick={() => setKindFilter(k)}
-                >
-                  {k === 'all' ? 'All' : k === 'movie' ? 'Movies' : k === 'series' ? 'Series' : 'Anime'}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        )}
       </div>
+
+      <div className="chip-row" role="tablist" aria-label="Library sections">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`chip ${tab === t.id ? 'active' : ''}`}
+            onClick={() => setTab(t.id)}
+          >
+            {t.id === 'cloud' && <Cloud size={13} style={{ marginRight: 5, verticalAlign: '-2px' }} aria-hidden="true" />}
+            {t.label}
+            <span style={{ marginLeft: 6, opacity: 0.7, fontSize: 12 }}>{t.count}</span>
+          </button>
+        ))}
+      </div>
+
+      {tab !== 'cloud' && (
+        <div className="chip-row" role="group" aria-label="Filter by type">
+          {(['all', 'movie', 'series', 'anime'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              className={`chip ${kindFilter === k ? 'active' : ''}`}
+              aria-pressed={kindFilter === k}
+              onClick={() => setKindFilter(k)}
+            >
+              {k === 'all' ? 'All' : k === 'movie' ? 'Movies' : k === 'series' ? 'Series' : 'Anime'}
+            </button>
+          ))}
+        </div>
+      )}
 
       {tab === 'cloud' ? (
         !hasDebrid ? (
-          <div className="glass-card muted">
-            Add a Real-Debrid, TorBox, or AllDebrid API key in Settings (or transfer via QR) to browse your Debrid cloud.
-          </div>
+          <div className="glass-card muted">{emptyMessage}</div>
         ) : loadingCloud ? (
-          <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Loader2 size={15} /> Loading Debrid cloud files…
+          <div className="stack" style={{ gap: 10 }} aria-busy="true" aria-label="Loading cloud files">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="glass-card" style={{ height: 72, position: 'relative', overflow: 'hidden' }}>
+                <div className="img-shimmer" />
+              </div>
+            ))}
           </div>
         ) : cloudItems.length === 0 ? (
-          <div className="glass-card muted">No cloud files returned.</div>
+          <div className="glass-card muted">{emptyMessage}</div>
         ) : (
           <div className="stack" style={{ gap: 10 }}>
             {cloudItems.map((c) => (
@@ -223,12 +240,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onOpenTitle, onPlayDir
                 className="stream-card"
                 disabled={playingCloudId !== null}
                 onClick={() => void handlePlayCloud(c)}
+                aria-busy={playingCloudId === c.id}
               >
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontWeight: 700, fontSize: 14.5, wordBreak: 'break-word' }}>
                     {c.filename}
                   </div>
-                  <div className="muted" style={{ fontSize: 12.5, marginTop: 4, display: 'flex', gap: 10 }}>
+                  <div className="muted" style={{ fontSize: 12.5, marginTop: 4, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     <span className="badge badge-accent">{c.provider}</span>
                     {c.sizeBytes > 0 && <span>{formatBytes(c.sizeBytes)}</span>}
                   </div>
@@ -242,9 +260,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onOpenTitle, onPlayDir
           </div>
         )
       ) : items.length === 0 ? (
-        <div className="glass-card muted">
-          Nothing here yet. Save titles from Home or Search, sync Trakt/Simkl/AniList, or import via QR.
-        </div>
+        <div className="glass-card muted">{emptyMessage}</div>
       ) : (
         <div className="grid">
           {items.map((item) => {

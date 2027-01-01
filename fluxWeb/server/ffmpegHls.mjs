@@ -7,6 +7,7 @@ import { sanitizeForwardHeaders, validateHttpUrl } from './urlSafety.mjs';
 
 const SESSION_IDLE_MS = 10 * 60 * 1000;
 const SEGMENT_DIR_PREFIX = 'fluxweb-hls-';
+const MAX_HLS_SESSIONS = 16;
 
 export function detectFfmpeg(customPath) {
   const candidates = customPath ? [customPath] : ['ffmpeg', '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
@@ -79,6 +80,11 @@ export class FfmpegHlsManager {
   async startSession({ url, headers = {}, startSec = 0, mode = 'remux', allowPrivate = true }) {
     if (!this.ffmpegPath) {
       throw new Error('ffmpeg is not installed on this machine');
+    }
+    if (this.sessions.size >= MAX_HLS_SESSIONS) {
+      // Evict oldest idle session to bound disk/memory.
+      const oldest = [...this.sessions.values()].sort((a, b) => a.lastAccess - b.lastAccess)[0];
+      if (oldest) this.stopSession(oldest.id);
     }
     const cleanUrl = validateHttpUrl(url, { allowPrivate });
     if (!cleanUrl) {

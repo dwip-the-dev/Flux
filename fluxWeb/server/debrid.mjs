@@ -1,5 +1,15 @@
 import { validateHttpUrl } from './urlSafety.mjs';
 
+async function fetchBounded(url, init = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15_000);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const HEX_HASH_RE = /^[a-f0-9]{40}$/;
 const BASE32_HASH_RE = /^[a-z2-7]{32}$/;
 
@@ -43,7 +53,7 @@ function pickBestFile(files, fileIdx) {
 async function resolveRealDebrid(magnet, apiKey, fileIdx) {
   const headers = { Authorization: `Bearer ${apiKey}` };
   const body = new URLSearchParams({ magnet });
-  const addRes = await fetch('https://api.real-debrid.com/rest/1.0/torrents/addMagnet', {
+  const addRes = await fetchBounded('https://api.real-debrid.com/rest/1.0/torrents/addMagnet', {
     method: 'POST',
     headers,
     body,
@@ -53,14 +63,14 @@ async function resolveRealDebrid(magnet, apiKey, fileIdx) {
   const torrentId = added.id;
   if (!torrentId) throw new Error('Real-Debrid returned no torrent id');
 
-  const infoRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, { headers });
+  const infoRes = await fetchBounded(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, { headers });
   if (!infoRes.ok) throw new Error(`Real-Debrid info failed (${infoRes.status})`);
   let info = await infoRes.json();
 
   if (Array.isArray(info.files) && info.files.length > 0) {
     const picked = pickBestFile(info.files, fileIdx);
     const ids = picked?.id ? String(picked.id) : 'all';
-    await fetch(`https://api.real-debrid.com/rest/1.0/torrents/selectFiles/${torrentId}`, {
+    await fetchBounded(`https://api.real-debrid.com/rest/1.0/torrents/selectFiles/${torrentId}`, {
       method: 'POST',
       headers,
       body: new URLSearchParams({ files: ids }),
@@ -68,7 +78,7 @@ async function resolveRealDebrid(magnet, apiKey, fileIdx) {
   }
 
   for (let i = 0; i < 6; i++) {
-    const pollRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, { headers });
+    const pollRes = await fetchBounded(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, { headers });
     if (pollRes.ok) {
       info = await pollRes.json();
       if (Array.isArray(info.links) && info.links.length > 0) break;
@@ -79,7 +89,7 @@ async function resolveRealDebrid(magnet, apiKey, fileIdx) {
   const link = info.links?.[0];
   if (!link) throw new Error('Torrent is not cached on Real-Debrid yet');
 
-  const unrestrictRes = await fetch('https://api.real-debrid.com/rest/1.0/unrestrict/link', {
+  const unrestrictRes = await fetchBounded('https://api.real-debrid.com/rest/1.0/unrestrict/link', {
     method: 'POST',
     headers,
     body: new URLSearchParams({ link }),
@@ -92,7 +102,7 @@ async function resolveRealDebrid(magnet, apiKey, fileIdx) {
 
 async function resolveAllDebrid(magnet, apiKey, fileIdx) {
   const headers = { Authorization: `Bearer ${apiKey}` };
-  const addRes = await fetch(
+  const addRes = await fetchBounded(
     `https://api.alldebrid.com/v4/magnet/upload?agent=FluxWeb&magnets[]=${encodeURIComponent(magnet)}`,
     { headers }
   );
@@ -101,7 +111,7 @@ async function resolveAllDebrid(magnet, apiKey, fileIdx) {
   const mag = added?.data?.magnets?.[0];
   if (!mag?.id) throw new Error(added?.error?.message || 'AllDebrid upload returned no id');
 
-  const statusRes = await fetch(
+  const statusRes = await fetchBounded(
     `https://api.alldebrid.com/v4/magnet/status?agent=FluxWeb&id=${encodeURIComponent(mag.id)}`,
     { headers }
   );
@@ -112,7 +122,7 @@ async function resolveAllDebrid(magnet, apiKey, fileIdx) {
     throw new Error('Torrent is not cached on AllDebrid yet');
   }
   const picked = pickBestFile(links, fileIdx);
-  const unlockRes = await fetch(
+  const unlockRes = await fetchBounded(
     `https://api.alldebrid.com/v4/link/unlock?agent=FluxWeb&link=${encodeURIComponent(picked.link)}`,
     { headers }
   );
@@ -127,7 +137,7 @@ async function resolveTorBox(magnet, apiKey, fileIdx) {
   const headers = { Authorization: `Bearer ${apiKey}` };
   const form = new FormData();
   form.set('magnet', magnet);
-  const createRes = await fetch('https://api.torbox.app/v1/api/torrents/createtorrent', {
+  const createRes = await fetchBounded('https://api.torbox.app/v1/api/torrents/createtorrent', {
     method: 'POST',
     headers,
     body: form,
@@ -137,7 +147,7 @@ async function resolveTorBox(magnet, apiKey, fileIdx) {
   const torrentId = created?.data?.torrent_id;
   if (!torrentId) throw new Error(created?.detail || 'TorBox returned no torrent_id');
 
-  const listRes = await fetch(
+  const listRes = await fetchBounded(
     `https://api.torbox.app/v1/api/torrents/mylist?id=${encodeURIComponent(torrentId)}`,
     { headers }
   );
@@ -147,7 +157,7 @@ async function resolveTorBox(magnet, apiKey, fileIdx) {
   const picked = pickBestFile(files, fileIdx);
   const fileId = picked?.id ?? 0;
 
-  const dlRes = await fetch(
+  const dlRes = await fetchBounded(
     `https://api.torbox.app/v1/api/torrents/requestdl?token=${encodeURIComponent(apiKey)}&torrent_id=${encodeURIComponent(torrentId)}&file_id=${encodeURIComponent(fileId)}`
   );
   if (!dlRes.ok) throw new Error(`TorBox requestdl failed (${dlRes.status})`);
@@ -158,7 +168,7 @@ async function resolveTorBox(magnet, apiKey, fileIdx) {
 
 async function resolvePremiumize(magnet, apiKey, fileIdx) {
   const headers = { Authorization: `Bearer ${apiKey}` };
-  const res = await fetch('https://www.premiumize.me/api/transfer/directdl', {
+  const res = await fetchBounded('https://www.premiumize.me/api/transfer/directdl', {
     method: 'POST',
     headers,
     body: new URLSearchParams({ src: magnet }),
@@ -241,7 +251,7 @@ export async function fetchDebridCloudFiles(debrid) {
     const key = debrid.realDebridKey.trim();
     tasks.push(
       (async () => {
-        const res = await fetch('https://api.real-debrid.com/rest/1.0/downloads?limit=50', {
+        const res = await fetchBounded('https://api.real-debrid.com/rest/1.0/downloads?limit=50', {
           headers: { Authorization: `Bearer ${key}` },
         });
         if (!res.ok) return [];
@@ -264,7 +274,7 @@ export async function fetchDebridCloudFiles(debrid) {
     const key = debrid.torBoxKey.trim();
     tasks.push(
       (async () => {
-        const res = await fetch('https://api.torbox.app/v1/api/torrents/mylist', {
+        const res = await fetchBounded('https://api.torbox.app/v1/api/torrents/mylist', {
           headers: { Authorization: `Bearer ${key}` },
         });
         if (!res.ok) return [];
@@ -294,7 +304,7 @@ export async function fetchDebridCloudFiles(debrid) {
     const key = debrid.allDebridKey.trim();
     tasks.push(
       (async () => {
-        const res = await fetch('https://api.alldebrid.com/v4/user/history?agent=FluxWeb', {
+        const res = await fetchBounded('https://api.alldebrid.com/v4/user/history?agent=FluxWeb', {
           headers: { Authorization: `Bearer ${key}` },
         });
         if (!res.ok) return [];
@@ -320,7 +330,7 @@ export async function unrestrictDebridCloudItem({ item, debrid }) {
     return { url: item.url, provider: item.provider };
   }
   if (item?.provider === 'TorBox' && debrid?.torBoxKey && item.torrentId != null) {
-    const dlRes = await fetch(
+    const dlRes = await fetchBounded(
       `https://api.torbox.app/v1/api/torrents/requestdl?token=${encodeURIComponent(debrid.torBoxKey.trim())}&torrent_id=${encodeURIComponent(item.torrentId)}&file_id=${encodeURIComponent(item.fileId ?? 0)}`
     );
     if (!dlRes.ok) throw new Error(`TorBox requestdl failed (${dlRes.status})`);
@@ -329,7 +339,7 @@ export async function unrestrictDebridCloudItem({ item, debrid }) {
     return { url: dlJson.data, provider: 'TorBox' };
   }
   if (item?.provider === 'AllDebrid' && debrid?.allDebridKey && item.rawLink) {
-    const unlockRes = await fetch(
+    const unlockRes = await fetchBounded(
       `https://api.alldebrid.com/v4/link/unlock?agent=FluxWeb&link=${encodeURIComponent(item.rawLink)}`,
       { headers: { Authorization: `Bearer ${debrid.allDebridKey.trim()}` } }
     );
