@@ -179,5 +179,6 @@ jobs:
             echo "Announcement unchanged; nothing to publish."
             exit 0
           fi
-          git commit -m "announce: publish $(python3 -c 'import json;print(json.load(open("fluxStream/announcement.json"))["id"])')"
+          # [skip ci] makes GitHub skip Android CI / Qlty on this announce-only commit.
+          git commit -m "announce: publish $(python3 -c 'import json;print(json.load(open("fluxStream/announcement.json"))["id"])') [skip ci]"
           git push origin HEAD:main

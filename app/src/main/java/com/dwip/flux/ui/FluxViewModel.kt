@@ -6178,7 +6178,7 @@ class FluxViewModel : ViewModel() {
     var anonymousAnalyticsEnabled by mutableStateOf(prefs.anonymousAnalyticsEnabled)
         private set
 
-    fun setAnonymousAnalyticsEnabled(enabled: Boolean) {
+    fun updateAnonymousAnalytics(enabled: Boolean) {
         prefs.anonymousAnalyticsEnabled = enabled
         anonymousAnalyticsEnabled = enabled
     }
@@ -6963,7 +6963,10 @@ class FluxViewModel : ViewModel() {
                 val dismissedKey = prefs.adminAnnouncementDismissedId
                 if (!forced && dismissedKey == ann.id) return@launch
                 adminAnnouncementForced = forced
-                adminAnnouncement = ann
+                // Normal announcements live in the system notification shade
+                // only. The in-app dialog is reserved for important notices
+                // and forced updates.
+                adminAnnouncement = if (forced || ann.important) ann else null
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

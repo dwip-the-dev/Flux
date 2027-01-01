@@ -960,7 +960,7 @@ private fun FluxRoot(
                                             ambientLightEnabled = vm.playerAudioConfig.ambientLight,
                                             onAmbientLightChange = vm::setAmbientLightEnabled,
                                             anonymousAnalyticsEnabled = vm.anonymousAnalyticsEnabled,
-                                            onAnonymousAnalyticsChange = vm::setAnonymousAnalyticsEnabled,
+                                            onAnonymousAnalyticsChange = vm::updateAnonymousAnalytics,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
                                             lanCastServerRunning = vm.lanCastUi.running,
