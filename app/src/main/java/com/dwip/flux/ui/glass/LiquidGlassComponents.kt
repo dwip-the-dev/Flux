@@ -985,24 +985,30 @@ fun LiquidBottomTabs(
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress
-                        if (glassSpec.style == GlassStyle.BLUR) {
-                            blur((glassSpec.blurRadius * 0.6f).toPx())
-                        } else {
+                        if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
                             lens(
                                 12f.dp.toPx() * (0.55f + 0.45f * p),
                                 22f.dp.toPx() * (0.55f + 0.45f * p),
                                 chromaticAberration = glassSpec.chromaticAberrationStrength >= 0.5f,
                             )
                         }
+                        // BLUR / OPAQUE: no second blur pass over the already
+                        // blurred dock (it made a dark blob over the active tab).
                     },
                     highlight = {
                         val p = drag.pressProgress
                         Highlight.Ambient.copy(alpha = 0.55f + 0.45f * p)
                     },
-                    shadow = { Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.24f * drag.pressProgress)) },
+                    shadow = {
+                        if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
+                            Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.24f * drag.pressProgress))
+                        }
+                    },
                     innerShadow = {
                         val p = drag.pressProgress
-                        InnerShadow(radius = 6.dp * p, alpha = p)
+                        if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
+                            InnerShadow(radius = 6.dp * p, alpha = p)
+                        }
                     },
                     layerBlock = {
                         scaleX = drag.scaleX
@@ -1013,7 +1019,8 @@ fun LiquidBottomTabs(
                     },
                     onDrawSurface = {
                         val p = drag.pressProgress
-                        drawRect(Color.White.copy(alpha = 0.12f * (1f - p * 0.5f)))
+                        val base = if (glassSpec.style == GlassStyle.LIQUID_GLASS) 0.12f else 0.18f
+                        drawRect(Color.White.copy(alpha = base * (1f - p * 0.5f)))
                     },
                 )
                 .height(56.dp)

@@ -121,9 +121,12 @@ internal fun AmbientLightOverlay(
 
     val currentFrame = frame
 
+    // Clamp (not Decal): the blurred glow extends right to the screen edges
+    // instead of fading out to transparent near the borders — that fade was
+    // the dark "black fade" seam around the picture.
     val blurEffect = remember(sizePx[0], sizePx[1]) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            BlurEffect(80f, 80f, TileMode.Decal)
+            BlurEffect(80f, 80f, TileMode.Clamp)
         } else null
     }
 
@@ -196,24 +199,30 @@ private fun DrawScope.drawVideoGlow(
     val vh = video.height().toFloat()
     if (vw <= 0f || vh <= 0f) return
 
-    // Scale the glow so it always fills the screen edges: at least 1.6x the
-    // picture on the shorter axis (and 1.25x the longer), so the blurred spill
-    // reaches the top/bottom and left/right edges of the player.
-    val scaleX = maxOf(1.25f, (size.width / vw) * 1.02f)
-    val scaleY = maxOf(1.25f, (size.height / vh) * 1.02f)
+    // Scale the glow so it always overfills the screen: the glow layer is
+    // drawn past every edge (1.25x the cover scale) so the blur's edge falloff
+    // happens off-screen and the glow flows seamlessly into the bars/edges.
+    val scaleX = maxOf(1.25f, (size.width / vw) * 1.25f)
+    val scaleY = maxOf(1.25f, (size.height / vh) * 1.25f)
     val drawW = vw * scaleX
     val drawH = vh * scaleY
     val dx = vx - (drawW - vw) / 2f
     val dy = vy - (drawH - vh) / 2f
 
-    // Exclude only the picture rect (even-odd clip) — the blurred glow bleeds
-    // over every bar/edge around it (left, right, top and bottom).
+    // Exclude the picture rect (even-odd clip) but inset it slightly so the
+    // blurred glow feathers onto the outer rim of the picture — the glow then
+    // flows continuously from the picture into the bars with no hard black seam.
+    val inset = minOf(vw, vh) * 0.03f
+    val ix0 = vx + inset
+    val iy0 = vy + inset
+    val ix1 = vx + vw - inset
+    val iy1 = vy + vh - inset
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
         val path = android.graphics.Path().apply {
             fillType = android.graphics.Path.FillType.EVEN_ODD
             addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
-            addRect(vx, vy, vx + vw, vy + vh, android.graphics.Path.Direction.CW)
+            addRect(ix0, iy0, ix1, iy1, android.graphics.Path.Direction.CW)
         }
         val save = native.save()
         native.clipPath(path)
