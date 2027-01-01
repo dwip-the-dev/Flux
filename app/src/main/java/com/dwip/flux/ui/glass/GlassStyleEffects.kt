@@ -92,7 +92,7 @@ fun BackdropEffectScope.applyGlassEffects(
         }
         GlassStyle.BLUR -> {
             vibrancy()
-            blur(spec.blurRadius)
+            blur(spec.blurRadius.toPx())
         }
         GlassStyle.OPAQUE -> Unit
     }

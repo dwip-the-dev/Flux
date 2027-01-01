@@ -661,7 +661,7 @@ fun LiquidGlassToggle(
                     effects = {
                         val p = drag.pressProgress
                         if (glassSpec.style == GlassStyle.BLUR) {
-                            blur(glassSpec.blurRadius)
+                            blur(glassSpec.blurRadius.toPx())
                         } else if (glassSpec.style == GlassStyle.LIQUID_GLASS && p > 0.02f) {
                             lens(6f.dp.toPx() * p, 12f.dp.toPx() * p, chromaticAberration = true)
                         }
@@ -979,7 +979,7 @@ fun LiquidBottomTabs(
                     effects = {
                         val p = drag.pressProgress
                         if (glassSpec.style == GlassStyle.BLUR) {
-                            blur(glassSpec.blurRadius * 0.6f)
+                            blur((glassSpec.blurRadius * 0.6f).toPx())
                         } else {
                             lens(
                                 12f.dp.toPx() * (0.55f + 0.45f * p),

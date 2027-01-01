@@ -4,8 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -24,9 +22,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -107,6 +112,12 @@ internal fun AmbientLightOverlay(
 
     val currentFrame = frame
 
+    val blurEffect = remember(sizePx[0], sizePx[1]) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            BlurEffect(80f, 80f, TileMode.Decal)
+        } else null
+    }
+
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -114,6 +125,9 @@ internal fun AmbientLightOverlay(
                 if (coords.size.width != sizePx[0] || coords.size.height != sizePx[1]) {
                     sizePx = intArrayOf(coords.size.width, coords.size.height)
                 }
+            }
+            .graphicsLayer {
+                renderEffect = blurEffect
             },
     ) {
         if ((!enabled && masterAlpha <= 0.001f) || currentFrame == null) return@Canvas
@@ -184,41 +198,27 @@ private fun DrawScope.drawVideoGlow(
     val dx = vx - (drawW - vw) / 2f
     val dy = vy - (drawH - vh) / 2f
 
-    // Draw the glow with a saveLayer so the blur applies to the whole glow,
-    // and exclude the picture rect via an even-odd clip so the glow never
-    // covers the video.
+    // Exclude the picture rect via an even-odd clip so the glow never covers
+    // the video; the blur is applied to the whole Canvas via graphicsLayer
+    // (BlurEffect, API 31+ — older builds keep the soft low-res upscale).
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            alpha = (masterAlpha * 0.5f * 255f).roundToInt().coerceIn(0, 255)
-            colorFilter = ColorMatrixColorFilter(
-                ColorMatrix().apply { setSaturation(3f) },
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(
-                    android.graphics.RenderEffect.createBlurEffect(
-                        80f,
-                        80f,
-                        android.graphics.Shader.TileMode.DECAL,
-                    ),
-                )
-            }
-        }
-        val save = native.saveLayer(0f, 0f, size.width, size.height, null)
         val path = android.graphics.Path().apply {
             fillType = android.graphics.Path.FillType.EVEN_ODD
             addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
             addRect(vx, vy, vx + vw, vy + vh, android.graphics.Path.Direction.CW)
         }
+        val save = native.save()
         native.clipPath(path)
-        val src = android.graphics.Rect(0, 0, frame.width, frame.height)
-        val dst = android.graphics.RectF(
-            dx,
-            dy,
-            dx + drawW,
-            dy + drawH,
+        drawImage(
+            image = frame,
+            topLeft = Offset(dx, dy),
+            size = Size(drawW, drawH),
+            alpha = masterAlpha * 0.5f,
+            colorFilter = ColorFilter.colorMatrix(
+                ColorMatrix().apply { setSaturation(3f) },
+            ),
         )
-        native.drawBitmap(frame.asAndroidBitmap(), src, dst, paint)
         native.restoreToCount(save)
     }
 }
