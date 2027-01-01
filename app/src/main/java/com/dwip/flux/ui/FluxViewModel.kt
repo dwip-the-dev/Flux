@@ -791,6 +791,9 @@ class FluxViewModel : ViewModel() {
     val supportsBlurGlass: Boolean
         get() = GlassPreferences.supportsBlur(FluxApp.instance)
 
+    val lowRamForLiquidGlass: Boolean
+        get() = GlassPreferences.isLowRamForLiquidGlass(FluxApp.instance)
+
     var subtitleStyle by mutableStateOf(SubtitleStyleConfig())
 
     var playerAudioConfig by mutableStateOf(PlayerAudioConfig.DEFAULT)

@@ -59,14 +59,20 @@ data class AppearanceConfig(
 
 /** Device-derived defaults + capability fallbacks for the glass system. */
 object GlassPreferences {
-    /** True when the device can render the full liquid-glass pipeline (Android 13+, 6 GB+ RAM). */
-    fun supportsLiquidGlass(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
-        // Default rule: Android 13+ with 6 GB+ RAM gets liquid glass; below
-        // that (any Android < 13, or < 6 GB) defaults to blur. totalMem
-        // reports ~5.5 GB on a 6 GB phone (kernel reservation) and ~3.5-3.8
-        // on a 4 GB phone, so 4.5 GB separates the two classes.
-        return totalRamGb(context) >= 4.5f
+    /**
+     * True when the device can render the full liquid-glass pipeline:
+     * Android 13+ is the hard requirement (liquid glass does not work below
+     * it). Phones with under 6 GB RAM can still opt in (with a warning) —
+     * they just default to blur.
+     */
+    fun supportsLiquidGlass(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    /** True when the device is in the low-RAM tier (under ~6 GB) — warning shown. */
+    fun isLowRamForLiquidGlass(context: Context): Boolean {
+        // totalMem reports ~5.5 GB on a 6 GB phone (kernel reservation) and
+        // ~3.5-3.8 on a 4 GB phone, so 4.5 GB separates the two classes.
+        return totalRamGb(context) < 4.5f
     }
 
     /** True when at least blur glass is viable (Android 12+; below that use opaque). */
@@ -85,9 +91,9 @@ object GlassPreferences {
      */
     fun defaults(context: Context): AppearanceConfig {
         val style = when {
-            supportsLiquidGlass(context) -> GlassStyle.LIQUID_GLASS
-            supportsBlur(context) -> GlassStyle.BLUR
-            else -> GlassStyle.OPAQUE
+            !supportsLiquidGlass(context) -> if (supportsBlur(context)) GlassStyle.BLUR else GlassStyle.OPAQUE
+            isLowRamForLiquidGlass(context) -> GlassStyle.BLUR
+            else -> GlassStyle.LIQUID_GLASS
         }
         return AppearanceConfig(glassStyle = style)
     }

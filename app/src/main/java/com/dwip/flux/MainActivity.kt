@@ -970,6 +970,7 @@ private fun FluxRoot(
                                             onUpdateAppearance = vm::updateAppearance,
                                             supportsLiquidGlass = vm.supportsLiquidGlass,
                                             supportsBlurGlass = vm.supportsBlurGlass,
+                                            lowRamForLiquidGlass = vm.lowRamForLiquidGlass,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
                                             lanCastServerRunning = vm.lanCastUi.running,

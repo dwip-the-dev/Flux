@@ -215,6 +215,7 @@ fun SettingsScreen(
     onUpdateAppearance: (com.dwip.flux.data.AppearanceConfig) -> Unit = {},
     supportsLiquidGlass: Boolean = true,
     supportsBlurGlass: Boolean = true,
+    lowRamForLiquidGlass: Boolean = false,
     onSetProfilePin: (String) -> Unit = {},
     onClearProfilePin: () -> Unit = {},
     onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
@@ -500,6 +501,7 @@ fun SettingsScreen(
             SettingsDestination.APPEARANCE -> AppearancePanel(
                 config = appearanceConfig,
                 supportsLiquidGlass = supportsLiquidGlass,
+                lowRamForLiquidGlass = lowRamForLiquidGlass,
                 supportsBlur = supportsBlurGlass,
                 ambientLightEnabled = ambientLightEnabled,
                 onAmbientLightChange = onAmbientLightChange,

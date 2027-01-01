@@ -52,6 +52,7 @@ import com.kashif_e.backdrop.Backdrop
 internal fun AppearancePanel(
     config: AppearanceConfig,
     supportsLiquidGlass: Boolean,
+    lowRamForLiquidGlass: Boolean,
     supportsBlur: Boolean,
     ambientLightEnabled: Boolean,
     onAmbientLightChange: (Boolean) -> Unit,
@@ -119,7 +120,7 @@ internal fun AppearancePanel(
                                     GlassStyle.OPAQUE -> true
                                 }
                                 LiquidGlassChip(
-                                    label = if (supported) option.label else "${option.label} (unsupported)",
+                                    label = if (supported) option.label else "${option.label} (Android 13+)",
                                     selected = option == style,
                                     onClick = {
                                         if (supported) onUpdate(config.copy(glassStyle = option))
@@ -135,7 +136,13 @@ internal fun AppearancePanel(
                         )
                         if (!supportsLiquidGlass) {
                             Text(
-                                "Liquid Glass needs Android 13+ and 6 GB RAM. This device uses the next best style automatically.",
+                                "Liquid Glass needs Android 13 or newer. This device uses the next best style automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFFFC66D),
+                            )
+                        } else if (lowRamForLiquidGlass) {
+                            Text(
+                                "This phone has under 6 GB RAM. Liquid Glass may feel heavy — Blur is recommended, but you can enable Liquid Glass anyway.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFFFC66D),
                             )
