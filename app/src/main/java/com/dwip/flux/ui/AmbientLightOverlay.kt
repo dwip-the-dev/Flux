@@ -50,17 +50,17 @@ import kotlin.math.roundToInt
 import kotlin.coroutines.resume
 
 /**
- * Ambilight-style glow around the video, ported from the "videoglow" /
- * video-ambilight approach (github.com/brunos3d/video-ambilight):
+ * Ambilight-style glow around the video (videoglow / video-ambilight style):
+ * the current frame is sampled at a tiny resolution, drawn scaled around the
+ * picture and blurred, only the picture itself is masked out so the glow
+ * flows seamlessly into the black bars on all four sides.
  *
- *  1. The video frame is captured at a small resolution (long edge ~160 px)
- *     every ~33 ms while playing.
- *  2. That low-res copy is drawn BEHIND the picture, scaled well past the
- *     picture rect (1.25x) so the blurred spill reaches every screen edge —
- *     left, right, top and bottom — not just the letterbox bars.
- *  3. Only the centre (the picture itself) is masked out, so the video is
- *     never covered while the glow bleeds onto all four sides.
- *  4. Brightness & sensitivity come from Appearance → Ambient light.
+ * The picture rect is DETECTED from the captured frame (the black letterbox
+ * bars are ignored), so 2.39:1 content inside a 16:9 stream gets the glow
+ * exactly around the visible picture. If detection fails, the aspect-computed
+ * rect is used.
+ *
+ * The glow stays visible while paused (the frozen frame is still sampled).
  */
 @Composable
 internal fun AmbientLightOverlay(
@@ -69,7 +69,6 @@ internal fun AmbientLightOverlay(
     resizeMode: Int = RESIZE_FIT,
     videoAspect: Float = 16f / 9f,
 ) {
-    // Brightness & sensitivity live in Appearance → Ambient light.
     val appearance = LocalAppearance.current
     val brightness = appearance.ambientBrightness
     val sensitivity = appearance.ambientSensitivity
@@ -79,20 +78,21 @@ internal fun AmbientLightOverlay(
     val canSample = window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
     var sizePx by remember { mutableStateOf(IntArray(2)) }
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+    // Picture rect in overlay pixel space (detected from the captured frame).
+    var pictureRect by remember { mutableStateOf<Rect?>(null) }
 
-    // Soft fade in/out when the toggle flips.
     val masterAlpha by animateFloatAsState(
         targetValue = if (enabled) 1f else 0f,
         animationSpec = tween(durationMillis = 320, easing = LinearEasing),
         label = "ambientMasterAlpha",
     )
-
     val bright = brightness.coerceIn(0f, 100f) / 100f
     val sensitive = sensitivity.coerceIn(0f, 100f) / 100f
 
     LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1], resizeMode, videoAspect) {
         if (!enabled || !canSample) {
             frame = null
+            pictureRect = null
             return@LaunchedEffect
         }
         val w = sizePx[0]
@@ -103,16 +103,27 @@ internal fun AmbientLightOverlay(
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 val targetWindow = view.context.findActivityWindow()
                 if (targetWindow != null) {
-                    val video = videoBounds(w, h, resizeMode, videoAspect)
                     val sampled = withContext(Dispatchers.Main) {
-                        sampleVideoFrame(targetWindow, video)
+                        sampleFullFrame(targetWindow, w, h)
                     }
                     if (sampled != null) {
-                        // Sensitivity boosts the frame's contrast before the
-                        // glow is drawn: higher sensitivity = dim scenes still
-                        // cast a visible glow (gamma < 1 lifts shadows).
-                        frame = if (sensitive > 0.01f) brightenFrame(sampled, sensitive) else sampled
+                        val bmp = sampled.bitmap
+                        // Find the visible picture inside the black bars.
+                        val detected = detectPictureBounds(bmp)
+                        if (detected != null) {
+                            val sx = w.toFloat() / bmp.width
+                            val sy = h.toFloat() / bmp.height
+                            pictureRect = Rect(
+                                (detected.left * sx).roundToInt(),
+                                (detected.top * sy).roundToInt(),
+                                (detected.right * sx).roundToInt(),
+                                (detected.bottom * sy).roundToInt(),
+                            )
+                        }
+                        frame = if (sensitive > 0.01f) brightenFrame(sampled.image, sensitive) else sampled.image
                     }
+                    // sampled == null: keep the previous frame so the glow
+                    // stays visible (paused / secure surfaces).
                 }
             }
             delay(33L)
@@ -121,11 +132,9 @@ internal fun AmbientLightOverlay(
 
     val currentFrame = frame
 
-    // Clamp (not Decal): the blurred glow extends right to the screen edges
-    // instead of fading out to transparent near the borders — that fade was
-    // the dark "black fade" seam around the picture.
     val blurEffect = remember(sizePx[0], sizePx[1]) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Clamp: glow runs right into the screen edges, no edge fade-out.
             BlurEffect(80f, 80f, TileMode.Clamp)
         } else null
     }
@@ -138,23 +147,94 @@ internal fun AmbientLightOverlay(
                     sizePx = intArrayOf(coords.size.width, coords.size.height)
                 }
             }
-            .graphicsLayer {
-                renderEffect = blurEffect
-            },
+            .graphicsLayer { renderEffect = blurEffect },
     ) {
         if ((!enabled && masterAlpha <= 0.001f) || currentFrame == null) return@Canvas
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
-        val video = videoBoundsPx(w, h, resizeMode, videoAspect)
-        drawVideoGlow(currentFrame, video, masterAlpha, bright)
+        val video = pictureRect ?: videoBoundsPx(w, h, resizeMode, videoAspect)
+        val srcFrac = if (pictureRect != null && sizePx[0] > 0 && sizePx[1] > 0) {
+            // crop the captured full-screen frame to the picture rect
+            Rect(
+                (video.left * currentFrame.width / sizePx[0]),
+                (video.top * currentFrame.height / sizePx[1]),
+                (video.right * currentFrame.width / sizePx[0]),
+                (video.bottom * currentFrame.height / sizePx[1]),
+            )
+        } else {
+            Rect(0, 0, currentFrame.width, currentFrame.height)
+        }
+        drawVideoGlow(currentFrame, video, srcFrac, masterAlpha, bright)
     }
 }
 
+private data class SampledFrame(
+    val bitmap: Bitmap,
+    val image: ImageBitmap,
+)
+
 /**
- * Visible picture rectangle inside a [w]x[h] player box for the given resize
- * mode, computed from the picture aspect ratio.
+ * Detects the visible picture rect inside a captured frame: rows/columns that
+ * are mostly non-black. Controls/chrome (a few small bright icons) cover only
+ * a small fraction of a row, so a majority threshold ignores them; the black
+ * letterbox bars are excluded. Returns null when nothing looks like a picture.
  */
+private fun detectPictureBounds(bmp: Bitmap): Rect? {
+    return runCatching {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 8 || h < 8) return null
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        fun lit(p: Int): Boolean {
+            val r = (p ushr 16) and 0xFF
+            val g = (p ushr 8) and 0xFF
+            val b = p and 0xFF
+            return r > 24 || g > 24 || b > 24
+        }
+        // Row counts: picture rows are mostly non-black; icon rows are sparse.
+        val rowLit = IntArray(h)
+        val colLit = IntArray(w)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (lit(pixels[y * w + x])) {
+                    rowLit[y]++
+                    colLit[x]++
+                }
+            }
+        }
+        val rowThreshold = w / 3
+        val colThreshold = h / 3
+        // Longest contiguous run of "majority-lit" rows/cols: the picture,
+        // not the scattered chrome rows (icons/seek bar) in the letterbox.
+        fun longestRun(counts: IntArray, threshold: Int): IntArray {
+            var bestStart = 0
+            var bestLen = 0
+            var i = 0
+            while (i < counts.size) {
+                if (counts[i] >= threshold) {
+                    val s0 = i
+                    while (i < counts.size && counts[i] >= threshold) i++
+                    if (i - s0 > bestLen) {
+                        bestLen = i - s0
+                        bestStart = s0
+                    }
+                } else i++
+            }
+            return intArrayOf(bestStart, bestStart + bestLen - 1, bestLen)
+        }
+        val rows = longestRun(rowLit, rowThreshold)
+        val cols = longestRun(colLit, colThreshold)
+        if (rows[2] < 4 || cols[2] < 4) return null
+        val top = rows[0]
+        val bottom = rows[1]
+        val left = cols[0]
+        val right = cols[1]
+        Rect(left, top, right, bottom)
+    }.getOrNull()
+}
+
 private fun videoBounds(w: Int, h: Int, resizeMode: Int, videoAspect: Float): Rect {
     val aspect = videoAspect.takeIf { it > 0.1f && it < 10f } ?: (16f / 9f)
     val fillsBox = resizeMode == 2 || resizeMode == 4
@@ -181,15 +261,10 @@ private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int, videoAspect: Floa
     videoAspect,
 )
 
-/**
- * Draws the glow with videoglow-style defaults (scale, opacity, blur via the
- * Canvas layer). The glow is drawn around the picture rect and only the
- * picture itself is masked out — the spill reaches all four screen edges
- * (left, right, top, bottom) since the frame is scaled to cover them.
- */
 private fun DrawScope.drawVideoGlow(
     frame: ImageBitmap,
     video: Rect,
+    srcCrop: Rect,
     masterAlpha: Float,
     bright: Float,
 ) {
@@ -199,9 +274,8 @@ private fun DrawScope.drawVideoGlow(
     val vh = video.height().toFloat()
     if (vw <= 0f || vh <= 0f) return
 
-    // Scale the glow so it always overfills the screen: the glow layer is
-    // drawn past every edge (1.25x the cover scale) so the blur's edge falloff
-    // happens off-screen and the glow flows seamlessly into the bars/edges.
+    // Overfill the screen so the blur's falloff happens off-screen and the
+    // glow flows seamlessly into the bars (no black fade at the edges).
     val scaleX = maxOf(1.25f, (size.width / vw) * 1.25f)
     val scaleY = maxOf(1.25f, (size.height / vh) * 1.25f)
     val drawW = vw * scaleX
@@ -209,27 +283,25 @@ private fun DrawScope.drawVideoGlow(
     val dx = vx - (drawW - vw) / 2f
     val dy = vy - (drawH - vh) / 2f
 
-    // Exclude the picture rect (even-odd clip) but inset it slightly so the
-    // blurred glow feathers onto the outer rim of the picture — the glow then
-    // flows continuously from the picture into the bars with no hard black seam.
+    // Feather the mask 3% inside the picture so the glow melts into the
+    // picture's rim instead of cutting a hard black seam.
     val inset = minOf(vw, vh) * 0.03f
-    val ix0 = vx + inset
-    val iy0 = vy + inset
-    val ix1 = vx + vw - inset
-    val iy1 = vy + vh - inset
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
         val path = android.graphics.Path().apply {
             fillType = android.graphics.Path.FillType.EVEN_ODD
             addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
-            addRect(ix0, iy0, ix1, iy1, android.graphics.Path.Direction.CW)
+            addRect(vx + inset, vy + inset, vx + vw - inset, vy + vh - inset, android.graphics.Path.Direction.CW)
         }
         val save = native.save()
         native.clipPath(path)
         drawImage(
             image = frame,
-            srcOffset = IntOffset.Zero,
-            srcSize = IntSize(frame.width, frame.height),
+            srcOffset = IntOffset(srcCrop.left.coerceIn(0, frame.width - 1), srcCrop.top.coerceIn(0, frame.height - 1)),
+            srcSize = IntSize(
+                srcCrop.width().coerceIn(1, frame.width),
+                srcCrop.height().coerceIn(1, frame.height),
+            ),
             dstOffset = IntOffset(dx.roundToInt(), dy.roundToInt()),
             dstSize = IntSize(
                 drawW.roundToInt().coerceAtLeast(1),
@@ -242,10 +314,7 @@ private fun DrawScope.drawVideoGlow(
     }
 }
 
-/**
- * Sensitivity: lifts the frame's shadows (gamma curve) so dim scenes still
- * produce a visible glow. Done on the small 160px frame, cheap.
- */
+/** Sensitivity: lifts shadows (gamma) so dim scenes still produce a glow. */
 private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
     return runCatching {
         val w = src.width
@@ -253,19 +322,14 @@ private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bmp)
         val paint = android.graphics.Paint().apply {
-            // sensitivity 0..1 → gamma 1.0..0.45 (lower gamma = brighter shadows)
             val gamma = 1f - 0.55f * sensitivity
-            val table = IntArray(256) { i ->
-                val v = (i / 255f)
-                val lifted = Math.pow(v.toDouble(), gamma.toDouble()).toFloat()
-                (lifted * 255f).roundToInt().coerceIn(0, 255)
-            }
+            val gain = Math.pow(0.5, gamma.toDouble()).toFloat() / 0.5f
             colorFilter = android.graphics.ColorMatrixColorFilter(
                 android.graphics.ColorMatrix(
                     floatArrayOf(
-                        table[128] / 128f, 0f, 0f, 0f, 0f,
-                        0f, table[128] / 128f, 0f, 0f, 0f,
-                        0f, 0f, table[128] / 128f, 0f, 0f,
+                        gain, 0f, 0f, 0f, 0f,
+                        0f, gain, 0f, 0f, 0f,
+                        0f, 0f, gain, 0f, 0f,
                         0f, 0f, 0f, 1f, 0f,
                     ),
                 ),
@@ -278,16 +342,16 @@ private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
 }
 
 /**
- * Captures the picture rectangle of the window at a small resolution (long
- * edge 160 px) and returns it as an [ImageBitmap] for the glow.
+ * Captures the whole player area at a small resolution (long edge ~200 px) —
+ * wide enough to detect the letterbox bars, small enough to be cheap.
  */
-private suspend fun sampleVideoFrame(window: Window, video: Rect): ImageBitmap? {
+private suspend fun sampleFullFrame(window: Window, w: Int, h: Int): SampledFrame? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-    if (video.width() <= 0 || video.height() <= 0) return null
-    val longEdge = 160f
-    val scale = longEdge / maxOf(video.width(), video.height()).coerceAtLeast(1)
-    val bw = (video.width() * scale).roundToInt().coerceAtLeast(2)
-    val bh = (video.height() * scale).roundToInt().coerceAtLeast(2)
+    if (w <= 0 || h <= 0) return null
+    val longEdge = 200f
+    val scale = longEdge / maxOf(w, h).coerceAtLeast(1)
+    val bw = (w * scale).roundToInt().coerceAtLeast(4)
+    val bh = (h * scale).roundToInt().coerceAtLeast(4)
     return try {
         val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val code = withTimeoutOrNull(350L) {
@@ -296,7 +360,7 @@ private suspend fun sampleVideoFrame(window: Window, video: Rect): ImageBitmap? 
                 cont.invokeOnCancellation { runCatching { bmp.recycle() } }
                 try {
                     // The bitmap overload scales the source rect into bw x bh.
-                    PixelCopy.request(window, video, bmp, { result ->
+                    PixelCopy.request(window, Rect(0, 0, w, h), bmp, { result ->
                         if (cont.isActive) cont.resume(result)
                     }, handler)
                 } catch (_: Throwable) {
@@ -308,7 +372,7 @@ private suspend fun sampleVideoFrame(window: Window, video: Rect): ImageBitmap? 
             runCatching { bmp.recycle() }
             return null
         }
-        bmp.asImageBitmap()
+        SampledFrame(bmp, bmp.asImageBitmap())
     } catch (_: Throwable) {
         null
     }

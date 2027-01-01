@@ -498,7 +498,9 @@ internal fun PlayerEngineHost(
             // opaque across the whole box) but masked out over the picture
             // rect, so only the blurred spill around the video is visible.
             AmbientLightOverlay(
-                enabled = ambientLightEnabled && isPlaying && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
+                // Glow stays visible while paused too (it follows the frozen
+                // frame); only LAN audio-only cast hides it.
+                enabled = ambientLightEnabled && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
                 modifier = Modifier.fillMaxSize(),
                 resizeMode = resizeMode,
                 videoAspect = selectedVideoFormat?.let { f ->
