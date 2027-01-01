@@ -1,16 +1,16 @@
-/* Ambient edge glow canvas. Bleeds just outside the player; the canvas's own
-   radial glows fade to zero in the middle, so the video itself is untouched. */
+/* Ambient glow canvas: covers the whole player overlay. The hook paints glow
+   only in the letterbox/pillarbox bars around the contained video, so the
+   picture itself is never covered. A slight blur softens the bar gradients. */
 .player-ambient-canvas {
   position: absolute;
-  inset: -8vh -6vw;
-  width: calc(100% + 12vw);
-  height: calc(100% + 16vh);
+  inset: 0;
+  width: 100%;
+  height: 100%;
   z-index: 0;
   pointer-events: none;
-  filter: blur(38px) saturate(1.35);
-  opacity: 0.85;
+  filter: blur(18px) saturate(1.25);
+  opacity: 0.95;
   will-change: transform;
-  transition: opacity 0.32s ease;
 }
 
 /* Buffering spinner overlay */

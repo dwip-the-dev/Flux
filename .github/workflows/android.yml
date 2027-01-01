@@ -48,15 +48,55 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Decode release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          fi
 
-      - name: Upload debug APK
+      # Sign the CI APK with the same release key as formal releases so it can
+      # be installed directly over an existing Flux build (no uninstall, keeps
+      # data). Falls back to an unsigned release APK when the keystore secret
+      # is unavailable (e.g. pull requests from forks).
+      - name: Build release-signed APK (CI channel)
+        env:
+          RELEASE_KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          # Marks this APK as a CI build so announcements can target CI
+          # testers only (audience: "ci") without reaching release users.
+          FLUX_BUILD_CHANNEL: ci
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Locate signed APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::Release APK was not produced"
+            exit 1
+          fi
+          # Report which cert signed it so the artifact is self-describing.
+          APKSIGNER="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}/build-tools/36.0.0/apksigner"
+          if "$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | grep -q "certificate SHA-256"; then
+            "$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | grep -m1 "certificate SHA-256" || true
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: flux-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: flux-signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: warn
 
       - name: Upload test reports

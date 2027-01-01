@@ -24,8 +24,9 @@ WEB_FEED = ROOT / "fluxWeb" / "shared" / "announcement.json"
 
 ALLOWED = {
     "id", "title", "message", "publishedAt", "expiresAt",
-    "minimumVersion", "important", "actionUrl",
+    "minimumVersion", "important", "actionUrl", "audience",
 }
+AUDIENCES = {"all", "ci", "release"}
 REQUIRED = ("id", "title", "message")
 
 
@@ -52,6 +53,11 @@ def main() -> int:
     if data.get("important") and not isinstance(data.get("important"), bool):
         print("'important' must be a boolean", file=sys.stderr)
         return 1
+    audience = data.get("audience", "all")
+    if not isinstance(audience, str) or audience.strip().lower() not in AUDIENCES:
+        print("'audience' must be one of: all, ci, release", file=sys.stderr)
+        return 1
+    data["audience"] = audience.strip().lower()
     cleaned = {k: v for k, v in data.items() if k in ALLOWED}
     formatted = json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
     for path in (APP_FEED, WEB_FEED):

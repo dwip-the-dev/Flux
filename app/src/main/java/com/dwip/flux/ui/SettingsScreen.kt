@@ -55,6 +55,7 @@ enum class SettingsDestination {
     FLUX_STREAM,
     SUBTITLES,
     MIRRORS,
+    LEGAL,
 }
 
 @Composable
@@ -205,6 +206,8 @@ fun SettingsScreen(
     autoPlayNextEpisode: Boolean = false,
     ambientLightEnabled: Boolean = false,
     onAmbientLightChange: (Boolean) -> Unit = {},
+    anonymousAnalyticsEnabled: Boolean = true,
+    onAnonymousAnalyticsChange: (Boolean) -> Unit = {},
     onSetProfilePin: (String) -> Unit = {},
     onClearProfilePin: () -> Unit = {},
     onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
@@ -473,6 +476,13 @@ fun SettingsScreen(
                 defaultLanguage = defaultLanguage,
                 onDefaultLanguageChange = onDefaultLanguageChange,
                 onSaveSubdlApiKey = onSaveSubdlApiKey,
+            )
+
+            SettingsDestination.LEGAL -> LegalPanel(
+                backdrop = backdrop,
+                anonymousAnalyticsEnabled = anonymousAnalyticsEnabled,
+                onAnonymousAnalyticsChange = onAnonymousAnalyticsChange,
+                onBack = { activePanel = SettingsDestination.HUB },
             )
 
             SettingsDestination.MIRRORS -> MirrorsPanel(

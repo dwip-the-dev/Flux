@@ -19,23 +19,40 @@ version. The feed is a single JSON file in this repo:
 The app polls on launch, every 6 hours while open, and a background
 `JobScheduler` job checks every 6 hours when the app is closed.
 
-## Send a notice
-
-**Option A — edit the file**
-
-1. Open `fluxStream/announcement.json` in GitHub and edit `title` / `message`.
-2. Bump `id` (any unique string, e.g. `2026-12-28-ambient-hotfix-2`).
-3. Commit. The **Publish announcement** workflow validates the JSON, syncs
-   the FluxWeb copy, and pushes it to `main`.
-
-**Option B — run the workflow**
+## Send a notice — only the repository owner (@dwip-the-dev)
 
 1. Go to **Actions → Publish announcement → Run workflow**.
-2. Type the message (and optional title / minimum version).
-3. Run it. The workflow bumps `id` and `publishedAt` for you.
+2. Fill in **message**, optional **title**, **minimum version**, **important**.
+3. Choose **audience**:
+   - `all` — everyone (CI + release builds),
+   - `ci` — only CI/test builds (APKs built by the Android CI workflow, marked
+     `BUILD_CHANNEL=ci`),
+   - `release` — only formal release builds (`BUILD_CHANNEL=release`).
+4. Enter the **ANNOUNCE_KEY** password (the repository secret `ANNOUNCE_KEY`).
+5. Run it. The job writes `fluxStream/announcement.json` with a fresh `id`,
+   syncs the FluxWeb copy, and commits to `main`. Users pick it up on their
+   next poll.
 
-It can take a few minutes for the raw GitHub CDN to serve the new file;
-clients pick it up on their next check.
+The **CI APK** artifact (`flux-signed-apk`, built by Android CI) is signed with
+the release key and carries the `ci` channel tag, so it installs over any
+Flux build and receives `ci`-audience announcements.
+
+### Security gates (all must pass)
+
+1. **Owner only** — the actor must equal the repository owner
+   (`github.actor == github.repository_owner`). Any other account is
+   rejected before the job starts.
+2. **Protected environment** — the `publish` job runs in the `announcement`
+   environment, which is configured with **Required reviewers: dwip-the-dev**
+   and a branch policy limited to `main`. The job also re-checks that the
+   environment really has a required-reviewer rule and refuses to run
+   otherwise.
+3. **Announce key** — the `ANNOUNCE_KEY` form input must equal the
+   `ANNOUNCE_KEY` repository secret, compared in constant time. The secret
+   never appears in logs.
+
+Any push-triggered path was removed: there is no `on: push` trigger, so
+committing to the JSON file by itself does not notify anyone.
 
 ## Fields
 
@@ -52,14 +69,11 @@ clients pick it up on their next check.
 }
 ```
 
-## Security
+## Setup (already done for this repo)
 
-The publish workflow only runs after a `verify-maintainer` job proves:
-
-1. the actor is the repository owner (`github.repository_owner`), and
-2. the release keystore from repository secrets opens with the stored
-   password (`RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`,
-   `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`).
-
-Without matching secrets the job fails before anything is committed or
-notified. See `scripts/format_announcement.py` for validation.
+- Repository secret `ANNOUNCE_KEY` set.
+- Environment `announcement` with required reviewer `dwip-the-dev` and
+  branch policy `main`.
+- Workflow `.github/workflows/announce.yml`.
+- Validation/sync script `scripts/format_announcement.py` (run by the
+  workflow; safe to run locally to check the JSON).

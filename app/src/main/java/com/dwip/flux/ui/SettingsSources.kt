@@ -658,7 +658,7 @@ internal fun SourcesSection(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 LiquidGlassToggle(
-                    checked = sourceToggles["app_beta"] ?: false,
+                    checked = sourceToggles["app_beta"] ?: true,
                     onCheckedChange = { onToggleSource("app_beta", it) },
                     backdrop = backdrop,
                 )

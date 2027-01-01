@@ -305,12 +305,24 @@ class Prefs(context: Context) {
         get() = safeGetBoolean(KEY_SAFE_MODE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, value).apply()
 
+    /**
+     * Anonymous usage analytics (download count / app-open / heartbeat to the
+     * project's own Datalytics endpoint). On by default; the user can turn it
+     * off from Settings → Legal & Privacy, after which no telemetry requests
+     * are sent from this device.
+     */
+    var anonymousAnalyticsEnabled: Boolean
+        get() = safeGetBoolean(KEY_ANONYMOUS_ANALYTICS_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_ANONYMOUS_ANALYTICS_ENABLED, value).apply()
+
     var appUpdateEnabled: Boolean
         get() = safeGetBoolean(KEY_APP_UPDATE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_APP_UPDATE_ENABLED, value).apply()
 
     var appUpdateChannel: String
-        get() = safeGetString(KEY_APP_UPDATE_CHANNEL, "stable").orEmpty().trim().lowercase()
+        // Default ON: Flux ships beta builds only right now, and beta
+        // updates must be offered unless the user explicitly opts out.
+        get() = safeGetString(KEY_APP_UPDATE_CHANNEL, "beta").orEmpty().trim().lowercase()
             .takeIf { it == "beta" } ?: "stable"
         set(value) {
             val normalized = value.trim().lowercase().takeIf { it == "beta" } ?: "stable"
@@ -559,6 +571,15 @@ class Prefs(context: Context) {
     var seenIntro: Boolean
         get() = safeGetBoolean(KEY_SEEN_INTRO, false)
         set(value) = prefs.edit().putBoolean(KEY_SEEN_INTRO, value).apply()
+
+    /**
+     * Whether the first-launch notification-permission prompt has been shown.
+     * One-shot: once the user answers (allow or deny) it never auto-prompts
+     * again — Settings → Downloads has a manual re-request.
+     */
+    var notificationPermissionAsked: Boolean
+        get() = safeGetBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, value).apply()
 
     fun getWatchedRecords(): List<WatchedMediaRecord> =
         getWatchedRecordsForKey(pKey(KEY_WATCHED_RECORDS))
@@ -1404,6 +1425,7 @@ class Prefs(context: Context) {
         private const val KEY_STREAM_INCLUDE_TEXT = "stream_include_text_v1"
         private const val KEY_STREAM_EXCLUDE_TEXT = "stream_exclude_text_v1"
         private const val KEY_SAFE_MODE_ENABLED = "safe_mode_enabled_v1"
+        private const val KEY_ANONYMOUS_ANALYTICS_ENABLED = "anonymous_analytics_enabled_v1"
         private const val KEY_SUBSCRIBED_SERIES = "subscribed_series_keys_v1"
         private const val KEY_SMART_PLAYLISTS = "smart_playlists_v1"
         private const val KEY_SHUFFLE_SERIES = "shuffle_series_keys_v1"
@@ -1472,6 +1494,7 @@ class Prefs(context: Context) {
         private const val KEY_PROFILES = "household_profiles_v1"
         private const val KEY_ONBOARDED = "has_completed_onboarding_v1"
         private const val KEY_SEEN_INTRO = "seen_intro_v1"
+        private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked_v1"
         private const val KEY_WATCHED_RECORDS = "watched_records_v1"
         private const val KEY_TMDB_API_KEY = "tmdb_api_key_v1"
         private const val KEY_ARCHIVE_SOURCE_ENABLED = "archive_source_enabled"

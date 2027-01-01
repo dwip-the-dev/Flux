@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayCircleOutline
+import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
@@ -313,6 +314,19 @@ internal fun SettingsHubPanel(
                     subtitle = "HDHub4u, 4KHDHub overrides & live addon probe",
                     badge = "Inspect",
                     onClick = { onOpen(SettingsDestination.MIRRORS) },
+                )
+            }
+        }
+
+        item {
+            SettingsGroupSection(title = "Legal & Privacy", backdrop = backdrop) {
+                SettingsHubTile(
+                    icon = Icons.Rounded.PrivacyTip,
+                    iconTint = Color(0xFF6EE7B7),
+                    title = "Legal & Privacy",
+                    subtitle = "What is stored, what is sent & analytics opt-out",
+                    badge = "Details",
+                    onClick = { onOpen(SettingsDestination.LEGAL) },
                 )
             }
         }

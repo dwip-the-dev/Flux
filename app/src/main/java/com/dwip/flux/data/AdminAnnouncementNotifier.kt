@@ -65,6 +65,7 @@ object AdminAnnouncementNotifier {
      */
     suspend fun checkAndNotify(context: Context): AdminAnnouncement? {
         val ann = AdminAnnouncement.fetch() ?: return null
+        if (!ann.targetsChannel(AdminAnnouncement.buildChannel)) return null
         if (ann.expiresAt.isNotBlank()) {
             val expiresMs = runCatching { Instant.parse(ann.expiresAt).toEpochMilli() }.getOrNull()
             if (expiresMs != null && System.currentTimeMillis() > expiresMs) return null

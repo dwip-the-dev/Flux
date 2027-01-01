@@ -47,7 +47,14 @@ android {
         "Tagged release derived invalid versionCode $appVersionCode from '$appVersionName'"
     }
 
+    // Build channel: CI builds (assembleRelease in android.yml) are tagged "ci"
+    // so admin announcements can target CI testers only, release users only,
+    // or both. Release workflow builds set FLUX_BUILD_CHANNEL=release.
+    val buildChannel = System.getenv("FLUX_BUILD_CHANNEL")?.trim()?.lowercase()
+        ?.takeIf { it == "ci" || it == "release" } ?: "release"
+
     defaultConfig {
+        buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
         applicationId = "com.dwip.flux"
         minSdk = 24
         targetSdk = 35

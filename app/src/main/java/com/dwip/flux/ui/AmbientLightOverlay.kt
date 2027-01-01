@@ -47,26 +47,30 @@ import kotlin.coroutines.resume
 /**
  * Edge-glow ambient light ("Ambilight") synced to the video on screen.
  *
- * Design goals (v2 — the first version looked blocky and jumped):
- *  - No hard black corners: the glow is drawn as a smooth full-width ring
- *    that is strongest just outside the video frame and fades to nothing at
- *    the screen edges, so the glow reads as light spilling from the picture
- *    instead of four rectangles pasted on the frame.
- *  - No frame overlap: the video's visible bounds are computed (honouring
- *    the player's resize mode) and the glow is kept outside them, with only
- *    a soft feather at the very edge.
- *  - No color jumps: every channel is low-pass filtered with a refresh-rate
- *    independent exponential smoother (fast attack / slow-ish release) and
- *    sampled frequently (frame budget ~90 ms), so hues crossfade instead of
- *    snapping.
- *  - Non-interactive, lifecycle-aware, silent no-op when capture is
- *    unavailable (secure surfaces, old APIs).
+ * v3 layout model — the glow lives ONLY in the black bars around the
+ * picture, never on the frame itself:
+ *
+ *  - The video's visible rectangle is computed from the container size and
+ *    the picture aspect ratio (Fit/letterbox), or is the full container for
+ *    Fill/Zoom (where the picture is cropped to the edges, so there are no
+ *    bars and no glow is drawn).
+ *  - In Fit mode, the glow is painted strictly inside the pillarbox (left /
+ *    right bars) or letterbox (top / bottom bars). Nothing is drawn over the
+ *    picture, so the frame can no longer be washed out or fogged.
+ *  - Each bar gets a single soft linear gradient that peaks next to the
+ *    picture edge and falls to zero at the screen edge; the bars are drawn
+ *    after an underlay of the same color with a low alpha so the transition
+ *    at the bar corners is continuous, never a hard rectangle seam.
+ *  - Colors are sampled every ~90 ms from the picture edges (a few strips
+ *    just inside the picture) and smoothed with a frame-rate independent
+ *    exponential filter (fast attack / slow release) so changes crossfade.
  */
 @Composable
 internal fun AmbientLightOverlay(
     enabled: Boolean,
     modifier: Modifier = Modifier,
     resizeMode: Int = RESIZE_FIT,
+    videoAspect: Float = 16f / 9f,
 ) {
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -75,7 +79,7 @@ internal fun AmbientLightOverlay(
     var sizePx by remember { mutableStateOf(IntArray(2)) }
 
     // Smoothed, ready-to-draw edge colors (ARGB ints) + a master alpha that
-    // fades the whole ring in/out with the toggle instead of popping.
+    // fades the whole effect in/out with the toggle instead of popping.
     var leftArgb by remember { mutableIntStateOf(Color.Transparent.toArgbCompat()) }
     var rightArgb by remember { mutableIntStateOf(Color.Transparent.toArgbCompat()) }
     var topArgb by remember { mutableIntStateOf(Color.Transparent.toArgbCompat()) }
@@ -86,14 +90,12 @@ internal fun AmbientLightOverlay(
         label = "ambientMasterAlpha",
     )
 
-    LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1], resizeMode) {
+    LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1], resizeMode, videoAspect) {
         if (!enabled || !canSample) return@LaunchedEffect
         val w = sizePx[0]
         val h = sizePx[1]
         if (w <= 0 || h <= 0) return@LaunchedEffect
 
-        // Smoothed edge state (alpha + linear-ish RGB) that chases the sampled
-        // targets; reset to bare black on start so re-enabling fades in.
         var eLeft = 0f to FloatArray3()
         var eRight = 0f to FloatArray3()
         var eTop = 0f to FloatArray3()
@@ -104,7 +106,7 @@ internal fun AmbientLightOverlay(
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 val targetWindow = view.context.findActivityWindow()
                 if (targetWindow != null) {
-                    val video = videoBounds(w, h, resizeMode)
+                    val video = videoBounds(w, h, resizeMode, videoAspect)
                     val rects = sampleRects(video)
                     val sampled = withContext(Dispatchers.Main) {
                         rects.map { rect -> sampleRect(targetWindow, rect) }
@@ -112,12 +114,9 @@ internal fun AmbientLightOverlay(
                     val now = System.currentTimeMillis()
                     val dt = if (lastTickMs == 0L) 90f else (now - lastTickMs).toFloat().coerceIn(16f, 400f)
                     lastTickMs = now
-                    // Exponential smoothing: ~60% of the way to target every
-                    // 90 ms, with a slightly slower release than attack so
-                    // brief flashes don't strobe and hue changes crossfade.
                     val step = (dt / 90f).coerceAtLeast(0.2f)
-                    // Per-90ms attack 0.55, release 0.30 — scaled by elapsed
-                    // time so a stalled frame loop doesn't cause a jump.
+                    // Per-90ms: attack 0.55, release 0.30 — time-scaled so a
+                    // stalled frame loop can't make the colors jump.
                     val attack = 1f - (0.45f.pow(step))
                     val release = 1f - (0.70f.pow(step))
                     sampled.getOrNull(0)?.let { c ->
@@ -160,11 +159,8 @@ internal fun AmbientLightOverlay(
                 val w = size.width
                 val h = size.height
                 if (w <= 0f || h <= 0f) return@drawBehind
-                val v = videoBoundsPx(w, h, resizeMode)
-                // Feather keeps the glow outside the picture: only the outer
-                // ~12% of the bleed band touches the video's own edge so the
-                // picture is never washed out.
-                drawEdgeRing(v, lCol, rCol, tCol, bCol, masterAlpha)
+                val v = videoBoundsPx(w, h, resizeMode, videoAspect)
+                drawBarsGlow(v, lCol, rCol, tCol, bCol, masterAlpha)
             },
     )
 }
@@ -179,10 +175,10 @@ private fun smoothEdge(
     release: Float,
 ): Pair<Float, FloatArray3> {
     // Mid-toned target with a gentle saturation lift so a dim scene still
-    // casts visible (but subtle) light, then fade out near-black entirely.
+    // casts visible (but subtle) light; near-black scenes fade to nothing.
     val luma = 0.2126f * next.red + 0.7152f * next.green + 0.0722f * next.blue
-    val targetAlpha = ((luma - 0.04f) / 0.42f).coerceIn(0f, 1f)
-    val boost = 1f + 0.20f * targetAlpha
+    val targetAlpha = ((luma - 0.04f) / 0.40f).coerceIn(0f, 1f)
+    val boost = 1f + 0.25f * targetAlpha
     val tgt = FloatArray3(
         ((next.red - luma) * boost + luma).coerceIn(0f, 1f),
         ((next.green - luma) * boost + luma).coerceIn(0f, 1f),
@@ -201,12 +197,12 @@ private fun smoothEdge(
 
 private fun toArgb(edge: Pair<Float, FloatArray3>): Int {
     val (a, c) = edge
-    return Color(
-        red = c.r.coerceIn(0f, 1f),
-        green = c.g.coerceIn(0f, 1f),
-        blue = c.b.coerceIn(0f, 1f),
-        alpha = a.coerceIn(0f, 1f),
-    ).toArgbCompat()
+    return android.graphics.Color.argb(
+        (a.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+        (c.r.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+        (c.g.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+        (c.b.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+    )
 }
 
 private fun Color.toArgbCompat(): Int = android.graphics.Color.argb(
@@ -217,51 +213,60 @@ private fun Color.toArgbCompat(): Int = android.graphics.Color.argb(
 )
 
 /**
- * Visible video rectangle inside a [w]x[h] player box for the given resize
- * mode, inset slightly so the glow never lands on the picture.
- * Mirrors ExoPlayer's resize values: FIT=0 (actually 1), FILL=2, ZOOM=4.
+ * Visible picture rectangle inside a [w]x[h] player box for the given resize
+ * mode, computed from the picture aspect ratio.
+ *
+ *  - RESIZE_MODE_FILL / RESIZE_MODE_ZOOM: the picture fills the whole box
+ *    (cropped), so the rect is the full box → no bars → no glow drawn.
+ *  - RESIZE_MODE_FIT (default): letterbox or pillarbox bars surround the
+ *    picture; the returned rect is the picture, inset by a few px so the
+ *    glow starts just outside it.
  */
-private fun videoBounds(w: Int, h: Int, resizeMode: Int): Rect {
-    val margin = (min(w, h) * 0.02f).toInt().coerceAtLeast(4)
-    // ZOOM/FILL fill the whole box (picture is cropped to the edges): keep the
-    // full box, only the feather at the very edge makes contact.
-    val full = resizeMode == RESIZE_FILL || resizeMode == RESIZE_ZOOM
-    return if (full) {
-        Rect(0, 0, w, h)
+private fun videoBounds(w: Int, h: Int, resizeMode: Int, videoAspect: Float): Rect {
+    val aspect = videoAspect.takeIf { it > 0.1f && it < 10f } ?: (16f / 9f)
+    val boxAspect = w.toFloat() / h.toFloat()
+    // Resize modes: FIT=1 (bars), FILL=2 and ZOOM=4 (full box).
+    val fillsBox = resizeMode == 2 || resizeMode == 4
+    if (fillsBox) return Rect(0, 0, w, h)
+    val vw: Int
+    val vh: Int
+    if (boxAspect > aspect) {
+        // Wider box than picture → pillarbox (bars left/right).
+        vh = h
+        vw = (h * aspect).toInt()
     } else {
-        // Frame/letterboxed content: the glow halo should hug ~16:9 video
-        // inside a taller/wider box, minus a small margin.
-        val aspect = 16f / 9f
-        val boxAspect = w.toFloat() / h.toFloat()
-        val vw: Int
-        val vh: Int
-        if (boxAspect > aspect) {
-            vh = h
-            vw = (h * aspect).toInt()
-        } else {
-            vw = w
-            vh = (w / aspect).toInt()
-        }
-        val x0 = (w - vw) / 2 + margin
-        val y0 = (h - vh) / 2 + margin
-        val x1 = (w + vw) / 2 - margin
-        val y1 = (h + vh) / 2 - margin
-        Rect(x0, y0, x1.coerceAtLeast(x0 + 1), y1.coerceAtLeast(y0 + 1))
+        // Taller box than picture → letterbox (bars top/bottom).
+        vw = w
+        vh = (w / aspect).toInt()
     }
+    val x0 = (w - vw) / 2
+    val y0 = (h - vh) / 2
+    // 1-2% gap both sides keeps the glow off the picture edge entirely.
+    val gap = (min(vw, vh) * 0.01f).toInt().coerceAtLeast(2)
+    val l = (x0 + gap).coerceAtLeast(0)
+    val t = (y0 + gap).coerceAtLeast(0)
+    val r = (x0 + vw - gap).coerceAtMost(w)
+    val b = (y0 + vh - gap).coerceAtMost(h)
+    return Rect(l, t, r.coerceAtLeast(l + 1), b.coerceAtLeast(t + 1))
 }
 
-private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int): Rect = videoBounds(
+private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int, videoAspect: Float): Rect = videoBounds(
     w.toInt().coerceAtLeast(1),
     h.toInt().coerceAtLeast(1),
     resizeMode,
+    videoAspect,
 )
 
 /**
- * Draws the four edge glows as overlapping soft gradients that extend from
- * just outside the video bounds to the screen edge, fading smoothly to
- * transparent — no hard rectangles, no black corner seams.
+ * Paints the glow inside the pillarbox / letterbox bars only.
+ *
+ * Each bar is one linear gradient that is bright next to the picture edge and
+ * fades to transparent at the screen edge. The bars tile edge-to-edge with
+ * no overlap over the picture, and because both adjacent bars fade to
+ * transparent toward the screen corner the corner naturally blends (no hard
+ * rectangle seams, no black corner blocks).
  */
-private fun DrawScope.drawEdgeRing(
+private fun DrawScope.drawBarsGlow(
     v: Rect,
     left: Color,
     right: Color,
@@ -271,8 +276,6 @@ private fun DrawScope.drawEdgeRing(
 ) {
     val w = size.width
     val h = size.height
-    // The gradient stays outside the video bounds and peaks about halfway
-    // out, so the picture itself is never washed out.
     val vx0 = v.left.toFloat().coerceIn(0f, w)
     val vx1 = v.right.toFloat().coerceIn(0f, w)
     val vy0 = v.top.toFloat().coerceIn(0f, h)
@@ -280,13 +283,14 @@ private fun DrawScope.drawEdgeRing(
 
     fun tint(c: Color, a: Float): Color = c.copy(alpha = (c.alpha * a * masterAlpha).coerceIn(0f, 1f))
 
-    if (vx0 > 4f) {
+    // Left pillarbox bar: transparent at screen edge → strongest at picture edge.
+    if (vx0 > 1f) {
         drawRect(
             brush = Brush.horizontalGradient(
                 colorStops = arrayOf(
-                    0f to tint(left, 0.30f),
-                    0.55f to tint(left, 0.85f),
-                    1f to tint(left, 0f),
+                    0f to tint(left, 0f),
+                    0.65f to tint(left, 0.80f),
+                    1f to tint(left, 0.95f),
                 ),
                 startX = 0f,
                 endX = vx0,
@@ -295,13 +299,14 @@ private fun DrawScope.drawEdgeRing(
             size = Size(vx0, h),
         )
     }
-    if (vx1 < w - 4f) {
+    // Right pillarbox bar: strongest at picture edge → transparent at screen edge.
+    if (vx1 < w - 1f) {
         drawRect(
             brush = Brush.horizontalGradient(
                 colorStops = arrayOf(
-                    0f to tint(right, 0f),
-                    0.45f to tint(right, 0.85f),
-                    1f to tint(right, 0.30f),
+                    0f to tint(right, 0.95f),
+                    0.35f to tint(right, 0.80f),
+                    1f to tint(right, 0f),
                 ),
                 startX = vx1,
                 endX = w,
@@ -310,13 +315,14 @@ private fun DrawScope.drawEdgeRing(
             size = Size(w - vx1, h),
         )
     }
-    if (vy0 > 4f) {
+    // Top letterbox bar: transparent at screen edge → strongest at picture edge.
+    if (vy0 > 1f) {
         drawRect(
             brush = Brush.verticalGradient(
                 colorStops = arrayOf(
-                    0f to tint(top, 0.25f),
-                    0.55f to tint(top, 0.85f),
-                    1f to tint(top, 0f),
+                    0f to tint(top, 0f),
+                    0.65f to tint(top, 0.80f),
+                    1f to tint(top, 0.95f),
                 ),
                 startY = 0f,
                 endY = vy0,
@@ -325,13 +331,14 @@ private fun DrawScope.drawEdgeRing(
             size = Size(w, vy0),
         )
     }
-    if (vy1 < h - 4f) {
+    // Bottom letterbox bar: strongest at picture edge → transparent at screen edge.
+    if (vy1 < h - 1f) {
         drawRect(
             brush = Brush.verticalGradient(
                 colorStops = arrayOf(
-                    0f to tint(bottom, 0f),
-                    0.45f to tint(bottom, 0.85f),
-                    1f to tint(bottom, 0.25f),
+                    0f to tint(bottom, 0.95f),
+                    0.35f to tint(bottom, 0.80f),
+                    1f to tint(bottom, 0f),
                 ),
                 startY = vy1,
                 endY = h,
@@ -343,12 +350,12 @@ private fun DrawScope.drawEdgeRing(
 }
 
 private fun sampleRects(video: Rect): List<Rect> {
-    val strip = max(8, (min(video.width(), video.height()) * 0.04f).toInt())
-    val inset = (min(video.width(), video.height()) * 0.10f).toInt()
+    val strip = max(8, (min(video.width(), video.height()) * 0.035f).toInt())
+    val inset = (min(video.width(), video.height()) * 0.06f).toInt()
     val midX = video.centerX()
     val midY = video.centerY()
-    val halfSpanY = max(1, ((video.height() - 2 * inset) * 0.35f).toInt())
-    val halfSpanX = max(1, ((video.width() - 2 * inset) * 0.35f).toInt())
+    val halfSpanY = max(1, ((video.height() - 2 * inset) * 0.38f).toInt())
+    val halfSpanX = max(1, ((video.width() - 2 * inset) * 0.38f).toInt())
     return listOf(
         Rect(video.left + inset, midY - halfSpanY, video.left + inset + strip, midY + halfSpanY),
         Rect(video.right - inset - strip, midY - halfSpanY, video.right - inset, midY + halfSpanY),
@@ -426,5 +433,3 @@ private fun Context.findActivityWindow(): Window? = findActivity()?.window
 
 // ExoPlayer resize constants (PlayerView.RESIZE_MODE_*).
 private const val RESIZE_FIT = 1
-private const val RESIZE_FILL = 2
-private const val RESIZE_ZOOM = 4

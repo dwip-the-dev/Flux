@@ -345,12 +345,42 @@ private fun FluxRoot(
         // for compatibility but no longer gates the animation.
         var showIntro by rememberSaveable { mutableStateOf(true) }
         var qrScannerOpen by remember { mutableStateOf(false) }
+        // First-launch notification permission prompt (Android 13+): ask once
+        // after the intro/onboarding has been passed so the runtime dialog
+        // doesn't land on top of the FLUX animation. Notifications power the
+        // announcement feed and episode-release alerts. Never re-prompts —
+        // Settings → Downloads has a manual button.
+        val notificationPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+        ) { _ ->
+            vm.markNotificationPermissionAsked()
+        }
+
         // PIN-launch hold: until the VM's async startup snapshot publishes,
         // do not compose the intro/onboarding on top of the (early-locked)
         // PIN gate — the intro block sits after the PIN gate in this Box,
         // so ungated it would cover the gate, and the tabs behind it are
         // still in their loading state. Released by startupSnapshotReady.
         val startupPinHold = vm.requirePinOnLaunch && !vm.startupSnapshotReady
+
+        // First-launch notification permission prompt (Android 13+): ask once
+        // after the intro/onboarding has been passed so the runtime dialog
+        // doesn't land on top of the FLUX animation.
+        LaunchedEffect(showIntro, vm.hasCompletedOnboarding, startupPinHold, vm.lockedProfileKey) {
+            if (showIntro || !vm.hasCompletedOnboarding || startupPinHold || vm.lockedProfileKey != null) return@LaunchedEffect
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !vm.notificationPermissionAsked &&
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                runCatching {
+                    notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+                vm.markNotificationPermissionAsked()
+            }
+        }
 
         // Predictive back: as the back gesture starts, the whole app
         // surface follows/zooms slightly (see the root Box graphicsLayer),
@@ -929,6 +959,8 @@ private fun FluxRoot(
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             ambientLightEnabled = vm.playerAudioConfig.ambientLight,
                                             onAmbientLightChange = vm::setAmbientLightEnabled,
+                                            anonymousAnalyticsEnabled = vm.anonymousAnalyticsEnabled,
+                                            onAnonymousAnalyticsChange = vm::setAnonymousAnalyticsEnabled,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
                                             lanCastServerRunning = vm.lanCastUi.running,

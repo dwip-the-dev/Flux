@@ -526,6 +526,15 @@ class FluxViewModel : ViewModel() {
         prefs.seenIntro = true
     }
 
+    /** Whether the one-shot first-launch notification-permission prompt was shown. */
+    var notificationPermissionAsked by mutableStateOf(prefs.notificationPermissionAsked)
+        private set
+
+    fun markNotificationPermissionAsked() {
+        prefs.notificationPermissionAsked = true
+        notificationPermissionAsked = true
+    }
+
     var traktWebAuthOpen by mutableStateOf(false)
 
     private var pendingTraktOAuthState: String? = null
@@ -6165,6 +6174,15 @@ class FluxViewModel : ViewModel() {
         updatePlayerAudioConfig(playerAudioConfig.copy(ambientLight = enabled))
     }
 
+    /** Legal & Privacy: anonymous usage analytics opt-out. */
+    var anonymousAnalyticsEnabled by mutableStateOf(prefs.anonymousAnalyticsEnabled)
+        private set
+
+    fun setAnonymousAnalyticsEnabled(enabled: Boolean) {
+        prefs.anonymousAnalyticsEnabled = enabled
+        anonymousAnalyticsEnabled = enabled
+    }
+
     fun updateSubtitleStyle(style: SubtitleStyleConfig) {
         prefs.subtitleStyle = style
         subtitleStyle = style
@@ -6934,6 +6952,9 @@ class FluxViewModel : ViewModel() {
                         ?: AdminAnnouncement.fetch()
                 } ?: return@launch
                 if (mySeq != announcementSeq) return@launch
+                // Audience targeting: "ci" notices reach CI builds only,
+                // "release" notices reach release builds only, "all" reaches both.
+                if (!ann.targetsChannel(AdminAnnouncement.buildChannel)) return@launch
                 if (ann.expiresAt.isNotBlank()) {
                     val expiresMs = runCatching { java.time.Instant.parse(ann.expiresAt).toEpochMilli() }.getOrNull()
                     if (expiresMs != null && System.currentTimeMillis() > expiresMs) return@launch

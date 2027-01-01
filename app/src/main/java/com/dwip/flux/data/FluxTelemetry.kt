@@ -19,8 +19,15 @@ object FluxTelemetry {
     private const val KEY_DOWNLOAD_SENT = "flux_telemetry_download_sent_v1"
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    private fun isEnabled(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
+            .getBoolean("anonymous_analytics_enabled_v1", true)
+
     private fun hit(context: Context, path: String, campaign: String = "") {
+        if (!isEnabled(context)) return
         scope.launch {
+            if (!isEnabled(context)) return@launch
             runCatching {
                 val body = JSONObject()
                     .put("s", SITE)

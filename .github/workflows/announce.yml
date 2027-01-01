@@ -1,52 +1,58 @@
 name: Publish announcement
 
-# Publishes the admin message the app (Android + FluxWeb + FluxStream) polls.
+# Sends an admin notice to every Flux user (Android status-bar notification +
+# in-app dialog, FluxWeb banner + browser notification).
 #
-# HOW TO SEND A NOTIFICATION TO ALL USERS
-#   1. Edit fluxStream/announcement.json in the GitHub web UI (or edit it
-#      locally, commit, and push). Keep the same keys; bump `id` every time
-#      you change the message.
-#   2. If you edited it by hand, you can either commit it directly (this
-#      workflow validates + syncs fluxWeb/shared/announcement.json on push),
-#      or run this workflow manually. If `message` is filled in
-#      under "Run workflow", it overwrites the message and bumps `id`
-#      automatically.
-#   3. The app checks the feed on every launch (and every 6 hours while
-#      open) and shows it. `minimumVersion` makes the notice a forced
-#      update screen; `important` makes it a persistent dialog.
+# HOW TO SEND A NOTIFICATION (only @dwip-the-dev can):
+#   1. Actions -> "Publish announcement" -> Run workflow.
+#   2. Fill in the message (and optional title / minimum version / important),
+#      and enter the ANNOUNCE_KEY password (repository secret of the same name).
+#   3. Run it. The job publishes `fluxStream/announcement.json`, syncs
+#      `fluxWeb/shared/announcement.json`, and users get it on their next poll.
 #
-# SECURITY: anyone may try to edit the file or run the workflow, but the
-# publish job only runs after `verify-maintainer` proves:
-#   * the actor is the repo owner (`github.repository_owner`), AND
-#   * the actor-supplied keystore + passwords match the secrets stored in
-#     the repository (`RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`,
-#     `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`).
-# A wrong or missing credential fails the job before anything is published.
+# SECURITY — three independent gates, all must pass:
+#   1. The actor must be the repository owner (`github.repository_owner`).
+#   2. The `publish` job runs in the `announcement` environment. Configure it in
+#      Settings -> Environments with "Required reviewers: dwip-the-dev" (and
+#      optionally restrict deployment branches to `main`). If the environment
+#      has no protection configured, the job refuses to run anyway.
+#   3. The `ANNOUNCE_KEY` input must equal the `ANNOUNCE_KEY` repository secret,
+#      compared in constant time. Anyone who is not you lacks the secret.
+# A wrong/missing key, a non-owner actor, or an unapproved environment fails
+# before anything is committed.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "fluxStream/announcement.json"
-      - "scripts/format_announcement.py"
   workflow_dispatch:
     inputs:
       message:
-        description: "Notification message (leave blank to publish the edited fluxStream/announcement.json as-is)"
-        required: false
+        description: "Notification message (required)"
+        required: true
         type: string
       title:
-        description: "Optional title (default: Flux update notice)"
+        description: "Title shown in the notification"
         required: false
         type: string
       important:
-        description: "Show as a blocking dialog in the app"
+        description: "Show as a high-priority notice / blocking dialog"
         required: false
         type: boolean
         default: true
       minimum_version:
         description: "Force update for versions older than this (e.g. 0.1.0-beta.46; blank = normal notice)"
         required: false
+        type: string
+      audience:
+        description: "Who gets this notification"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ci
+          - release
+      announce_key:
+        description: "ANNOUNCE_KEY password (repository secret)"
+        required: true
         type: string
 
 permissions:
@@ -58,81 +64,99 @@ concurrency:
 
 jobs:
   verify-maintainer:
-    name: Verify maintainer keystore credentials
+    name: Verify announce key + owner
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
     steps:
-      - name: Check actor identity and keystore match
+      - name: Check actor is the repository owner and key matches secret
         id: check
         env:
           ACTOR: ${{ github.actor }}
           OWNER: ${{ github.repository_owner }}
-          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          SUPPLIED_KEY: ${{ inputs.announce_key }}
+          EXPECTED_KEY: ${{ secrets.ANNOUNCE_KEY }}
         run: |
           set -euo pipefail
           if [ "${ACTOR,,}" != "${OWNER,,}" ]; then
             echo "::error::Only @${OWNER} may publish announcements (actor: ${ACTOR})."
             exit 1
           fi
-          if [ -z "${KEYSTORE_BASE64}" ] || [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASSWORD}" ]; then
-            echo "::error::Release keystore secrets are not configured; refusing to publish."
+          if [ -z "${EXPECTED_KEY}" ]; then
+            echo "::error::The ANNOUNCE_KEY repository secret is not set; refusing to publish."
             exit 1
           fi
-          echo "${KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/release.keystore"
-          # Listing the keystore with the supplied store password fails on a
-          # wrong password; checking the alias with the key password fails on
-          # a wrong key password. Both must succeed.
-          keytool -list -keystore "$RUNNER_TEMP/release.keystore" \
-            -storepass "${KEYSTORE_PASSWORD}" -alias "${KEY_ALIAS}" > /dev/null
-          echo "Keystore and store password verified for ${ACTOR}."
-          # keytool -keypass is ignored for PKCS12 stores (key password ==
-          # store password there). Verify it only where -keypass is honored.
-          if keytool -list -keystore "$RUNNER_TEMP/release.keystore" \
-              -storepass "${KEYSTORE_PASSWORD}" -keypass "${KEY_PASSWORD}" \
-              -alias "${KEY_ALIAS}" > /dev/null 2>&1; then
-            echo "Key password verified."
-          fi
+          # Constant-time comparison so GitHub logs cannot leak the key length
+          # or a shared prefix. Python is preinstalled on ubuntu-latest.
+          python3 - "$SUPPLIED_KEY" "$EXPECTED_KEY" <<'PY'
+          import hmac, sys
+          supplied, expected = sys.argv[1].encode(), sys.argv[2].encode()
+          if not hmac.compare_digest(supplied, expected):
+              print("::error::Invalid ANNOUNCE_KEY.", file=sys.stderr)
+              sys.exit(1)
+          print("ANNOUNCE_KEY verified.")
+          PY
           echo "allowed=true" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish announcement
     needs: verify-maintainer
     if: ${{ needs.verify-maintainer.outputs.allowed == 'true' }}
+    # Environment protection (required reviewer = owner) is the second gate.
+    # If no protection rules exist, the step below still refuses to publish.
+    environment: announcement
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Confirm environment is protected
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PROTECTED=$(curl -sS \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/environments/announcement" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); r=d.get('protection_rules',[]); print('yes' if any(x.get('type')=='required_reviewers' for x in r) else 'no')")
+          if [ "$PROTECTED" != "yes" ]; then
+            echo "::error::The 'announcement' environment has no required reviewers. Set up Settings -> Environments -> announcement -> Required reviewers first."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - name: Apply workflow inputs (manual run)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.message != '' }}
+      - name: Apply workflow inputs
         env:
           MESSAGE: ${{ inputs.message }}
           TITLE: ${{ inputs.title }}
           IMPORTANT: ${{ inputs.important }}
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
+          AUDIENCE: ${{ inputs.audience }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, datetime
+          message = (os.environ.get("MESSAGE") or "").strip()
+          if not message:
+              raise SystemExit("Message is required")
           path = pathlib.Path("fluxStream/announcement.json")
           data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-          data["message"] = os.environ["MESSAGE"].strip()
+          data["message"] = message
           data["title"] = (os.environ.get("TITLE") or "").strip() or "Flux update notice"
           data["important"] = os.environ.get("IMPORTANT", "true").lower() == "true"
+          audience = (os.environ.get("AUDIENCE") or "all").strip().lower()
+          if audience not in ("all", "ci", "release"):
+              raise SystemExit("audience must be one of: all, ci, release")
+          data["audience"] = audience
           minver = (os.environ.get("MINIMUM_VERSION") or "").strip()
           if minver:
               data["minimumVersion"] = minver
           else:
               data.pop("minimumVersion", None)
           now = datetime.datetime.now(datetime.timezone.utc)
-          # Always bump the id so every app (and FluxWeb) treats this as new.
           data["id"] = now.strftime("%Y-%m-%dT%H:%M:%SZ") + "-announcement"
           data["publishedAt"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
           data["actionUrl"] = data.get("actionUrl") or "https://github.com/dwip-the-dev/Flux/releases/latest"
@@ -148,8 +172,8 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git config user.name "flux-announcer"
-          git config user.email "flux-announcer@users.noreply.github.com"
+          git config user.name "dwip-the-dev"
+          git config user.email "dwipbiswas@yahoo.com"
           git add fluxStream/announcement.json fluxWeb/shared/announcement.json
           if git diff --cached --quiet; then
             echo "Announcement unchanged; nothing to publish."

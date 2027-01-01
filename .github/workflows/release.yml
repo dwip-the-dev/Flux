@@ -63,6 +63,9 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          # Formal release build: announcements with audience "release"/"all"
+          # reach it; CI-only announcements are ignored by it.
+          FLUX_BUILD_CHANNEL: release
           # No TRAKT_CLIENT_SECRET: secrets must not ship inside the APK (PKCE flow).
         run: ./gradlew assembleRelease --stacktrace
 
