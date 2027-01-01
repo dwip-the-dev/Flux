@@ -1000,15 +1000,17 @@ fun LiquidBottomTabs(
                         Highlight.Ambient.copy(alpha = 0.55f + 0.45f * p)
                     },
                     shadow = {
-                        if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
-                            Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.24f * drag.pressProgress))
-                        }
+                        Shadow(
+                            radius = if (glassSpec.style == GlassStyle.LIQUID_GLASS) 8.dp else 0.dp,
+                            color = Color.Black.copy(
+                                alpha = if (glassSpec.style == GlassStyle.LIQUID_GLASS) 0.24f * drag.pressProgress else 0f,
+                            ),
+                        )
                     },
                     innerShadow = {
                         val p = drag.pressProgress
-                        if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
-                            InnerShadow(radius = 6.dp * p, alpha = p)
-                        }
+                        val liquid = glassSpec.style == GlassStyle.LIQUID_GLASS
+                        InnerShadow(radius = if (liquid) 6.dp * p else 0.dp, alpha = if (liquid) p else 0f)
                     },
                     layerBlock = {
                         scaleX = drag.scaleX
