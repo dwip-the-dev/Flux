@@ -1,0 +1,101 @@
+package com.dwip.flux.data
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+
+/**
+ * How the app's liquid-glass controls are rendered.
+ *
+ *  - [LIQUID_GLASS]: full backdrop refraction + lens (Android 13+, 6 GB RAM+).
+ *  - [BLUR]: frosted blur only, no refraction (default for Android <13 or <6 GB).
+ *  - [OPAQUE]: solid, no glass at all (fastest / accessibility).
+ */
+enum class GlassStyle(val key: String, val label: String, val description: String) {
+    LIQUID_GLASS("liquid", "Liquid Glass", "Full refraction, lens & tint — the signature look"),
+    BLUR("blur", "Blur", "Frosted blur without refraction — lighter on the GPU"),
+    OPAQUE("opaque", "Opaque", "Solid surfaces — no blur, no transparency");
+
+    companion object {
+        fun from(key: String?): GlassStyle =
+            entries.firstOrNull { it.key == key?.trim()?.lowercase() } ?: LIQUID_GLASS
+    }
+}
+
+/**
+ * Persisted appearance settings for the liquid-glass system (Settings →
+ * Appearance). Defaults depend on the device (see [GlassPreferences.defaults]).
+ */
+data class AppearanceConfig(
+    val glassEnabled: Boolean = true,
+    val glassStyle: GlassStyle = GlassStyle.LIQUID_GLASS,
+    /** Blur radius (0..100 scale) used in [GlassStyle.BLUR] mode. */
+    val blurStrength: Float = 50f,
+    /** Liquid-glass refraction amount (0..100) — full freedom when glass is liquid. */
+    val refraction: Float = 60f,
+    /** Liquid-glass tint opacity (0..100). */
+    val tintOpacity: Float = 50f,
+    /** Liquid-glass lens depth / edge thickness (0..100). */
+    val lensDepth: Float = 50f,
+    /** Chromatic aberration on the lens edge (0..100). */
+    val chromaticAberration: Float = 30f,
+    /** Keep the FLUX F-zoom enter animation on launch. */
+    val enterAnimation: Boolean = true,
+) {
+    fun clamped(): AppearanceConfig = copy(
+        blurStrength = blurStrength.coerceIn(0f, 100f),
+        refraction = refraction.coerceIn(0f, 100f),
+        tintOpacity = tintOpacity.coerceIn(0f, 100f),
+        lensDepth = lensDepth.coerceIn(0f, 100f),
+        chromaticAberration = chromaticAberration.coerceIn(0f, 100f),
+    )
+}
+
+/** Device-derived defaults + capability fallbacks for the glass system. */
+object GlassPreferences {
+    /** True when the device can render the full liquid-glass pipeline (Android 13+, 6 GB+ RAM). */
+    fun supportsLiquidGlass(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return totalRamGb(context) >= 6f
+    }
+
+    /** True when at least blur glass is viable (Android 12+; below that use opaque). */
+    fun supportsBlur(context: Context): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    fun totalRamGb(context: Context): Float = runCatching {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 0f
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        info.totalMem / (1024f * 1024f * 1024f)
+    }.getOrDefault(0f)
+
+    /**
+     * Default appearance for this device: liquid glass on Android 13+ with
+     * 6 GB+ RAM; blur on Android 13+ with less RAM; opaque below Android 12.
+     */
+    fun defaults(context: Context): AppearanceConfig {
+        val style = when {
+            supportsLiquidGlass(context) -> GlassStyle.LIQUID_GLASS
+            supportsBlur(context) -> GlassStyle.BLUR
+            else -> GlassStyle.OPAQUE
+        }
+        return AppearanceConfig(glassStyle = style)
+    }
+
+    /**
+     * Effective style after device capability fallbacks: if the saved style
+     * can't be rendered on this device, fall back down the chain.
+     */
+    fun effectiveStyle(config: AppearanceConfig, context: Context): GlassStyle {
+        if (!config.glassEnabled) return GlassStyle.OPAQUE
+        return when (config.glassStyle) {
+            GlassStyle.LIQUID_GLASS ->
+                if (supportsLiquidGlass(context)) GlassStyle.LIQUID_GLASS
+                else if (supportsBlur(context)) GlassStyle.BLUR
+                else GlassStyle.OPAQUE
+            GlassStyle.BLUR ->
+                if (supportsBlur(context)) GlassStyle.BLUR else GlassStyle.OPAQUE
+            GlassStyle.OPAQUE -> GlassStyle.OPAQUE
+        }
+    }
+}

@@ -57,6 +57,8 @@ enum class SettingsDestination {
     MIRRORS,
     LEGAL,
     DEVELOPER,
+    APPEARANCE,
+    CREDITS,
 }
 
 @Composable
@@ -209,6 +211,10 @@ fun SettingsScreen(
     onAmbientLightChange: (Boolean) -> Unit = {},
     anonymousAnalyticsEnabled: Boolean = true,
     onAnonymousAnalyticsChange: (Boolean) -> Unit = {},
+    appearanceConfig: com.dwip.flux.data.AppearanceConfig = com.dwip.flux.data.AppearanceConfig(),
+    onUpdateAppearance: (com.dwip.flux.data.AppearanceConfig) -> Unit = {},
+    supportsLiquidGlass: Boolean = true,
+    supportsBlurGlass: Boolean = true,
     onSetProfilePin: (String) -> Unit = {},
     onClearProfilePin: () -> Unit = {},
     onUpdateRequirePinOnLaunch: (Boolean) -> Unit = {},
@@ -487,6 +493,20 @@ fun SettingsScreen(
             )
 
             SettingsDestination.DEVELOPER -> DeveloperPanel(
+                backdrop = backdrop,
+                onBack = { activePanel = SettingsDestination.HUB },
+            )
+
+            SettingsDestination.APPEARANCE -> AppearancePanel(
+                config = appearanceConfig,
+                supportsLiquidGlass = supportsLiquidGlass,
+                supportsBlur = supportsBlurGlass,
+                backdrop = backdrop,
+                onUpdate = onUpdateAppearance,
+                onBack = { activePanel = SettingsDestination.HUB },
+            )
+
+            SettingsDestination.CREDITS -> CreditsPanel(
                 backdrop = backdrop,
                 onBack = { activePanel = SettingsDestination.HUB },
             )

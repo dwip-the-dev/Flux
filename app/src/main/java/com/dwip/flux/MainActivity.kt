@@ -191,7 +191,11 @@ private fun FluxRoot(
     onFullscreenPlayerChanged: (Boolean) -> Unit = {},
     vm: FluxViewModel = viewModel(),
 ) {
-    FluxTheme(preset = vm.themePreset) {
+    FluxTheme(
+        preset = vm.themePreset,
+        appearance = vm.appearanceConfig,
+        effectiveGlassStyle = vm.effectiveGlassStyle,
+    ) {
         // Saveable so recreation (rotation/process restore) keeps the tab
         // the user was on instead of always landing back on Home.
         var activeTab by rememberSaveable { mutableIntStateOf(0) }
@@ -343,7 +347,8 @@ private fun FluxRoot(
         // replaying (showIntro=false persists once finished); a fresh
         // process starts true again. seenIntro is still written on finish
         // for compatibility but no longer gates the animation.
-        var showIntro by rememberSaveable { mutableStateOf(true) }
+        // Enter animation respects the Appearance setting (off = no F zoom).
+        var showIntro by rememberSaveable { mutableStateOf(vm.appearanceConfig.enterAnimation) }
         var qrScannerOpen by remember { mutableStateOf(false) }
         // First-launch notification permission prompt (Android 13+): ask once
         // after the intro/onboarding has been passed so the runtime dialog
@@ -961,6 +966,10 @@ private fun FluxRoot(
                                             onAmbientLightChange = vm::setAmbientLightEnabled,
                                             anonymousAnalyticsEnabled = vm.anonymousAnalyticsEnabled,
                                             onAnonymousAnalyticsChange = vm::updateAnonymousAnalytics,
+                                            appearanceConfig = vm.appearanceConfig,
+                                            onUpdateAppearance = vm::updateAppearance,
+                                            supportsLiquidGlass = vm.supportsLiquidGlass,
+                                            supportsBlurGlass = vm.supportsBlurGlass,
                                             onEngineChange = vm::setEngine,
                                             onLanCastAudioPhoneChange = vm::setLanAudioToPhone,
                                             lanCastServerRunning = vm.lanCastUi.running,

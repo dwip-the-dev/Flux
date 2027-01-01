@@ -12,6 +12,9 @@ import com.dwip.flux.BuildConfig
 import com.dwip.flux.FluxApp
 import com.dwip.flux.data.AdminAnnouncement
 import com.dwip.flux.data.AdminAnnouncementNotifier
+import com.dwip.flux.data.AppearanceConfig
+import com.dwip.flux.data.GlassPreferences
+import com.dwip.flux.data.GlassStyle
 import com.dwip.flux.data.ArchiveOrgSource
 import com.dwip.flux.data.ArtworkTintExtractor
 import com.dwip.flux.data.ArtworkTintRoles
@@ -774,6 +777,20 @@ class FluxViewModel : ViewModel() {
     var themePreset by mutableStateOf(FluxThemePreset.ARCTIC_BLUE)
         private set
 
+    /** Appearance / liquid-glass config (Settings → Appearance). */
+    var appearanceConfig by mutableStateOf(AppearanceConfig())
+        private set
+
+    /** Effective glass style for this device after capability fallbacks. */
+    val effectiveGlassStyle: GlassStyle
+        get() = GlassPreferences.effectiveStyle(appearanceConfig, FluxApp.instance)
+
+    val supportsLiquidGlass: Boolean
+        get() = GlassPreferences.supportsLiquidGlass(FluxApp.instance)
+
+    val supportsBlurGlass: Boolean
+        get() = GlassPreferences.supportsBlur(FluxApp.instance)
+
     var subtitleStyle by mutableStateOf(SubtitleStyleConfig())
 
     var playerAudioConfig by mutableStateOf(PlayerAudioConfig.DEFAULT)
@@ -878,6 +895,7 @@ class FluxViewModel : ViewModel() {
         // shuffleSeriesKeys (JSON parse) publishes with the snapshot below.
         engineMode = prefs.engineMode
         themePreset = prefs.themePreset
+        appearanceConfig = prefs.appearanceConfig
         subtitleStyle = prefs.subtitleStyle
         playerAudioConfig = prefs.playerAudioConfig
         watchedIds = prefs.getWatchedIds()
@@ -6161,6 +6179,12 @@ class FluxViewModel : ViewModel() {
     fun setTheme(preset: FluxThemePreset) {
         prefs.themePreset = preset
         themePreset = preset
+    }
+
+    fun updateAppearance(config: AppearanceConfig) {
+        val clamped = config.clamped()
+        prefs.appearanceConfig = clamped
+        appearanceConfig = clamped
     }
 
     fun updatePlayerAudioConfig(config: PlayerAudioConfig) {

@@ -1,5 +1,7 @@
 package com.dwip.flux.ui
 
+import com.dwip.flux.data.AppearanceConfig
+import com.dwip.flux.data.GlassStyle
 import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
@@ -206,9 +208,20 @@ object FluxMotion {
     }
 }
 
+/** Effective appearance (glass style + parameters) available to every composable. */
+val LocalAppearance = staticCompositionLocalOf { AppearanceConfig() }
+
+/**
+ * Effective glass style after device capability fallbacks (see
+ * GlassPreferences.effectiveStyle) — what the UI should actually render.
+ */
+val LocalEffectiveGlassStyle = staticCompositionLocalOf { GlassStyle.LIQUID_GLASS }
+
 @Composable
 fun FluxTheme(
     preset: FluxThemePreset = FluxThemePreset.ARCTIC_BLUE,
+    appearance: AppearanceConfig = AppearanceConfig(),
+    effectiveGlassStyle: GlassStyle = GlassStyle.LIQUID_GLASS,
     content: @Composable () -> Unit,
 ) {
     val palette = FluxPalettes.forPreset(preset)
@@ -224,7 +237,11 @@ fun FluxTheme(
         onSurfaceVariant = palette.textMuted,
         outline = palette.border,
     )
-    CompositionLocalProvider(LocalFluxPalette provides palette) {
+    CompositionLocalProvider(
+        LocalFluxPalette provides palette,
+        LocalAppearance provides appearance,
+        LocalEffectiveGlassStyle provides effectiveGlassStyle,
+    ) {
         MaterialTheme(
             colorScheme = scheme,
             typography = FluxTypography,

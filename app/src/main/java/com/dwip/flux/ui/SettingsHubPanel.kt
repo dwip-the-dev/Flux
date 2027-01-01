@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -69,6 +70,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayCircleOutline
@@ -336,6 +338,28 @@ internal fun SettingsHubPanel(
                     subtitle = "Dwip Biswas · GitHub, Telegram, email & portfolio",
                     badge = "dwip-the-dev",
                     onClick = { onOpen(SettingsDestination.DEVELOPER) },
+                )
+                SettingsHairline()
+                SettingsHubTile(
+                    icon = Icons.Rounded.Description,
+                    iconTint = Color(0xFF93C5FD),
+                    title = "Credits & Licences",
+                    subtitle = "Open-source libraries Flux is built on",
+                    badge = "Credits",
+                    onClick = { onOpen(SettingsDestination.CREDITS) },
+                )
+            }
+        }
+
+        item {
+            SettingsGroupSection(title = "Appearance", backdrop = backdrop) {
+                SettingsHubTile(
+                    icon = Icons.Rounded.Palette,
+                    iconTint = Color(0xFFF0ABFC),
+                    title = "Appearance",
+                    subtitle = "Liquid glass style, blur, opacity & enter animation",
+                    badge = "Theme",
+                    onClick = { onOpen(SettingsDestination.APPEARANCE) },
                 )
             }
         }

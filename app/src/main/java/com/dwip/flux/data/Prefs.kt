@@ -30,8 +30,9 @@ private class ParsedJsonListCache<T>(private val parse: (String?) -> List<T>) {
 }
 
 class Prefs(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("flux_prefs", Context.MODE_PRIVATE)
     // Serializes read-modify-write list/map updates (watchlist, history,
     // watched ids/episodes, ratings, pins): sync workers and UI threads
     // otherwise interleave read and write and silently drop updates.
@@ -402,6 +403,42 @@ class Prefs(context: Context) {
     var themePreset: FluxThemePreset
         get() = FluxThemePreset.from(safeGetString(KEY_THEME_PRESET, null))
         set(value) = prefs.edit().putString(KEY_THEME_PRESET, value.key).apply()
+
+    /**
+     * Appearance / liquid-glass settings. Unset keys fall back to the
+     * device-derived defaults from [GlassPreferences.defaults] (liquid glass
+     * on Android 13+ with 6 GB+, blur below that, opaque on old Android).
+     */
+    var appearanceConfig: AppearanceConfig
+        get() {
+            val d = defaultAppearance
+            return AppearanceConfig(
+                glassEnabled = safeGetBoolean(KEY_GLASS_ENABLED, d.glassEnabled),
+                glassStyle = GlassStyle.from(safeGetString(KEY_GLASS_STYLE, null)).let { saved ->
+                    // If the user has never chosen a style, use the device default.
+                    if (safeGetString(KEY_GLASS_STYLE, null) == null) d.glassStyle else saved
+                },
+                blurStrength = safeGetFloat(KEY_GLASS_BLUR, d.blurStrength),
+                refraction = safeGetFloat(KEY_GLASS_REFRACTION, d.refraction),
+                tintOpacity = safeGetFloat(KEY_GLASS_TINT, d.tintOpacity),
+                lensDepth = safeGetFloat(KEY_GLASS_LENS_DEPTH, d.lensDepth),
+                chromaticAberration = safeGetFloat(KEY_GLASS_CHROMATIC, d.chromaticAberration),
+                enterAnimation = safeGetBoolean(KEY_ENTER_ANIMATION, d.enterAnimation),
+            ).clamped()
+        }
+        set(value) = prefs.edit()
+            .putBoolean(KEY_GLASS_ENABLED, value.glassEnabled)
+            .putString(KEY_GLASS_STYLE, value.glassStyle.key)
+            .putFloat(KEY_GLASS_BLUR, value.blurStrength.coerceIn(0f, 100f))
+            .putFloat(KEY_GLASS_REFRACTION, value.refraction.coerceIn(0f, 100f))
+            .putFloat(KEY_GLASS_TINT, value.tintOpacity.coerceIn(0f, 100f))
+            .putFloat(KEY_GLASS_LENS_DEPTH, value.lensDepth.coerceIn(0f, 100f))
+            .putFloat(KEY_GLASS_CHROMATIC, value.chromaticAberration.coerceIn(0f, 100f))
+            .putBoolean(KEY_ENTER_ANIMATION, value.enterAnimation)
+            .apply()
+
+    /** Device-default appearance for this install (computed once per prefs instance). */
+    val defaultAppearance: AppearanceConfig by lazy { GlassPreferences.defaults(appContext) }
 
     var subtitleStyle: SubtitleStyleConfig
         get() = SubtitleStyleConfig(
@@ -1441,6 +1478,14 @@ class Prefs(context: Context) {
         private const val KEY_APP_UPDATE_LAST_CHECKED_VERSION = "app_update_last_checked_version"
         private const val KEY_ENGINE_MODE = "engine_mode"
         private const val KEY_THEME_PRESET = "theme_preset"
+        private const val KEY_GLASS_ENABLED = "glass_enabled_v1"
+        private const val KEY_GLASS_STYLE = "glass_style_v1"
+        private const val KEY_GLASS_BLUR = "glass_blur_strength_v1"
+        private const val KEY_GLASS_REFRACTION = "glass_refraction_v1"
+        private const val KEY_GLASS_TINT = "glass_tint_opacity_v1"
+        private const val KEY_GLASS_LENS_DEPTH = "glass_lens_depth_v1"
+        private const val KEY_GLASS_CHROMATIC = "glass_chromatic_v1"
+        private const val KEY_ENTER_ANIMATION = "enter_animation_v1"
         private const val KEY_WATCHLIST = "watchlist_json"
         private const val KEY_HISTORY = "history_json"
         private const val KEY_ADDONS_V2 = "stremio_addons_v2"

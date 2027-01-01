@@ -5,6 +5,7 @@ import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -76,6 +77,7 @@ import androidx.compose.ui.util.fastCoerceAtMost
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
 import androidx.compose.ui.util.lerp
+import com.dwip.flux.data.GlassStyle
 import com.dwip.flux.ui.FluxMotion
 import com.dwip.flux.ui.LocalFluxPalette
 import com.kashif_e.backdrop.Backdrop
@@ -151,50 +153,65 @@ fun LiquidGlassButton(
     // indication = null when interactive.
     val isFocused by interactiveHighlight.interactionSource.collectIsFocusedAsState()
     val reducedMotion = FluxMotion.rememberReducedMotion()
+    val glassSpec = rememberGlassStyleSpec()
 
     Row(
         modifier
-            .drawBackdrop(
-                backdrop = backdrop,
-                shape = { RoundedCornerShape(100.dp) },
-                effects = {
-                    if (!primaryWhite) {
-                        vibrancy()
-                        lens(14f.dp.toPx(), 28f.dp.toPx(), chromaticAberration = false)
-                    }
-                },
-                highlight = { Highlight.Default },
-                shadow = { Shadow(radius = 12.dp, color = Color.Black.copy(alpha = 0.25f)) },
-                layerBlock = if (isInteractive) {
-                    {
-                        val width = size.width
-                        val heightPx = size.height
-                        val progress = interactiveHighlight.effectiveProgress
-                        val pressedGrow = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
-                        val scaleVal = lerp(1f, 1f + pressedGrow, progress)
+            .then(
+                if (glassSpec.style == GlassStyle.OPAQUE) {
+                    Modifier
+                        .clip(RoundedCornerShape(100.dp))
+                        .background(
+                            when {
+                                primaryWhite -> Color.White.copy(alpha = 0.94f)
+                                tint.isSpecified -> tint.copy(alpha = 0.85f)
+                                else -> Color(0xFF20222A)
+                            },
+                        )
+                        .border(RIM_BORDER_WIDTH, rimLightBrush(), RoundedCornerShape(100.dp))
+                } else {
+                    Modifier.drawBackdrop(
+                        backdrop = backdrop,
+                        shape = { RoundedCornerShape(100.dp) },
+                        effects = {
+                            if (!primaryWhite) {
+                                applyGlassEffects(glassSpec)
+                            }
+                        },
+                        highlight = { Highlight.Default },
+                        shadow = { Shadow(radius = 12.dp, color = Color.Black.copy(alpha = 0.25f)) },
+                        layerBlock = if (isInteractive) {
+                            {
+                                val width = size.width
+                                val heightPx = size.height
+                                val progress = interactiveHighlight.effectiveProgress
+                                val pressedGrow = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
+                                val scaleVal = lerp(1f, 1f + pressedGrow, progress)
 
-                        val maxOffset = size.minDimension.coerceAtLeast(1f)
-                        val offset = interactiveHighlight.offset
-                        translationX = maxOffset * tanh(0.05f * offset.x / maxOffset)
-                        translationY = maxOffset * tanh(0.05f * offset.y / maxOffset)
+                                val maxOffset = size.minDimension.coerceAtLeast(1f)
+                                val offset = interactiveHighlight.offset
+                                translationX = maxOffset * tanh(0.05f * offset.x / maxOffset)
+                                translationY = maxOffset * tanh(0.05f * offset.y / maxOffset)
 
-                        val maxDragScale = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
-                        val angle = atan2(offset.y, offset.x)
-                        scaleX = scaleVal +
-                            maxDragScale * abs(cos(angle) * offset.x / size.maxDimension.coerceAtLeast(1f)) *
-                            (width / heightPx.coerceAtLeast(1f)).fastCoerceAtMost(1f)
-                        scaleY = scaleVal +
-                            maxDragScale * abs(sin(angle) * offset.y / size.maxDimension.coerceAtLeast(1f)) *
-                            (heightPx / width.coerceAtLeast(1f)).fastCoerceAtMost(1f)
-                    }
-                } else null,
-                onDrawSurface = {
-                    when {
-                        primaryWhite -> drawRect(Color.White.copy(alpha = 0.94f))
-                        tint.isSpecified -> drawRect(tint.copy(alpha = 0.14f))
-                        else -> drawRect(Color.White.copy(alpha = 0.04f))
-                    }
-                },
+                                val maxDragScale = if (reducedMotion) 0f else 4f.dp.toPx() / heightPx.coerceAtLeast(1f)
+                                val angle = atan2(offset.y, offset.x)
+                                scaleX = scaleVal +
+                                    maxDragScale * abs(cos(angle) * offset.x / size.maxDimension.coerceAtLeast(1f)) *
+                                    (width / heightPx.coerceAtLeast(1f)).fastCoerceAtMost(1f)
+                                scaleY = scaleVal +
+                                    maxDragScale * abs(sin(angle) * offset.y / size.maxDimension.coerceAtLeast(1f)) *
+                                    (heightPx / width.coerceAtLeast(1f)).fastCoerceAtMost(1f)
+                            }
+                        } else null,
+                        onDrawSurface = {
+                            when {
+                                primaryWhite -> drawRect(Color.White.copy(alpha = 0.94f))
+                                tint.isSpecified -> drawRect(tint.copy(alpha = 0.14f))
+                                else -> drawRect(Color.White.copy(alpha = glassSpec.surfaceTintAlpha))
+                            }
+                        },
+                    )
+                }
             )
             .combinedClickable(
                 interactionSource = interactiveHighlight.interactionSource,
@@ -259,8 +276,9 @@ fun LiquidGlassOrb(
     val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
     val isFocused by highlight.interactionSource.collectIsFocusedAsState()
     val reducedMotion = FluxMotion.rememberReducedMotion()
+    val glassSpec = rememberGlassStyleSpec()
 
-    val surface = if (lightweight) {
+    val surface = if (lightweight || glassSpec.style == GlassStyle.OPAQUE) {
         Modifier
             .clip(CircleShape)
             .graphicsLayer {
@@ -276,8 +294,7 @@ fun LiquidGlassOrb(
             backdrop = backdrop,
             shape = { CircleShape },
             effects = {
-                vibrancy()
-                lens(12f.dp.toPx(), 24f.dp.toPx(), chromaticAberration = false)
+                applyGlassEffects(glassSpec, lensScale = 0.85f)
             },
             highlight = { Highlight.Default },
             shadow = { Shadow(radius = 10.dp, color = Color.Black.copy(alpha = 0.24f)) },
@@ -346,6 +363,22 @@ fun LiquidGlassCard(
     lightweight: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val glassSpec = rememberGlassStyleSpec()
+    // Opaque style: solid surface, no backdrop/blur/refraction at all.
+    if (glassSpec.style == GlassStyle.OPAQUE) {
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(Color(0xFF15161C))
+                .border(
+                    width = RIM_BORDER_WIDTH,
+                    brush = rimLightBrush(),
+                    shape = RoundedCornerShape(cornerRadius),
+                ),
+            content = content,
+        )
+        return
+    }
     if (lightweight) {
         Box(
             modifier = modifier
@@ -378,18 +411,17 @@ fun LiquidGlassCard(
                 backdrop = backdrop,
                 shape = { RoundedCornerShape(cornerRadius) },
                 effects = {
-                    vibrancy()
-                    lens(
-                        refractionHeight = if (frosted) 18f.dp.toPx() else 12f.dp.toPx(),
-                        refractionAmount = if (frosted) 32f.dp.toPx() else 24f.dp.toPx(),
-                        depthEffect = frosted,
-                        chromaticAberration = false,
-                    )
+                    applyGlassEffects(glassSpec, frosted = frosted)
                 },
                 highlight = { Highlight.Default },
                 shadow = { Shadow(radius = 16.dp, color = Color.Black.copy(alpha = 0.24f)) },
                 onDrawSurface = {
-                    drawRect(Color.White.copy(alpha = if (frosted) 0.10f else 0.06f))
+                    val alpha = if (glassSpec.style == GlassStyle.BLUR) {
+                        maxOf(if (frosted) 0.16f else 0.10f, glassSpec.surfaceTintAlpha)
+                    } else {
+                        if (frosted) 0.10f else glassSpec.surfaceTintAlpha.coerceAtMost(0.10f)
+                    }
+                    drawRect(Color.White.copy(alpha = alpha))
                 },
             )
             .border(
@@ -414,6 +446,7 @@ fun LiquidGlassChip(
     val highlight = remember(animationScope) { InteractiveHighlight(animationScope) }
     val isFocused by highlight.interactionSource.collectIsFocusedAsState()
     val reducedMotion = FluxMotion.rememberReducedMotion()
+    val glassSpec = rememberGlassStyleSpec()
     val shape = RoundedCornerShape(100.dp)
 
     // heightIn(min = 48dp) is outer than the clickable/backdrop below, so the
@@ -429,11 +462,11 @@ fun LiquidGlassChip(
             }
             .clip(shape)
             .then(
-                if (backdrop != null && selected) {
+                if (backdrop != null && selected && glassSpec.style != GlassStyle.OPAQUE) {
                     Modifier.drawBackdrop(
                         backdrop = backdrop,
                         shape = { shape },
-                        effects = { lens(10f.dp.toPx(), 20f.dp.toPx()) },
+                        effects = { applyGlassEffects(glassSpec, lensScale = 0.7f) },
                         highlight = { Highlight.Default },
                         onDrawSurface = { drawRect(Color.White.copy(alpha = 0.90f)) },
                     )
@@ -506,6 +539,7 @@ fun LiquidGlassToggle(
     // node (the semantics lambda below would otherwise keep the first value).
     val currentLabel by rememberUpdatedState(label)
     val reducedMotion = FluxMotion.rememberReducedMotion()
+    val glassSpec = rememberGlassStyleSpec()
     // The drag callbacks below are created once (remember) and would otherwise
     // capture the first composition's layout direction / drag width forever
     // (rotation or locale change flipped drag direction incorrectly).
@@ -625,7 +659,9 @@ fun LiquidGlassToggle(
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress
-                        if (p > 0.02f) {
+                        if (glassSpec.style == GlassStyle.BLUR) {
+                            blur(glassSpec.blurRadius)
+                        } else if (glassSpec.style == GlassStyle.LIQUID_GLASS && p > 0.02f) {
                             lens(6f.dp.toPx() * p, 12f.dp.toPx() * p, chromaticAberration = true)
                         }
                     },
@@ -669,19 +705,19 @@ fun LiquidGlassSearchField(
         ),
 ) {
     val palette = LocalFluxPalette.current
+    val glassSpec = rememberGlassStyleSpec()
     Row(
         modifier = modifier
             .drawBackdrop(
                 backdrop = backdrop,
                 shape = { RoundedCornerShape(100.dp) },
                 effects = {
-                    vibrancy()
-                    lens(14f.dp.toPx(), 28f.dp.toPx())
+                    applyGlassEffects(glassSpec)
                 },
                 highlight = { Highlight.Default },
                 shadow = { Shadow(radius = 12.dp, color = Color.Black.copy(alpha = 0.22f)) },
                 onDrawSurface = {
-                    drawRect(Color.White.copy(alpha = 0.05f))
+                    drawRect(Color.White.copy(alpha = glassSpec.surfaceTintAlpha))
                 },
             )
             .border(
@@ -791,6 +827,7 @@ fun LiquidBottomTabs(
         val currentSelectedTabIndex by rememberUpdatedState(selectedTabIndex)
         val currentPanelOffset by rememberUpdatedState(panelOffset)
         val reducedMotion = FluxMotion.rememberReducedMotion()
+        val glassSpec = rememberGlassStyleSpec()
 
         // Keyed on tabsCount: its valueRange must be rebuilt when the tab set
         // changes size, or animateToValue coerces into the old range.
@@ -874,8 +911,7 @@ fun LiquidBottomTabs(
                     backdrop = backdrop,
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
-                        vibrancy()
-                        lens(16f.dp.toPx(), 30f.dp.toPx(), chromaticAberration = false)
+                        applyGlassEffects(glassSpec, lensScale = 1.1f)
                     },
                     highlight = { Highlight.Default },
                     shadow = { Shadow(radius = 20.dp, color = Color.Black.copy(alpha = 0.34f)) },
@@ -887,7 +923,7 @@ fun LiquidBottomTabs(
                         scaleY = s
                     },
                     onDrawSurface = {
-                        drawRect(Color.White.copy(alpha = 0.04f))
+                        drawRect(Color.White.copy(alpha = glassSpec.surfaceTintAlpha))
                     },
                 )
                 // Clip before the press-glow modifier, same reason as the button:
@@ -941,11 +977,15 @@ fun LiquidBottomTabs(
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         val p = drag.pressProgress
-                        lens(
-                            12f.dp.toPx() * (0.55f + 0.45f * p),
-                            22f.dp.toPx() * (0.55f + 0.45f * p),
-                            chromaticAberration = false,
-                        )
+                        if (glassSpec.style == GlassStyle.BLUR) {
+                            blur(glassSpec.blurRadius * 0.6f)
+                        } else {
+                            lens(
+                                12f.dp.toPx() * (0.55f + 0.45f * p),
+                                22f.dp.toPx() * (0.55f + 0.45f * p),
+                                chromaticAberration = glassSpec.chromaticAberrationStrength >= 0.5f,
+                            )
+                        }
                     },
                     highlight = {
                         val p = drag.pressProgress
