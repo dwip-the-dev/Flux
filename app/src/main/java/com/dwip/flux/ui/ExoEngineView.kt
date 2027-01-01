@@ -302,6 +302,7 @@ internal fun ExoEngineView(
     // stream-info panel; kept off PlayerTrackInfo so video never leaks into
     // the audio/subtitle picker lists (which treat !isAudio as subtitle).
     onVideoFormatChanged: (SelectedVideoFormat?) -> Unit = {},
+    onVideoSizeChanged: (Int, Int) -> Unit = { _, _ -> },
     onChaptersChanged: (List<PlayerChapter>) -> Unit,
     onDecoderUnsupported: (String?) -> Unit,
     onFatalError: (String) -> Unit,
@@ -383,6 +384,7 @@ internal fun ExoEngineView(
     val latestOnStateUpdate by rememberUpdatedState(onStateUpdate)
     val latestOnTracksChanged by rememberUpdatedState(onTracksChanged)
     val latestOnVideoFormatChanged by rememberUpdatedState(onVideoFormatChanged)
+    val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
     val latestOnChaptersChanged by rememberUpdatedState(onChaptersChanged)
     val latestOnDecoderUnsupported by rememberUpdatedState(onDecoderUnsupported)
     val latestAudioOnly by rememberUpdatedState(audioOnly)
@@ -619,6 +621,19 @@ internal fun ExoEngineView(
             override fun onRenderedFirstFrame() {
                 if (firstFrameAtMs == 0L) {
                     firstFrameAtMs = SystemClock.elapsedRealtime()
+                }
+            }
+
+            // Real displayed video size (display aspect, e.g. 1920x804 for a
+            // 2.39:1 file) — the ambient glow uses it for its picture rect so
+            // letterboxed content gets the glow around the actual picture.
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if (playerReleased) return
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val sar = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
+                    val dw = (videoSize.width * sar).toInt().coerceAtLeast(1)
+                    val dh = videoSize.height.coerceAtLeast(1)
+                    latestOnVideoSizeChanged(dw, dh)
                 }
             }
 

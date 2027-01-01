@@ -356,6 +356,9 @@ internal fun PlayerEngineHost(
                     },
                     onTracksChanged = { tracks = it },
                     onVideoFormatChanged = { selectedVideoFormat = it },
+                    onVideoSizeChanged = { w, h ->
+                        selectedVideoFormat = SelectedVideoFormat(width = w, height = h)
+                    },
                     onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
                         Log.w("FluxPlayer", "ExoPlayer unsupported codec/audio ($audioHint), switching to libmpv automatically")
