@@ -1,10 +1,10 @@
 {
-  "id": "2027-01-01T14:17:47Z-announcement",
-  "title": "Flux CI test — normal",
-  "message": "TEST NOTIFICATION (CI build): This is the NORMAL test notification (shade only, no popup). If you see this report the error. We are testing notifications.",
-  "publishedAt": "2027-01-01T14:17:47Z",
+  "id": "2027-01-01T14:30:40Z-announcement",
+  "title": "Flux CI test — IMPORTANT",
+  "message": "TEST NOTIFICATION (CI build): This is the IMPORTANT test notification. If you see this report the error. We are testing notifications.",
+  "publishedAt": "2027-01-01T14:30:40Z",
   "expiresAt": "2027-01-08T00:00:00Z",
-  "important": false,
+  "important": true,
   "actionUrl": "https://github.com/dwip-the-dev/Flux/releases/latest",
   "audience": "ci"
 }
