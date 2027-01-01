@@ -6,6 +6,10 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kashif_e.backdrop.BackdropEffectScope
+import com.kashif_e.backdrop.effects.blur
+import com.kashif_e.backdrop.effects.lens
+import com.kashif_e.backdrop.effects.vibrancy
 import com.dwip.flux.data.GlassStyle
 import com.dwip.flux.ui.LocalAppearance
 import com.dwip.flux.ui.LocalEffectiveGlassStyle
@@ -71,15 +75,15 @@ fun isLiquidGlassStyle(): Boolean = LocalEffectiveGlassStyle.current == GlassSty
  *  - BLUR: blur(radius from slider) — no refraction
  *  - OPAQUE: nothing (callers skip the backdrop entirely)
  */
-fun com.kashif_e.backdrop.BackdropEffectScope.applyGlassEffects(
+fun BackdropEffectScope.applyGlassEffects(
     spec: GlassStyleSpec,
     frosted: Boolean = false,
     lensScale: Float = 1f,
 ) {
     when (spec.style) {
         GlassStyle.LIQUID_GLASS -> {
-            com.kashif_e.backdrop.effects.vibrancy()
-            com.kashif_e.backdrop.effects.lens(
+            vibrancy()
+            lens(
                 refractionHeight = spec.refractionHeight.toPx() * lensScale,
                 refractionAmount = spec.refractionAmount.toPx() * lensScale,
                 depthEffect = frosted || spec.depthEffect,
@@ -87,8 +91,8 @@ fun com.kashif_e.backdrop.BackdropEffectScope.applyGlassEffects(
             )
         }
         GlassStyle.BLUR -> {
-            com.kashif_e.backdrop.effects.vibrancy()
-            com.kashif_e.backdrop.effects.blur(spec.blurRadius)
+            vibrancy()
+            blur(spec.blurRadius)
         }
         GlassStyle.OPAQUE -> Unit
     }

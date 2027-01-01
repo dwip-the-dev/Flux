@@ -195,10 +195,12 @@ private fun DrawScope.drawVideoGlow(
                 ColorMatrix().apply { setSaturation(3f) },
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                renderEffect = android.graphics.RenderEffect.createBlurEffect(
-                    80f,
-                    80f,
-                    android.graphics.Shader.TileMode.DECAL,
+                setRenderEffect(
+                    android.graphics.RenderEffect.createBlurEffect(
+                        80f,
+                        80f,
+                        android.graphics.Shader.TileMode.DECAL,
+                    ),
                 )
             }
         }
