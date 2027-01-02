@@ -911,23 +911,32 @@ fun LiquidBottomTabs(
         Row(
             Modifier
                 .graphicsLayer { translationX = panelOffset }
-                .drawBackdrop(
-                    backdrop = backdrop,
-                    shape = { RoundedCornerShape(100.dp) },
-                    effects = {
-                        applyGlassEffects(glassSpec, lensScale = 1.1f)
-                    },
-                    highlight = { Highlight.Default },
-                    shadow = { Shadow(radius = 20.dp, color = Color.Black.copy(alpha = 0.34f)) },
-                    layerBlock = {
-                        val p = drag.pressProgress
-                        val grow = if (reducedMotion) 0f else 10f.dp.toPx() / size.width.coerceAtLeast(1f)
-                        val s = lerp(1f, 1f + grow, p)
-                        scaleX = s
-                        scaleY = s
-                    },
-                    onDrawSurface = {
-                        drawRect(Color.White.copy(alpha = glassSpec.surfaceTintAlpha))
+                .then(
+                    if (glassSpec.style == GlassStyle.OPAQUE) {
+                        Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(Color(0xFF15161C))
+                            .border(RIM_BORDER_WIDTH, rimLightBrush(), RoundedCornerShape(100.dp))
+                    } else {
+                        Modifier.drawBackdrop(
+                            backdrop = backdrop,
+                            shape = { RoundedCornerShape(100.dp) },
+                            effects = {
+                                applyGlassEffects(glassSpec, lensScale = 1.1f)
+                            },
+                            highlight = { Highlight.Default },
+                            shadow = { Shadow(radius = 20.dp, color = Color.Black.copy(alpha = 0.34f)) },
+                            layerBlock = {
+                                val p = drag.pressProgress
+                                val grow = if (reducedMotion) 0f else 10f.dp.toPx() / size.width.coerceAtLeast(1f)
+                                val s = lerp(1f, 1f + grow, p)
+                                scaleX = s
+                                scaleY = s
+                            },
+                            onDrawSurface = {
+                                drawRect(Color.White.copy(alpha = glassSpec.surfaceTintAlpha))
+                            },
+                        )
                     },
                 )
                 // Clip before the press-glow modifier, same reason as the button:
@@ -982,17 +991,21 @@ fun LiquidBottomTabs(
                 .then(drag.modifier)
                 .clip(RoundedCornerShape(100.dp))
                 .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = pillTopAlpha(glassSpec.style)),
-                            Color.White.copy(alpha = pillBottomAlpha(glassSpec.style)),
-                        ),
-                    ),
+                    brush = if (glassSpec.style == GlassStyle.OPAQUE) {
+                        Brush.verticalGradient(colors = listOf(Color(0xFF2A2D38), Color(0xFF1E2029)))
+                    } else {
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = pillTopAlpha(glassSpec.style)),
+                                Color.White.copy(alpha = pillBottomAlpha(glassSpec.style)),
+                            ),
+                        )
+                    },
                     shape = RoundedCornerShape(100.dp),
                 )
                 .border(
                     width = 1.dp,
-                    brush = rimLightBrush(topAlpha = 0.55f),
+                    brush = rimLightBrush(topAlpha = if (glassSpec.style == GlassStyle.OPAQUE) 0.8f else 0.55f),
                     shape = RoundedCornerShape(100.dp),
                 )
                 .height(56.dp)
