@@ -314,6 +314,19 @@ internal fun PlayerEngineHost(
                 modifier = Modifier.fillMaxSize(),
             )
 
+            // Cinematic ambient light sits BEHIND the engine views: the video
+            // itself masks the light (zero alpha bleed over the picture), and
+            // the transparent letterbox reveals the edge glow as the player's
+            // real background.
+            AmbientLightOverlay(
+                enabled = ambientLightEnabled && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
+                modifier = Modifier.fillMaxSize(),
+                resizeMode = resizeMode,
+                videoAspect = selectedVideoFormat?.let { f ->
+                    if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
+                } ?: (16f / 9f),
+            )
+
             if (activeEngine == ActiveEngine.EXO) {
                 ExoEngineView(
                     url = currentOption.url,
@@ -497,14 +510,5 @@ internal fun PlayerEngineHost(
                 )
             }
 
-            // Ambient light glow: drawn ABOVE the engine (the PlayerView is
-            // opaque across the whole box) but masked out over the picture
-            // rect, so only the blurred spill around the video is visible.
-            AmbientLightOverlay(
-                // Glow stays visible while paused too (it follows the frozen
-                // frame); only LAN audio-only cast hides it.
-                enabled = ambientLightEnabled && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
-                modifier = Modifier.fillMaxSize(),
-            )
     }
 }

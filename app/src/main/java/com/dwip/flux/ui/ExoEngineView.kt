@@ -814,6 +814,10 @@ internal fun ExoEngineView(
         factory = { ctx ->
             ((LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as? PlayerView) ?: PlayerView(ctx)).apply {
                 useController = false
+                // Transparent letterbox: the behind-engine AmbientLightOverlay
+                // shows through as the player's real background.
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                videoView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 isClickable = false
                 isFocusable = false
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)

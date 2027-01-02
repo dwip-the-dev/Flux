@@ -4,32 +4,22 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
- * Pure, JVM-testable core of the "insane" ambient-light pipeline. Plain
- * arithmetic on RGB ints so every stage is covered by unit tests.
- *
- * Stages:
- *  1. [Grade] — non-linear saturation boost (1.4–1.7× HSV), skin-tone
- *     saturation damping (~50% for H 10–35°), steep dark-floor curve
- *     smoothstep(0.08, 0.85) so dark space stays dead-black.
- *  2. Zone math — a perimeter ring sampled from the ACTIVE VIDEO RECT (never
- *     the black letterbox bars), peak-weighted by `sat * luma^2.2`.
- *  3. [ColorSmoother] — asymmetric temporal smoothing: fast attack (2
- *     frames), medium decay (~150 ms), and a 150 ms linear crossfade when a
- *     hard cut is detected.
- *  4. [SceneCutDetector] — global luma-jump detection (Δ > 0.35) for cuts.
- *  6. [dither] — interleaved gradient noise for the final pass (kills OLED
- *     banding).
- *  7. [upscaleToScreen] — nearest-neighbour upscale of the tiny 64×36 proxy
- *     buffer to the full viewport, replicated in Kotlin so the JVM tests can
- *     verify it without Android.
+ * Pure, JVM-testable core of the cinematic ambient-light pipeline:
+ *  32 edge-zone sampling, dark gating, circular neighbor blur,
+ *  asymmetric attack/peak-hold/decay envelope, HDR grade,
+ *  additive Reinhard tonemapping, and OLED dithering.
  */
 internal object AmbientLightEngine {
 
-    // --------------------------------------------------------------- grading
+    const val ZONES_PER_SIDE = 8
+    const val ZONE_COUNT = ZONES_PER_SIDE * 4
+    const val DARK_GATE = 0.18f
+    const val PEAK_LUMA = 0.90f
 
-    /** HSV helpers. Hue 0..360°, sat 0..1, value 0..1. */
+    /** HSV helpers (hue 0..360, sat/val 0..1). */
     fun rgbToHsv(r: Int, g: Int, b: Int): FloatArray {
         val rf = r / 255f; val gf = g / 255f; val bf = b / 255f
         val max = maxOf(rf, gf, bf); val min = minOf(rf, gf, bf)
@@ -49,14 +39,13 @@ internal object AmbientLightEngine {
         val c = v * s
         val x = c * (1f - abs((hh / 60f) % 2f - 1f))
         val m = v - c
-        val r1: Float; val g1: Float; val b1: Float
-        when {
-            hh < 60f -> { r1 = c; g1 = x; b1 = 0f }
-            hh < 120f -> { r1 = x; g1 = c; b1 = 0f }
-            hh < 180f -> { r1 = 0f; g1 = c; b1 = x }
-            hh < 240f -> { r1 = 0f; g1 = x; b1 = c }
-            hh < 300f -> { r1 = x; g1 = 0f; b1 = c }
-            else -> { r1 = c; g1 = 0f; b1 = x }
+        val (r1, g1, b1) = when {
+            hh < 60f -> Triple(c, x, 0f)
+            hh < 120f -> Triple(x, c, 0f)
+            hh < 180f -> Triple(0f, c, x)
+            hh < 240f -> Triple(0f, x, c)
+            hh < 300f -> Triple(x, 0f, c)
+            else -> Triple(c, 0f, x)
         }
         val r = ((r1 + m) * 255f).roundToInt().coerceIn(0, 255)
         val g = ((g1 + m) * 255f).roundToInt().coerceIn(0, 255)
@@ -64,37 +53,32 @@ internal object AmbientLightEngine {
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    /** True when the color reads as warm low-saturation skin (H 10–35°, S 0.20–0.65). */
+    /** Warm low-saturation skin (H 10–35°, S 0.20–0.65) is damped ~50%. */
     fun isSkinTone(hue: Float, sat: Float): Boolean =
         hue in 10f..35f && sat in 0.20f..0.65f
 
-    /** Smoothstep curve. */
-    fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
-        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+    fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
     }
 
-    /** Steep dark-floor curve: dark space (below 0.08) goes black, 0.85+ full. */
-    fun darkFloor(v: Float): Float = smoothstep(0.08f, 0.85f, v)
-
-    /** Non-linear saturation boost, damped ~50% for skin tones. */
-    fun saturationBoost(sat: Float, hue: Float, boost: Float = 1.55f): Float {
-        val effective = if (isSkinTone(hue, sat)) 1f + (boost - 1f) * 0.5f else boost
-        return (sat * effective).coerceIn(0f, 1f)
+    /** Zone energy: smoothstep(0.18, 0.90, luma^2.2 * sat), 0 = no light. */
+    fun zoneEnergy(luma: Float, sat: Float): Float {
+        val raw = luma.pow(2.2f) * sat.coerceIn(0f, 1f)
+        return smoothstep(DARK_GATE, PEAK_LUMA, raw)
     }
 
-    /**
-     * Grades one sampled zone color: saturation boost + dark-floor + skin
-     * damping. This is the HDR punch stage.
-     */
+    /** HDR grade: saturation boost, skin damping, steep dark floor. */
     fun gradeColor(argb: Int, boost: Float = 1.55f): Int {
         val r = (argb shr 16) and 0xFF
         val g = (argb shr 8) and 0xFF
         val b = argb and 0xFF
         val hsv = rgbToHsv(r, g, b)
-        val s2 = saturationBoost(hsv[1], hsv[0], boost)
-        val v2 = darkFloor(hsv[2])
-        return hsvToRgb(hsv[0], s2, v2)
+        val effective = if (isSkinTone(hsv[0], hsv[1])) 1f + (boost - 1f) * 0.5f else boost
+        var s = (hsv[1] * effective).coerceIn(0f, 1f)
+        if (isSkinTone(hsv[0], hsv[1])) s *= 0.85f
+        val v = smoothstep(0.06f, 0.85f, hsv[2])
+        return hsvToRgb(hsv[0], s, v)
     }
 
     /** Luma 0..1 of an ARGB int. */
@@ -105,66 +89,15 @@ internal object AmbientLightEngine {
         return (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
     }
 
-    /** Mean luma (0..1) of a pixel buffer — the cut detector's input. */
-    fun meanLuma(pixels: IntArray): Float {
-        if (pixels.isEmpty()) return 0f
-        var sum = 0f
-        for (p in pixels) sum += luma(p)
-        return sum / pixels.size
-    }
-
-    // ---------------------------------------------------------------- zones
-
-    /** Perimeter zone rect in picture-rect pixel coordinates. side: 0=top 1=right 2=bottom 3=left. */
-    data class Zone(val side: Int, val x: Int, val y: Int, val w: Int, val h: Int)
-
-    /**
-     * Splits the ACTIVE PICTURE RECT into a ring of 16 zones (4 per side).
-     * Nothing outside [left, top, right, bottom] is ever sampled — the black
-     * letterbox bars are excluded so top/bottom glow comes from the video
-     * edges, not from black.
-     */
-    fun ringZones(left: Int, top: Int, right: Int, bottom: Int): List<Zone> {
-        val w = (right - left).coerceAtLeast(0)
-        val h = (bottom - top).coerceAtLeast(0)
-        val out = ArrayList<Zone>(16)
-        if (w < 8 || h < 8) return out
-        val zw = (w / 4).coerceAtLeast(2)
-        val zh = (h / 4).coerceAtLeast(2)
-        // Thin perimeter band (12% of the picture's short edge): only edge
-        // light is sampled, never the centre of the frame — real ambilight
-        // projects broad edge colors, not a recognizable copy of the video.
-        val d = maxOf(2, minOf(w, h) / 8)
-        for (i in 0 until 4) {
-            val tx = left + i * zw
-            val tw = if (i == 3) right - tx else zw
-            out += Zone(0, tx, top, tw, d)
-            out += Zone(2, tx, bottom - d, tw, d)
-            val ly = top + i * zh
-            val lh = if (i == 3) bottom - ly else zh
-            out += Zone(3, left, ly, d, lh)
-            out += Zone(1, right - d, ly, d, lh)
-        }
-        return out
-    }
-
-    /**
-     * Peak-weighted average of one zone from [pixels] (row-major ARGB,
-     * [stride] wide). Weight = sat * luma^2.2, so a bright saturated highlight
-     * dominates over dark background (uniform averaging turns a lightsaber
-     * into muddy beige).
-     */
-    fun sampleZone(pixels: IntArray, stride: Int, zone: Zone): Int {
+    /** Peak-weighted average color of a zone rect in [pixels] (row-major ARGB). */
+    fun sampleZone(pixels: IntArray, stride: Int, x: Int, y: Int, w: Int, h: Int): Int {
         var sr = 0.0; var sg = 0.0; var sb = 0.0; var sw = 0.0
-        val x0 = zone.x.coerceAtLeast(0)
-        val x1 = (zone.x + zone.w).coerceAtMost(stride)
-        var y = zone.y.coerceAtLeast(0)
-        val yEnd = zone.y + zone.h
-        while (y < yEnd) {
-            val row = y * stride
-            var x = x0
-            while (x < x1) {
-                val p = pixels[row + x]
+        val x0 = x.coerceAtLeast(0); val x1 = (x + w).coerceAtMost(stride)
+        val y0 = y.coerceAtLeast(0); val y1 = (y + h).coerceAtLeast(y0)
+        for (py in y0 until y1) {
+            val row = py * stride
+            for (px in x0 until x1) {
+                val p = pixels[row + px]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
@@ -174,9 +107,7 @@ internal object AmbientLightEngine {
                 val l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
                 val wt = sat * l.pow(2.2)
                 sr += r * wt; sg += g * wt; sb += b * wt; sw += wt
-                x++
             }
-            y++
         }
         if (sw <= 1e-9) return 0
         val r = (sr / sw).coerceIn(0.0, 255.0).toInt()
@@ -185,128 +116,145 @@ internal object AmbientLightEngine {
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    // -------------------------------------------------------------- temporal
+    /** Circular 3-tap neighbor blur [0.2, 0.6, 0.2] per side (eliminates scallops). */
+    fun neighborBlur(energies: FloatArray): FloatArray {
+        val n = energies.size
+        val out = FloatArray(n)
+        val perSide = n / 4
+        for (side in 0 until 4) {
+            val base = side * perSide
+            for (i in 0 until perSide) {
+                val l = energies[base + (i - 1 + perSide) % perSide]
+                val c = energies[base + i]
+                val r = energies[base + (i + 1) % perSide]
+                out[base + i] = 0.2f * l + 0.6f * c + 0.2f * r
+            }
+        }
+        return out
+    }
 
     /**
-     * Asymmetric temporal smoother:
-     *  - attack: 2 frames (spike pops in ~16–33 ms)
-     *  - decay: ~5 frames (~150 ms at 30 fps)
-     *  - [blendCut]: a hard cut starts a ~150 ms linear crossfade instead.
+     * Asymmetric envelope: ~20 ms attack (1 frame at 50 fps),
+     * 45 ms peak hold, ~180 ms exponential decay.
      */
-    class ColorSmoother(
-        private val attackFrames: Int = 2,
-        private val decayFrames: Int = 5,
-        private val cutBlendFrames: Int = 5,
+    class ZoneEnvelope(
+        private val attack: Float = 0.55f,
+        private val holdFrames: Int = 2,
+        private val decay: Float = 0.16f,
     ) {
-        private var sr = 0f; private var sg = 0f; private var sb = 0f
-        private var initialized = false
-        private var cutCounter = 0
-        private var fromR = 0f; private var fromG = 0f; private var fromB = 0f
-        private var toR = 0f; private var toG = 0f; private var toB = 0f
+        private var value = 0f
+        private var hold = 0
+        private var peak = 0f
 
-        fun step(target: Int, cut: Boolean = false): Int {
-            val tr = ((target shr 16) and 0xFF).toFloat()
-            val tg = ((target shr 8) and 0xFF).toFloat()
-            val tb = (target and 0xFF).toFloat()
-            if (!initialized) {
-                sr = tr; sg = tg; sb = tb; initialized = true
-                return target
-            }
-            if (cut) {
-                fromR = sr; fromG = sg; fromB = sb
-                toR = tr; toG = tg; toB = tb
-                cutCounter = cutBlendFrames
-            }
-            if (cutCounter > 0) {
-                val t = 1f - cutCounter.toFloat() / cutBlendFrames
-                sr = fromR + (toR - fromR) * t
-                sg = fromG + (toG - fromG) * t
-                sb = fromB + (toB - fromB) * t
-                cutCounter--
+        fun step(target: Float): Float {
+            if (target >= value) {
+                value += (target - value) * attack
+                peak = value
+                hold = holdFrames
+            } else if (hold > 0) {
+                hold--
             } else {
-                val up = tr > sr || tg > sg || tb > sb
-                val k = if (up) 1f / attackFrames else 1f / decayFrames
-                sr += (tr - sr) * k
-                sg += (tg - sg) * k
-                sb += (tb - sb) * k
+                value += (peak - value) * decay
+                if (value < target) value = target
             }
-            val r = sr.roundToInt().coerceIn(0, 255)
-            val g = sg.roundToInt().coerceIn(0, 255)
-            val b = sb.roundToInt().coerceIn(0, 255)
-            return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            return value.coerceIn(0f, 1f)
         }
 
-        fun reset() { initialized = false; cutCounter = 0 }
+        fun reset() { value = 0f; peak = 0f; hold = 0 }
     }
 
-    /** Hard-cut: a global luma jump beyond the threshold is a cut. */
-    fun isSceneCut(prevLuma: Float, curLuma: Float, threshold: Float = 0.35f): Boolean =
-        abs(curLuma - prevLuma) > threshold
-
-    /** Hard-cut detector: a global luma jump Δ > 0.35 is a cut. */
-    class SceneCutDetector(private val threshold: Float = 0.35f) {
-        private var frames = 0
-        private var prev = 0f
-        fun update(luma: Float): Boolean {
-            frames++
-            val isCut = frames > 1 && isSceneCut(prev, luma, threshold)
-            prev = luma
-            return isCut
-        }
-        fun reset() { frames = 0; prev = 0f }
-    }
+    /** Soft Reinhard tonemap for additive light accumulation: c / (1 + c). */
+    fun reinhard(c: Float): Float = (c / (1f + c.coerceAtLeast(0f))).coerceIn(0f, 1f)
 
     /**
-     * Optical flow ("momentum bleed"): a 16×9 block grid of luma is compared
-     * with the previous frame; each block returns a small drift vector
-     * (dx, dy) in -1..1. Edge cones drift along these vectors.
+     * Blackbody/HDR temperature shift: nearest the bezel (t=0) the hot core
+     * desaturates toward warm white-gold, while the outer falloff (t=1)
+     * shifts toward a hyper-saturated vivid hue.
      */
-    fun opticalFlow(prev: FloatArray, cur: FloatArray, cols: Int, rows: Int): FloatArray {
-        val n = cols * rows
-        val out = FloatArray(n * 2)
-        for (i in 0 until n) {
-            val d = cur[i] - prev[i]
-            val dx = (i % cols) / maxOf(1, cols - 1).toFloat() - 0.5f
-            val dy = (i / cols) / maxOf(1, rows - 1).toFloat() - 0.5f
-            out[i * 2] = dx * d
-            out[i * 2 + 1] = dy * d
-        }
-        return out
+    fun temperatureShift(r: Int, g: Int, b: Int, t: Float): Int {
+        val hsv = rgbToHsv(r, g, b)
+        val coreS = (hsv[1] * (1f - 0.35f * (1f - t))).coerceIn(0f, 1f)
+        val coreV = (hsv[2] + (1f - hsv[2]) * 0.22f * (1f - t)).coerceIn(0f, 1f)
+        val outerS = (hsv[1] * (1f + 0.30f * t)).coerceIn(0f, 1f)
+        val s = coreS * (1f - t) + outerS * t
+        val v = coreV * (1f - t) + hsv[2] * t
+        return hsvToRgb(hsv[0], s, v)
     }
 
-    // ---------------------------------------------------------------- audio
+    /** Pass-1 tight perimeter core falloff: exp(-d * 3.5). */
+    fun rimFalloff(distancePx: Float): Float = exp((-3.5f * distancePx).toDouble()).toFloat()
 
-    /** Exponential atmospheric falloff. */
-    fun falloff(dist: Float, k: Float): Float = exp((-dist * k).toDouble()).toFloat()
-
-    /** Anamorphic horizontal stretch: horizontal cones are 1.5× wider. */
-    const val HORIZONTAL_STRETCH = 1.5f
-    /** Top/bottom cones tuck tighter (1.35×) so subtitles never fight the glow. */
-    const val VERTICAL_TUCK = 1.35f
-
-    /** Interleaved gradient noise for dithering (~±1 LSB). */
+    /** Triangular dither (~±1/255 LSB) to kill OLED banding. */
     fun dither(x: Int, y: Int, frame: Int): Int {
-        val v = (x * 13 + y * 7 + frame * 11) and 0xFF
-        return v - 128
+        val a = ((x * 13 + y * 7 + frame * 11) and 0xFF) / 255f
+        val b = ((x * 7 + y * 17 + frame * 3) and 0xFF) / 255f
+        return (((a - b) * 255f).roundToInt()).coerceIn(-1, 1)
     }
 
-    /**
-     * Nearest-neighbour upscale of a [sw]×[sh] proxy buffer into a full
-     * [dw]×[dh] buffer — the "downsample first" pipeline step, pure Kotlin so
-     * JVM tests cover it.
-     */
-    fun upscaleToScreen(src: IntArray, sw: Int, sh: Int, dw: Int, dh: Int): IntArray {
-        val out = IntArray(dw * dh)
-        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return out
-        for (y in 0 until dh) {
-            val sy = (y * sh / dh).coerceIn(0, sh - 1)
-            val sRow = sy * sw
-            val dRow = y * dw
-            for (x in 0 until dw) {
-                val sx = (x * sw / dw).coerceIn(0, sw - 1)
-                out[dRow + x] = src[sRow + sx]
+    /** Detects the active picture rect in a proxy excluding baked-in letterbox. */
+    fun detectPictureRect(pixels: IntArray, w: Int, h: Int, threshold: Int = 18): FloatArray {
+        if (pixels.size < w * h || w < 8 || h < 8) return floatArrayOf(0f, 0f, 1f, 1f)
+        val rowLit = IntArray(h); val colLit = IntArray(w)
+        for (y in 0 until h) {
+            var lit = 0
+            val row = y * w
+            for (x in 0 until w) {
+                val p = pixels[row + x]
+                if (maxOf((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF) > threshold) {
+                    lit++; colLit[x]++
+                }
             }
+            rowLit[y] = lit
+        }
+        val rows = longestRun(rowLit, (w / 3).coerceAtLeast(2))
+        val cols = longestRun(colLit, (h / 3).coerceAtLeast(2))
+        if (rows[2] < 3 || cols[2] < 3) return floatArrayOf(0f, 0f, 1f, 1f)
+        return floatArrayOf(
+            (cols[0].toFloat() / w).coerceIn(0f, 0.95f),
+            (rows[0].toFloat() / h).coerceIn(0f, 0.95f),
+            ((cols[1] + 1).toFloat() / w).coerceIn(0.05f, 1f),
+            ((rows[1] + 1).toFloat() / h).coerceIn(0.05f, 1f),
+        )
+    }
+
+    private fun longestRun(counts: IntArray, threshold: Int): IntArray {
+        var bestStart = 0; var bestLen = 0; var i = 0
+        while (i < counts.size) {
+            if (counts[i] >= threshold) {
+                val s0 = i
+                while (i < counts.size && counts[i] >= threshold) i++
+                if (i - s0 > bestLen) { bestLen = i - s0; bestStart = s0 }
+            } else i++
+        }
+        return intArrayOf(bestStart, bestStart + bestLen - 1, bestLen)
+    }
+
+    fun rectClose(a: FloatArray, b: FloatArray, tol: Float = 0.02f): Boolean =
+        abs(a[0] - b[0]) < tol && abs(a[1] - b[1]) < tol &&
+            abs(a[2] - b[2]) < tol && abs(a[3] - b[3]) < tol
+
+    /** 32 zone rectangles (8 per side, thin perimeter band) in picture coords. */
+    fun zoneRects(w: Int, h: Int): List<IntArray> {
+        // x, y, w, h, side (0=top 1=right 2=bottom 3=left)
+        val out = ArrayList<IntArray>(ZONE_COUNT)
+        if (w < 8 || h < 8) return out
+        val band = maxOf(2, minOf(w, h) / 10)
+        val zw = maxOf(1, w / ZONES_PER_SIDE)
+        val zh = maxOf(1, h / ZONES_PER_SIDE)
+        for (i in 0 until ZONES_PER_SIDE) {
+            val tx = i * zw; val tw = if (i == ZONES_PER_SIDE - 1) w - tx else zw
+            val ly = i * zh; val lh = if (i == ZONES_PER_SIDE - 1) h - ly else zh
+            out += intArrayOf(tx, 0, tw, band, 0)
+            out += intArrayOf(tx, h - band, tw, band, 2)
+            out += intArrayOf(0, ly, band, lh, 3)
+            out += intArrayOf(w - band, ly, band, lh, 1)
         }
         return out
+    }
+
+    /** Unused helper retained for potential distance-based falloff tuning. */
+    fun distance(ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val dx = ax - bx; val dy = ay - by
+        return sqrt(dx * dx + dy * dy)
     }
 }

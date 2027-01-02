@@ -9,101 +9,116 @@ import org.junit.Test
 class AmbientLightEngineTest {
 
     @Test
-    fun `ring zones stay inside the picture rect`() {
-        val zones = AmbientLightEngine.ringZones(left = 10, top = 20, right = 90, bottom = 70)
-        assertEquals(16, zones.size)
-        for (z in zones) {
-            assertTrue(z.x >= 10 && z.x + z.w <= 90)
-            assertTrue(z.y >= 20 && z.y + z.h <= 70)
+    fun `zone energy gates dark regions to zero`() {
+        assertEquals(0f, AmbientLightEngine.zoneEnergy(0.05f, 0.2f), 0.0001f)
+        assertTrue(AmbientLightEngine.zoneEnergy(0.95f, 0.9f) > 0.8f)
+    }
+
+    @Test
+    fun `32 zone rects cover all four sides inside picture bounds`() {
+        val rects = AmbientLightEngine.zoneRects(48, 27)
+        assertEquals(32, rects.size)
+        for (z in rects) {
+            assertTrue(z[0] >= 0 && z[0] + z[2] <= 48)
+            assertTrue(z[1] >= 0 && z[1] + z[3] <= 27)
         }
-        // tiny rects produce no zones (never crashes)
-        assertTrue(AmbientLightEngine.ringZones(0, 0, 4, 4).isEmpty())
+        assertEquals(listOf(0, 1, 2, 3), rects.map { it[4] }.distinct().sorted())
     }
 
     @Test
-    fun `peak-weighted zone sampling favours a bright highlight over dark bg`() {
-        // 8x8 buffer: mostly dark blue, one bright green pixel.
-        val w = 8
-        val px = IntArray(w * w) { 0xFF000020.toInt() }
-        px[3 * w + 3] = 0xFF00FF00.toInt() // pure green at (3,3)
-        val zone = AmbientLightEngine.Zone(0, 0, 0, w, w)
-        val out = AmbientLightEngine.sampleZone(px, w, zone)
-        val g = (out shr 8) and 0xFF
-        val b = out and 0xFF
-        assertTrue("green should dominate: g=$g b=$b", g > b * 2)
+    fun `sample zone favours a bright highlight over dark background`() {
+        val px = IntArray(64) { 0xFF000020.toInt() }
+        px[4 * 8 + 4] = 0xFF00FF00.toInt()
+        val c = AmbientLightEngine.sampleZone(px, 8, 0, 0, 8, 8)
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        assertTrue("g=$g b=$b", g > b * 2)
     }
 
     @Test
-    fun `dark floor crushes dark colors to black`() {
-        val dark = AmbientLightEngine.gradeColor(0xFF101018.toInt())
-        val vOut = AmbientLightEngine.rgbToHsv(
-            (dark shr 16) and 0xFF, (dark shr 8) and 0xFF, dark and 0xFF,
-        )[2]
-        assertEquals(0f, vOut, 0.02f)
+    fun `neighbor blur removes scallops while preserving locality`() {
+        val e = FloatArray(32)
+        e[9] = 1f
+        val b = AmbientLightEngine.neighborBlur(e)
+        assertEquals(0.6f, b[9], 0.001f)
+        assertEquals(0.2f, b[8], 0.001f)
+        assertEquals(0.2f, b[10], 0.001f)
+        assertEquals(0f, b[0], 0.001f)
     }
 
     @Test
-    fun `saturation boost is damped for skin tones only`() {
-        // effective multiplier = output sat / input sat
-        val skin = AmbientLightEngine.saturationBoost(0.4f, 20f, 1.6f) / 0.4f
-        val green = AmbientLightEngine.saturationBoost(0.4f, 120f, 1.6f) / 0.4f
-        assertTrue("skin boosted less than green: skin=$skin green=$green", skin < green)
-        assertTrue("green boosted strongly: $green", green > 1.5f)
+    fun `envelope snaps on attack, holds peak, then decays`() {
+        val env = AmbientLightEngine.ZoneEnvelope(attack = 0.6f, holdFrames = 2, decay = 0.2f)
+        val a = env.step(1f)
+        assertTrue("attack: $a", a > 0.5f)
+        val h1 = env.step(0f)
+        assertEquals(a, h1, 0.001f)
+        val h2 = env.step(0f)
+        assertEquals(a, h2, 0.001f)
+        val d = env.step(0f)
+        assertTrue("decay: $d", d < a && d > 0f)
     }
 
     @Test
-    fun `bright saturated color survives grading and pops`() {
-        val blue = 0xFF0040FF.toInt()
-        val graded = AmbientLightEngine.gradeColor(blue, 1.55f)
-        val hsv = AmbientLightEngine.rgbToHsv(
-            (graded shr 16) and 0xFF, (graded shr 8) and 0xFF, graded and 0xFF,
+    fun `reinhard tonemap never clips to flat white`() {
+        assertEquals(0.5f, AmbientLightEngine.reinhard(1f), 0.001f)
+        assertTrue(AmbientLightEngine.reinhard(10f) < 0.95f)
+    }
+
+    @Test
+    fun `temperature shift desaturates core and saturates outer edge`() {
+        val core = AmbientLightEngine.rgbToHsv(
+            *AmbientLightEngine.let {
+                val c = it.temperatureShift(255, 90, 10, 0f)
+                intArrayOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+            },
         )
-        assertTrue(hsv[1] >= 0.9f)   // saturated
-        assertTrue(hsv[2] > 0.9f)    // bright (above dark floor)
+        val outer = AmbientLightEngine.rgbToHsv(
+            *AmbientLightEngine.let {
+                val c = it.temperatureShift(255, 90, 10, 1f)
+                intArrayOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+            },
+        )
+        assertTrue("core less saturated than outer: ${core[1]} vs ${outer[1]}", core[1] < outer[1])
     }
 
     @Test
-    fun `smoother has fast attack and slower decay`() {
-        val s = AmbientLightEngine.ColorSmoother(attackFrames = 2, decayFrames = 5)
-        val black = 0xFF000000.toInt()
-        val white = 0xFFFFFFFF.toInt()
-        s.step(black)
-        var v = black
-        repeat(3) { v = s.step(white) }
-        val afterAttack = (v and 0xFF)
-        assertTrue("attack should reach bright fast: $afterAttack", afterAttack > 150)
-        // now decay with black targets
-        var d = v
-        repeat(3) { d = s.step(black) }
-        val afterDecay = (d and 0xFF)
-        assertTrue("decay should be gradual: $afterDecay", afterDecay > 30)
-    }
-
-    @Test
-    fun `scene cut detector flags a big luma jump only`() {
-        val det = AmbientLightEngine.SceneCutDetector(0.35f)
-        assertFalse(det.update(0.2f)) // first frame: no cut
-        assertFalse(det.update(0.3f)) // small change
-        assertTrue(det.update(0.9f))  // big jump = cut
-    }
-
-    @Test
-    fun `upscale expands proxy buffer nearest-neighbour`() {
-        val src = intArrayOf(1, 2, 3, 4)
-        val out = AmbientLightEngine.upscaleToScreen(src, 2, 2, 4, 4)
-        assertEquals(16, out.size)
-        assertEquals(1, out[0]); assertEquals(1, out[1]); assertEquals(2, out[3])
-        assertEquals(4, out[15])
-    }
-
-    @Test
-    fun `dither returns both signs`() {
-        var pos = false; var neg = false
-        for (x in 0 until 32) for (y in 0 until 8) {
+    fun `rim falloff steep and dither within one lsb`() {
+        assertTrue(AmbientLightEngine.rimFalloff(48f) < 0.2f)
+        for (x in 0 until 32) for (y in 0 until 16) {
             val d = AmbientLightEngine.dither(x, y, 0)
-            if (d > 0) pos = true
-            if (d < 0) neg = true
+            assertTrue(d in -1..1)
         }
-        assertTrue(pos && neg)
+    }
+
+    @Test
+    fun `detect picture rect excludes baked-in black bars`() {
+        val w = 48; val h = 27
+        val px = IntArray(w * h) { 0xFF000000.toInt() }
+        for (y in 4 until 23) for (x in 5 until 43) px[y * w + x] = 0xFFCC8844.toInt()
+        val r = AmbientLightEngine.detectPictureRect(px, w, h)
+        assertTrue(r[1] > 0.1f && r[3] < 0.9f)
+        assertTrue(r[0] > 0.08f && r[2] < 0.92f)
+    }
+
+    @Test
+    fun `detect ignores scattered controls in letterbox`() {
+        val w = 48; val h = 27
+        val px = IntArray(w * h) { 0xFF000000.toInt() }
+        for (y in 4 until 23) for (x in 0 until w) px[y * w + x] = 0xFFCC8844.toInt()
+        for (x in listOf(2, 14, 26, 38)) px[1 * w + x] = 0xFFFFFFFF.toInt()
+        val r = AmbientLightEngine.detectPictureRect(px, w, h)
+        assertEquals(4f / 27f, r[1], 0.001f)
+    }
+
+    @Test
+    fun `skin tones graded with damped saturation`() {
+        val skin = AmbientLightEngine.gradeColor(0xFFC08050.toInt(), 1.6f)
+        val hsv = AmbientLightEngine.rgbToHsv(
+            (skin shr 16) and 0xFF, (skin shr 8) and 0xFF, skin and 0xFF,
+        )
+        assertTrue(AmbientLightEngine.isSkinTone(20f, 0.4f))
+        assertFalse(AmbientLightEngine.isSkinTone(180f, 0.9f))
+        assertTrue(hsv[1] < 0.6f)
     }
 }
