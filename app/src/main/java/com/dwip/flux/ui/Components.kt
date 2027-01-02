@@ -116,6 +116,24 @@ fun FloatingGlassNavBar(
             onTabSelected = onSelect,
             backdrop = backdrop,
             tabsCount = tabs.size,
+            activeTabContent = if (selectedIndex in tabs.indices) {
+                { idx ->
+                    val (label, icon) = tabs[idx]
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(if (tabs.size >= 5) 19.dp else 21.dp),
+                    )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = if (tabs.size >= 5) 10.sp else 11.sp),
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            } else null,
         ) {
             tabs.forEachIndexed { idx, (label, icon) ->
                 val active = idx == selectedIndex

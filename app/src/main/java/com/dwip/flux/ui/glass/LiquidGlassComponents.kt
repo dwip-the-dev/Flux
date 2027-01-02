@@ -790,6 +790,11 @@ fun LiquidBottomTabs(
     backdrop: Backdrop,
     tabsCount: Int,
     modifier: Modifier = Modifier,
+    /** Drawn on top of the active pill in Blur/Opaque modes (the pill is a
+     *  solid surface painted after the icon row in Layer 1 — without this the
+     *  selected tab's icon was hidden). Liquid Glass refracts the icon row
+     *  through its lens, so it must NOT draw this duplicate. */
+    activeTabContent: (@Composable (Int) -> Unit)? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
     val tabsBackdrop = rememberLayerBackdrop()
@@ -1070,7 +1075,18 @@ fun LiquidBottomTabs(
                 .height(56.dp)
                 .fillMaxWidth(1f / safeTabsCount)
         }
-        Box(pillModifier)
+        Box(pillModifier) {
+            if (glassSpec.style != GlassStyle.LIQUID_GLASS && activeTabContent != null) {
+                val activeIdx = selectedTabIndex.coerceIn(0, safeTabsCount - 1)
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    activeTabContent(activeIdx)
+                }
+            }
+        }
     }
 }
 

@@ -505,10 +505,6 @@ internal fun PlayerEngineHost(
                 // frame); only LAN audio-only cast hides it.
                 enabled = ambientLightEnabled && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
                 modifier = Modifier.fillMaxSize(),
-                resizeMode = resizeMode,
-                videoAspect = selectedVideoFormat?.let { f ->
-                    if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
-                } ?: (16f / 9f),
             )
     }
 }
