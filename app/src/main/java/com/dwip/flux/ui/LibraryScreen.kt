@@ -149,7 +149,7 @@ fun LibraryScreen(
     // Watching must keep the history entry; hiding deletes it. Defaults are
     // no-ops until wired — Hide additionally falls back to onRemoveHistory.
     onRemoveFromContinueWatching: (MediaItem) -> Unit = {},
-    onHideHistoryItem: (MediaItem) -> Unit = {},
+    onHideHistoryItem: (HistoryEntry) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFluxPalette.current
