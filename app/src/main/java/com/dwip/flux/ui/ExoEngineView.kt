@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -286,6 +287,7 @@ private class RoutingDataSource(
 @Composable
 internal fun ExoEngineView(
     ambientBackdrop: AmbientBackdropView? = null,
+    videoAspect: Float = 16f / 9f,
     url: String,
     isHls: Boolean,
     headers: Map<String, String>,
@@ -860,7 +862,13 @@ internal fun ExoEngineView(
                 )
             }
         },
-        modifier = Modifier.fillMaxSize(),
+        // Size the SurfaceView to the actual video aspect ratio so Exo does
+        // NOT paint opaque black letterbox bars over the ambient backdrop.
+        // The surrounding space is transparent, letting the AGSL glow fill
+        // all four edges (top, bottom, left, right).
+        modifier = Modifier
+            .fillMaxSize()
+            .aspectRatio(videoAspect.coerceIn(0.3f, 4f)),
     )
     androidx.compose.runtime.DisposableEffect(playerViewRef, ambientBackdrop) {
         val sv = playerViewRef?.videoSurfaceView as? SurfaceView

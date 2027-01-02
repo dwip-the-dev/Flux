@@ -332,6 +332,9 @@ internal fun PlayerEngineHost(
             if (activeEngine == ActiveEngine.EXO) {
                 ExoEngineView(
                     ambientBackdrop = backdropView,
+                    videoAspect = selectedVideoFormat?.let { f ->
+                        if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
+                    } ?: (16f / 9f),
                     url = currentOption.url,
                     isHls = currentOption.isHls,
                     headers = currentOption.headers,
