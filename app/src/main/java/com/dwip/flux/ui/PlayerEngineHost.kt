@@ -289,7 +289,6 @@ internal fun PlayerEngineHost(
     var tracks by tracksState
     var chapters by chaptersState
     var selectedVideoFormat by selectedVideoFormatState
-
     val appearance = LocalAppearance.current
     val ambientState = rememberAmbientLightState(
         initialEnabled = true,
@@ -363,7 +362,6 @@ internal fun PlayerEngineHost(
                     onTracksChanged = { tracks = it },
                     onVideoFormatChanged = { selectedVideoFormat = it },
                     onVideoSizeChanged = { w, h ->
-                        commitDisplayAspect(w, h)
                     },
                     onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
@@ -434,7 +432,6 @@ internal fun PlayerEngineHost(
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
                     onVideoSizeChanged = { w, h ->
-                        commitDisplayAspect(w, h)
                     },
                     onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
