@@ -1,5 +1,8 @@
 package com.dwip.flux.ui.glass
 
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
@@ -981,11 +984,14 @@ fun LiquidBottomTabs(
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         when (glassSpec.style) {
-                            GlassStyle.BLUR -> {
+                            // The pill ALWAYS blurs what's behind it in every
+                            // style: without this, Blur/Opaque pills sat as a
+                            // transparent hole over thumbnails (looked empty).
+                            GlassStyle.BLUR, GlassStyle.OPAQUE -> {
                                 vibrancy()
                                 blur(glassSpec.blurRadius.toPx())
                             }
-                            else -> Unit
+                            GlassStyle.LIQUID_GLASS -> Unit
                         }
                     },
                     highlight = {
@@ -1018,8 +1024,8 @@ fun LiquidBottomTabs(
                         // disappears.
                         val base = when (glassSpec.style) {
                             GlassStyle.LIQUID_GLASS -> 0.16f
-                            GlassStyle.BLUR -> 0.22f
-                            GlassStyle.OPAQUE -> 0.62f
+                            GlassStyle.BLUR -> 0.30f
+                            GlassStyle.OPAQUE -> 0.70f
                         }
                         drawRect(Color.White.copy(alpha = base * (1f - p * 0.35f)))
                     },
@@ -1029,6 +1035,17 @@ fun LiquidBottomTabs(
                     brush = rimLightBrush(topAlpha = RIM_ACTIVE_TOP_ALPHA),
                     shape = RoundedCornerShape(100.dp),
                 )
+                .graphicsLayer {
+                    // Android 12 and below: no RenderEffect blur from
+                    // drawBackdrop — apply an Android RenderEffect directly so
+                    // the pill still frosts its content.
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        val r = with(density) { glassSpec.blurRadius.coerceAtLeast(12f).toPx() }
+                        renderEffect = RenderEffect.createBlurEffect(
+                            r / 2f, r / 2f, Shader.TileMode.CLAMP,
+                        )
+                    }
+                }
                 .height(56.dp)
                 .fillMaxWidth(1f / safeTabsCount),
         )
