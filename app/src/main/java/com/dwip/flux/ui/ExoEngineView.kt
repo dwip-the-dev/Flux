@@ -814,6 +814,7 @@ internal fun ExoEngineView(
         }
     }
 
+    var lastAppliedSubtitleStyle by remember { androidx.compose.runtime.mutableStateOf<SubtitleStyleConfig?>(null) }
     AndroidView(
         factory = { ctx ->
             ((LayoutInflater.from(ctx).inflate(R.layout.flux_texture_player_view, null, false) as? PlayerView) ?: PlayerView(ctx)).apply {
@@ -829,7 +830,14 @@ internal fun ExoEngineView(
             }
         },
         update = { pv ->
-            pv.resizeMode = resizeMode
+            // Only touch resizeMode / subtitle style when they actually change.
+            // Setting resizeMode unconditionally on every recomposition calls
+            // requestLayout() on the video frame — during a volume/brightness
+            // drag (controlsInteractionTick recomposes on every event) that
+            // made the picture briefly shrink and snap back.
+            if (pv.resizeMode != resizeMode) pv.resizeMode = resizeMode
+            if (lastAppliedSubtitleStyle == subtitleStyle) return@AndroidView
+            lastAppliedSubtitleStyle = subtitleStyle
             pv.subtitleView?.apply {
                 setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleStyle.fontSizeSp)
                 setBottomPaddingFraction((subtitleStyle.bottomPaddingDp / 360f).coerceIn(0.03f, 0.25f))
@@ -862,8 +870,7 @@ internal fun ExoEngineView(
             }
         },
         // Keep the video view full-size and stable (no aspect-driven resizing
-        // that makes the picture jump). AmbientLight's cropLetterbox clips the
-        // detected black bars off the surface so the glow fills the bars.
+        // during gestures).
         modifier = Modifier.fillMaxSize(),
     )
     androidx.compose.runtime.DisposableEffect(playerViewRef, ambientBackdrop) {
