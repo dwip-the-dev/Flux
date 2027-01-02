@@ -50,11 +50,12 @@ internal fun MirrorsPanel(
     ytsOverride: String = "",
     knabenOverride: String = "",
     framextvOverride: String = "",
+    cinejoyOverride: String = "",
     providerUrls: ProviderUrlOverrides = ProviderUrlOverrides(),
     diagnosticState: DiagnosticState,
     backdrop: Backdrop,
     onBack: () -> Unit,
-    onSaveUrls: (String, String, String, String, String) -> Unit,
+    onSaveUrls: (String, String, String, String, String, String) -> Unit,
     onSaveProviderUrls: (String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _ -> },
     onResetUrls: () -> Unit,
     onRunDiagnostics: () -> Unit,
@@ -65,6 +66,7 @@ internal fun MirrorsPanel(
     var ytsText by remember(ytsOverride) { mutableStateOf(ytsOverride) }
     var knabenText by remember(knabenOverride) { mutableStateOf(knabenOverride) }
     var framextvText by remember(framextvOverride) { mutableStateOf(framextvOverride) }
+    var cinejoyText by remember(cinejoyOverride) { mutableStateOf(cinejoyOverride) }
     var movieboxText by remember(providerUrls.moviebox) { mutableStateOf(providerUrls.moviebox) }
     var castleText by remember(providerUrls.castle) { mutableStateOf(providerUrls.castle) }
     var anifamText by remember(providerUrls.anifam) { mutableStateOf(providerUrls.anifam) }
@@ -143,6 +145,15 @@ internal fun MirrorsPanel(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = cinejoyText,
+                        onValueChange = { cinejoyText = it },
+                        label = { Text("Cinejoy Base URL") },
+                        placeholder = { Text("https://cinejoy.pk") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     // New stream providers (blank = built-in host).
                     OutlinedTextField(
                         value = movieboxText,
@@ -209,7 +220,7 @@ internal fun MirrorsPanel(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiquidGlassButton(
-                            onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText, framextvText) },
+                            onClick = { onSaveUrls(hdhubText, fourkText, ytsText, knabenText, framextvText, cinejoyText) },
                             backdrop = backdrop,
                             primaryWhite = true,
                             modifier = Modifier.weight(1f),
@@ -223,6 +234,7 @@ internal fun MirrorsPanel(
                                 ytsText = ""
                                 knabenText = ""
                                 framextvText = ""
+                                cinejoyText = ""
                                 onResetUrls()
                             },
                             backdrop = backdrop,

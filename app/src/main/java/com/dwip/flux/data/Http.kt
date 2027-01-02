@@ -720,11 +720,17 @@ object Http {
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         contentType: String = "application/x-www-form-urlencoded",
+        bodyBytes: ByteArray? = null,
     ): ApiResponse = withContext(Dispatchers.IO) {
         val forceNoCache = coroutineContext[NoCacheContext.Key] != null
         val parsed = parseUrlInput(url) ?: return@withContext ApiResponse(0, url, "")
         var currentMethod = method.trim().uppercase().ifBlank { "GET" }
         if (!isValidMethod(currentMethod)) return@withContext ApiResponse(0, url, "")
+        // Raw binary bodies (e.g. the sealed Cinejoy request): keep the bytes
+        // verbatim on the first hop and fall back to the text body (if any)
+        // after a redirect drops the body.
+        var currentBytes: ByteArray? =
+            if (currentMethod == "GET" || currentMethod == "HEAD") null else bodyBytes
         var currentBody: String? =
             if (currentMethod == "GET" || currentMethod == "HEAD") null else body
         var carried: Map<String, String> = cleanRequestHeaders(headers)
@@ -739,6 +745,8 @@ object Http {
             if (remainingMs <= 0) return@withContext ApiResponse(0, currentUrl.toString(), "")
             val reqBody = when {
                 currentMethod == "GET" || currentMethod == "HEAD" -> null
+                currentBytes != null ->
+                    currentBytes!!.toRequestBody(contentType.toMediaTypeOrNull())
                 currentBody != null ->
                     currentBody!!.toRequestBody(contentType.toMediaTypeOrNull())
                 else -> "".toRequestBody(null)
@@ -807,7 +815,11 @@ object Http {
                 carried = carried.filterKeys { !isSensitiveHeader(it) }
                 // 307/308 replay the full body; never carry a caller body
                 // (may embed tokens) to a different origin.
-                if (redirectCode == 307 || redirectCode == 308) currentBody = null
+                if (redirectCode == 307 || redirectCode == 308) {
+                    // Keep the raw sealed bytes on the same-origin 301/302/303
+                    // GET replay only; drop on 307/308 cross-origin like text.
+                    currentBody = null
+                }
                 val refKey = carried.keys.firstOrNull { it.equals("Referer", ignoreCase = true) }
                 if (refKey != null) {
                     val rewritten = carried.toMutableMap()
@@ -820,6 +832,7 @@ object Http {
             ) {
                 currentMethod = "GET"
                 currentBody = null
+                currentBytes = null
                 carried = carried.filterKeys { !it.equals("Content-Type", ignoreCase = true) }
             }
             currentUrl = nextUrl

@@ -104,6 +104,7 @@ import com.dwip.flux.data.Util
 import com.dwip.flux.data.WatchedMediaRecord
 import com.dwip.flux.data.CineproSource
 import com.dwip.flux.data.FrameXtvSource
+import com.dwip.flux.data.CinejoySource
 import com.dwip.flux.data.CinextmaSource
 import com.dwip.flux.data.UniversalEmbedResolver
 import com.dwip.flux.data.PersistedStreamRef
@@ -459,6 +460,7 @@ class FluxViewModel : ViewModel() {
             "cinepro" to prefs.cineproSourceEnabled,
             "vidsrc" to prefs.vidsrcMoonGetterEnabled,
             "framextv" to prefs.framextvSourceEnabled,
+            "cinejoy" to prefs.cinejoySourceEnabled,
             "episode_notifs" to prefs.episodeReleaseNotificationsEnabled,
             "app_updates" to prefs.appUpdateEnabled,
             "app_beta" to (prefs.appUpdateChannel == "beta"),
@@ -719,6 +721,9 @@ class FluxViewModel : ViewModel() {
     var framextvOverride by mutableStateOf("")
         private set
 
+    var cinejoyOverride by mutableStateOf("")
+        private set
+
     var autoPlayBest by mutableStateOf(true)
         private set
 
@@ -880,6 +885,7 @@ class FluxViewModel : ViewModel() {
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
         framextvOverride = prefs.framextvBaseUrl
+        cinejoyOverride = prefs.cinejoyBaseUrl
         providerUrls = ProviderUrlOverrides(
             moviebox = prefs.movieboxBaseUrl, castle = prefs.castleBaseUrl,
             anifam = prefs.anifamBaseUrl, pikashow = prefs.pikashowBaseUrl,
@@ -2577,6 +2583,24 @@ class FluxViewModel : ViewModel() {
                         publishBatch(res)
                     }
                 }
+                val cjJob = async {
+                    if (prefs.cinejoySourceEnabled) {
+                        val res = withTimeoutOrNull(indexerTimeoutMs) {
+                            runCatching {
+                                CinejoySource.findForStreams(
+                                    tmdbId = moviedbId,
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = item.year,
+                                    isSeries = isSeries,
+                                    season = season,
+                                    episode = episode,
+                                )
+                            }.getOrDefault(emptyList())
+                        } ?: emptyList()
+                        publishBatch(res)
+                    }
+                }
                 val srvJob = async {
                     // Built-in embed servers (same catalog as fluxWeb). Each is
                     // offered as an external source: resolveAndPlay always tries
@@ -2660,6 +2684,7 @@ class FluxViewModel : ViewModel() {
                 cpJob.await()
                 vmgJob.await()
                 fxJob.await()
+                cjJob.await()
                 srvJob.await()
                 sfxJob.await()
                 providerJob.await()
@@ -3134,6 +3159,7 @@ class FluxViewModel : ViewModel() {
                     yts = prefs.ytsBaseUrl,
                     knaben = prefs.knabenBaseUrl,
                     framextv = prefs.framextvBaseUrl,
+                    cinejoy = prefs.cinejoyBaseUrl,
                     moviebox = prefs.movieboxBaseUrl,
                     castle = prefs.castleBaseUrl,
                     anifam = prefs.anifamBaseUrl,
@@ -5138,6 +5164,7 @@ class FluxViewModel : ViewModel() {
             "cinepro" -> prefs.cineproSourceEnabled = enabled
             "vidsrc" -> prefs.vidsrcMoonGetterEnabled = enabled
             "framextv" -> prefs.framextvSourceEnabled = enabled
+            "cinejoy" -> prefs.cinejoySourceEnabled = enabled
             "episode_notifs" -> prefs.episodeReleaseNotificationsEnabled = enabled
             "app_updates" -> updateAppUpdateEnabled(enabled)
             "app_beta" -> updateAppUpdateChannel(if (enabled) "beta" else "stable")
@@ -6063,17 +6090,19 @@ class FluxViewModel : ViewModel() {
         loadHome()
     }
 
-    fun saveBaseUrls(hdhub: String, fourk: String, yts: String = "", knaben: String = "", framextv: String = "") {
+    fun saveBaseUrls(hdhub: String, fourk: String, yts: String = "", knaben: String = "", framextv: String = "", cinejoy: String = "") {
         prefs.hdhubBaseUrl = hdhub
         prefs.fourKBaseUrl = fourk
         prefs.ytsBaseUrl = yts
         prefs.knabenBaseUrl = knaben
         prefs.framextvBaseUrl = framextv
+        prefs.cinejoyBaseUrl = cinejoy
         hdhubOverride = prefs.hdhubBaseUrl
         fourKOverride = prefs.fourKBaseUrl
         ytsOverride = prefs.ytsBaseUrl
         knabenOverride = prefs.knabenBaseUrl
         framextvOverride = prefs.framextvBaseUrl
+        cinejoyOverride = prefs.cinejoyBaseUrl
         Hdhub4uSource.clearCache()
         FourKhdhubSource.clearCache()
         YtsSource.clearCache()

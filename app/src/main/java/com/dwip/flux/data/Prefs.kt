@@ -189,6 +189,13 @@ class Prefs(context: Context) {
             FrameXtvSource.setOverrideBase(normalizeBase(value))
         }
 
+    var cinejoyBaseUrl: String
+        get() = safeGetString(KEY_CINEJOY_BASE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_CINEJOY_BASE, normalizeBase(value)).apply()
+            CinejoySource.setOverrideBase(normalizeBase(value))
+        }
+
     // Overrides for the newly added stream providers (blank = built-in default).
     var movieboxBaseUrl: String
         get() = safeGetString(KEY_MOVIEBOX_BASE, "").orEmpty()
@@ -709,6 +716,10 @@ class Prefs(context: Context) {
         get() = safeGetBoolean(KEY_FRAMEXTV_SOURCE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_FRAMEXTV_SOURCE_ENABLED, value).apply()
 
+    var cinejoySourceEnabled: Boolean
+        get() = safeGetBoolean(KEY_CINEJOY_SOURCE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_CINEJOY_SOURCE_ENABLED, value).apply()
+
     /** First-time hint next to the AI subtitle auto-sync row in the player menu. */
     var aiSubtitleHintSeen: Boolean
         get() = safeGetBoolean(KEY_AI_SUBTITLE_HINT_SEEN, false)
@@ -728,6 +739,7 @@ class Prefs(context: Context) {
         YtsSource.setOverrideBase(ytsBaseUrl)
         KnabenSource.setOverrideBase(knabenBaseUrl)
         FrameXtvSource.setOverrideBase(framextvBaseUrl)
+        CinejoySource.setOverrideBase(cinejoyBaseUrl)
     }
 
     fun getWatchlist(): List<MediaItem> =
@@ -1453,6 +1465,7 @@ class Prefs(context: Context) {
         private const val KEY_YTS_BASE = "yts_base_url"
         private const val KEY_KNABEN_BASE = "knaben_base_url"
         private const val KEY_FRAMEXTV_BASE = "framextv_base_url"
+        private const val KEY_CINEJOY_BASE = "cinejoy_base_url"
         private const val KEY_MOVIEBOX_BASE = "moviebox_base_url"
         private const val KEY_CASTLE_BASE = "castle_base_url"
         private const val KEY_ANIFAM_BASE = "anifam_base_url"
@@ -1557,6 +1570,7 @@ class Prefs(context: Context) {
         private const val KEY_CINEPRO_SOURCE_ENABLED = "cinepro_source_enabled"
         private const val KEY_VIDSRC_MOONGETTER_SOURCE_ENABLED = "vidsrc_moonggetter_source_enabled"
         private const val KEY_FRAMEXTV_SOURCE_ENABLED = "framextv_source_enabled"
+        private const val KEY_CINEJOY_SOURCE_ENABLED = "cinejoy_source_enabled"
         private const val KEY_AI_SUBTITLE_HINT_SEEN = "ai_subtitle_hint_seen"
         private const val KEY_GENERIC_SITES_JSON = "generic_sites_json"
         private const val KEY_AUDD_API_TOKEN = "audd_api_token_v1"

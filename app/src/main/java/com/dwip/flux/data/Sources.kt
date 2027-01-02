@@ -21,6 +21,7 @@ object Sources {
         PublicDomainReviewSource,
         StreambertSource,
         FrameXtvSource,
+        CinejoySource,
     )
 
     fun by(id: SourceId): Source = all.firstOrNull { it.id == id } ?: Hdhub4uSource

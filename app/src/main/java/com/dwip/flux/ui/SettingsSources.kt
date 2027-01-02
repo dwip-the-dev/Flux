@@ -326,6 +326,21 @@ internal fun SourcesSection(
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
+                    Text("Cinejoy", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text("Cinejoy.pk HLS streams keyed by TMDB id (on by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                LiquidGlassToggle(
+                    checked = sourceToggles["cinejoy"] ?: false,
+                    onCheckedChange = { onToggleSource("cinejoy", it) },
+                    backdrop = backdrop,
+                )
+            }
+
+            SettingsHairline()
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("VidSrc (MoonGetter)", style = MaterialTheme.typography.titleMedium, color = Color.White)
                     Text("VidSrc embeds keyed by TMDB id, resolved to direct streams via MoonGetter host extractors (off by default)", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                 }

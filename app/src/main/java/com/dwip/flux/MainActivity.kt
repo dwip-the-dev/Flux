@@ -845,6 +845,7 @@ private fun FluxRoot(
                                             ytsOverride = vm.ytsOverride,
                                             knabenOverride = vm.knabenOverride,
                                             framextvOverride = vm.framextvOverride,
+                                            cinejoyOverride = vm.cinejoyOverride,
                                             providerUrls = vm.providerUrls,
                                             autoPlayBest = vm.autoPlayBest,
                                             engineMode = vm.engineMode,

@@ -99,6 +99,7 @@ object WebSetupTransfer {
         val yts: String = "",
         val knaben: String = "",
         val framextv: String = "",
+        val cinejoy: String = "",
         val moviebox: String = "",
         val castle: String = "",
         val anifam: String = "",
@@ -395,6 +396,7 @@ object WebSetupTransfer {
                 if (providerUrls.yts.isNotBlank()) put("yts", providerUrls.yts)
                 if (providerUrls.knaben.isNotBlank()) put("knaben", providerUrls.knaben)
                 if (providerUrls.framextv.isNotBlank()) put("framextv", providerUrls.framextv)
+                if (providerUrls.cinejoy.isNotBlank()) put("cinejoy", providerUrls.cinejoy)
                 if (providerUrls.moviebox.isNotBlank()) put("moviebox", providerUrls.moviebox)
                 if (providerUrls.castle.isNotBlank()) put("castle", providerUrls.castle)
                 if (providerUrls.anifam.isNotBlank()) put("anifam", providerUrls.anifam)
