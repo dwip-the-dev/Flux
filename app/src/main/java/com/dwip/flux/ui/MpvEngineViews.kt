@@ -535,7 +535,7 @@ internal fun MpvEngineView(
         modifier = Modifier.fillMaxSize(),
     )
     androidx.compose.runtime.DisposableEffect(hostView, ambientBackdrop) {
-        val tv = hostView?.ambientSurface
+        val tv = hostView.ambientSurface
         if (ambientBackdrop != null && tv != null) {
             ambientBackdrop.attachTextureView(tv)
         }

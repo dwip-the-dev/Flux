@@ -1012,7 +1012,7 @@ object StremioCoreSync {
 
             val needsPush = !remoteActive ||
                 (localTs > remoteTs + 1_000L && (latestHist?.positionMs ?: 0L) > 5_000L) ||
-                (isWatched && remoteActive && ((remote?.durationMs ?: 0L) <= 0L || ((remote?.progressMs ?: 0L).toFloat() / (remote?.durationMs ?: 1L).coerceAtLeast(1L).toFloat()) < 0.85f))
+                (isWatched && remoteActive && ((remote.durationMs ?: 0L) <= 0L || ((remote.progressMs ?: 0L).toFloat() / (remote.durationMs ?: 1L).coerceAtLeast(1L).toFloat()) < 0.85f))
 
             if (needsPush) {
                 val dur = when {
