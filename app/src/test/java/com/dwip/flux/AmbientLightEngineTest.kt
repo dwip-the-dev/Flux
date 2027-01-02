@@ -67,17 +67,13 @@ class AmbientLightEngineTest {
 
     @Test
     fun `temperature shift desaturates core and saturates outer edge`() {
+        val coreC = AmbientLightEngine.temperatureShift(255, 90, 10, 0f)
+        val outerC = AmbientLightEngine.temperatureShift(255, 90, 10, 1f)
         val core = AmbientLightEngine.rgbToHsv(
-            *AmbientLightEngine.let {
-                val c = it.temperatureShift(255, 90, 10, 0f)
-                intArrayOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
-            },
+            (coreC shr 16) and 0xFF, (coreC shr 8) and 0xFF, coreC and 0xFF,
         )
         val outer = AmbientLightEngine.rgbToHsv(
-            *AmbientLightEngine.let {
-                val c = it.temperatureShift(255, 90, 10, 1f)
-                intArrayOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
-            },
+            (outerC shr 16) and 0xFF, (outerC shr 8) and 0xFF, outerC and 0xFF,
         )
         assertTrue("core less saturated than outer: ${core[1]} vs ${outer[1]}", core[1] < outer[1])
     }
