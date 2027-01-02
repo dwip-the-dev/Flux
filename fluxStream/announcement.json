@@ -1,9 +1,9 @@
 {
-  "id": "2027-01-02T17:49:30Z-announcement",
-  "title": "Hotfix on the way",
-  "message": "We're working on a hotfix for the player video-jump bug (picture shrinking slightly when tapping or changing volume/brightness). An update is coming soon — no action needed right now.",
-  "publishedAt": "2027-01-02T17:49:30Z",
-  "expiresAt": "2027-01-02T18:49:30Z",
+  "id": "2027-01-02T18:19:33Z-announcement",
+  "title": "Player jump hotfix — fixing within 24 hours",
+  "message": "We are fixing the player video-jump on volume/brightness swipes and the Night mode audio removal. The hotfix will be out within 24 hours — no action needed right now.",
+  "publishedAt": "2027-01-02T18:19:33Z",
+  "expiresAt": "2027-01-03T18:19:33Z",
   "important": false,
   "actionUrl": "https://github.com/dwip-the-dev/Flux/releases/latest",
   "audience": "all"
