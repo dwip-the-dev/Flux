@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.dwip.flux.ui
 
 import android.annotation.SuppressLint
@@ -477,7 +479,7 @@ fun EmbedPlayerScreen(
             verticalAlignment = Alignment.Top,
         ) {
             LiquidGlassOrb(onClick = { latestOnClose() }, backdrop = backdrop, size = 44.dp) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
             }
             if (session.fallbackEmbeds.isNotEmpty() && onNextProvider != null) {
                 LiquidGlassOrb(
@@ -500,7 +502,7 @@ fun EmbedPlayerScreen(
                 backdrop = backdrop,
                 size = 44.dp,
             ) {
-                Icon(Icons.Rounded.OpenInNew, contentDescription = "Open in browser", tint = Color.White, modifier = Modifier.size(19.dp))
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open in browser", tint = Color.White, modifier = Modifier.size(19.dp))
             }
         }
 

@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.dwip.flux.ui
 
 import android.app.Activity

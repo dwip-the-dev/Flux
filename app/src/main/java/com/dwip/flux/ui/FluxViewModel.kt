@@ -1143,6 +1143,7 @@ class FluxViewModel : ViewModel() {
             try {
                 if (hardRefresh) {
                     withContext(Dispatchers.IO) {
+                        @OptIn(coil.annotation.ExperimentalCoilApi::class)
                         runCatching { Coil.imageLoader(FluxApp.instance).diskCache?.clear() }
                     }
                 }
@@ -3950,7 +3951,7 @@ class FluxViewModel : ViewModel() {
         val stampChanged = liveStreamRef != null && liveStreamRef != existingEntry?.lastStream
         val effectiveDurationMs = if (durationMs > 0L) durationMs else existingEntry?.durationMs ?: 0L
         fun persistStampOnly() {
-            if (!stampChanged || liveStreamRef == null) return
+            if (!stampChanged) return
             val stamped = (existingEntry ?: HistoryEntry(
                 item = item,
                 positionMs = positionMs.coerceAtLeast(0L),
@@ -4225,8 +4226,8 @@ class FluxViewModel : ViewModel() {
             isNextUp = true,
             season = targetSeason,
             episode = targetEp,
-            episodeTitle = nextEp?.title,
-            episodeThumb = nextEp?.thumbnail,
+            episodeTitle = nextEp.title,
+            episodeThumb = nextEp.thumbnail,
         )
         // Replace the played episode AND any stale next-up rows for this show
         // with the single new Next-Up entry, so Continue Watching shows only

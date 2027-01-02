@@ -74,9 +74,12 @@ internal object AmbientLightEngine {
         val g = (argb shr 8) and 0xFF
         val b = argb and 0xFF
         val hsv = rgbToHsv(r, g, b)
-        val effective = if (isSkinTone(hsv[0], hsv[1])) 1f + (boost - 1f) * 0.5f else boost
-        var s = (hsv[1] * effective).coerceIn(0f, 1f)
-        if (isSkinTone(hsv[0], hsv[1])) s *= 0.85f
+        val skin = isSkinTone(hsv[0], hsv[1])
+        // Skin tones never get neon: damp their saturation boost by ~50% and
+        // cap at the original saturation, while cyans/reds/greens/golds rip.
+        val effective = if (skin) 1f + (boost - 1f) * 0.5f else boost
+        val s = if (skin) minOf(hsv[1] * effective, hsv[1] * 0.95f).coerceIn(0f, 1f)
+                else (hsv[1] * effective).coerceIn(0f, 1f)
         val v = smoothstep(0.06f, 0.85f, hsv[2])
         return hsvToRgb(hsv[0], s, v)
     }
@@ -144,23 +147,23 @@ internal object AmbientLightEngine {
     ) {
         private var value = 0f
         private var hold = 0
-        private var peak = 0f
 
         fun step(target: Float): Float {
             if (target >= value) {
+                // ~20 ms attack: snap up immediately on a flash/explosion.
                 value += (target - value) * attack
-                peak = value
                 hold = holdFrames
             } else if (hold > 0) {
+                // ~45 ms peak hold: explosions illuminate dust/smoke briefly.
                 hold--
             } else {
-                value += (peak - value) * decay
-                if (value < target) value = target
+                // ~180 ms exponential decay toward the new (lower) target.
+                value += (target - value) * decay
             }
             return value.coerceIn(0f, 1f)
         }
 
-        fun reset() { value = 0f; peak = 0f; hold = 0 }
+        fun reset() { value = 0f; hold = 0 }
     }
 
     /** Soft Reinhard tonemap for additive light accumulation: c / (1 + c). */

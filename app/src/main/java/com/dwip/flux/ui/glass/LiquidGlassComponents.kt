@@ -863,7 +863,6 @@ fun LiquidBottomTabs(
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
-                    Unit
                 },
                 onDrag = { _, dragAmount ->
                     val nextVal = (targetValue + dragAmount.x / currentTabWidth.coerceAtLeast(1f) * if (currentIsLtr) 1f else -1f)
@@ -881,9 +880,6 @@ fun LiquidBottomTabs(
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
-                    // Explicit Unit: the launch above returns a Job, which is
-                    // not a valid trailing value for this Unit callback.
-                    Unit
                 },
             )
         }

@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.dwip.flux.data
 
 import android.media.MediaCodec

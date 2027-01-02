@@ -433,7 +433,7 @@ class FluxLanServer(
             } catch (e: Exception) {
                 running.set(false)
                 runCatching { serverSocket?.close() }
-                runCatching { executor?.shutdownNow() }
+                runCatching { executor.shutdownNow() }
                 serverSocket = null
                 boundIp = null
                 port = -1
@@ -1882,7 +1882,7 @@ class FluxLanServer(
             out.flush()
             return
         }
-        val text = fetchBytesCapped(subUrl, snap?.headers.orEmpty(), 4_000_000)
+        val text = fetchBytesCapped(subUrl, snap.headers.orEmpty(), 4_000_000)
             ?.let { SubtitleTextDecoder.decode(it) }
         if (text.isNullOrBlank()) {
             writeText(out, 502, "text/plain", "Subtitle fetch failed")

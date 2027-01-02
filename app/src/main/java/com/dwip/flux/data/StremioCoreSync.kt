@@ -1297,8 +1297,8 @@ internal fun hostOfAddonUrl(raw: String): String? {
     val authority = raw.substring(sep + 3).takeWhile { it != '/' && it != '?' && it != '#' }
     val hostPort = authority.substringAfterLast('@')
     val host = when {
-        hostPort.startsWith("[") -> hostPort.substringBefore(']')?.removePrefix("[")
+        hostPort.startsWith("[") -> hostPort.substringBefore(']').removePrefix("[")
         else -> hostPort.substringBefore(':')
-    } ?: return null
+    }
     return host.trim().takeIf { it.isNotBlank() && it.none { ch -> ch.isWhitespace() || ch == '/' } }
 }

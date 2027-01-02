@@ -802,8 +802,6 @@ internal fun FileReleaseGlassCard(
                     )
                 } ?: if (needsMpvHint) {
                     SmallBadge("libmpv", Color(0xFF452414).copy(alpha = 0.85f), Color(0xFFFFB86C))
-                } else {
-                    Unit
                 }
             }
         }

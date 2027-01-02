@@ -115,6 +115,6 @@ class AmbientLightEngineTest {
         )
         assertTrue(AmbientLightEngine.isSkinTone(20f, 0.4f))
         assertFalse(AmbientLightEngine.isSkinTone(180f, 0.9f))
-        assertTrue(hsv[1] < 0.6f)
+        assertTrue("skin sat ${hsv[1]}", hsv[1] < 0.6f)
     }
 }

@@ -125,7 +125,7 @@ internal object AutoSubSyncAudioExtraction {
             if (isHttp) {
                 if (probedLength > 0L) {
                     rangeSource = HttpRangeMediaDataSource(effectiveUrl, headers, probedLength)
-                    extractor.setDataSource(rangeSource!!)
+                    extractor.setDataSource(rangeSource)
                 } else {
                     val safeHeaders = headers.filter { (k, v) -> Http.isValidHeader(k, v) }
                     extractor.setDataSource(context, Uri.parse(effectiveUrl), safeHeaders)

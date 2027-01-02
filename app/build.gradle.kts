@@ -12,6 +12,14 @@ plugins {
 // auto-provisions locally).
 kotlin {
     jvmToolchain(21)
+    // Kotlin 2.5's unused-return-value checker flags hundreds of intentional
+    // fire-and-forget `runCatching { ... }` calls across the codebase (cleanup
+    // paths, cache writes, telemetry). Those results are intentionally
+    // discarded; disable the checker module-wide instead of sprinkling 300+
+    // `val _ =` noise.
+    compilerOptions {
+        freeCompilerArgs.addAll(listOf("-Xreturn-value-checker=disable"))
+    }
 }
 
 android {

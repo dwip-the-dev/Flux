@@ -746,9 +746,9 @@ object Http {
             val reqBody = when {
                 currentMethod == "GET" || currentMethod == "HEAD" -> null
                 currentBytes != null ->
-                    currentBytes!!.toRequestBody(contentType.toMediaTypeOrNull())
+                    currentBytes.toRequestBody(contentType.toMediaTypeOrNull())
                 currentBody != null ->
-                    currentBody!!.toRequestBody(contentType.toMediaTypeOrNull())
+                    currentBody.toRequestBody(contentType.toMediaTypeOrNull())
                 else -> "".toRequestBody(null)
             }
             val reqBuilder = Request.Builder()
