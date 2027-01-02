@@ -380,7 +380,6 @@ object WebSetupTransfer {
                         "playerAudioConfig",
                         JSONObject().apply {
                             put("delayMs", ac.clampedDelayMs())
-                            put("nightMode", ac.nightMode)
                         }
                     )
                 }

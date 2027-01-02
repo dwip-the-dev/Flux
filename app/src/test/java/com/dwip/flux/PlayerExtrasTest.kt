@@ -281,10 +281,9 @@ class PlayerExtrasTest {
     // ---------- PlayerAudioConfig ----------
 
     @Test
-    fun `audio config defaults have no delay and no night mode`() {
+    fun `audio config defaults have no delay`() {
         val config = PlayerAudioConfig.DEFAULT
         assertEquals(0, config.delayMs)
-        assertFalse(config.nightMode)
         assertEquals(0, config.clampedDelayMs())
         assertEquals(0.0, config.delaySec, 0.0)
         assertEquals(PlayerAudioConfig(), config)
@@ -775,8 +774,7 @@ class PlayerExtrasTest {
         assertEquals(-2.0, PlayerAudioConfig(delayMs = -5000).delaySec, 0.0)
         assertEquals(2.0, PlayerAudioConfig(delayMs = 5000).delaySec, 0.0)
         assertEquals(0.25, PlayerAudioConfig(delayMs = 250).delaySec, 0.0)
-        assertEquals(-0.25, PlayerAudioConfig(delayMs = -250, nightMode = true).delaySec, 0.0)
-        assertTrue(PlayerAudioConfig(delayMs = 100, nightMode = true).nightMode)
+        assertEquals(-0.25, PlayerAudioConfig(delayMs = -250).delaySec, 0.0)
     }
 
     // ---------- SleepTimerPolicy ----------

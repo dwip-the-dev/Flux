@@ -108,7 +108,7 @@ class WebSetupTransferTest {
                 cloudStreamEnabled = true,
                 sourceToggles = mapOf("yts" to true, "archive" to false),
                 subtitleStyle = SubtitleStyleConfig(fontSizeSp = 22f, bold = true),
-                playerAudioConfig = PlayerAudioConfig(delayMs = -100, nightMode = true),
+                playerAudioConfig = PlayerAudioConfig(delayMs = -100),
             ),
             watchlist = listOf(
                 MediaItem(

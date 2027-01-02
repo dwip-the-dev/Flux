@@ -75,7 +75,6 @@ export interface SubtitleStyleConfig {
 
 export interface PlayerAudioConfig {
   delayMs?: number;
-  nightMode?: boolean;
 }
 
 export interface ProviderUrlsConfig {

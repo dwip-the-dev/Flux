@@ -846,10 +846,6 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
 
     fun applyAudioConfig(config: PlayerAudioConfig) = exec {
         mpv.setPropertyDouble("audio-delay", if (config.delaySec.isFinite()) config.delaySec else 0.0)
-        mpv.setPropertyString(
-            "af",
-            if (config.nightMode) "dynaudnorm=f=250:g=15:p=0.95:m=30:s=1" else ""
-        )
     }
 
     fun readChapters(durationMs: Long): List<PlayerChapter> {

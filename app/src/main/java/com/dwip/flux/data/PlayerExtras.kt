@@ -186,15 +186,14 @@ object StillWatchingPolicy {
 }
 
 /**
- * Audio delay / night-mode settings for the player. [delayMs] is the raw
+ * Audio delay / ambient-light settings for the player. [delayMs] is the raw
  * user setting; engines always consume the clamped [clampedDelayMs] /
  * [delaySec] values so an out-of-range persisted value can never reach mpv
- * (`audio-delay`) or ExoPlayer. Field names are part of the persistence
- * contract — keep them exactly `delayMs` / `nightMode`.
+ * (`audio-delay`) or ExoPlayer. Field name `delayMs` is part of the
+ * persistence contract — keep it exactly.
  */
 data class PlayerAudioConfig(
     val delayMs: Int = 0,
-    val nightMode: Boolean = false,
     val ambientLight: Boolean = false,
 ) {
     fun clampedDelayMs(): Int = delayMs.coerceIn(-2000, 2000)

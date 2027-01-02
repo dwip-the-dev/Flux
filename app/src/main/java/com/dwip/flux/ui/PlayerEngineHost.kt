@@ -311,7 +311,7 @@ internal fun PlayerEngineHost(
         initialVibrance = 0.35f,
         initialFlickerReduction = 35,
         initialIsOledMode = false,
-        initialCropLetterbox = true,
+        initialCropLetterbox = false,
         initialDirectionalBlur = true,
     )
     LaunchedEffect(ambientLightEnabled, lanCastUi.running, lanCastUi.pcConnected, lanCastUi.pcPlaying,
