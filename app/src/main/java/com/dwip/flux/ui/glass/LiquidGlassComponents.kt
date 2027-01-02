@@ -1,7 +1,5 @@
 package com.dwip.flux.ui.glass
 
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
@@ -54,7 +52,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Shader
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
@@ -1040,10 +1040,8 @@ fun LiquidBottomTabs(
                     // drawBackdrop — apply an Android RenderEffect directly so
                     // the pill still frosts its content.
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        val r = with(density) { glassSpec.blurRadius.coerceAtLeast(12f).toPx() }
-                        renderEffect = RenderEffect.createBlurEffect(
-                            r / 2f, r / 2f, Shader.TileMode.CLAMP,
-                        )
+                        val b = glassSpec.blurRadius.coerceAtLeast(12f) / 2f
+                        renderEffect = RenderEffect.createBlurEffect(b, b, Shader.TileMode.CLAMP)
                     }
                 }
                 .height(56.dp)
