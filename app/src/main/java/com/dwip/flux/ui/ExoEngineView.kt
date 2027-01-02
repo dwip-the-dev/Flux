@@ -287,7 +287,6 @@ private class RoutingDataSource(
 @Composable
 internal fun ExoEngineView(
     ambientBackdrop: AmbientBackdropView? = null,
-    videoAspect: Float = 16f / 9f,
     url: String,
     isHls: Boolean,
     headers: Map<String, String>,
@@ -862,13 +861,10 @@ internal fun ExoEngineView(
                 )
             }
         },
-        // Size the SurfaceView to the actual video aspect ratio so Exo does
-        // NOT paint opaque black letterbox bars over the ambient backdrop.
-        // The surrounding space is transparent, letting the AGSL glow fill
-        // all four edges (top, bottom, left, right).
-        modifier = Modifier
-            .fillMaxSize()
-            .aspectRatio(videoAspect.coerceIn(0.3f, 4f)),
+        // Keep the video view full-size and stable (no aspect-driven resizing
+        // that makes the picture jump). AmbientLight's cropLetterbox clips the
+        // detected black bars off the surface so the glow fills the bars.
+        modifier = Modifier.fillMaxSize(),
     )
     androidx.compose.runtime.DisposableEffect(playerViewRef, ambientBackdrop) {
         val sv = playerViewRef?.videoSurfaceView as? SurfaceView
