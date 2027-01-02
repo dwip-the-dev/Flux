@@ -22,15 +22,22 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
@@ -48,14 +55,19 @@ import kotlin.math.roundToInt
 import kotlin.coroutines.resume
 
 /**
- * Ambilight-style glow around the video (videoglow / video-ambilight style).
+ * Ambilight-style glow around the video.
  *
- * The overlay samples the visible picture rect (from the real display aspect
- * reported by the engine — e.g. 2.39:1 for letterboxed content) at a tiny
- * resolution, draws it scaled slightly past the picture rect and blurred, and
- * masks out ONLY the picture itself. The result is a seamless glow flowing
- * from the picture into the black bars on all four sides, with no hard seam
- * and no per-frame geometry changes (no flicker).
+ * Two presets (Settings → Appearance → Ambient light):
+ *  - Subtle (default): the classic full-window blur glow stretched across the
+ *    whole overlay (all four sides, no aspect guesswork).
+ *  - Cinema ("insane" mode, [cinema] = true): a HDR-punch pipeline —
+ *    perimeter ring sampled from the ACTIVE PICTURE RECT (never the black
+ *    letterbox bars), peak-weighted zone colors, saturation boost + skin-tone
+ *    damping + dark-floor, directional anisotropic radial light cones with
+ *    tight bezel cores and exponential atmospheric wash, anamorphic stretch,
+ *    sub-pixel motion drift (momentum bleed), scene-cut 150 ms crossfade,
+ *    fast-attack/medium-decay smoothing, audio-coupled sub-bass bloom and
+ *    high-frequency shimmer, inner contact-shadow vignette, and dithering.
  *
  * Brightness & sensitivity come from Appearance → Ambient light.
  */
@@ -65,6 +77,9 @@ internal fun AmbientLightOverlay(
     modifier: Modifier = Modifier,
     resizeMode: Int = RESIZE_FIT,
     videoAspect: Float = 16f / 9f,
+    cinema: Boolean = false,
+    controlsVisible: Boolean = false,
+    subtitlesVisible: Boolean = false,
 ) {
     val appearance = LocalAppearance.current
     val brightness = appearance.ambientBrightness
@@ -74,7 +89,17 @@ internal fun AmbientLightOverlay(
     val window = remember(view) { view.context.findActivityWindow() }
     val canSample = window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
     var sizePx by remember { mutableStateOf(IntArray(2)) }
+
+    // Subtle (classic) state: one full-window blurred image.
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+
+    // Cinema state: 16 perimeter zone colors (0..15) + audio energies.
+    val zones = remember { IntArray(16) }
+    var zoneTick by remember { mutableStateOf(0) }
+    var subBass by remember { mutableStateOf(0f) }
+    var highFreq by remember { mutableStateOf(0f) }
+    var motionX by remember { mutableStateOf(0f) }
+    var motionY by remember { mutableStateOf(0f) }
 
     val masterAlpha by animateFloatAsState(
         targetValue = if (enabled) 1f else 0f,
@@ -84,7 +109,12 @@ internal fun AmbientLightOverlay(
     val bright = brightness.coerceIn(0f, 100f) / 100f
     val sensitive = sensitivity.coerceIn(0f, 100f) / 100f
 
-    LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1], resizeMode, videoAspect) {
+    // Audio tap only while cinema + enabled + resumed.
+    LaunchedEffect(cinema, enabled) {
+        if (cinema && enabled) AmbientAudioTap.start() else AmbientAudioTap.stop()
+    }
+
+    LaunchedEffect(enabled, cinema, canSample, sizePx[0], sizePx[1], resizeMode, videoAspect) {
         if (!enabled || !canSample) {
             frame = null
             return@LaunchedEffect
@@ -93,25 +123,77 @@ internal fun AmbientLightOverlay(
         val h = sizePx[1]
         if (w <= 0 || h <= 0) return@LaunchedEffect
 
-        val fullFrame = Rect(0, 0, w, h)
-        while (isActive) {
-            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                val targetWindow = view.context.findActivityWindow()
-                if (targetWindow != null) {
-                    // Sample the WHOLE window: the glow is then stretched across
-                    // the entire overlay, so it spills to all four edges (top and
-                    // bottom included) without aspect-ratio guesswork.
-                    val sampled = withContext(Dispatchers.Main) {
-                        samplePicture(targetWindow, fullFrame)
+        if (!cinema) {
+            // ----- Subtle: full-window sample stretched across the overlay
+            val fullFrame = Rect(0, 0, w, h)
+            while (isActive) {
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    val targetWindow = view.context.findActivityWindow()
+                    if (targetWindow != null) {
+                        val sampled = withContext(Dispatchers.Main) {
+                            samplePicture(targetWindow, fullFrame)
+                        }
+                        if (sampled != null) {
+                            frame = if (sensitive > 0.01f) brightenFrame(sampled, sensitive) else sampled
+                        }
                     }
-                    if (sampled != null) {
-                        frame = if (sensitive > 0.01f) brightenFrame(sampled, sensitive) else sampled
-                    }
-                    // sampled == null (paused/secure frame): keep the previous
-                    // frame so the glow stays visible.
                 }
+                delay(33L)
             }
-            delay(33L)
+        } else {
+            // ----- Cinema: sample the ACTIVE PICTURE RECT only
+            val smoothers = Array(16) { AmbientLightEngine.ColorSmoother() }
+            val cutDetector = AmbientLightEngine.SceneCutDetector()
+            var prevLuma = FloatArray(0)
+            while (isActive) {
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    val targetWindow = view.context.findActivityWindow()
+                    if (targetWindow != null) {
+                        val rw = sizePx[0]
+                        val rh = sizePx[1]
+                        val video = videoBounds(rw, rh, resizeMode, videoAspect)
+                        // Downsample the picture rect to a 64×36 proxy buffer.
+                        val proxyW = 64
+                        val proxyH = 36
+                        val pixels = withContext(Dispatchers.Main) {
+                            sampleProxy(targetWindow, video, proxyW, proxyH)
+                        }
+                        if (pixels != null) {
+                            // Sample the 16 perimeter zones from the proxy.
+                            val ring = AmbientLightEngine.ringZones(0, 0, proxyW, proxyH)
+                            val samples = IntArray(ring.size)
+                            for (i in ring.indices) {
+                                samples[i] = AmbientLightEngine.sampleZone(pixels, proxyW, ring[i])
+                            }
+                            // Scene-cut detection first: a hard cut switches the
+                            // smoother to a 150 ms linear crossfade.
+                            val luma = AmbientLightEngine.meanLuma(pixels)
+                            val isCut = cutDetector.update(luma)
+                            // Grade + temporal smoothing per zone.
+                            var anyChange = false
+                            for (i in 0 until minOf(zones.size, samples.size)) {
+                                val t = AmbientLightEngine.gradeColor(samples[i], if (sensitive > 0.01f) 1.45f + sensitive * 0.25f else 1.55f)
+                                val next = smoothers[i].step(t, cut = isCut)
+                                if (next != zones[i]) { zones[i] = next; anyChange = true }
+                            }
+                            if (anyChange) zoneTick++
+                            // Motion (momentum bleed): mean luma grid 16×9.
+                            val grid = lumaGrid(pixels, 16, 9)
+                            if (prevLuma.size == grid.size) {
+                                val flow = AmbientLightEngine.opticalFlow(prevLuma, grid, 16, 9)
+                                var fx = 0f; var fy = 0f
+                                for (i in 0 until flow.size / 2) { fx += flow[i * 2]; fy += flow[i * 2 + 1] }
+                                motionX = (motionX * 0.7f + fx * 0.3f).coerceIn(-1f, 1f)
+                                motionY = (motionY * 0.7f + fy * 0.3f).coerceIn(-1f, 1f)
+                            }
+                            prevLuma = grid
+                        }
+                        subBass = AmbientAudioState.subBass
+                        highFreq = AmbientAudioState.highFreq
+                    }
+                }
+                delay(33L)
+            }
         }
     }
 
@@ -119,7 +201,6 @@ internal fun AmbientLightOverlay(
 
     val blurEffect = remember(sizePx[0], sizePx[1]) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Clamp: the glow runs right to the screen edges — no edge fade-out.
             BlurEffect(80f, 80f, TileMode.Clamp)
         } else null
     }
@@ -132,16 +213,174 @@ internal fun AmbientLightOverlay(
                     sizePx = intArrayOf(coords.size.width, coords.size.height)
                 }
             }
-            .graphicsLayer { renderEffect = blurEffect },
+            .then(
+                if (!cinema) Modifier.graphicsLayer { renderEffect = blurEffect } else Modifier,
+            ),
     ) {
-        if ((!enabled && masterAlpha <= 0.001f) || currentFrame == null) return@Canvas
+        if ((!enabled && masterAlpha <= 0.001f)) return@Canvas
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
         val picture = videoBoundsPx(w, h, resizeMode, videoAspect)
-        drawFullScreenGlow(currentFrame, picture, masterAlpha, bright)
+        if (!cinema) {
+            if (currentFrame != null) drawFullScreenGlow(currentFrame, picture, masterAlpha, bright)
+        } else {
+            // force recomposition-dependent redraws on zone changes
+            if (zoneTick >= 0) {
+                drawCinemaGlow(
+                    video = picture,
+                    zones = zones,
+                    masterAlpha = masterAlpha,
+                    bright = bright,
+                    subBass = subBass,
+                    highFreq = highFreq,
+                    motionX = motionX,
+                    motionY = motionY,
+                    controlsVisible = controlsVisible,
+                    subtitlesVisible = subtitlesVisible,
+                )
+            }
+        }
     }
 }
+
+// --------------------------------------------------------------- cinema glow
+
+/**
+ * Draws the Cinema preset: 16 perimeter zone light cones (annotated per side)
+ * as anisotropic radial gradients extending outward from the active video
+ * rect across the whole viewport, plus a contact-shadow vignette around the
+ * picture edge.
+ */
+private fun DrawScope.drawCinemaGlow(
+    video: Rect,
+    zones: IntArray,
+    masterAlpha: Float,
+    bright: Float,
+    subBass: Float,
+    highFreq: Float,
+    motionX: Float,
+    motionY: Float,
+    controlsVisible: Boolean,
+    subtitlesVisible: Boolean,
+) {
+    val vx = video.left.toFloat()
+    val vy = video.top.toFloat()
+    val vw = video.width().toFloat()
+    val vh = video.height().toFloat()
+    if (vw <= 0f || vh <= 0f) return
+    val w = size.width
+    val h = size.height
+
+    val masterBase = masterAlpha * (0.45f + bright * 0.55f)
+    val bassR = AmbientLightEngine.subBassRadiusScale(subBass)
+    val shimmer = AmbientLightEngine.transientShimmer(1f, highFreq)
+
+    // Zone side order from AmbientLightEngine.ringZones: for each i 0..3:
+    // [top, bottom, left, right] -> zones[0..3]=top, [4..7]=bottom,
+    // [8..11]=left, [12..15]=right.
+    fun zoneColor(idx: Int): Color {
+        val c = zones[idx.coerceIn(0, zones.size - 1)]
+        return Color(c)
+    }
+
+    // HUD/subtitle auto-fade: dim the bottom edge ~40% when controls or
+    // subtitles are visible.
+    val bottomDim = if (controlsVisible || subtitlesVisible) 0.6f else 1f
+
+    // Anamorphic: horizontal cones are 1.5× wider than vertical.
+    val hStretch = AmbientLightEngine.HORIZONTAL_STRETCH
+    val vTuck = AmbientLightEngine.VERTICAL_TUCK
+
+    drawIntoCanvas { canvas ->
+        val native = canvas.nativeCanvas
+        val save = native.save()
+        // Mask out the picture itself — glow only in the margins.
+        val path = android.graphics.Path().apply {
+            fillType = android.graphics.Path.FillType.EVEN_ODD
+            addRect(0f, 0f, w, h, android.graphics.Path.Direction.CW)
+            addRect(vx, vy, vx + vw, vy + vh, android.graphics.Path.Direction.CW)
+        }
+        native.clipPath(path)
+
+        // Each side gets 4 cones from its 4 zones. Radial gradient from the
+        // zone center on the picture edge outward: tight bright core + wide
+        // exponential wash via a multi-stop radial gradient.
+        val stopCount = 5
+        fun cone(zoneIdx: Int, cx: Float, cy: Float, spread: Float, reachX: Float, reachY: Float, alphaScale: Float) {
+            val c = zoneColor(zoneIdx)
+            val alpha = (masterBase * alphaScale * (1f + shimmer)).coerceIn(0f, 1f)
+            if (alpha <= 0.002f) return
+            val colors = IntArray(stopCount) { i ->
+                val t = i / (stopCount - 1f)
+                // smooth falloff: bright core near the edge, long tail
+                val a = kotlin.math.exp((-3.2f * t).toDouble()).toFloat()
+                val col = android.graphics.Color.argb(
+                    (a * alpha * 255f).roundToInt().coerceIn(0, 255),
+                    (c.red * 255f).roundToInt().coerceIn(0, 255),
+                    (c.green * 255f).roundToInt().coerceIn(0, 255),
+                    (c.blue * 255f).roundToInt().coerceIn(0, 255),
+                )
+                col
+            }
+            val positions = FloatArray(stopCount) { i -> i / (stopCount - 1f) }
+            val shader = android.graphics.RadialGradient(cx, cy, reachX, colors, positions, android.graphics.Shader.TileMode.CLAMP)
+            val paint = android.graphics.Paint().apply {
+                this.shader = shader
+                isAntiAlias = true
+                isDither = true
+                this.alpha = 255
+            }
+            native.drawRect(cx - reachX, cy - reachY, cx + reachX, cy + reachY, paint)
+        }
+
+        // --- top edge cones (zones 0..3)
+        val topConeAlpha = 0.95f
+        for (i in 0 until 4) {
+            val cx = vx + vw * (i + 0.5f) / 4f + motionX * vw * 0.02f
+            val cy = vy
+            val reach = (vy + h * 0.35f) * bassR
+            cone(i, cx, cy, vw / 4f, reach * hStretch, reach * 0.9f, topConeAlpha)
+        }
+        // --- bottom edge cones (zones 4..7)
+        for (i in 0 until 4) {
+            val cx = vx + vw * (i + 0.5f) / 4f - motionX * vw * 0.02f
+            val cy = vy + vh
+            val reach = ((h - (vy + vh)) + h * 0.35f) * bassR
+            cone(4 + i, cx, cy, vw / 4f, reach * hStretch, reach * 0.9f, bottomDim)
+        }
+        // --- left edge cones (zones 8..11)
+        for (i in 0 until 4) {
+            val cx = vx
+            val cy = vy + vh * (i + 0.5f) / 4f + motionY * vh * 0.02f
+            val reach = vw * 0.45f * bassR
+            cone(8 + i, cx, cy, vh / 4f, reach, reach * vTuck, 0.95f)
+        }
+        // --- right edge cones (zones 12..15)
+        for (i in 0 until 4) {
+            val cx = vx + vw
+            val cy = vy + vh * (i + 0.5f) / 4f - motionY * vh * 0.02f
+            val reach = (w - (vx + vw) + vw * 0.45f) * bassR
+            cone(12 + i, cx, cy, vh / 4f, reach, reach * vTuck, 0.95f)
+        }
+
+        // --- 2.5D depth: soft contact shadow hugging the picture edge
+        val shadowW = 8f
+        val shadowPaint = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = shadowW * 2f
+            isAntiAlias = true
+            isDither = true
+            color = android.graphics.Color.argb((0.18f * masterAlpha * 255f).roundToInt().coerceIn(0, 255), 0, 0, 0)
+            maskFilter = android.graphics.BlurMaskFilter(shadowW * 1.6f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+        }
+        native.drawRect(vx, vy, vx + vw, vy + vh, shadowPaint)
+
+        native.restoreToCount(save)
+    }
+}
+
+// --------------------------------------------------------------- helpers
 
 private fun videoBounds(w: Int, h: Int, resizeMode: Int, videoAspect: Float): Rect {
     val aspect = videoAspect.takeIf { it > 0.1f && it < 10f } ?: (16f / 9f)
@@ -169,12 +408,27 @@ private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int, videoAspect: Floa
     videoAspect,
 )
 
+/** Luma grid (cols×rows) of a proxy pixel buffer — used for motion vectors. */
+private fun lumaGrid(pixels: IntArray, cols: Int, rows: Int): FloatArray {
+    val out = FloatArray(cols * rows)
+    val pw = 64
+    for (y in 0 until rows) {
+        for (x in 0 until cols) {
+            val px = x * pw / cols
+            val py = y * 36 / rows
+            val idx = (py * pw + px).coerceIn(0, pixels.size - 1)
+            out[y * cols + x] = AmbientLightEngine.luma(pixels[idx])
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------ Subtle (classic) glow draw
+
 /**
- * Full-screen ambient glow: the sampled frame (whole window, so it carries the
- * content of all four edges) is stretched across the entire overlay — the
- * whole screen including the letterbox bars — at a slight overfill, then
- * blurred and drawn with the picture rect masked out. One simple scale for all
- * edges: no per-aspect geometry, no seams, glow reaches top/bottom/left/right.
+ * Subtle preset: the sampled whole-window frame stretched across the entire
+ * overlay at 6% overfill, blurred (80f, Clamp) by the graphicsLayer, with the
+ * picture rect masked out. One scale for all edges.
  */
 private fun DrawScope.drawFullScreenGlow(
     frame: ImageBitmap,
@@ -188,65 +442,12 @@ private fun DrawScope.drawFullScreenGlow(
     val vh = video.height().toFloat()
     if (vw <= 0f || vh <= 0f) return
 
-    // Stretch the whole-window sample to the whole overlay (slight overfill so
-    // the blur falloff lands off-screen — no dark edge fade).
     val over = 1.06f
     val drawW = size.width * over
     val drawH = size.height * over
     val dx = -(drawW - size.width) / 2f
     val dy = -(drawH - size.height) / 2f
 
-    // Feather the mask slightly inside the picture so the glow melts into the
-    // picture's rim instead of a hard cut.
-    val inset = minOf(vw, vh) * 0.03f
-    drawIntoCanvas { canvas ->
-        val native = canvas.nativeCanvas
-        val path = android.graphics.Path().apply {
-            fillType = android.graphics.Path.FillType.EVEN_ODD
-            addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
-            addRect(vx + inset, vy + inset, vx + vw - inset, vy + vh - inset, android.graphics.Path.Direction.CW)
-        }
-        val save = native.save()
-        native.clipPath(path)
-        drawImage(
-            image = frame,
-            srcOffset = IntOffset.Zero,
-            srcSize = IntSize(frame.width, frame.height),
-            dstOffset = IntOffset(dx.roundToInt(), dy.roundToInt()),
-            dstSize = IntSize(
-                drawW.roundToInt().coerceAtLeast(1),
-                drawH.roundToInt().coerceAtLeast(1),
-            ),
-            alpha = (masterAlpha * (0.35f + bright * 0.75f)).coerceIn(0f, 1f),
-            filterQuality = FilterQuality.Low,
-        )
-        native.restoreToCount(save)
-    }
-}
-
-private fun DrawScope.drawVideoGlow(
-    frame: ImageBitmap,
-    video: Rect,
-    masterAlpha: Float,
-    bright: Float,
-) {
-    val vx = video.left.toFloat()
-    val vy = video.top.toFloat()
-    val vw = video.width().toFloat()
-    val vh = video.height().toFloat()
-    if (vw <= 0f || vh <= 0f) return
-
-    // Overfill the screen so the blur's falloff happens off-screen and the
-    // glow flows seamlessly into the bars (no black fade at the edges).
-    val scaleX = maxOf(1.15f, (size.width / vw) * 1.15f)
-    val scaleY = maxOf(1.15f, (size.height / vh) * 1.15f)
-    val drawW = vw * scaleX
-    val drawH = vh * scaleY
-    val dx = vx - (drawW - vw) / 2f
-    val dy = vy - (drawH - vh) / 2f
-
-    // Feather the mask slightly inside the picture so the glow melts into the
-    // picture's rim instead of a hard cut.
     val inset = minOf(vw, vh) * 0.03f
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
@@ -302,9 +503,6 @@ private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
 
 /**
  * Captures the whole window at a small resolution (long edge ~160 px).
- * Sampling the full window (not just the picture rect) means the glow covers
- * all four sides of the frame — top/bottom letterbox bars included — without
- * having to guess the picture geometry from an aspect ratio.
  */
 private suspend fun samplePicture(window: Window, picture: Rect): ImageBitmap? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
@@ -333,6 +531,41 @@ private suspend fun samplePicture(window: Window, picture: Rect): ImageBitmap? {
             return null
         }
         bmp.asImageBitmap()
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/**
+ * Captures the active picture rect into a [pw]×[ph] proxy ARGB buffer.
+ * Returns null while the frame is not available (paused/secure).
+ */
+private suspend fun sampleProxy(window: Window, picture: Rect, pw: Int, ph: Int): IntArray? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+    if (picture.width() <= 0 || picture.height() <= 0) return null
+    return try {
+        val bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+        val code = withTimeoutOrNull(350L) {
+            suspendCancellableCoroutine<Int> { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                cont.invokeOnCancellation { runCatching { bmp.recycle() } }
+                try {
+                    PixelCopy.request(window, picture, bmp, { result ->
+                        if (cont.isActive) cont.resume(result)
+                    }, handler)
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(PixelCopy.ERROR_SOURCE_INVALID)
+                }
+            }
+        } ?: PixelCopy.ERROR_SOURCE_INVALID
+        if (code != PixelCopy.SUCCESS) {
+            runCatching { bmp.recycle() }
+            return null
+        }
+        val out = IntArray(pw * ph)
+        bmp.getPixels(out, 0, pw, 0, 0, pw, ph)
+        runCatching { bmp.recycle() }
+        out
     } catch (_: Throwable) {
         null
     }

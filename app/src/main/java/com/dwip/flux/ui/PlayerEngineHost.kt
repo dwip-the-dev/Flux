@@ -509,6 +509,9 @@ internal fun PlayerEngineHost(
                 videoAspect = selectedVideoFormat?.let { f ->
                     if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
                 } ?: (16f / 9f),
+                cinema = LocalAppearance.current.ambientCinema,
+                controlsVisible = false,
+                subtitlesVisible = activeExternalSub != null,
             )
     }
 }
