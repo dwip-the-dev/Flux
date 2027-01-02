@@ -17,21 +17,21 @@ class BugReportLinksTest {
         assertTrue(url.contains("title=%5BBug%5D%3A"))
         assertTrue(url.contains("labels=bug"))
         // The body asks the pinpoint questions.
-        assertTrue(has(url, "What%20happened"))
-        assertTrue(has(url, "Steps%20to%20reproduce"))
-        assertTrue(has(url, "Screenshots"))
-        assertTrue(has(url, "Device%20%26%20Android"))
-        assertTrue(has(url, "Flux%20version"))
-        assertTrue(has(url, "Pixel%208"))
-        assertTrue(has(url, "Android%2015"))
-        assertTrue(has(url, "1.1.0"))
+        assertTrue(hasText(url, "What%20happened"))
+        assertTrue(hasText(url, "Steps%20to%20reproduce"))
+        assertTrue(hasText(url, "Screenshots"))
+        assertTrue(hasText(url, "Device%20%26%20Android"))
+        assertTrue(hasText(url, "Flux%20version"))
+        assertTrue(hasText(url, "Pixel%208"))
+        assertTrue(hasText(url, "Android%2015"))
+        assertTrue(hasText(url, "1.1.0"))
     }
 
     @Test
     fun `empty inputs fall back to placeholders`() {
         val url = BugReportLinks.newBugReportUrl()
-        assertTrue(has(url, "e.g.%20Pixel%208"))
-        assertTrue(has(url, "e.g.%201.1.0"))
+        assertTrue(hasText(url, "e.g.%20Pixel%208"))
+        assertTrue(hasText(url, "e.g.%201.1.0"))
     }
 
     @Test
@@ -47,6 +47,6 @@ class BugReportLinksTest {
         assertTrue(encoded.contains("%26"))
     }
 
-    private fun it_containsAny(haystack: String, needle: String): Boolean =
+    private fun hasText(haystack: String, needle: String): Boolean =
         haystack.contains(needle, ignoreCase = true)
 }
