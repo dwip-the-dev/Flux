@@ -975,12 +975,58 @@ fun LiquidBottomTabs(
             )
         }
 
-        // Layer 3: active-tab pill drawn as a plain Compose surface (no
-        // drawBackdrop). In Blur/Opaque the backdrop-sampling pill showed the
-        // raw sharp thumbnail through it and read as an empty transparent hole
-        // over posters; a solid translucent pill (frosted white + rim + shadow)
-        // is clearly visible over any content in every style.
-        Box(
+        // Layer 3: active-tab pill.
+        //  - LIQUID_GLASS: backdrop-sampling pill with the lens refraction,
+        //    so the pill itself bends the content underneath (and keeps its
+        //    liquid feel while dragged).
+        //  - BLUR / OPAQUE: a plain Compose frosted pill (no backdrop
+        //    sampling — over posters it read as an empty transparent hole).
+        val pillModifier = if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
+            Modifier
+                .padding(horizontal = 4.dp)
+                .graphicsLayer {
+                    translationX = if (isLtr) drag.value * tabWidth + panelOffset
+                    else size.width - (drag.value + 1f) * tabWidth + panelOffset
+                }
+                .then(interactiveHighlight.gestureModifier)
+                .then(drag.modifier)
+                .drawBackdrop(
+                    backdrop = backdrop,
+                    shape = { RoundedCornerShape(100.dp) },
+                    effects = {
+                        vibrancy()
+                        lens(
+                            refractionHeight = glassSpec.refractionHeight.toPx() * 0.85f,
+                            refractionAmount = glassSpec.refractionAmount.toPx() * 0.85f,
+                            depthEffect = glassSpec.depthEffect,
+                            chromaticAberration = glassSpec.chromaticAberrationStrength >= 0.5f,
+                        )
+                    },
+                    highlight = {
+                        val p = drag.pressProgress
+                        Highlight.Ambient.copy(alpha = 0.55f + 0.45f * p)
+                    },
+                    shadow = {
+                        Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.22f * (0.4f + 0.6f * drag.pressProgress)))
+                    },
+                    innerShadow = {
+                        val p = drag.pressProgress
+                        InnerShadow(radius = 6.dp * p, alpha = p)
+                    },
+                    layerBlock = {
+                        scaleX = drag.scaleX
+                        scaleY = drag.scaleY
+                        val v = drag.velocity / 10f
+                        scaleX /= 1f - (v * 0.75f).fastCoerceIn(-0.2f, 0.2f)
+                        scaleY *= 1f - (v * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                    },
+                    onDrawSurface = {
+                        drawRect(Color.White.copy(alpha = 0.16f))
+                    },
+                )
+                .height(56.dp)
+                .fillMaxWidth(1f / safeTabsCount)
+        } else {
             Modifier
                 .padding(horizontal = 4.dp)
                 .graphicsLayer {
@@ -1009,8 +1055,9 @@ fun LiquidBottomTabs(
                     shape = RoundedCornerShape(100.dp),
                 )
                 .height(56.dp)
-                .fillMaxWidth(1f / safeTabsCount),
-        )
+                .fillMaxWidth(1f / safeTabsCount)
+        }
+        Box(pillModifier)
     }
 }
 

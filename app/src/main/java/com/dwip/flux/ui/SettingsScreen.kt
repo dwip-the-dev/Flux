@@ -452,7 +452,6 @@ fun SettingsScreen(
                 autoPlayBest = autoPlayBest,
                 autoPlayNextEpisode = autoPlayNextEpisode,
                 ambientLightEnabled = ambientLightEnabled,
-                ambientCinema = ambientCinema,
                 onAmbientLightChange = onAmbientLightChange,
                 engineMode = engineMode,
                 backdrop = backdrop,
