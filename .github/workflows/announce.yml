@@ -186,32 +186,19 @@ jobs:
 
       - name: Commit and push
         env:
-          # A classic PAT is required to update .github/workflows/announcement.json:
-          # GITHUB_TOKEN (a GitHub App) is blocked from touching files under
-          # .github/workflows/ without the `workflows` permission.
-          TOKEN: ${{ secrets.ANNOUNCE_PAT }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$TOKEN" ]; then
-            echo "::error::ANNOUNCE_PAT secret is not set."
-            exit 1
-          fi
-          # actions/checkout stores GITHUB_TOKEN in an included credentials
-          # config as http.https://github.com/.extraheader, which overrides
-          # URL credentials. Override that header explicitly with the PAT's
-          # Basic auth so the push is authenticated as the owner's PAT.
-          AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git config --local --unset-all http.https://github.com/.extraheader || true
-          for cfg in $(git config --get-all "includeIf.gitdir:$(pwd)/.git.path" 2>/dev/null || true); do
-            git config --file "$cfg" --unset-all http.https://github.com/.extraheader || true
-          done
           git config user.name "dwip-the-dev"
           git config user.email "dwipbiswas@yahoo.com"
-          git add .github/workflows/announcement.json fluxStream/announcement.json fluxWeb/shared/announcement.json
+          # Only push the generated feeds: GitHub blocks GITHUB_TOKEN from
+          # writing files under .github/workflows/, while the mirrors are the
+          # files actually served to the Android app, FluxWeb and FluxStream.
+          git add fluxStream/announcement.json fluxWeb/shared/announcement.json
           if git diff --cached --quiet; then
             echo "Announcement unchanged; nothing to publish."
             exit 0
           fi
           # [skip ci] makes GitHub skip Android CI / Qlty on this announce-only commit.
           git commit -m "announce: publish $(python3 -c 'import json;print(json.load(open("fluxStream/announcement.json"))["id"])') [skip ci]"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" push origin HEAD:main
+          git push origin HEAD:main
