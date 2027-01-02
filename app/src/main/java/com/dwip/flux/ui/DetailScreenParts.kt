@@ -800,9 +800,10 @@ internal fun FileReleaseGlassCard(
                         background = if (compat.compatible) Color(0xFF452414).copy(alpha = 0.85f) else Color(0xFF5A151B).copy(alpha = 0.90f),
                         contentColor = if (compat.compatible) Color(0xFFFFB86C) else Color(0xFFFF9B9B),
                     )
-                } ?: if (needsMpvHint) {
+                }
+                if (compat.warningBadge == null && needsMpvHint) {
                     SmallBadge("libmpv", Color(0xFF452414).copy(alpha = 0.85f), Color(0xFFFFB86C))
-                } else null
+                }
             }
         }
     }
