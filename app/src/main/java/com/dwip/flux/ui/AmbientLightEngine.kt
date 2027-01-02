@@ -62,10 +62,18 @@ internal object AmbientLightEngine {
         return t * t * (3f - 2f * t)
     }
 
-    /** Zone energy: smoothstep(0.18, 0.90, luma^2.2 * sat), 0 = no light. */
+    /**
+     * Zone energy: blackbody-weighted luma + saturation, dark-gated at 0.18.
+     * `luma^2.2 * sat` alone is < 0.18 for nearly every real frame (even a
+     * bright room), so it gated ALL ambient light off; the blended signal
+     * keeps dark scenes at zero while letting normal scenes emit a soft glow
+     * and bright saturated highlights spike to full bloom.
+     */
     fun zoneEnergy(luma: Float, sat: Float): Float {
-        val raw = luma.pow(2.2f) * sat.coerceIn(0f, 1f)
-        return smoothstep(DARK_GATE, PEAK_LUMA, raw)
+        val l = luma.coerceIn(0f, 1f)
+        val s = sat.coerceIn(0f, 1f)
+        val signal = (0.62f * l + 0.38f * s) * (0.55f + 0.45f * l.pow(1.5f))
+        return smoothstep(DARK_GATE, PEAK_LUMA, signal)
     }
 
     /** HDR grade: saturation boost, skin damping, steep dark floor. */

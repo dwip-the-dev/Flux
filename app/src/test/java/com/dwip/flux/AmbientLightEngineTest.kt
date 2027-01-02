@@ -11,6 +11,7 @@ class AmbientLightEngineTest {
     @Test
     fun `zone energy gates dark regions to zero`() {
         assertEquals(0f, AmbientLightEngine.zoneEnergy(0.05f, 0.2f), 0.0001f)
+        assertTrue("normal scene should emit soft light", AmbientLightEngine.zoneEnergy(0.45f, 0.35f) > 0.05f)
         assertTrue(AmbientLightEngine.zoneEnergy(0.95f, 0.9f) > 0.8f)
     }
 
