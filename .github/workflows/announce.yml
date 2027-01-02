@@ -184,6 +184,10 @@ jobs:
             echo "::error::ANNOUNCE_PAT secret is not set."
             exit 1
           fi
+          # actions/checkout sets an http.extraheader with GITHUB_TOKEN; it
+          # overrides URL credentials and GitHub still rejects the push as a
+          # GitHub App. Remove it so the PAT is actually used.
+          git config --unset-all http.https://github.com/.extraheader || true
           git remote set-url origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "dwip-the-dev"
           git config user.email "dwipbiswas@yahoo.com"
