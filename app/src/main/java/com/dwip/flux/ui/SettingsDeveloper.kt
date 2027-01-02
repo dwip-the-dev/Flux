@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,6 +41,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import android.os.Build
+import com.dwip.flux.ui.glass.LiquidGlassButton
 import com.dwip.flux.ui.glass.LiquidGlassCard
 import com.kashif_e.backdrop.Backdrop
 
@@ -78,6 +81,24 @@ internal fun DeveloperPanel(
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }
+    }
+
+    // Auto-fill what we can so the reporter doesn't have to look it up.
+    val deviceLabel = runCatching { "${Build.MANUFACTURER} ${Build.MODEL}".trim() }.getOrDefault("")
+    val androidLabel = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+    val versionLabel = runCatching {
+        val pm = context.packageManager
+        val info = pm.getPackageInfo(context.packageName, 0)
+        info.versionName.orEmpty()
+    }.getOrDefault("")
+
+    fun openBugReport() {
+        val url = BugReportLinks.newBugReportUrl(
+            version = versionLabel,
+            device = deviceLabel,
+            android = androidLabel,
+        )
+        openUrl(url)
     }
 
     LazyColumn(
@@ -176,6 +197,36 @@ internal fun DeveloperPanel(
                         subtitle = "dwip.is-a.dev",
                         onClick = { openUrl(PORTFOLIO_URL) },
                     )
+                }
+            }
+        }
+
+        item {
+            LiquidGlassCard(backdrop = backdrop, cornerRadius = 22.dp, lightweight = true) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Found a bug?", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Text(
+                        "Open a GitHub issue with a pre-filled form asking what happened, how to reproduce, screenshots and your device info.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                    )
+                    LiquidGlassButton(
+                        onClick = ::openBugReport,
+                        backdrop = backdrop,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Report a bug on GitHub", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
