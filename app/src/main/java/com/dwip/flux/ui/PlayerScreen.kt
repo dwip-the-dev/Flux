@@ -226,6 +226,7 @@ fun PlayerScreen(
     subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
     playerAudioConfig: PlayerAudioConfig = PlayerAudioConfig.DEFAULT,
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
+    onAmbientLightChange: ((Boolean) -> Unit)? = null,
     auddApiToken: String = "",
     preferredSubtitleLanguage: String = "en",
     // Global default language (blank = auto): top seeding priority for
@@ -2209,6 +2210,7 @@ fun PlayerScreen(
             aiSubtitleHintSeen = aiSubtitleHintSeen,
             onAiSubtitleHintSeen = onAiSubtitleHintSeen,
             onPlayerAudioConfigChange = onPlayerAudioConfigChange,
+            onAmbientLightChange = onAmbientLightChange,
             onSetPlayerDefaults = onSetPlayerDefaults,
             onSwitchOption = onSwitchOption,
             onSwitchSourceFile = onSwitchSourceFile,

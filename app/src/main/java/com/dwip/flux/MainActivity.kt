@@ -564,6 +564,7 @@ private fun FluxRoot(
                                 session = session,
                                 subtitleStyle = vm.subtitleStyle,
                                 playerAudioConfig = vm.playerAudioConfig,
+                                onAmbientLightChange = vm::setAmbientLightEnabled,
                                 auddApiToken = vm.auddApiToken,
                                 preferredSubtitleLanguage = vm.preferredSubtitleLanguage,
                                 defaultLanguage = vm.defaultLanguage,

@@ -249,6 +249,7 @@ showTrackPickerState: MutableState<Boolean>,
     aiSubtitleHintSeen: Boolean = true,
     onAiSubtitleHintSeen: () -> Unit = {},
     onPlayerAudioConfigChange: (PlayerAudioConfig) -> Unit = {},
+    onAmbientLightChange: ((Boolean) -> Unit)? = null,
     onSetPlayerDefaults: (String?, String?, Double, Int) -> Unit = { _, _, _, _ -> },
     onSwitchOption: (Int) -> Unit = {},
     onSwitchSourceFile: (FileLink, Long) -> Unit = { _, _ -> },
@@ -829,6 +830,12 @@ showTrackPickerState: MutableState<Boolean>,
                                         .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
                                         .clickable {
                                             val updated = playerAudioConfig.copy(ambientLight = !ambientOn)
+                                            // Route through the ViewModel's appearance toggle when
+                                            // wired so Settings stays in sync; fall back to the
+                                            // config callback otherwise.
+                                            if (onAmbientLightChange != null) {
+                                                onAmbientLightChange(!ambientOn)
+                                            }
                                             onPlayerAudioConfigChange(updated)
                                             controlsInteractionTick++
                                         }

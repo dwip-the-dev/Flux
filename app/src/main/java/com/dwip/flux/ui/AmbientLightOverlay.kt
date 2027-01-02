@@ -93,13 +93,16 @@ internal fun AmbientLightOverlay(
         val h = sizePx[1]
         if (w <= 0 || h <= 0) return@LaunchedEffect
 
+        val fullFrame = Rect(0, 0, w, h)
         while (isActive) {
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 val targetWindow = view.context.findActivityWindow()
                 if (targetWindow != null) {
-                    val picture = videoBounds(w, h, resizeMode, videoAspect)
+                    // Sample the WHOLE window: the glow is then stretched across
+                    // the entire overlay, so it spills to all four edges (top and
+                    // bottom included) without aspect-ratio guesswork.
                     val sampled = withContext(Dispatchers.Main) {
-                        samplePicture(targetWindow, picture)
+                        samplePicture(targetWindow, fullFrame)
                     }
                     if (sampled != null) {
                         frame = if (sensitive > 0.01f) brightenFrame(sampled, sensitive) else sampled
@@ -136,7 +139,7 @@ internal fun AmbientLightOverlay(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
         val picture = videoBoundsPx(w, h, resizeMode, videoAspect)
-        drawVideoGlow(currentFrame, picture, masterAlpha, bright)
+        drawFullScreenGlow(currentFrame, picture, masterAlpha, bright)
     }
 }
 
@@ -165,6 +168,61 @@ private fun videoBoundsPx(w: Float, h: Float, resizeMode: Int, videoAspect: Floa
     resizeMode,
     videoAspect,
 )
+
+/**
+ * Full-screen ambient glow: the sampled frame (whole window, so it carries the
+ * content of all four edges) is stretched across the entire overlay — the
+ * whole screen including the letterbox bars — at a slight overfill, then
+ * blurred and drawn with the picture rect masked out. One simple scale for all
+ * edges: no per-aspect geometry, no seams, glow reaches top/bottom/left/right.
+ */
+private fun DrawScope.drawFullScreenGlow(
+    frame: ImageBitmap,
+    video: Rect,
+    masterAlpha: Float,
+    bright: Float,
+) {
+    val vx = video.left.toFloat()
+    val vy = video.top.toFloat()
+    val vw = video.width().toFloat()
+    val vh = video.height().toFloat()
+    if (vw <= 0f || vh <= 0f) return
+
+    // Stretch the whole-window sample to the whole overlay (slight overfill so
+    // the blur falloff lands off-screen — no dark edge fade).
+    val over = 1.06f
+    val drawW = size.width * over
+    val drawH = size.height * over
+    val dx = -(drawW - size.width) / 2f
+    val dy = -(drawH - size.height) / 2f
+
+    // Feather the mask slightly inside the picture so the glow melts into the
+    // picture's rim instead of a hard cut.
+    val inset = minOf(vw, vh) * 0.03f
+    drawIntoCanvas { canvas ->
+        val native = canvas.nativeCanvas
+        val path = android.graphics.Path().apply {
+            fillType = android.graphics.Path.FillType.EVEN_ODD
+            addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
+            addRect(vx + inset, vy + inset, vx + vw - inset, vy + vh - inset, android.graphics.Path.Direction.CW)
+        }
+        val save = native.save()
+        native.clipPath(path)
+        drawImage(
+            image = frame,
+            srcOffset = IntOffset.Zero,
+            srcSize = IntSize(frame.width, frame.height),
+            dstOffset = IntOffset(dx.roundToInt(), dy.roundToInt()),
+            dstSize = IntSize(
+                drawW.roundToInt().coerceAtLeast(1),
+                drawH.roundToInt().coerceAtLeast(1),
+            ),
+            alpha = (masterAlpha * (0.35f + bright * 0.75f)).coerceIn(0f, 1f),
+            filterQuality = FilterQuality.Low,
+        )
+        native.restoreToCount(save)
+    }
+}
 
 private fun DrawScope.drawVideoGlow(
     frame: ImageBitmap,
@@ -243,7 +301,10 @@ private fun brightenFrame(src: ImageBitmap, sensitivity: Float): ImageBitmap {
 }
 
 /**
- * Captures the picture rect at a small resolution (long edge ~160 px).
+ * Captures the whole window at a small resolution (long edge ~160 px).
+ * Sampling the full window (not just the picture rect) means the glow covers
+ * all four sides of the frame — top/bottom letterbox bars included — without
+ * having to guess the picture geometry from an aspect ratio.
  */
 private suspend fun samplePicture(window: Window, picture: Rect): ImageBitmap? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
