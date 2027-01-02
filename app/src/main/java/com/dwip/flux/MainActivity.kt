@@ -965,7 +965,6 @@ private fun FluxRoot(
                                             onLockActiveProfileNow = vm::lockActiveProfileForSession,
                                             onAutoPlayNextEpisodeChange = vm::updateAutoPlayNextEpisode,
                                             ambientLightEnabled = vm.playerAudioConfig.ambientLight,
-                                            ambientCinema = vm.appearanceConfig.ambientCinema,
                                             onAmbientLightChange = vm::setAmbientLightEnabled,
                                             anonymousAnalyticsEnabled = vm.anonymousAnalyticsEnabled,
                                             onAnonymousAnalyticsChange = vm::updateAnonymousAnalytics,

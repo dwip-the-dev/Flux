@@ -984,6 +984,7 @@ fun LiquidBottomTabs(
         val pillModifier = if (glassSpec.style == GlassStyle.LIQUID_GLASS) {
             Modifier
                 .padding(horizontal = 4.dp)
+                .padding(2.dp)
                 .graphicsLayer {
                     translationX = if (isLtr) drag.value * tabWidth + panelOffset
                     else size.width - (drag.value + 1f) * tabWidth + panelOffset
@@ -991,7 +992,12 @@ fun LiquidBottomTabs(
                 .then(interactiveHighlight.gestureModifier)
                 .then(drag.modifier)
                 .drawBackdrop(
-                    backdrop = backdrop,
+                    backdrop = rememberCombinedBackdrop(
+                        backdrop,
+                        rememberBackdrop(tabsBackdrop) { drawBackdrop ->
+                            drawBackdrop()
+                        },
+                    ),
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
                         vibrancy()
@@ -1029,6 +1035,7 @@ fun LiquidBottomTabs(
         } else {
             Modifier
                 .padding(horizontal = 4.dp)
+                .padding(2.dp)
                 .graphicsLayer {
                     translationX = if (isLtr) drag.value * tabWidth + panelOffset
                     else size.width - (drag.value + 1f) * tabWidth + panelOffset
@@ -1038,7 +1045,7 @@ fun LiquidBottomTabs(
                 .clip(RoundedCornerShape(100.dp))
                 .background(
                     brush = if (glassSpec.style == GlassStyle.OPAQUE) {
-                        Brush.verticalGradient(colors = listOf(Color(0xFF2A2D38), Color(0xFF1E2029)))
+                        Brush.verticalGradient(colors = listOf(Color(0xFF3A3F4E), Color(0xFF232733)))
                     } else {
                         Brush.verticalGradient(
                             colors = listOf(

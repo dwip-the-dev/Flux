@@ -55,7 +55,6 @@ internal fun AppearancePanel(
     lowRamForLiquidGlass: Boolean,
     supportsBlur: Boolean,
     ambientLightEnabled: Boolean,
-    ambientCinema: Boolean = false,
     onAmbientLightChange: (Boolean) -> Unit,
     backdrop: Backdrop,
     onUpdate: (AppearanceConfig) -> Unit,
@@ -251,22 +250,6 @@ internal fun AppearancePanel(
                     }
                     if (ambientLightEnabled) {
                         SettingsHairline()
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Cinema mode", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                                Text(
-                                    "HDR-punch edge cones, motion bleed, scene-cut blends and audio-coupled bloom.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textMuted,
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            LiquidGlassToggle(
-                                checked = config.ambientCinema,
-                                onCheckedChange = { onUpdate(config.copy(ambientCinema = it)) },
-                                backdrop = backdrop,
-                            )
-                        }
                         GlassSliderRow(
                             title = "Glow brightness",
                             value = config.ambientBrightness,

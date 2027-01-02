@@ -45,8 +45,6 @@ data class AppearanceConfig(
     val ambientBrightness: Float = 60f,
     /** Ambient light glow sensitivity — how strongly it reacts to scene changes (0..100). */
     val ambientSensitivity: Float = 60f,
-    /** Ambient preset: false = Subtle (soft blur), true = Cinema (HDR punch + cones + audio). */
-    val ambientCinema: Boolean = false,
 ) {
     fun clamped(): AppearanceConfig = copy(
         blurStrength = blurStrength.coerceIn(0f, 100f),
