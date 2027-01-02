@@ -52,6 +52,11 @@ on:
           - all
           - ci
           - release
+      expires_in_hours:
+        description: "Hours before the notice expires (blank = keep existing expiry)"
+        required: false
+        type: string
+        default: ""
       announce_key:
         description: "ANNOUNCE_KEY password (repository secret)"
         required: true
@@ -138,6 +143,7 @@ jobs:
           IMPORTANT: ${{ inputs.important }}
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
           AUDIENCE: ${{ inputs.audience }}
+          EXPIRES_IN_HOURS: ${{ inputs.expires_in_hours }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, datetime
@@ -165,6 +171,12 @@ jobs:
           data["id"] = now.strftime("%Y-%m-%dT%H:%M:%SZ") + "-announcement"
           data["publishedAt"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
           data["actionUrl"] = data.get("actionUrl") or "https://github.com/dwip-the-dev/Flux/releases/latest"
+          hours = (os.environ.get("EXPIRES_IN_HOURS") or "").strip()
+          if hours:
+              try:
+                  data["expiresAt"] = (now + datetime.timedelta(hours=float(hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
+              except ValueError:
+                  raise SystemExit("expires_in_hours must be a number")
           path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
           print("Prepared announcement:", data["id"])
           PY
