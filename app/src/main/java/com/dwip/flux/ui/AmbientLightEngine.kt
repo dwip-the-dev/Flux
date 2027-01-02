@@ -131,7 +131,10 @@ internal object AmbientLightEngine {
         if (w < 8 || h < 8) return out
         val zw = (w / 4).coerceAtLeast(2)
         val zh = (h / 4).coerceAtLeast(2)
-        val d = maxOf(2, minOf(zw, zh) / 2)
+        // Thin perimeter band (12% of the picture's short edge): only edge
+        // light is sampled, never the centre of the frame — real ambilight
+        // projects broad edge colors, not a recognizable copy of the video.
+        val d = maxOf(2, minOf(w, h) / 8)
         for (i in 0 until 4) {
             val tx = left + i * zw
             val tw = if (i == 3) right - tx else zw

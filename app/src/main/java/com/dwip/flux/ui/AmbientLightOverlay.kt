@@ -23,10 +23,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -48,29 +46,29 @@ import kotlin.math.roundToInt
 import kotlin.coroutines.resume
 
 /**
- * Ambient light — fills the WHOLE player background with a blurred, graded
- * glow from the video on all four edges (top, bottom, left, right).
+ * Ambient light — real ambilight, not a blurred copy of the video.
  *
- * Why the top/bottom bars were previously black: many streams bake the
- * letterbox into the video frame, so the engine's coded display aspect (16:9)
- * does not describe the visible 2.39:1 picture. Sampling by that aspect read
- * the baked-in black bars as "picture" — and masked them out of the glow.
- *
- * Fix: capture a tiny proxy of the whole player (96×54), detect the ACTUAL
- * visible picture bounds from its rows/columns (longest contiguous run of
- * majority-lit rows/cols), and only commit a new rect after it stays stable
- * for 8 consecutive frames (so controls / seek bar never cause flicker).
- * The proxy is cropped to that rect, HDR-graded via [AmbientLightEngine], and
- * stretched across the ENTIRE overlay — including the top/bottom letterbox —
- * with the detected picture rect masked out (feathered rim, 6% overfill,
- * 80px Clamp blur).
+ * Pipeline (all four edges: top, bottom, left, right):
+ *  1. Capture a tiny 96×54 proxy of the whole player via PixelCopy.
+ *  2. Detect the ACTUAL visible picture bounds (streams bake black letterbox
+ *     bars into the frame, so the coded aspect cannot be trusted). A candidate
+ *     rect is committed only after 8 stable frames (~260 ms) — no flicker.
+ *  3. Sample ONLY a thin perimeter band inside that rect (16 zones, 4 per
+ *     side) — never the centre of the picture, so small objects in the frame
+ *     cannot be recognized in the glow.
+ *  4. HDR-grade each zone color (vibrancy boost, skin-tone damping, dark floor).
+ *  5. Smooth temporally with fast attack / ~200 ms decay, plus a 150 ms linear
+ *     crossfade on hard scene cuts (luma jump > 0.35) so colors flow smoothly
+ *     instead of jumping around.
+ *  6. Project each zone as a broad anisotropic radial light cone extending
+ *     from the picture edge into the letterbox, blended together under a wide
+ *     blur — no shapes, just flowing colored light filling the whole player
+ *     background.
  */
 @Composable
 internal fun AmbientLightOverlay(
     enabled: Boolean,
     modifier: Modifier = Modifier,
-    resizeMode: Int = RESIZE_FIT,
-    videoAspect: Float = 16f / 9f,
 ) {
     val appearance = LocalAppearance.current
     val sensitivity = appearance.ambientSensitivity
@@ -80,8 +78,9 @@ internal fun AmbientLightOverlay(
     val window = remember(view) { view.context.findActivityWindow() }
     val canSample = window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
     var sizePx by remember { mutableStateOf(IntArray(2)) }
-    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
-    // Normalized detected picture rect (fractions of the proxy/window).
+
+    val zones = remember { IntArray(16) }
+    var zoneTick by remember { mutableStateOf(0) }
     var normRect by remember { mutableStateOf(floatArrayOf(0f, 0f, 1f, 1f)) }
 
     val masterAlpha by animateFloatAsState(
@@ -92,16 +91,15 @@ internal fun AmbientLightOverlay(
     val bright = brightness.coerceIn(0f, 100f) / 100f
     val sensitive = sensitivity.coerceIn(0f, 100f) / 100f
 
-    LaunchedEffect(enabled, videoAspect) {
-        // New source/aspect: start detection from scratch.
-        normRect = floatArrayOf(0f, 0f, 1f, 1f)
+    LaunchedEffect(enabled) {
+        if (enabled) {
+            normRect = floatArrayOf(0f, 0f, 1f, 1f)
+            zones.fill(0)
+        }
     }
 
     LaunchedEffect(enabled, canSample, sizePx[0], sizePx[1]) {
-        if (!enabled || !canSample) {
-            frame = null
-            return@LaunchedEffect
-        }
+        if (!enabled || !canSample) return@LaunchedEffect
         val w = sizePx[0]
         val h = sizePx[1]
         if (w <= 0 || h <= 0) return@LaunchedEffect
@@ -111,7 +109,8 @@ internal fun AmbientLightOverlay(
         var currentRect = floatArrayOf(0f, 0f, 1f, 1f)
         var candidate = currentRect
         var candidateFrames = 0
-        val boost = if (sensitive > 0.01f) 1.45f + sensitive * 0.25f else 1.55f
+        val smoothers = Array(16) { AmbientLightEngine.ColorSmoother(attackFrames = 3, decayFrames = 7, cutBlendFrames = 5) }
+        val cutDetector = AmbientLightEngine.SceneCutDetector(0.35f)
 
         while (isActive) {
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -122,36 +121,46 @@ internal fun AmbientLightOverlay(
                     }
                     if (pixels != null) {
                         val detected = detectPictureRect(pixels, pw, ph)
-                        if (rectClose(detected, candidate)) {
-                            candidateFrames++
-                        } else {
-                            candidate = detected
-                            candidateFrames = 1
-                        }
-                        // Commit only after 8 stable frames (~260 ms) — no flicker.
+                        if (rectClose(detected, candidate)) candidateFrames++
+                        else { candidate = detected; candidateFrames = 1 }
                         if (candidateFrames >= 8 && !rectClose(candidate, currentRect)) {
-                            currentRect = candidate
+                            currentRect = candidate.copyOf()
                             normRect = currentRect.copyOf()
                         }
-                        // Crop the proxy to the committed picture rect, grade it,
-                        // and stretch that single image across the full screen.
-                        val graded = cropAndGrade(pixels, pw, ph, currentRect, boost)
-                        frame = graded
+
+                        // Crop proxy to the detected picture, then sample the
+                        // thin perimeter edge ring only.
+                        val x0 = (currentRect[0] * pw).toInt().coerceIn(0, pw - 2)
+                        val y0 = (currentRect[1] * ph).toInt().coerceIn(0, ph - 2)
+                        val x1 = (currentRect[2] * pw).toInt().coerceIn(x0 + 2, pw)
+                        val y1 = (currentRect[3] * ph).toInt().coerceIn(y0 + 2, ph)
+                        val cw = x1 - x0
+                        val ch = y1 - y0
+                        val crop = IntArray(cw * ch)
+                        for (y in 0 until ch) {
+                            System.arraycopy(pixels, (y0 + y) * pw + x0, crop, y * cw, cw)
+                        }
+
+                        val ring = AmbientLightEngine.ringZones(0, 0, cw, ch)
+                        // Scene-cut detection on the picture's mean luma.
+                        val isCut = cutDetector.update(AmbientLightEngine.meanLuma(crop))
+                        val boost = if (sensitive > 0.01f) 1.45f + sensitive * 0.25f else 1.55f
+                        var changed = false
+                        for (i in 0 until minOf(zones.size, ring.size)) {
+                            val raw = AmbientLightEngine.sampleZone(crop, cw, ring[i])
+                            val graded = AmbientLightEngine.gradeColor(raw, boost)
+                            val next = smoothers[i].step(graded, cut = isCut)
+                            if (next != zones[i]) { zones[i] = next; changed = true }
+                        }
+                        if (changed) zoneTick++
                     }
-                    // pixels == null (paused/secure frame): keep last frame.
                 }
             }
             delay(33L)
         }
     }
 
-    val currentFrame = frame
-
-    val blurEffect = remember(sizePx[0], sizePx[1]) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            BlurEffect(80f, 80f, TileMode.Clamp)
-        } else null
-    }
+    val blurEffect = remember { BlurEffect(48f, 48f, TileMode.Clamp) }
 
     Canvas(
         modifier = modifier
@@ -163,7 +172,7 @@ internal fun AmbientLightOverlay(
             }
             .graphicsLayer { renderEffect = blurEffect },
     ) {
-        if ((!enabled && masterAlpha <= 0.001f) || currentFrame == null) return@Canvas
+        if (!enabled && masterAlpha <= 0.001f) return@Canvas
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
@@ -174,17 +183,88 @@ internal fun AmbientLightOverlay(
             (r[2] * w).roundToInt(),
             (r[3] * h).roundToInt(),
         )
-        drawFullScreenGlow(currentFrame, picture, masterAlpha, bright)
+        // zoneTick is read to trigger redraw on zone updates
+        if (zoneTick >= 0) {
+            drawAmbientCones(picture, zones, masterAlpha, bright)
+        }
+    }
+}
+
+/**
+ * Broad anisotropic light cones from the 16 perimeter zones, drawn under a
+ * wide blur. Only edge colors are projected — small objects in the frame are
+ * averaged into broad gradients and cannot be identified.
+ */
+private fun DrawScope.drawAmbientCones(
+    video: Rect,
+    zones: IntArray,
+    masterAlpha: Float,
+    bright: Float,
+) {
+    val vx = video.left.toFloat()
+    val vy = video.top.toFloat()
+    val vw = video.width().toFloat()
+    val vh = video.height().toFloat()
+    if (vw <= 0f || vh <= 0f) return
+    val w = size.width
+    val h = size.height
+    val baseAlpha = masterAlpha * (0.50f + bright * 0.55f)
+
+    fun zoneColor(idx: Int): Color = Color(zones[idx.coerceIn(0, zones.size - 1)])
+
+    drawIntoCanvas { canvas ->
+        val native = canvas.nativeCanvas
+        val save = native.save()
+        val mask = android.graphics.Path().apply {
+            fillType = android.graphics.Path.FillType.EVEN_ODD
+            addRect(0f, 0f, w, h, android.graphics.Path.Direction.CW)
+            // feathered slightly inside the picture rim
+            val inset = minOf(vw, vh) * 0.02f
+            addRect(vx + inset, vy + inset, vx + vw - inset, vy + vh - inset, android.graphics.Path.Direction.CW)
+        }
+        native.clipPath(mask)
+
+        val stops = 6
+        fun cone(idx: Int, cx: Float, cy: Float, radius: Float, alphaScale: Float) {
+            val c = zoneColor(idx)
+            val alpha = (baseAlpha * alphaScale).coerceIn(0f, 1f)
+            if (alpha <= 0.002f || radius <= 1f) return
+            val colors = IntArray(stops) { i ->
+                val t = i / (stops - 1f)
+                val a = kotlin.math.exp((-2.2f * t).toDouble()).toFloat()
+                android.graphics.Color.argb(
+                    (a * alpha * 255f).roundToInt().coerceIn(0, 255),
+                    (c.red * 255f).roundToInt().coerceIn(0, 255),
+                    (c.green * 255f).roundToInt().coerceIn(0, 255),
+                    (c.blue * 255f).roundToInt().coerceIn(0, 255),
+                )
+            }
+            val pos = FloatArray(stops) { i -> i / (stops - 1f) }
+            val paint = android.graphics.Paint().apply {
+                shader = android.graphics.RadialGradient(cx, cy, radius, colors, pos, android.graphics.Shader.TileMode.CLAMP)
+                isAntiAlias = true
+                isDither = true
+            }
+            native.drawRect(cx - radius, cy - radius, cx + radius, cy + radius, paint)
+        }
+
+        // zones[0,4,8,12]=top, [1,5,9,13]=bottom, [2,6,10,14]=left, [3,7,11,15]=right
+        val topReach = (vy + h * 0.30f) * 1.5f
+        val bottomReach = (h - (vy + vh) + h * 0.30f) * 1.5f
+        val leftReach = (vx + w * 0.30f) * 1.5f
+        val rightReach = (w - (vx + vw) + w * 0.30f) * 1.5f
+        for (i in 0 until 4) {
+            cone(i * 4, vx + vw * (i + 0.5f) / 4f, vy, topReach, 1.0f)
+            cone(i * 4 + 1, vx + vw * (i + 0.5f) / 4f, vy + vh, bottomReach, 1.0f)
+            cone(i * 4 + 2, vx, vy + vh * (i + 0.5f) / 4f, leftReach, 1.0f)
+            cone(i * 4 + 3, vx + vw, vy + vh * (i + 0.5f) / 4f, rightReach, 1.0f)
+        }
+        native.restoreToCount(save)
     }
 }
 
 // ------------------------------------------------------------ detection
 
-/**
- * Finds the ACTUAL visible picture rect in a proxy of the whole player,
- * ignoring black letterbox bars. Uses the longest contiguous run of
- * "majority-lit" rows/columns, which also ignores scattered UI controls.
- */
 private fun detectPictureRect(pixels: IntArray, w: Int, h: Int): FloatArray {
     if (pixels.size < w * h || w < 8 || h < 8) return floatArrayOf(0f, 0f, 1f, 1f)
     val rowLit = IntArray(h)
@@ -197,7 +277,6 @@ private fun detectPictureRect(pixels: IntArray, w: Int, h: Int): FloatArray {
             val r = (p shr 16) and 0xFF
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
-            // Non-black: excludes pure letterbox black (0..16) but keeps dark scenes.
             if (maxOf(r, g, b) > 18) {
                 lit++
                 colLit[x]++
@@ -216,7 +295,6 @@ private fun detectPictureRect(pixels: IntArray, w: Int, h: Int): FloatArray {
     )
 }
 
-/** Returns [start, endInclusive, length] of the longest run >= threshold. */
 private fun longestRun(counts: IntArray, threshold: Int): IntArray {
     var bestStart = 0
     var bestLen = 0
@@ -225,10 +303,7 @@ private fun longestRun(counts: IntArray, threshold: Int): IntArray {
         if (counts[i] >= threshold) {
             val s0 = i
             while (i < counts.size && counts[i] >= threshold) i++
-            if (i - s0 > bestLen) {
-                bestLen = i - s0
-                bestStart = s0
-            }
+            if (i - s0 > bestLen) { bestLen = i - s0; bestStart = s0 }
         } else i++
     }
     return intArrayOf(bestStart, bestStart + bestLen - 1, bestLen)
@@ -237,86 +312,6 @@ private fun longestRun(counts: IntArray, threshold: Int): IntArray {
 private fun rectClose(a: FloatArray, b: FloatArray): Boolean =
     kotlin.math.abs(a[0] - b[0]) < 0.02f && kotlin.math.abs(a[1] - b[1]) < 0.02f &&
         kotlin.math.abs(a[2] - b[2]) < 0.02f && kotlin.math.abs(a[3] - b[3]) < 0.02f
-
-// -------------------------------------------------------------- cropping
-
-/** Crops the proxy to the picture rect and HDR-grades every pixel. */
-private fun cropAndGrade(
-    pixels: IntArray,
-    w: Int,
-    h: Int,
-    norm: FloatArray,
-    boost: Float,
-): ImageBitmap {
-    val x0 = (norm[0] * w).toInt().coerceIn(0, w - 1)
-    val y0 = (norm[1] * h).toInt().coerceIn(0, h - 1)
-    val x1 = (norm[2] * w).toInt().coerceIn(x0 + 1, w)
-    val y1 = (norm[3] * h).toInt().coerceIn(y0 + 1, h)
-    val cw = x1 - x0
-    val ch = y1 - y0
-    val out = IntArray(cw * ch)
-    for (y in 0 until ch) {
-        val srcRow = (y0 + y) * w + x0
-        val dstRow = y * cw
-        for (x in 0 until cw) {
-            out[dstRow + x] = AmbientLightEngine.gradeColor(pixels[srcRow + x], boost)
-        }
-    }
-    val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
-    bmp.setPixels(out, 0, cw, 0, 0, cw, ch)
-    return bmp.asImageBitmap()
-}
-
-// --------------------------------------------------------------- drawing
-
-/**
- * Stretches the graded picture crop across the ENTIRE overlay — including
- * top/bottom/left/right letterbox bars — with the detected picture rect
- * masked out (feathered at the rim).
- */
-private fun DrawScope.drawFullScreenGlow(
-    frame: ImageBitmap,
-    video: Rect,
-    masterAlpha: Float,
-    bright: Float,
-) {
-    val vx = video.left.toFloat()
-    val vy = video.top.toFloat()
-    val vw = video.width().toFloat()
-    val vh = video.height().toFloat()
-    if (vw <= 0f || vh <= 0f) return
-
-    val over = 1.06f
-    val drawW = size.width * over
-    val drawH = size.height * over
-    val dx = -(drawW - size.width) / 2f
-    val dy = -(drawH - size.height) / 2f
-
-    val inset = minOf(vw, vh) * 0.03f
-    drawIntoCanvas { canvas ->
-        val native = canvas.nativeCanvas
-        val path = android.graphics.Path().apply {
-            fillType = android.graphics.Path.FillType.EVEN_ODD
-            addRect(0f, 0f, size.width, size.height, android.graphics.Path.Direction.CW)
-            addRect(vx + inset, vy + inset, vx + vw - inset, vy + vh - inset, android.graphics.Path.Direction.CW)
-        }
-        val save = native.save()
-        native.clipPath(path)
-        drawImage(
-            image = frame,
-            srcOffset = IntOffset.Zero,
-            srcSize = IntSize(frame.width, frame.height),
-            dstOffset = IntOffset(dx.roundToInt(), dy.roundToInt()),
-            dstSize = IntSize(
-                drawW.roundToInt().coerceAtLeast(1),
-                drawH.roundToInt().coerceAtLeast(1),
-            ),
-            alpha = (masterAlpha * (0.45f + bright * 0.65f)).coerceIn(0f, 1f),
-            filterQuality = FilterQuality.Low,
-        )
-        native.restoreToCount(save)
-    }
-}
 
 private suspend fun sampleProxy(window: Window, pw: Int, ph: Int): IntArray? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
@@ -327,9 +322,13 @@ private suspend fun sampleProxy(window: Window, pw: Int, ph: Int): IntArray? {
                 val handler = Handler(Looper.getMainLooper())
                 cont.invokeOnCancellation { runCatching { bmp.recycle() } }
                 try {
-                    PixelCopy.request(window, Rect(0, 0, window.decorView.width.coerceAtLeast(1), window.decorView.height.coerceAtLeast(1)), bmp, { result ->
-                        if (cont.isActive) cont.resume(result)
-                    }, handler)
+                    PixelCopy.request(
+                        window,
+                        Rect(0, 0, window.decorView.width.coerceAtLeast(1), window.decorView.height.coerceAtLeast(1)),
+                        bmp,
+                        { result -> if (cont.isActive) cont.resume(result) },
+                        handler,
+                    )
                 } catch (_: Throwable) {
                     if (cont.isActive) cont.resume(PixelCopy.ERROR_SOURCE_INVALID)
                 }
