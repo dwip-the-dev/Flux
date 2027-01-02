@@ -966,7 +966,11 @@ fun LiquidBottomTabs(
             )
         }
 
-        // Layer 3: pure bending optical droplet spotlight over active tab.
+        // Layer 3: active-tab pill drawn as a plain Compose surface (no
+        // drawBackdrop). In Blur/Opaque the backdrop-sampling pill showed the
+        // raw sharp thumbnail through it and read as an empty transparent hole
+        // over posters; a solid translucent pill (frosted white + rim + shadow)
+        // is clearly visible over any content in every style.
         Box(
             Modifier
                 .padding(horizontal = 4.dp)
@@ -976,74 +980,21 @@ fun LiquidBottomTabs(
                 }
                 .then(interactiveHighlight.gestureModifier)
                 .then(drag.modifier)
-                .drawBackdrop(
-                    // In BLUR mode the droplet must not sample tabsBackdrop (the
-                    // crisp icon row) — blurring it turned the active icon into a
-                    // white blob. Only the liquid lens refracts the icons.
-                    backdrop = backdrop,
-                    shape = { RoundedCornerShape(100.dp) },
-                    effects = {
-                        when (glassSpec.style) {
-                            // The pill ALWAYS blurs what's behind it in every
-                            // style: without this, Blur/Opaque pills sat as a
-                            // transparent hole over thumbnails (looked empty).
-                            GlassStyle.BLUR, GlassStyle.OPAQUE -> {
-                                vibrancy()
-                                blur(glassSpec.blurRadius.toPx())
-                            }
-                            GlassStyle.LIQUID_GLASS -> Unit
-                        }
-                    },
-                    highlight = {
-                        val p = drag.pressProgress
-                        Highlight.Ambient.copy(alpha = 0.55f + 0.45f * p)
-                    },
-                    shadow = {
-                        Shadow(
-                            radius = if (glassSpec.style == GlassStyle.LIQUID_GLASS) 8.dp else 4.dp,
-                            color = Color.Black.copy(alpha = 0.22f * (0.4f + 0.6f * drag.pressProgress)),
-                        )
-                    },
-                    innerShadow = {
-                        val p = drag.pressProgress
-                        val liquid = glassSpec.style == GlassStyle.LIQUID_GLASS
-                        InnerShadow(radius = if (liquid) 6.dp * p else 0.dp, alpha = if (liquid) p else 0f)
-                    },
-                    layerBlock = {
-                        scaleX = drag.scaleX
-                        scaleY = drag.scaleY
-                        val v = drag.velocity / 10f
-                        scaleX /= 1f - (v * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-                        scaleY *= 1f - (v * 0.25f).fastCoerceIn(-0.2f, 0.2f)
-                    },
-                    onDrawSurface = {
-                        val p = drag.pressProgress
-                        // In Blur/Opaque the pill has no refraction to make it
-                        // read over a bright thumbnail — give it a clearly
-                        // visible frosted fill so the selected tab never
-                        // disappears.
-                        val base = when (glassSpec.style) {
-                            GlassStyle.LIQUID_GLASS -> 0.16f
-                            GlassStyle.BLUR -> 0.30f
-                            GlassStyle.OPAQUE -> 0.70f
-                        }
-                        drawRect(Color.White.copy(alpha = base * (1f - p * 0.35f)))
-                    },
+                .clip(RoundedCornerShape(100.dp))
+                .background(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = pillTopAlpha(glassSpec.style)),
+                            Color.White.copy(alpha = pillBottomAlpha(glassSpec.style)),
+                        ),
+                    ),
+                    shape = RoundedCornerShape(100.dp),
                 )
                 .border(
                     width = 1.dp,
-                    brush = rimLightBrush(topAlpha = RIM_ACTIVE_TOP_ALPHA),
+                    brush = rimLightBrush(topAlpha = 0.55f),
                     shape = RoundedCornerShape(100.dp),
                 )
-                .graphicsLayer {
-                    // Android 12 and below: no RenderEffect blur from
-                    // drawBackdrop — apply an Android RenderEffect directly so
-                    // the pill still frosts its content.
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        val b = with(density) { glassSpec.blurRadius.coerceAtLeast(12.dp).toPx() }
-                        renderEffect = BlurEffect(b, b, TileMode.Clamp)
-                    }
-                }
                 .height(56.dp)
                 .fillMaxWidth(1f / safeTabsCount),
         )
@@ -1092,4 +1043,16 @@ fun RowScope.LiquidBottomTab(
         horizontalAlignment = Alignment.CenterHorizontally,
         content = content,
     )
+}
+
+private fun pillTopAlpha(style: GlassStyle): Float = when (style) {
+    GlassStyle.LIQUID_GLASS -> 0.20f
+    GlassStyle.BLUR -> 0.30f
+    GlassStyle.OPAQUE -> 0.62f
+}
+
+private fun pillBottomAlpha(style: GlassStyle): Float = when (style) {
+    GlassStyle.LIQUID_GLASS -> 0.10f
+    GlassStyle.BLUR -> 0.18f
+    GlassStyle.OPAQUE -> 0.48f
 }
