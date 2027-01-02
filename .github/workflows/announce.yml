@@ -174,9 +174,17 @@ jobs:
 
       - name: Commit and push
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A classic PAT is required to update .github/workflows/announcement.json:
+          # GITHUB_TOKEN (a GitHub App) is blocked from touching files under
+          # .github/workflows/ without the `workflows` permission.
+          TOKEN: ${{ secrets.ANNOUNCE_PAT }}
         run: |
           set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::error::ANNOUNCE_PAT secret is not set."
+            exit 1
+          fi
+          git remote set-url origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "dwip-the-dev"
           git config user.email "dwipbiswas@yahoo.com"
           git add .github/workflows/announcement.json fluxStream/announcement.json fluxWeb/shared/announcement.json
