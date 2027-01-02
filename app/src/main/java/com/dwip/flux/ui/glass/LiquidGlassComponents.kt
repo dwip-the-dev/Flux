@@ -980,10 +980,13 @@ fun LiquidBottomTabs(
                     backdrop = backdrop,
                     shape = { RoundedCornerShape(100.dp) },
                     effects = {
-                        // No lens refraction on the active-tab pill: the lens
-                        // over the icon row read as a dark blurred blob and
-                        // overhung the rounded dock. The selected tab is a clean
-                        // translucent pill (highlight + tint) instead.
+                        when (glassSpec.style) {
+                            GlassStyle.BLUR -> {
+                                vibrancy()
+                                blur(glassSpec.blurRadius.toPx())
+                            }
+                            else -> Unit
+                        }
                     },
                     highlight = {
                         val p = drag.pressProgress
@@ -1013,7 +1016,11 @@ fun LiquidBottomTabs(
                         // read over a bright thumbnail — give it a clearly
                         // visible frosted fill so the selected tab never
                         // disappears.
-                        val base = if (glassSpec.style == GlassStyle.LIQUID_GLASS) 0.16f else 0.32f
+                        val base = when (glassSpec.style) {
+                            GlassStyle.LIQUID_GLASS -> 0.16f
+                            GlassStyle.BLUR -> 0.22f
+                            GlassStyle.OPAQUE -> 0.62f
+                        }
                         drawRect(Color.White.copy(alpha = base * (1f - p * 0.35f)))
                     },
                 )
