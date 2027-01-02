@@ -817,7 +817,6 @@ internal fun ExoEngineView(
                 // Transparent letterbox: the behind-engine AmbientLightOverlay
                 // shows through as the player's real background.
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                videoView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 isClickable = false
                 isFocusable = false
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
