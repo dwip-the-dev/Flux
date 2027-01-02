@@ -289,6 +289,18 @@ internal fun PlayerEngineHost(
     var tracks by tracksState
     var chapters by chaptersState
     var selectedVideoFormat by selectedVideoFormatState
+    var playerError by playerErrorState
+    var togglePlayPause by togglePlayPauseState
+    var seekToFn by seekToFnState
+    var setSpeedFn by setSpeedFnState
+    var selectTrackFn by selectTrackFnState
+    var selectExternalSubFn by selectExternalSubFnState
+    var setPausedFn by setPausedFnState
+    var activeExternalSub by activeExternalSubState
+    var subDelaySec by subDelaySecState
+    var resizeMode by resizeModeState
+    var speed by speedState
+
     val appearance = LocalAppearance.current
     val ambientState = rememberAmbientLightState(
         initialEnabled = true,
@@ -361,8 +373,7 @@ internal fun PlayerEngineHost(
                     },
                     onTracksChanged = { tracks = it },
                     onVideoFormatChanged = { selectedVideoFormat = it },
-                    onVideoSizeChanged = { w, h ->
-                    },
+                    onVideoSizeChanged = { _, _ -> },
                     onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
                         Log.w("FluxPlayer", "ExoPlayer unsupported codec/audio ($audioHint), switching to libmpv automatically")
@@ -431,8 +442,7 @@ internal fun PlayerEngineHost(
                     },
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
-                    onVideoSizeChanged = { w, h ->
-                    },
+                    onVideoSizeChanged = { _, _ -> },
                     onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
                         togglePlayPause = toggle
