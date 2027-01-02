@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.util.Rational
 import android.widget.Toast
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.LocalContext
 import com.dwip.flux.data.TorrentSearchAggregator
@@ -246,9 +247,18 @@ private fun FluxRoot(
             var firstCheck = true
             while (true) {
                 vm.checkForAppUpdate(bypassThrottle = firstCheck)
-                vm.checkAdminAnnouncement()
                 firstCheck = false
                 delay(6L * 60L * 60L * 1000L)
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            // Admin notices arrive within ~5 minutes while the app is open
+            // (including during playback — this loop is independent of the
+            // UI/player state and never requires a restart).
+            while (isActive) {
+                vm.checkAdminAnnouncement()
+                delay(5L * 60L * 1000L)
             }
         }
 

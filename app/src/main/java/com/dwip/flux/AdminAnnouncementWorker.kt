@@ -17,9 +17,9 @@ import kotlinx.coroutines.launch
  * Periodic background check of the admin announcement feed, posted as a
  * normal status-bar notification when a new notice appears.
  *
- * Scheduling is idempotent. Runs every 6 hours (JobInfo minimum interval for
- * JobScheduler is 15 minutes; 6h matches the foreground update poll).
- * While the app is open, MainActivity's 6h loop also calls
+ * Scheduling is idempotent. Runs every 15 minutes (the JobScheduler minimum
+ * interval) while the app is in the background; while the app is open,
+ * MainActivity's 5-minute loop also calls
  * [AdminAnnouncementNotifier.checkAndNotify] directly, so this job covers the
  * "app not running" case.
  */
@@ -46,9 +46,9 @@ class AdminAnnouncementJobService : JobService() {
 
 object AdminAnnouncementScheduler {
     private const val JOB_ID = 0x464C55 // "FLU"
-    const val INTERVAL_MS = 6L * 60L * 60L * 1000L
+    const val INTERVAL_MS = 15L * 60L * 1000L
 
-    /** Schedules the 6h periodic check (no-op if already scheduled). */
+    /** Schedules the 15-minute periodic check (no-op if already scheduled). */
     fun schedule(context: Context) {
         runCatching {
             val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
