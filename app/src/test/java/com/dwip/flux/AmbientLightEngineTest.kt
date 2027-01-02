@@ -88,42 +88,6 @@ class AmbientLightEngineTest {
     }
 
     @Test
-    fun `sub-bass bloom scales radius not brightness`() {
-        val quiet = AmbientLightEngine.subBassRadiusScale(0f)
-        val loud = AmbientLightEngine.subBassRadiusScale(1f)
-        assertTrue(quiet >= 1.08f && quiet <= 1.09f)
-        assertTrue(loud >= 1.14f && loud <= 1.16f)
-    }
-
-    @Test
-    fun `transient shimmer is capped at ten percent`() {
-        assertEquals(0f, AmbientLightEngine.transientShimmer(0f, 1f), 0.0001f)
-        assertEquals(0.10f, AmbientLightEngine.transientShimmer(1f, 1f), 0.0001f)
-        assertTrue(AmbientLightEngine.transientShimmer(1f, 0.5f) <= 0.10f)
-    }
-
-    @Test
-    fun `band energies separate sub-bass and high frequency`() {
-        // 1 second of 50 Hz sine -> sub-bass high, HF low
-        val sr = 44100
-        val n = sr
-        val low = ShortArray(n) { i ->
-            (kotlin.math.sin(2 * Math.PI * 50.0 * i / sr) * 12000).toInt().toShort()
-        }
-        val (subLow, highLow) = AmbientLightEngine.bandEnergies(low, n, sr)
-        assertTrue("sub should be high: $subLow", subLow > 0.3f)
-        assertTrue("high should be low: $highLow", highLow < 0.1f)
-
-        // 10 kHz sine -> HF high, sub low
-        val high = ShortArray(n) { i ->
-            (kotlin.math.sin(2 * Math.PI * 10000.0 * i / sr) * 12000).toInt().toShort()
-        }
-        val (subHigh, highHigh) = AmbientLightEngine.bandEnergies(high, n, sr)
-        assertTrue("sub should be low: $subHigh", subHigh < 0.15f)
-        assertTrue("high should be higher: $highHigh", highHigh > 0.2f)
-    }
-
-    @Test
     fun `upscale expands proxy buffer nearest-neighbour`() {
         val src = intArrayOf(1, 2, 3, 4)
         val out = AmbientLightEngine.upscaleToScreen(src, 2, 2, 4, 4)

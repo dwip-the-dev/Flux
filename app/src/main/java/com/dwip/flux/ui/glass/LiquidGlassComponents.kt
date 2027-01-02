@@ -916,7 +916,6 @@ fun LiquidBottomTabs(
                         Modifier
                             .clip(RoundedCornerShape(100.dp))
                             .background(Color(0xFF15161C))
-                            .border(RIM_BORDER_WIDTH, rimLightBrush(), RoundedCornerShape(100.dp))
                     } else {
                         Modifier.drawBackdrop(
                             backdrop = backdrop,
@@ -1035,7 +1034,6 @@ fun LiquidBottomTabs(
         } else {
             Modifier
                 .padding(horizontal = 4.dp)
-                .padding(2.dp)
                 .graphicsLayer {
                     translationX = if (isLtr) drag.value * tabWidth + panelOffset
                     else size.width - (drag.value + 1f) * tabWidth + panelOffset
@@ -1045,7 +1043,9 @@ fun LiquidBottomTabs(
                 .clip(RoundedCornerShape(100.dp))
                 .background(
                     brush = if (glassSpec.style == GlassStyle.OPAQUE) {
-                        Brush.verticalGradient(colors = listOf(Color(0xFF3A3F4E), Color(0xFF232733)))
+                        // Opaque: a subtle solid chip INSIDE the dock only — no
+                        // rim, no overhang, no background showing through.
+                        Brush.verticalGradient(colors = listOf(Color(0xFF262932), Color(0xFF23262F)))
                     } else {
                         Brush.verticalGradient(
                             colors = listOf(
@@ -1056,10 +1056,16 @@ fun LiquidBottomTabs(
                     },
                     shape = RoundedCornerShape(100.dp),
                 )
-                .border(
-                    width = 1.dp,
-                    brush = rimLightBrush(topAlpha = if (glassSpec.style == GlassStyle.OPAQUE) 0.8f else 0.55f),
-                    shape = RoundedCornerShape(100.dp),
+                .then(
+                    if (glassSpec.style == GlassStyle.OPAQUE) {
+                        Modifier
+                    } else {
+                        Modifier.border(
+                            width = 1.dp,
+                            brush = rimLightBrush(topAlpha = 0.55f),
+                            shape = RoundedCornerShape(100.dp),
+                        )
+                    },
                 )
                 .height(56.dp)
                 .fillMaxWidth(1f / safeTabsCount)

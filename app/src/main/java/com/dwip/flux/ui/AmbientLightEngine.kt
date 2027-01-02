@@ -19,8 +19,6 @@ import kotlin.math.roundToInt
  *     frames), medium decay (~150 ms), and a 150 ms linear crossfade when a
  *     hard cut is detected.
  *  4. [SceneCutDetector] — global luma-jump detection (Δ > 0.35) for cuts.
- *  5. Audio-coupled numbers: sub-bass radius bloom (+8..+15%, never
- *     brightness), high-frequency shimmer capped at 10%.
  *  6. [dither] — interleaved gradient noise for the final pass (kills OLED
  *     banding).
  *  7. [upscaleToScreen] — nearest-neighbour upscale of the tiny 64×36 proxy
@@ -275,16 +273,6 @@ internal object AmbientLightEngine {
 
     // ---------------------------------------------------------------- audio
 
-    /** Sub-bass bloom (0..1 RMS) -> halo radius scale +8..+15%, never brightness. */
-    fun subBassRadiusScale(subBass: Float): Float =
-        1f + 0.08f + 0.07f * subBass.coerceIn(0f, 1f)
-
-    /** High-frequency transient shimmer, capped at 10%. Needs edge luma + HF spike. */
-    fun transientShimmer(edgeLuma: Float, highFreq: Float): Float =
-        ((edgeLuma * highFreq).coerceIn(0f, 1f) * 0.10f).coerceAtMost(0.10f)
-
-    // --------------------------------------------------------------- render
-
     /** Exponential atmospheric falloff. */
     fun falloff(dist: Float, k: Float): Float = exp((-dist * k).toDouble()).toFloat()
 
@@ -292,35 +280,6 @@ internal object AmbientLightEngine {
     const val HORIZONTAL_STRETCH = 1.5f
     /** Top/bottom cones tuck tighter (1.35×) so subtitles never fight the glow. */
     const val VERTICAL_TUCK = 1.35f
-
-    /**
-     * Audio band energies (one-pole filters on PCM16 mono):
-     *  - lowPass: below ~90 Hz (sub-bass) -> RMS energy 0..1
-     *  - highPass: above ~6 kHz -> RMS energy 0..1
-     * Pure arithmetic so JVM tests can verify the band separation.
-     */
-    fun bandEnergies(pcm: ShortArray, n: Int, sampleRate: Int): Pair<Float, Float> {
-        if (n <= 0 || sampleRate <= 0) return 0f to 0f
-        val lpAlpha = 1f - kotlin.math.exp((-2.0 * Math.PI * 90.0 / sampleRate).toFloat())
-        val hpAlpha = 1f - kotlin.math.exp((-2.0 * Math.PI * 6000.0 / sampleRate).toFloat())
-        var lp = 0f
-        var hpState = 0f
-        var subSum = 0f
-        var highSum = 0f
-        val count = minOf(n, pcm.size)
-        for (i in 0 until count) {
-            val x = pcm[i] / 32768f
-            lp += lpAlpha * (x - lp)                       // sub-bass (one-pole LP)
-            hpState += hpAlpha * (x - hpState)             // full-band LP
-            val high = x - hpState                         // residual = high-pass
-            subSum += lp * lp
-            highSum += high * high
-        }
-        val subRms = kotlin.math.sqrt(subSum / count).coerceIn(0f, 1f)
-        val highRms = kotlin.math.sqrt(highSum / count).coerceIn(0f, 1f)
-        // scale for perceptual 0..1: typical sub RMS ~0.03–0.2, HF much lower
-        return (subRms * 4f).coerceIn(0f, 1f) to (highRms * 8f).coerceIn(0f, 1f)
-    }
 
     /** Interleaved gradient noise for dithering (~±1 LSB). */
     fun dither(x: Int, y: Int, frame: Int): Int {

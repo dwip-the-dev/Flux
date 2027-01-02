@@ -415,6 +415,9 @@ fun DetailScreen(
                     // (the VM would otherwise prefer recommendedSeason over selectedSeason).
                     // ctaEpisode is hoisted/remembered above this item.
                     val resumeCta = state.isResumeMidEpisode && effectiveSeason == state.recommendedSeason
+                    // The CTA always reads as Play / Continue (or Watch Again
+                    // once finished) — never "Finding Best Stream…", which made
+                    // the button look broken while sources resolved in the bg.
                     val primaryLabel = when {
                         item.kind == MediaKind.SERIES -> {
                             val sNum = ctaEpisode?.season ?: state.recommendedSeason ?: effectiveSeason
@@ -422,11 +425,9 @@ fun DetailScreen(
                             val tag = "S${sNum.toString().padStart(2, '0')}E${eNum.toString().padStart(2, '0')}"
                             if (resumeCta) "Continue $tag" else "Play $tag"
                         }
-                        state.loadingStreams -> "Finding Best Stream…"
                         state.isResumeMidEpisode -> "Continue"
                         inHistory -> "Watch Again"
-                        state.matchedFiles.isNotEmpty() -> "Play"
-                        else -> "Find & Play"
+                        else -> "Play"
                     }
 
                     LiquidGlassButton(
@@ -569,10 +570,11 @@ fun DetailScreen(
                         }
                     }
 
-                    val sourceStatus = if (state.matchedFiles.isNotEmpty()) {
-                        "Tap Play for best stream · Hold Play to pick (${state.matchedFiles.size} sources)"
-                    } else {
-                        "Tap Play for best stream · Hold Play for all sources"
+                    val sourceStatus = when {
+                        state.loadingStreams -> "Finding the best stream… · Hold Play to pick"
+                        state.matchedFiles.isNotEmpty() ->
+                            "Tap Play for best stream · Hold Play to pick (${state.matchedFiles.size} sources)"
+                        else -> "Tap Play for best stream · Hold Play for all sources"
                     }
                     Text(
                         text = sourceStatus,
