@@ -174,6 +174,8 @@ import com.dwip.flux.ui.glass.LiquidGlassOrb
 import com.kashif_e.backdrop.backdrops.layerBackdrop
 import com.kashif_e.backdrop.backdrops.rememberLayerBackdrop
 import `is`.xyz.mpv.MPV
+import com.lapcevichme.ambientlight.ambient.AmbientBackdropView
+import com.lapcevichme.ambientlight.player.InterceptingTextureView
 import `is`.xyz.mpv.MPVNode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -194,6 +196,7 @@ private const val MAX_EXTERNAL_SUBTITLES = 32
 
 @Composable
 internal fun MpvEngineView(
+    ambientBackdrop: AmbientBackdropView? = null,
     url: String,
     headers: Map<String, String>,
     subtitles: List<SubtitleTrack>,
@@ -531,6 +534,15 @@ internal fun MpvEngineView(
         factory = { hostView },
         modifier = Modifier.fillMaxSize(),
     )
+    androidx.compose.runtime.DisposableEffect(hostView, ambientBackdrop) {
+        val tv = hostView?.ambientSurface
+        if (ambientBackdrop != null && tv != null) {
+            ambientBackdrop.attachTextureView(tv)
+        }
+        onDispose {
+            if (tv != null) ambientBackdrop?.detachTextureView(tv)
+        }
+    }
 }
 
 internal data class MpvTimingSnapshot(
@@ -541,6 +553,7 @@ internal data class MpvTimingSnapshot(
 )
 
 internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
+    var ambientSurface: InterceptingTextureView? = null
     val mpv: MPV = MPV(context.applicationContext)
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FluxMpv").apply { isDaemon = true }
@@ -578,7 +591,9 @@ internal class FluxMpvHostView(context: Context) : FrameLayout(context) {
         }
 
         // TextureView renders via GPU into Compose GraphicsLayer so Liquid Glass refracts live video frames
-        val textureView = TextureView(context).apply {
+        val view = InterceptingTextureView(context)
+        ambientSurface = view
+        val textureView = view.apply {
             isOpaque = false
             isClickable = false
             isFocusable = false

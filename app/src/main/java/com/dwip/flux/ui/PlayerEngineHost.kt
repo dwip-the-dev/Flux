@@ -187,6 +187,9 @@ import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.SeekbarTimeMode
 import com.dwip.flux.data.SeekbarTimePolicy
 import com.dwip.flux.data.SelectedVideoFormat
+import com.lapcevichme.ambientlight.compose.AmbientLightContainer
+import com.lapcevichme.ambientlight.compose.rememberAmbientLightState
+import androidx.compose.ui.graphics.Color
 import com.dwip.flux.data.SleepTimerPolicy
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.StreamInfoPolicy
@@ -299,36 +302,37 @@ internal fun PlayerEngineHost(
     var resizeMode by resizeModeState
     var speed by speedState
 
-    Box(
+    val appearance = LocalAppearance.current
+    val ambientState = rememberAmbientLightState(
+        initialEnabled = true,
+        initialDetectLetterbox = true,
+        initialDetectPillarbox = true,
+        initialSpreadLimit = 0.65f,
+        initialBlur = 38f,
+        initialVibrance = 0.35f,
+        initialFlickerReduction = 35,
+        initialIsOledMode = false,
+        initialDirectionalBlur = true,
+    )
+    LaunchedEffect(ambientLightEnabled, lanCastUi.running, lanCastUi.pcConnected, lanCastUi.pcPlaying,
+        appearance.ambientBrightness, appearance.ambientSensitivity) {
+        ambientState.isEnabled = ambientLightEnabled &&
+            !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying)
+        ambientState.brightness = 0.35f + (appearance.ambientBrightness.coerceIn(0f, 100f) / 100f) * 1.35f
+        // Higher sensitivity = snappier reaction (less temporal smoothing).
+        ambientState.flickerReduction = ((1f - appearance.ambientSensitivity.coerceIn(0f, 100f) / 100f) * 70f).toInt()
+    }
+
+    AmbientLightContainer(
+        state = ambientState,
         modifier = Modifier
             .fillMaxSize()
+            .background(Color.Black)
             .then(if (glassCaptureActive) Modifier.layerBackdrop(glassBackdrop) else Modifier),
-    ) {
-            // An engine view (Exo/MPV/VLC, all fillMaxSize) is always composed
-            // in this Box below, so backdrop/poster artwork under it is never
-            // visible — don't decode/draw it (artworkUrl = null). The
-            // wallpaper's black gradient still shows through any transparent
-            // letterbox, exactly as before.
-            AmbientAuroraWallpaper(
-                artworkUrl = null,
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            // Cinematic ambient light sits BEHIND the engine views: the video
-            // itself masks the light (zero alpha bleed over the picture), and
-            // the transparent letterbox reveals the edge glow as the player's
-            // real background.
-            AmbientLightOverlay(
-                enabled = ambientLightEnabled && !(lanCastUi.running && lanCastUi.pcConnected && lanCastUi.pcPlaying),
-                modifier = Modifier.fillMaxSize(),
-                resizeMode = resizeMode,
-                videoAspect = selectedVideoFormat?.let { f ->
-                    if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
-                } ?: (16f / 9f),
-            )
-
+    ) { backdropView ->
             if (activeEngine == ActiveEngine.EXO) {
                 ExoEngineView(
+                    ambientBackdrop = backdropView,
                     url = currentOption.url,
                     isHls = currentOption.isHls,
                     headers = currentOption.headers,
@@ -393,6 +397,7 @@ internal fun PlayerEngineHost(
                 )
             } else if (activeEngine == ActiveEngine.MPV) {
                 MpvEngineView(
+                    ambientBackdrop = backdropView,
                     url = currentOption.url,
                     headers = currentOption.headers,
                     subtitles = allSubtitles,

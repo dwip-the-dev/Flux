@@ -18,6 +18,7 @@ import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.Surface
 import android.view.TextureView
+import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -170,6 +171,7 @@ import com.dwip.flux.data.PlayerAudioConfig
 import com.dwip.flux.data.PlayerChapter
 import com.dwip.flux.data.PreferredSubtitleHint
 import com.dwip.flux.data.SelectedVideoFormat
+import com.lapcevichme.ambientlight.ambient.AmbientBackdropView
 import com.dwip.flux.data.StillWatchingPolicy
 import com.dwip.flux.data.SubtitleFontStyle
 import com.dwip.flux.data.SubtitlePreferencePolicy
@@ -283,6 +285,7 @@ private class RoutingDataSource(
 @OptIn(UnstableApi::class)
 @Composable
 internal fun ExoEngineView(
+    ambientBackdrop: AmbientBackdropView? = null,
     url: String,
     isHls: Boolean,
     headers: Map<String, String>,
@@ -859,4 +862,13 @@ internal fun ExoEngineView(
         },
         modifier = Modifier.fillMaxSize(),
     )
+    androidx.compose.runtime.DisposableEffect(playerViewRef, ambientBackdrop) {
+        val sv = playerViewRef?.videoSurfaceView as? SurfaceView
+        if (ambientBackdrop != null && sv != null) {
+            ambientBackdrop.attachSurfaceView(sv)
+        }
+        onDispose {
+            if (sv != null) ambientBackdrop?.detachSurfaceView(sv)
+        }
+    }
 }

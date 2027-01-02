@@ -195,6 +195,8 @@ tasks.configureEach {
 }
 
 dependencies {
+    // AGSL ambient-light glow (Wessel Kroos ray-casting port)
+    implementation("com.github.lapcevichme:android-ambient-light:1.3.0")
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
