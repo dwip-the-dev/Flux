@@ -1040,7 +1040,7 @@ fun LiquidBottomTabs(
                     // drawBackdrop — apply an Android RenderEffect directly so
                     // the pill still frosts its content.
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        val b = with(density) { glassSpec.blurRadius.coerceAtLeast(12f).toPx() }
+                        val b = with(density) { glassSpec.blurRadius.coerceAtLeast(12.dp).toPx() }
                         renderEffect = BlurEffect(b, b, TileMode.Clamp)
                     }
                 }
