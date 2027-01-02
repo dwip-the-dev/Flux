@@ -142,7 +142,7 @@ fun LibraryScreen(
     // DetailScreen via onItemClick. Unresolved rows render non-clickable.
     calendarRefs: List<AiringRef> = emptyList(),
     calendarItems: Map<String, MediaItem> = emptyMap(),
-    onRemoveHistory: (String) -> Unit,
+    onRemoveHistory: (String) -> Unit = {},
     onClearHistory: () -> Unit,
     onClearWatchlist: () -> Unit,
     // History-row actions (integrator wires VM side): removing from Continue
@@ -586,8 +586,7 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     LiquidGlassOrb(
                                         onClick = {
-                                            onHideHistoryItem(entry.item)
-                                            onRemoveHistory(entry.item.id)
+                                            onHideHistoryItem(entry)
                                         },
                                         backdrop = backdrop,
                                         size = 36.dp,
@@ -1137,8 +1136,7 @@ fun LibraryScreen(
                         borderColor = Color(0xFFFF6B81).copy(alpha = 0.38f),
                         titleColor = Color(0xFFFF9CA8),
                         onClick = {
-                            onHideHistoryItem(entry.item)
-                            onRemoveHistory(entry.item.id)
+                            onHideHistoryItem(entry)
                             historyActionEntry = null
                         },
                     )

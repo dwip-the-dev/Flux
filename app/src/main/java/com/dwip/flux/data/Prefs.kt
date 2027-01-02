@@ -1000,6 +1000,26 @@ class Prefs(context: Context) {
         trimmed
     }
 
+    /**
+     * Removes exactly one history row identified by [rowKey]
+     * (`ContinueWatchingPolicy.rowKeyFor`). Other episodes of the same show
+     * are untouched.
+     */
+    fun removeHistoryRow(rowKey: String): List<HistoryEntry> = synchronized(rwLock) {
+        val scopedKey = pKey(KEY_HISTORY)
+        val updated = getHistoryForKey(scopedKey).filterNot { entry ->
+            buildList {
+                add(entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: entry.item.id.trim())
+                add(entry.season?.toString() ?: "s?")
+                add(entry.episode?.toString() ?: "e?")
+                add(entry.episodeLabel ?: "")
+                add(if (entry.isNextUp) "next" else "played")
+            }.joinToString("|") == rowKey
+        }
+        prefs.edit().putString(scopedKey, HistoryEntry.listToJson(updated)).apply()
+        updated
+    }
+
     fun removeHistory(itemId: String): List<HistoryEntry> = synchronized(rwLock) {
         val scopedKey = pKey(KEY_HISTORY)
         val updated = getHistoryForKey(scopedKey).filterNot { it.item.id == itemId }

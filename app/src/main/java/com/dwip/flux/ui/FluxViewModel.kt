@@ -3609,6 +3609,9 @@ class FluxViewModel : ViewModel() {
         val session = playerSession ?: return
         val s = session.activeSeason ?: return
         val e = session.activeEpisode ?: return
+        // Skipping the outro / jumping to the next episode: immediately drop
+        // the old episode from Continue Watching and advance to the next one.
+        viewModelScope.launch { advanceNextUpAfterEpisode(session.item, s, e) }
         val nextEp = findAdjacentEpisode(s, e, +1) ?: return
         if (hasPrefetchedNextEpisodeReady(session, nextEp)) {
             playNextEpisodeInPlayer()
@@ -4225,7 +4228,17 @@ class FluxViewModel : ViewModel() {
             episodeTitle = nextEp?.title,
             episodeThumb = nextEp?.thumbnail,
         )
-        val candidateHistory = LibraryWritePolicy.historySaved(history, nextUpEntry)
+        // Replace the played episode AND any stale next-up rows for this show
+        // with the single new Next-Up entry, so Continue Watching shows only
+        // the upcoming episode (not the old one plus duplicates).
+        val showKey = ContinueWatchingPolicy.keyFor(item)
+        val candidateHistory = buildList {
+            add(nextUpEntry)
+            addAll(history.filterNot { entry ->
+                ContinueWatchingPolicy.keyFor(entry) == showKey &&
+                    (entry.isNextUp || (entry.season == season && entry.episode == episode))
+            })
+        }.take(50)
         history = candidateHistory
         enqueueLibraryPersist("history") { prefs.replaceHistory(candidateHistory) }
         if (detailState.item?.id == item.id) {
@@ -5751,38 +5764,36 @@ class FluxViewModel : ViewModel() {
      * Genuine new playback progress clears the dismissal again
      * (see savePlaybackProgress), so a future replay re-enters naturally.
      */
-    fun hideHistoryItem(item: MediaItem) {
-        val keys = buildSet {
-            add(ContinueWatchingPolicy.keyFor(item))
-            add(item.id.trim())
-            item.imdbId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
-        }.filter { it.isNotBlank() }.toSet()
-        val updatedHistory = history.filterNot { entry ->
-            val entryKey = entry.item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: entry.item.id
-            entry.item.id.trim() in keys || entryKey in keys || ContinueWatchingPolicy.keyFor(entry) in keys
-        }
-        history = updatedHistory
-        val dismissedKey = ContinueWatchingPolicy.keyFor(item)
-        val nextDismissed = if (dismissedKey.isNotBlank() && dismissedKey !in dismissedContinueWatchingKeys) {
-            dismissedContinueWatchingKeys + dismissedKey
-        } else {
-            dismissedContinueWatchingKeys
-        }
-        dismissedContinueWatchingKeys = nextDismissed
+    fun hideHistoryItem(entry: HistoryEntry) {
+        // Delete ONLY this exact history row (show + season/episode + next-up),
+        // never by shared imdbId/show title — deleting one Lupin episode must
+        // not wipe the other Lupin episode/Next-Up rows.
+        val targetKey = ContinueWatchingPolicy.rowKeyFor(entry)
+        history = history.filterNot { ContinueWatchingPolicy.rowKeyFor(it) == targetKey }
+        // Do NOT add the show-level key to dismissedContinueWatchingKeys —
+        // that would hide every other episode of the same series from
+        // Continue Watching. Only the exact row was deleted.
         enqueueLibraryPersist("history") {
-            prefs.removeHistoryForKeys(keys)
-            prefs.dismissedContinueWatchingKeys = nextDismissed
+            prefs.removeHistoryRow(targetKey)
+        }
+        // Remove from Trakt/Simkl only this exact episode, not the whole show.
+        launchRemoteWrite {
+            if (prefs.isTraktConnected) {
+                TraktClient.syncWatched(
+                    clientId = prefs.traktClientId,
+                    accessToken = prefs.traktAccessToken,
+                    item = entry.item,
+                    watched = false,
+                    season = entry.season,
+                    episode = entry.episode,
+                    clientSecret = prefs.traktClientSecret,
+                    refreshToken = prefs.traktRefreshToken,
+                    onTokenRefreshed = ::onTraktTokenRefreshed,
+                )
+            }
         }
     }
 
-    fun hideHistoryItem(entry: HistoryEntry) = hideHistoryItem(entry.item)
-
-    /**
-     * Removes [item] from Continue Watching only: its resume position is
-     * cleared (the entry becomes a position-0, non-next-up trace) and its
-     * key is added to the dismissed set, but the history entry itself is
-     * kept. New playback progress past 5s re-adds it to Continue Watching.
-     */
     fun removeFromContinueWatching(item: MediaItem) {
         val key = ContinueWatchingPolicy.keyFor(item)
         val nextDismissed = if (key.isNotBlank() && key !in dismissedContinueWatchingKeys) {

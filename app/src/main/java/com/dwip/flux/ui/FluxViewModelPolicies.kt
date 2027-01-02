@@ -268,7 +268,11 @@ object LibraryWritePolicy {
 
     /** Mirrors Prefs.saveHistoryEntry: replace same-item entry at front, capped. */
     fun historySaved(current: List<HistoryEntry>, entry: HistoryEntry): List<HistoryEntry> {
-        val next = current.filterNot { it.item.id == entry.item.id }.toMutableList()
+        // Dedupe by exact row identity (show + season/episode + played/next-up),
+        // NOT by item.id: every episode of a series shares item.id, so a
+        // show-wide filter deletes/wipes the sibling episodes of the same show.
+        val rowKey = ContinueWatchingPolicy.rowKeyFor(entry)
+        val next = current.filterNot { ContinueWatchingPolicy.rowKeyFor(it) == rowKey }.toMutableList()
         next.add(0, entry)
         return next.take(MAX_HISTORY)
     }
@@ -621,6 +625,16 @@ object ContinueWatchingPolicy {
         item.imdbId?.trim()?.takeIf { it.isNotBlank() } ?: item.id.trim()
 
     fun keyFor(entry: HistoryEntry): String = keyFor(entry.item)
+
+    /** Exact row identity (show + season/episode + next-up), so deleting one
+     *  episode of a series never deletes its other episodes/Next-Up entries. */
+    fun rowKeyFor(entry: HistoryEntry): String = buildList {
+        add(keyFor(entry))
+        add(entry.season?.toString() ?: "s?")
+        add(entry.episode?.toString() ?: "e?")
+        add(entry.episodeLabel ?: "")
+        add(if (entry.isNextUp) "next" else "played")
+    }.joinToString("|")
 
     /** All id shapes a dismissed item may be stored under (IMDb, tmdb/id, numeric). */
     fun keysFor(item: MediaItem): Set<String> = buildSet {
