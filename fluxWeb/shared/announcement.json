@@ -1,9 +1,9 @@
 {
-  "id": "2027-01-02T17:22:00Z-announcement",
-  "title": "Flux v0.1.0-beta.47 is available",
-  "message": "New version available: Flux v0.1.0-beta.47 with the rebuilt ambient light, fixed navigation bar, per-episode history, Cinejoy source, and player fixes. Update now from Settings or the GitHub release page.",
-  "publishedAt": "2027-01-02T17:22:00Z",
-  "expiresAt": "2027-02-15T00:00:00Z",
+  "id": "2027-01-02T17:49:30Z-announcement",
+  "title": "Hotfix on the way",
+  "message": "We're working on a hotfix for the player video-jump bug (picture shrinking slightly when tapping or changing volume/brightness). An update is coming soon — no action needed right now.",
+  "publishedAt": "2027-01-02T17:49:30Z",
+  "expiresAt": "2027-01-02T18:49:30Z",
   "important": false,
   "actionUrl": "https://github.com/dwip-the-dev/Flux/releases/latest",
   "audience": "all"
