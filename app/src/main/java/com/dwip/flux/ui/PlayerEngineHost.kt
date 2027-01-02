@@ -289,6 +289,18 @@ internal fun PlayerEngineHost(
     var tracks by tracksState
     var chapters by chaptersState
     var selectedVideoFormat by selectedVideoFormatState
+    // Stable display aspect for PlayerView sizing: updated ONLY by onVideoSizeChanged
+    // (display aspect incl. pixelWidthHeightRatio), never by onVideoFormatChanged
+    // (coded track size). Mixing the two made the player jump between 16:9 and
+    // 2.39:1 whenever an adaptive format event fired.
+    var displayAspect by remember { mutableFloatStateOf(16f / 9f) }
+    fun commitDisplayAspect(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val next = w.toFloat() / h.toFloat()
+        if (next in 0.3f..4f && kotlin.math.abs(next - displayAspect) > 0.05f) {
+            displayAspect = next
+        }
+    }
     var playerError by playerErrorState
     var togglePlayPause by togglePlayPauseState
     var seekToFn by seekToFnState
@@ -332,9 +344,7 @@ internal fun PlayerEngineHost(
             if (activeEngine == ActiveEngine.EXO) {
                 ExoEngineView(
                     ambientBackdrop = backdropView,
-                    videoAspect = selectedVideoFormat?.let { f ->
-                        if (f.width > 0 && f.height > 0) f.width.toFloat() / f.height.toFloat() else 16f / 9f
-                    } ?: (16f / 9f),
+                    videoAspect = displayAspect,
                     url = currentOption.url,
                     isHls = currentOption.isHls,
                     headers = currentOption.headers,
@@ -376,7 +386,7 @@ internal fun PlayerEngineHost(
                     onTracksChanged = { tracks = it },
                     onVideoFormatChanged = { selectedVideoFormat = it },
                     onVideoSizeChanged = { w, h ->
-                        selectedVideoFormat = SelectedVideoFormat(width = w, height = h)
+                        commitDisplayAspect(w, h)
                     },
                     onChaptersChanged = { chapters = it },
                     onDecoderUnsupported = { audioHint ->
@@ -447,7 +457,7 @@ internal fun PlayerEngineHost(
                     onTracksChanged = { tracks = it },
                     onChaptersChanged = { chapters = it },
                     onVideoSizeChanged = { w, h ->
-                        selectedVideoFormat = SelectedVideoFormat(width = w, height = h)
+                        commitDisplayAspect(w, h)
                     },
                     onError = handleEngineFatalError,
                     onBindControls = { toggle, seek, spd, selectTrk, selectExt, setPaused ->
