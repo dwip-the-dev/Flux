@@ -6,6 +6,60 @@ the GitHub release page draw from these; the in-app announcement feed
 
 ---
 
+## v0.1.0-beta.47 — Ambient light gold-standard engine + player & fixes
+
+**Sorry about the ambient light and player issues in beta.46 — this release rebuilds ambient light on a proven engine and fixes the regressions. Please update now.**
+
+This is a major quality release for Flux v0.1.0-beta.47. Download `app-release.apk` below (or use **Update now** in the app).
+
+---
+
+### ✨ Ambient light, rebuilt on a gold-standard engine
+
+Flux now uses [`lapcevichme/android-ambient-light`](https://github.com/lapcevichme/android-ambient-light) — AGSL runtime-shader perimeter ray-casting on Android 13+, hardware RenderEffect blur on Android 12, and a filtered Canvas fallback on older devices. All custom ambient code has been removed.
+
+- **Real localized light**, not a blurred copy of the video: edge sampling with directional ray-casting, HSV vibrance, contrast, and built-in letterbox/pillarbox detection.
+- **All four edges** (top, bottom, left, right) with `cropLetterbox` so the glow fills the black bars behind a full-size, rock-steady video.
+- **Smooth, no flicker**: temporal smoothing (`flickerReduction`) and scene-change handling built into the shader.
+- **One switch only** — Settings → Appearance → Ambient light (or the in-player Audio panel toggle; both stay in sync). Brightness and sensitivity sliders still apply.
+
+### 🎬 Player & playback
+
+- Fixed the video resizing/jumping during volume gestures and adaptive format changes.
+- Details screen CTA now always reads **Play / Continue / Watch Again** instead of "Finding Best Stream…" while sources resolve.
+- Stream Info retains full codec/bitrate/fps metadata.
+
+### 🧭 Navigation bar (Liquid Glass / Blur / Opaque)
+
+- **Liquid Glass:** active-tab pill has its lens refraction back on the combined backdrop — including while dragging.
+- **Blur & Opaque:** selected icon + label are drawn above the frosted/solid pill so they never disappear over thumbnails.
+- **Opaque:** solid dock and pill with no border or overhang; nothing shows through.
+
+### 📚 History & Continue Watching
+
+- Deleting one episode of a series now removes **only that episode**, not every episode of the show.
+- When an episode ends or you skip the outro / jump to the next episode, the old episode is automatically removed from Continue Watching and replaced with the next episode.
+
+### 🌐 New built-in source: Cinejoy
+
+- Added **Cinejoy** (`cinejoy.pk`) with its sealed `api.wing.st` → direct HLS stream chain. Enabled by default in Settings → Sources.
+- Added **Cinejoy Base URL** override in Settings → Indexers alongside the other source URL overrides.
+
+### 🐛 Report a bug from the Developer tab
+
+- **Settings → Developer → Found a bug? → Report a bug on GitHub** opens a prefilled issue asking what happened, reproduction steps, screenshots/video, logs, device & Android version (auto-filled), and Flux version (auto-filled).
+
+### 📣 Other
+
+- Announcement delivered: **Avengers: Doomsday is now streaming in high quality via frameXTV** (normal notification).
+- Zero compiler warnings; unit tests and Qlty green.
+
+---
+
+**APK:** `app-release.apk` (below) · **Update:** in-app **Update now** or this page
+
+---
+
 ## v0.1.0-beta.46 — Ambient light rebuilt + admin announcements
 
 **Sorry about the ambient light in beta.45 — we got it wrong, and this update
