@@ -1,9 +1,9 @@
 {
-  "id": "2027-01-02T07:28:43Z-announcement",
-  "title": "Avengers: Doomsday is now streaming",
-  "message": "Avengers: Doomsday is now available to stream in high quality via frameXTV. Open Flux to watch — Settings → Sources → frameXTV.",
-  "publishedAt": "2027-01-02T07:28:43Z",
-  "expiresAt": "2027-02-01T00:00:00Z",
+  "id": "2027-01-02T17:22:00Z-announcement",
+  "title": "Flux v0.1.0-beta.47 is available",
+  "message": "New version available: Flux v0.1.0-beta.47 with the rebuilt ambient light, fixed navigation bar, per-episode history, Cinejoy source, and player fixes. Update now from Settings or the GitHub release page.",
+  "publishedAt": "2027-01-02T17:22:00Z",
+  "expiresAt": "2027-02-15T00:00:00Z",
   "important": false,
   "actionUrl": "https://github.com/dwip-the-dev/Flux/releases/latest",
   "audience": "all"
